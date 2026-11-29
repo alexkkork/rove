@@ -11,7 +11,7 @@ use super::{
     world::{self, WorldRef},
 };
 use mlua::{Function, Lua, MultiValue, Result, Thread, Value};
-use serde_json::{json, Map, Value as Json};
+use serde_json::{json, Value as Json};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
@@ -1114,17 +1114,7 @@ fn runnable_actor_ids_in(world: &world::World) -> HashSet<String> {
     {
         return HashSet::new();
     }
-    let catalog = world
-        .snapshot
-        .get("script_sources")
-        .and_then(Json::as_object);
-    let catalog_has_code = |entry: &Json| {
-        entry.get("source").and_then(Json::as_str).is_some()
-            || entry
-                .get("bytecode_hex")
-                .and_then(Json::as_str)
-                .is_some_and(|hex| !hex.is_empty())
-    };
+    let catalog = Some(&world.script_catalog);
     let mut runnable = HashSet::new();
     let script_ids = world.nodes.class_ids_any(&["LocalScript", "Script"]);
     for script_id in script_ids {
@@ -1170,12 +1160,12 @@ fn runnable_actor_ids_in(world: &world::World) -> HashSet<String> {
                         .is_some())
                 || received_has_source
                 || catalog.is_some_and(|entries| {
-                    entries.get(&node.id).is_some_and(catalog_has_code)
+                    entries.get(&node.id).is_some_and(|entry| entry.has_code())
                         || node
                             .projected
                             .as_ref()
                             .and_then(|p| entries.get(p.id()))
-                            .is_some_and(catalog_has_code)
+                            .is_some_and(|entry| entry.has_code())
                 });
             if !has_source {
                 return None;
@@ -1328,9 +1318,7 @@ impl ActorVm {
         super::input::step(&self.lua, &self.world, now, self.started)?;
         let generation = self.world.borrow().script_catalog_generation.clone();
         if !self.script_catalog_generation.as_ref().is_some_and(|previous| std::sync::Arc::ptr_eq(previous, &generation)) {
-            let catalog = self.world.borrow().snapshot.get("script_sources").cloned()
-                .unwrap_or_else(|| Json::Object(Map::new()));
-            super::lifecycle::update_sources(&self.lua, &json!({"script_sources":catalog}))?;
+            super::lifecycle::catalog_changed(&self.lua);
             self.script_catalog_generation = Some(generation);
         }
         let script_runtime = super::lifecycle::reconcile(&self.lua, &self.world)?;

@@ -87,10 +87,9 @@ struct ReconcileStamp {
 struct Lifecycle {
     #[allow(dead_code)]
     world: Option<Weak<RefCell<world::World>>>,
-    catalog: Map<String, Json>,
     local_sources: Map<String, Json>,
-    builtins: Vec<Json>,
-    builtin_sources: HashMap<String, Json>,
+    builtins: Vec<Arc<Json>>,
+    builtin_sources: HashMap<String, Arc<Json>>,
     modules: HashMap<String, ModuleEntry>,
     scripts: HashMap<String, ScriptEntry>,
     self_destroyed: HashSet<String>,
@@ -202,66 +201,112 @@ fn validate_original_bytecode(entry: &Json) -> Result<()> {
     Ok(())
 }
 
-fn validate_catalog(value: &Json) -> Result<Map<String, Json>> {
-    crate::runtime_sources::validate_catalog(value).map_err(|e| err(e.to_string()))?;
+/// Admission rules for one catalog entry (unchanged from whole-catalog
+/// validation; now applied per script so an update only checks what changed).
+fn validate_entry(id: &str, entry: &Json) -> Result<()> {
+    if id.is_empty() || id.len() > 256 {
+        return Err(err("script catalog contains an invalid instance id"));
+    }
+    if !entry.is_object() {
+        return Err(err("invalid script code entry"));
+    }
+    if entry.get("source").is_some_and(|s| !s.is_string()) {
+        return Err(err("script source must be text when present"));
+    }
+    if entry.get("bytecode_provenance").is_some() || entry.get("bytecode_compiler_commit").is_some() {
+        return Err(err(
+            "builtin bytecode metadata is reserved for the pinned player script bundle",
+        ));
+    }
+    if entry
+        .get("source")
+        .and_then(Json::as_str)
+        .is_some_and(|s| s.len() > MAX_SOURCE)
+    {
+        return Err(err("invalid script source"));
+    }
+    if let Some(bytecode) = entry.get("bytecode_hex") {
+        let hex = bytecode
+            .as_str()
+            .ok_or_else(|| err("invalid script bytecode"))?;
+        let verified = entry.get("signature_verified").and_then(Json::as_bool) == Some(true);
+        let small = !verified
+            && entry.get("provenance").and_then(Json::as_str) == Some("session_small_bytecode")
+            && entry.get("admission").and_then(Json::as_str)
+                == Some("pinned_session_rsb_luau13_14_no_trailer_under_256")
+            && hex.len() >= 4
+            && hex.len() < 512
+            && (hex.starts_with("0d03") || hex.starts_with("0e03"));
+        if (!verified && !small) || hex.len() > 256 * 1024 || hex.len() % 2 != 0 {
+            return Err(err("unverified or oversized script bytecode"));
+        }
+        let _ = hex_decode(hex)?;
+    }
+    validate_original_bytecode(entry)
+}
+
+fn validate_catalog(value: &Json) -> Result<()> {
     let entries = value
         .as_object()
         .ok_or_else(|| err("script catalog must be an object"))?;
-    if entries.len() > MAX_CATALOG_ENTRIES
-        || serde_json::to_vec(value)
-            .map_err(mlua::Error::external)?
-            .len()
-            > MAX_CATALOG_BYTES
-    {
+    if entries.len() > MAX_CATALOG_ENTRIES {
         return Err(err("invalid script source catalog"));
     }
-    for entry in entries.values() {
-        if !entry.is_object() {
-            return Err(err("invalid script code entry"));
+    let mut bytes = 0usize;
+    for (id, entry) in entries {
+        validate_entry(id, entry)?;
+        bytes = bytes.saturating_add(crate::script_catalog::stored_len(entry));
+        if bytes > MAX_CATALOG_BYTES {
+            return Err(err("invalid script source catalog"));
         }
-        if entry.get("bytecode_provenance").is_some()
-            || entry.get("bytecode_compiler_commit").is_some()
-        {
-            return Err(err(
-                "builtin bytecode metadata is reserved for the pinned player script bundle",
-            ));
-        }
-        if entry
-            .get("source")
-            .and_then(Json::as_str)
-            .is_some_and(|s| s.len() > MAX_SOURCE)
-        {
-            return Err(err("invalid script source"));
-        }
-        if let Some(bytecode) = entry.get("bytecode_hex") {
-            let hex = bytecode
-                .as_str()
-                .ok_or_else(|| err("invalid script bytecode"))?;
-            let verified = entry.get("signature_verified").and_then(Json::as_bool) == Some(true);
-            let small = !verified
-                && entry.get("provenance").and_then(Json::as_str) == Some("session_small_bytecode")
-                && entry.get("admission").and_then(Json::as_str)
-                    == Some("pinned_session_rsb_luau13_14_no_trailer_under_256")
-                && hex.len() >= 4
-                && hex.len() < 512
-                && (hex.starts_with("0d03") || hex.starts_with("0e03"));
-            if (!verified && !small) || hex.len() > 256 * 1024 || hex.len() % 2 != 0 {
-                return Err(err("unverified or oversized script bytecode"));
-            }
-            let _ = hex_decode(hex)?;
-        }
-        validate_original_bytecode(entry)?;
     }
-    Ok(entries.clone())
+    Ok(())
 }
 
-fn validate_builtin_bundle(value: &Json) -> Result<Vec<Json>> {
+/// A whole catalog (initial snapshot): validated, then one shared entry per script.
+pub(crate) fn catalog_entries(value: &Json) -> Result<HashMap<String, Arc<world::CatalogEntry>>> {
+    validate_catalog(value)?;
+    let mut out = HashMap::new();
+    for (id, entry) in value.as_object().into_iter().flatten() {
+        out.insert(id.clone(), Arc::new(world::CatalogEntry::from_json(entry.clone()).map_err(err)?));
+    }
+    Ok(out)
+}
+
+/// Apply a catalog update in place: either a whole catalog, or a change-only
+/// update (`$catalog_delta`) that validates and touches just those scripts.
+pub(crate) fn apply_catalog_update(catalog: &mut world::ScriptCatalog, value: &Json) -> Result<()> {
+    if value.get(crate::script_catalog::DELTA_MARKER).and_then(Json::as_bool) != Some(true) {
+        *catalog = Arc::new(catalog_entries(value)?);
+        return Ok(());
+    }
+    let upsert = value.get("upsert").and_then(Json::as_object).ok_or_else(|| err("invalid script catalog update"))?;
+    let remove = value.get("remove").and_then(Json::as_array).ok_or_else(|| err("invalid script catalog update"))?;
+    for (id, entry) in upsert {
+        validate_entry(id, entry)?;
+    }
+    let map = Arc::make_mut(catalog);
+    for id in remove {
+        if let Some(id) = id.as_str() {
+            map.remove(id);
+        }
+    }
+    for (id, entry) in upsert {
+        map.insert(id.clone(), Arc::new(world::CatalogEntry::from_json(entry.clone()).map_err(err)?));
+    }
+    if map.len() > MAX_CATALOG_ENTRIES {
+        return Err(err("invalid script source catalog"));
+    }
+    Ok(())
+}
+
+fn validate_builtin_bundle(value: &Json) -> Result<()> {
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .ok_or_else(|| err("pinned builtin bundle root is unavailable"))?;
-    let pinned = crate::runtime_sources::load_builtin_player_scripts(repo_root)
+    let matches = crate::runtime_sources::builtin_player_scripts_match(repo_root, value)
         .map_err(|e| err(format!("cannot verify pinned builtin scripts: {e}")))?;
-    if &pinned != value {
+    if !matches {
         return Err(err(
             "builtin player script bundle differs from the pinned local bundle",
         ));
@@ -340,17 +385,16 @@ fn validate_builtin_bundle(value: &Json) -> Result<Vec<Json>> {
             }
         }
     }
-    Ok(entries.clone())
+    Ok(())
 }
 
 fn validate_builtin_entry(item: &Json) -> Result<()> {
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .ok_or_else(|| err("pinned builtin bundle root is unavailable"))?;
-    let pinned = crate::runtime_sources::load_builtin_player_scripts(repo_root)
+    let found = crate::runtime_sources::builtin_player_script_contains(repo_root, item)
         .map_err(|e| err(format!("cannot verify pinned builtin scripts: {e}")))?;
-    let entries = validate_builtin_bundle(&pinned)?;
-    if entries.iter().any(|candidate| candidate == item) {
+    if found {
         Ok(())
     } else {
         Err(err("builtin script differs from the pinned local bundle"))
@@ -445,6 +489,7 @@ fn engine_environment(lua: &Lua) -> Result<Table> {
 }
 
 fn source_item(lifecycle: &Lifecycle, ctx: &WorldRef, id: &str) -> Result<Json> {
+    let catalog = ctx.borrow().script_catalog.clone();
     if let Some(item) = lifecycle.local_sources.get(id).filter(|item| has_script_code(item)) {
         return Ok(item.clone());
     }
@@ -454,7 +499,7 @@ fn source_item(lifecycle: &Lifecycle, ctx: &WorldRef, id: &str) -> Result<Json> 
         }
     }
     if let Some(item) = lifecycle.builtin_sources.get(id).filter(|item| has_script_code(item)) {
-        return Ok(item.clone());
+        return Ok(item.as_ref().clone());
     }
     // Catalog keys are network ids (`1:...`); received nodes get a `local:`
     // VM id, so map through the projected record before giving up.
@@ -465,13 +510,13 @@ fn source_item(lifecycle: &Lifecycle, ctx: &WorldRef, id: &str) -> Result<Json> 
         .and_then(|n| n.projected.as_ref().map(|p| p.id().to_owned()));
     if let Some(item) = network_key
         .as_deref()
-        .and_then(|key| lifecycle.catalog.get(key))
-        .filter(|item| has_script_code(item))
+        .and_then(|key| catalog.get(key))
+        .filter(|item| item.has_code())
     {
-        return Ok(item.clone());
+        return Ok(item.to_json());
     }
-    if let Some(item) = lifecycle.catalog.get(id).filter(|item| has_script_code(item)) {
-        return Ok(item.clone());
+    if let Some(item) = catalog.get(id).filter(|item| item.has_code()) {
+        return Ok(item.to_json());
     }
     // Fall back to a received/local `Source` property when the catalog has no
     // admitted code entry (for example snapshot/delta fixtures or live scripts
@@ -502,10 +547,11 @@ fn source_item(lifecycle: &Lifecycle, ctx: &WorldRef, id: &str) -> Result<Json> 
             .local_sources
             .get(&current)
             .filter(|item| has_script_code(item))
-            .or_else(|| lifecycle.catalog.get(&current).filter(|item| has_script_code(item)))
-            .or_else(|| lifecycle.builtin_sources.get(&current).filter(|item| has_script_code(item)))
+            .cloned()
+            .or_else(|| catalog.get(&current).filter(|item| item.has_code()).map(|item| item.to_json()))
+            .or_else(|| lifecycle.builtin_sources.get(&current).map(|a| a.as_ref()).filter(|item| has_script_code(item)).cloned())
         {
-            return Ok(item.clone());
+            return Ok(item);
         }
         origin = lifecycle.origins.get(&current).cloned();
     }
@@ -1059,27 +1105,39 @@ fn status_json(state: &Lifecycle) -> Json {
 /// Install per-VM lifecycle state and helpers. Source metadata is validated at
 /// admission; execution still goes through `integrity::load_source/bytecode`.
 pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
-    let snapshot = ctx.borrow().snapshot.clone();
-    let catalog = match snapshot.get("script_sources") {
-        Some(value) => validate_catalog(value)?,
-        None => Map::new(),
-    };
-    let builtins = match snapshot.get("builtin_player_scripts") {
-        Some(value) => validate_builtin_bundle(value)?,
+    // Read only the keys needed; never clone the whole snapshot. The builtin
+    // bundle moves out of the snapshot into shared entries (one copy).
+    let bundle = ctx
+        .borrow_mut()
+        .snapshot
+        .as_object_mut()
+        .and_then(|o| o.remove("builtin_player_scripts"));
+    let builtins: Vec<Arc<Json>> = match bundle {
+        Some(value) => {
+            validate_builtin_bundle(&value)?;
+            match value {
+                Json::Array(items) => items.into_iter().map(Arc::new).collect(),
+                _ => Vec::new(),
+            }
+        }
         None => Vec::new(),
+    };
+    let (initial_ready, actor_id) = {
+        let world = ctx.borrow();
+        let snapshot = &world.snapshot;
+        (
+            snapshot
+                .get("initial_replication_complete")
+                .and_then(Json::as_bool)
+                .unwrap_or(true),
+            snapshot.get("actor_id").and_then(Json::as_str).map(str::to_owned),
+        )
     };
     let mut state = Lifecycle {
         world: Some(Rc::downgrade(ctx)),
-        catalog,
         builtins,
-        initial_ready: snapshot
-            .get("initial_replication_complete")
-            .and_then(Json::as_bool)
-            .unwrap_or(true),
-        actor_id: snapshot
-            .get("actor_id")
-            .and_then(Json::as_str)
-            .map(str::to_owned),
+        initial_ready,
+        actor_id,
         ..Lifecycle::default()
     };
     if let Some(id) = super::actors::actor_id(lua) {
@@ -1973,25 +2031,42 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
     Ok(status)
 }
 
-/// Validate and replace this VM's admitted source catalog.
+/// Validate a catalog (whole or change-only) and apply it to this VM's world.
+/// Session deltas are already applied by `World::apply_delta`; those calls
+/// only need `catalog_changed`.
 pub fn update_sources(lua: &Lua, delta: &Json) -> Result<()> {
-    // Session deltas carry source metadata as a top-level metadata field. An
-    // ordinary actions/sequence delta without that field is not a catalog.
     if delta.get("script_sources").is_none()
         && (delta.get("actions").is_some() || delta.get("sequence").is_some())
     {
         return Ok(());
     }
     let value = delta.get("script_sources").unwrap_or(delta);
-    let catalog = validate_catalog(value)?;
     let state = lua
         .app_data_ref::<Rc<RefCell<Lifecycle>>>()
         .ok_or_else(|| err("script lifecycle is not installed"))?
         .clone();
-    let mut guard = state.borrow_mut();
-    guard.catalog = catalog;
-    guard.bump_revision();
+    let world = state.borrow().world.as_ref().and_then(Weak::upgrade);
+    match world {
+        Some(world) => {
+            let mut catalog = world.borrow().script_catalog.clone();
+            apply_catalog_update(&mut catalog, value)?;
+            world.borrow_mut().script_catalog = catalog;
+        }
+        None => {
+            let mut scratch: world::ScriptCatalog = Arc::new(HashMap::new());
+            apply_catalog_update(&mut scratch, value)?;
+        }
+    }
+    state.borrow_mut().bump_revision();
     Ok(())
+}
+
+/// The world's catalog changed (a session delta or Actor sync): scripts
+/// waiting for code get another look on the next reconcile.
+pub fn catalog_changed(lua: &Lua) {
+    if let Some(state) = lua.app_data_ref::<Rc<RefCell<Lifecycle>>>().map(|s| s.clone()) {
+        state.borrow_mut().bump_revision();
+    }
 }
 
 #[cfg(test)]

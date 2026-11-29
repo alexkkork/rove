@@ -252,6 +252,28 @@ impl Drop for Vm {
                 counts[6] += node.collection_tags.len();
                 bytes[4] += node.id.capacity() + node.class_name.capacity() + node.name.capacity() + node.parent.as_ref().map_or(0, String::capacity);
             }
+            let snapshot_keys: serde_json::Map<String, Json> = w
+                .snapshot
+                .as_object()
+                .map(|o| o.iter().map(|(k, v)| (k.clone(), json!(serde_json::to_vec(v).map_or(0, |v| v.len())))).collect())
+                .unwrap_or_default();
+            eprintln!("MEMORY_DIAG_SNAPSHOT {}", Json::Object(snapshot_keys));
+            // Which classes are fully materialized, and how big the records are.
+            let mut by_class: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+            for node in w.nodes.materialized_values() {
+                *by_class.entry(node.class_name.as_str()).or_default() += 1;
+            }
+            let mut top: Vec<_> = by_class.into_iter().collect();
+            top.sort_by(|a, b| b.1.cmp(&a.1));
+            top.truncate(15);
+            eprintln!("MEMORY_DIAG_NODES {}", json!({
+                "materialized_by_class": top.iter().map(|(c, n)| json!([c, n])).collect::<Vec<_>>(),
+                "size_of": {
+                    "Node": std::mem::size_of::<super::world::Node>(),
+                    "NodeData": std::mem::size_of::<super::world::NodeData>(),
+                    "ProjectedNode": std::mem::size_of::<crate::engine_world_projection::ProjectedNode>(),
+                }
+            }));
             eprintln!("MEMORY_DIAG_VM {}", json!({"node_count":w.nodes.len(),"materialized_node_count":w.nodes.materialized_count(),"counts_nodes_data_properties_overrides_attributes_revisions_tags":counts,"map_json_and_header_string_bytes":bytes,"vm_bytes":self.lua.used_memory(),"snapshot_bytes":serde_json::to_vec(&w.snapshot).map_or(0,|v|v.len()),"rss":rove_client_core::memory::current_process_rss_bytes().ok()}));
         }
         super::host_io_bindings::close(&self.lua);
@@ -470,7 +492,7 @@ impl Vm {
                 self.actor_io
                     .queue_delta_events(delta, previous_sequence)
                     .map_err(|e| e.to_string())?;
-                super::lifecycle::update_sources(&self.lua, delta).map_err(|e| e.to_string())?;
+                // `apply_delta` already admitted any catalog change into the world.
                 if let Some(responses) = delta.get("animation_responses") {
                     playback::complete_animation_requests(&self.lua, responses)
                         .map_err(|e| e.to_string())?;

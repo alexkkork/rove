@@ -2461,3 +2461,4 @@ fn web_backed_methods_answer_from_roblox_and_cache() {
     let roles = urls.iter().filter(|u| u.ends_with("/groups/roles")).count();
     assert_eq!(roles, 1, "the user's groups are fetched once and reused: {urls:?}");
 }
+

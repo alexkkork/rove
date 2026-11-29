@@ -354,7 +354,9 @@ pub fn validate_catalog(value: &Value) -> Result<Value> {
                 return invalid("script source exceeds 8 MiB");
             }
         }
-        bytes = bytes.saturating_add(json_encoded_len(entry)?);
+        // Admitted bytecode is stored as raw bytes, so its hex text counts half.
+        let hex = entry.get("bytecode_hex").and_then(Value::as_str).map_or(0, str::len);
+        bytes = bytes.saturating_add(json_encoded_len(entry)?.saturating_sub(hex / 2));
         if bytes > MAX_CATALOG_BYTES {
             return invalid("script catalog exceeds 16 MiB");
         }
@@ -461,6 +463,24 @@ impl ScriptCatalogCache {
 /// Load the pinned client-owned PlayerScripts, checking manifests and hashes
 /// before exposing any source or bytecode. Cached in `OnceLock` for the pinned
 /// repository root so repeated sessions and validations perform zero disk I/O.
+/// True when `value` is exactly the pinned builtin bundle. Compares against
+/// the cached copy instead of cloning it.
+pub fn builtin_player_scripts_match(repo_root: &Path, value: &Value) -> Result<bool> {
+    if is_pinned_repo_root(repo_root) {
+        return Ok(pinned_builtin_player_scripts()? == value);
+    }
+    Ok(&load_builtin_player_scripts_from_disk(repo_root)? == value)
+}
+
+/// True when `item` is one entry of the pinned builtin bundle (no clone).
+pub fn builtin_player_script_contains(repo_root: &Path, item: &Value) -> Result<bool> {
+    let contains = |bundle: &Value| bundle.as_array().is_some_and(|entries| entries.iter().any(|e| e == item));
+    if is_pinned_repo_root(repo_root) {
+        return Ok(contains(pinned_builtin_player_scripts()?));
+    }
+    Ok(contains(&load_builtin_player_scripts_from_disk(repo_root)?))
+}
+
 pub fn load_builtin_player_scripts(repo_root: &Path) -> Result<Value> {
     if is_pinned_repo_root(repo_root) {
         return pinned_builtin_player_scripts().cloned();

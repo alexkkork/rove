@@ -48,6 +48,19 @@ fn item_bytes(item: &Json, normalized: bool) -> mlua::Result<Vec<u8>> {
     if !normalized && item.get("original_bytecode_hex").is_some() {
         return decode(item, "original_bytecode_hex", "original_sha256");
     }
+    if !normalized {
+        if let Some(multiplier) = item.get("opcode_decode_multiplier").and_then(Json::as_u64).and_then(|m| u8::try_from(m).ok()) {
+            let normalized = decode(item, "bytecode_hex", "normalized_sha256")?;
+            let original = crate::bytecode_format::encode_original(&normalized, multiplier)
+                .map_err(|_| error("script bytecode is unavailable"))?;
+            if let Some(expected) = item.get("original_sha256") {
+                if expected.as_str() != Some(format!("{:x}", Sha256::digest(&original)).as_str()) {
+                    return Err(error("script bytecode digest mismatch"));
+                }
+            }
+            return Ok(original);
+        }
+    }
     decode(item, "bytecode_hex", "normalized_sha256")
 }
 

@@ -25,8 +25,14 @@ pub type NodeValuesMut<'a> = std::iter::Map<
     fn(&'a mut Rc<NodeEntry>) -> &'a mut Node,
 >;
 
+/// Source of `NodeMap::epoch` values: every mutation takes a fresh number,
+/// so two maps share an epoch only when one is an unmodified copy of the other.
+static NEXT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 #[derive(Default)]
 pub struct NodeMap {
+    /// Changes on every mutation (see `NEXT_EPOCH`); copied by `clone`.
+    epoch: u64,
     // Node IDs never change while inserted. Hash by that existing ID instead
     // of allocating a second copy in every hash-table entry.
     // Actor snapshots share immutable wrappers; the first mutation detaches
@@ -57,7 +63,7 @@ const CHILD_INDEX_AFTER_SCANS: u32 = 4;
 struct ChildIndex {
     order_ptr: usize,
     order_len: usize,
-    parents: std::collections::HashMap<Box<str>, Box<[u32]>>,
+    parents: std::collections::HashMap<Box<str>, Vec<u32>>,
     /// IDs mutated since the build. Their indexed edges may be stale and they
     /// may have gained a parent; child queries re-check them individually.
     dirty: Vec<Box<str>>,
@@ -99,6 +105,7 @@ impl ChildrenCache {
 impl Clone for NodeMap {
     fn clone(&self) -> Self {
         Self {
+            epoch: self.epoch,
             records: self.records.clone(),
             hashes: self.hashes.clone(),
             orphan_cache: self.orphan_cache.clone(),
@@ -108,6 +115,14 @@ impl Clone for NodeMap {
 }
 
 impl NodeMap {
+    /// Identifies this map's content: unchanged since the last call when the
+    /// value is the same (copies share it until either side mutates).
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+    fn bump_epoch(&mut self) {
+        self.epoch = NEXT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     fn forget_class(&mut self, class: &str) {
         let class_cache = self.class_cache.get_mut();
         if !class_cache.is_empty() {
@@ -213,6 +228,7 @@ impl NodeMap {
         )
     }
     pub(super) fn restore_entry(&mut self, id: &str, saved: SavedEntry) {
+        self.bump_epoch();
         self.invalidate_child_index();
         self.orphan_cache.get_mut().take();
         *self.children_cache.get_mut() = std::collections::VecDeque::new();
@@ -243,6 +259,7 @@ impl NodeMap {
         projected: crate::engine_world_projection::ProjectedNode,
         flags: u8,
     ) {
+        self.bump_epoch();
         let entry = Rc::new(NodeEntry::from_projected_stub(projected, flags));
         let hash = self.hashes.hash_one(entry.id());
         if let Some(slot) = self.records.find_mut(hash, |e| e.id() == entry.id()) {
@@ -258,7 +275,10 @@ impl NodeMap {
         projected: crate::engine_world_projection::ProjectedNode,
         flags: u8,
     ) {
-        self.invalidate_child_index();
+        self.bump_epoch();
+        if self.contains_key(projected.id()) {
+            self.mark_child_index_dirty(projected.id());
+        }
         self.orphan_cache.get_mut().take();
         if !self.children_cache.get_mut().is_empty() {
             *self.children_cache.get_mut() = std::collections::VecDeque::new();
@@ -283,6 +303,7 @@ impl NodeMap {
         id: &str,
         projected: crate::engine_world_projection::ProjectedNode,
     ) {
+        self.bump_epoch();
         self.note_mutation(id);
         if let Some(entry) = self
             .records
@@ -292,6 +313,7 @@ impl NodeMap {
         }
     }
     pub(super) fn destroy_stub_in_place(&mut self, id: &str) -> bool {
+        self.bump_epoch();
         let is_stub = self
             .records
             .find(self.hashes.hash_one(id), |entry| entry.id() == id)
@@ -341,6 +363,7 @@ impl NodeMap {
             .and_then(|entry| entry.projected())
     }
     pub fn get_mut(&mut self, id: &str) -> Option<&mut Node> {
+        self.bump_epoch();
         self.note_mutation(id);
         self.records
             .find_mut(self.hashes.hash_one(id), |entry| entry.id() == id)
@@ -351,6 +374,7 @@ impl NodeMap {
     /// shared form plus this data, instead of a full wrapper. Same cache
     /// bookkeeping as `get_mut`.
     pub fn data_mut(&mut self, id: &str) -> Option<&mut super::NodeData> {
+        self.bump_epoch();
         self.note_mutation(id);
         self.records
             .find_mut(self.hashes.hash_one(id), |entry| entry.id() == id)
@@ -383,6 +407,7 @@ impl NodeMap {
             .map(|entry| entry.local_revision())
     }
     fn note_mutation(&mut self, id: &str) {
+        self.bump_epoch();
         self.mark_child_index_dirty(id);
         if let Some(cache) = self.orphan_cache.get_mut() {
             if !cache.dirty.iter().any(|v| v.as_ref() == id) {
@@ -411,7 +436,12 @@ impl NodeMap {
         }
     }
     pub fn insert(&mut self, id: String, node: Node) -> Option<Node> {
-        self.invalidate_child_index();
+        self.bump_epoch();
+        // A brand-new id joins the child index when the order slice grows
+        // (`ensure_child_index` extends it); a replacement may move parents.
+        if self.contains_key(&id) {
+            self.mark_child_index_dirty(&id);
+        }
         self.orphan_cache.get_mut().take();
         assert_eq!(id, node.id, "node index key must match its immutable ID");
         if !self.children_cache.get_mut().is_empty() {
@@ -441,6 +471,7 @@ impl NodeMap {
     /// their shared record. Local overrides, attributes, revisions and nearby
     /// geometry stay fully materialized.
     pub fn prune_far(&mut self, origin: Option<[f64; 3]>, keep_radius: f64, budget: usize) -> usize {
+        self.bump_epoch();
         self.invalidate_child_index();
         let Some(origin) = origin else { return 0 };
         let radius2 = keep_radius * keep_radius;
@@ -503,6 +534,7 @@ impl NodeMap {
     }
 
     pub fn compact_destroyed(&mut self, id: &str) {
+        self.bump_epoch();
         if let Some(entry) = self
             .records
             .find_mut(self.hashes.hash_one(id), |entry| entry.id() == id)
@@ -513,6 +545,7 @@ impl NodeMap {
         }
     }
     pub fn remove(&mut self, id: &str) -> Option<Node> {
+        self.bump_epoch();
         self.mark_child_index_dirty(id);
         self.orphan_cache.get_mut().take();
         if !self.children_cache.get_mut().is_empty() {
@@ -753,6 +786,7 @@ impl NodeMap {
         self.records.iter().map(|entry| entry.node())
     }
     pub fn values_mut(&mut self) -> NodeValuesMut<'_> {
+        self.bump_epoch();
         self.invalidate_child_index();
         self.orphan_cache.get_mut().take();
         *self.children_cache.get_mut() = std::collections::VecDeque::new();
@@ -904,6 +938,34 @@ impl NodeMap {
         {
             return true;
         }
+        // The order slice only grows by appending (receipt order); a moved or
+        // longer slice keeps every indexed position. Index just the new tail.
+        // A shorter slice (a rolled-back delta) falls through to a rebuild.
+        if let Some(index) = self.child_index.borrow_mut().as_mut() {
+            if order.len() > index.order_len && order.len() <= u32::MAX as usize {
+                for position in index.order_len..order.len() {
+                    let id = order[position].as_ref();
+                    let Some(entry) = self.records.find(self.hashes.hash_one(id), |entry| entry.id() == id) else {
+                        continue;
+                    };
+                    if entry.destroyed() {
+                        continue;
+                    }
+                    let Some(owner) = entry.parent_str() else {
+                        continue;
+                    };
+                    match index.parents.get_mut(owner.as_ref()) {
+                        Some(children) => children.push(position as u32),
+                        None => {
+                            index.parents.insert(owner.into_owned().into_boxed_str(), vec![position as u32]);
+                        }
+                    }
+                }
+                index.order_ptr = order_ptr;
+                index.order_len = order.len();
+                return true;
+            }
+        }
         if !force {
             let scans = self.scans_since_mutation.get().saturating_add(1);
             self.scans_since_mutation.set(scans);
@@ -937,9 +999,12 @@ impl NodeMap {
                 }
             }
         }
-        let mut compact_parents: std::collections::HashMap<Box<str>, Box<[u32]>> = parents
+        let mut compact_parents: std::collections::HashMap<Box<str>, Vec<u32>> = parents
             .into_iter()
-            .map(|(owner, children)| (owner, children.into_boxed_slice()))
+            .map(|(owner, mut children)| {
+                children.shrink_to_fit();
+                (owner, children)
+            })
             .collect();
         compact_parents.shrink_to_fit();
         *self.child_index.borrow_mut() = Some(ChildIndex {
@@ -1230,9 +1295,9 @@ mod tests {
         nodes.insert("c".into(), node("c", "root"));
         order.push("c".into());
         assert_eq!(nodes.children("root", &order), vec!["c"]);
-        // One of the topology queries is answered by the (dirty-journaled)
-        // child index instead of a fifth full scan.
-        assert_eq!(nodes.child_scans.get(), 4);
+        // Topology queries are answered by the (dirty-journaled) child index,
+        // which also absorbs the appended "c" instead of rescanning.
+        assert_eq!(nodes.child_scans.get(), 3);
     }
 
     #[test]

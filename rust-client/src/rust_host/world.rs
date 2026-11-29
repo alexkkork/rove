@@ -142,6 +142,57 @@ pub struct Node {
     pub data: Option<Box<NodeData>>,
 }
 
+/// One shared map of admitted script code; entries are shared too, so a
+/// change to one script never copies the others.
+pub(crate) type ScriptCatalog = Arc<HashMap<String, Arc<CatalogEntry>>>;
+
+/// One admitted script: its metadata plus its bytecode kept as raw bytes
+/// (half the size of the hex text it arrives as). `to_json` rebuilds the
+/// exact admitted JSON entry when a script is loaded.
+pub(crate) struct CatalogEntry {
+    meta: Json,
+    bytecode: Option<Box<[u8]>>,
+}
+
+impl CatalogEntry {
+    pub(crate) fn from_json(mut value: Json) -> Result<Self, String> {
+        let bytecode = match value.as_object_mut().and_then(|o| o.remove("bytecode_hex")) {
+            None => None,
+            Some(Json::String(hex)) => {
+                if hex.len() % 2 != 0 {
+                    return Err("invalid script bytecode".into());
+                }
+                let mut out = Vec::with_capacity(hex.len() / 2);
+                for pair in hex.as_bytes().chunks_exact(2) {
+                    let digit = |c: u8| (c as char).to_digit(16).ok_or("invalid script bytecode encoding");
+                    out.push((digit(pair[0])? * 16 + digit(pair[1])?) as u8);
+                }
+                Some(out.into_boxed_slice())
+            }
+            Some(_) => return Err("invalid script bytecode".into()),
+        };
+        Ok(Self { meta: value, bytecode })
+    }
+    pub(crate) fn to_json(&self) -> Json {
+        let mut value = self.meta.clone();
+        if let (Some(bytes), Some(object)) = (&self.bytecode, value.as_object_mut()) {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut text = String::with_capacity(bytes.len() * 2);
+            for byte in bytes.iter() {
+                text.push(HEX[(byte >> 4) as usize] as char);
+                text.push(HEX[(byte & 15) as usize] as char);
+            }
+            object.insert("bytecode_hex".into(), Json::String(text));
+        }
+        value
+    }
+    /// Same rule as lifecycle's `has_script_code`, without rebuilding JSON.
+    pub(crate) fn has_code(&self) -> bool {
+        self.meta.get("source").and_then(Json::as_str).is_some()
+            || self.bytecode.as_ref().is_some_and(|b| !b.is_empty())
+    }
+}
+
 pub struct World {
     pub nodes: NodeMap,
     /// Live reception tolerates updates for nodes skipped on the wire.
@@ -164,6 +215,22 @@ pub struct World {
     /// Root topology revision last merged into this Actor fork.
     actor_last_root_topology_revision: Option<u64>,
     pub(crate) script_catalog_generation: Arc<()>,
+    /// Admitted script code by network id. Shared (not copied) with VM and
+    /// Actor forks; replaced copy-on-write when scripts change.
+    pub(crate) script_catalog: ScriptCatalog,
+    /// Last `Player.Character` fallback lookup by name: (sequence, node
+    /// count, player name) -> result. Hierarchy events in one delta read
+    /// Character thousands of times; this keeps that from being a world scan
+    /// each time.
+    character_lookup: std::cell::RefCell<Option<(u64, String, Option<String>)>>,
+    /// (parent id, "$Attribute<name>") -> synthetic holder id, built lazily.
+    /// Attribute receipts look holders up per attribute; without this every
+    /// lookup was a whole-world child scan.
+    attribute_holders: std::cell::RefCell<Option<HashMap<(Box<str>, Box<str>), Box<str>>>>,
+    /// Actor forks: (root node epoch, root order length, own node epoch, own
+    /// order length) right after the last node merge. When neither side has
+    /// changed, the merge would rebuild an identical map, so it is skipped.
+    actor_sync_stamp: Option<(u64, usize, u64, usize)>,
     lightweight_assets: bool,
     pub effects: JsonMap<String, Json>,
     pub focused_textbox: Option<String>,
@@ -266,6 +333,10 @@ impl World {
             actor_runnable_revision: self.actor_runnable_revision,
             actor_last_root_topology_revision: self.actor_last_root_topology_revision,
             script_catalog_generation: self.script_catalog_generation.clone(),
+            script_catalog: self.script_catalog.clone(),
+            character_lookup: std::cell::RefCell::new(None),
+            attribute_holders: std::cell::RefCell::new(None),
+            actor_sync_stamp: None,
             lightweight_assets: self.lightweight_assets,
             effects: JsonMap::new(),
             focused_textbox: self.focused_textbox.clone(),
@@ -307,6 +378,21 @@ impl World {
         let mut topology_merge_changed = root_topology_changed;
         let material_root = (!self.material_history.shared_with(&root.material_history))
             .then(|| super::material_history::capture(root, None));
+        let unchanged = self.actor_sync_stamp
+            == Some((root.nodes.epoch(), root.node_order.len(), self.nodes.epoch(), self.node_order.len()));
+        if !unchanged {
+            topology_merge_changed |= self.merge_root_nodes(root);
+            self.actor_sync_stamp =
+                Some((root.nodes.epoch(), root.node_order.len(), self.nodes.epoch(), self.node_order.len()));
+        }
+        self.finish_actor_sync(root, topology_merge_changed, material_root);
+    }
+
+    /// The expensive half of an Actor sync: rebuild this fork's node map and
+    /// order from root plus the fork's own overlays and local instances.
+    /// Returns whether the merge changed joint topology inputs.
+    fn merge_root_nodes(&mut self, root: &World) -> bool {
+        let mut topology_merge_changed = false;
         let actor_prefix = format!("{}:", self.local_namespace);
         let actor_local_ids = self
             .nodes
@@ -400,6 +486,15 @@ impl World {
             }
         }
         self.node_order = order;
+        topology_merge_changed
+    }
+
+    fn finish_actor_sync(
+        &mut self,
+        root: &World,
+        topology_merge_changed: bool,
+        material_root: Option<super::material_history::Snapshot>,
+    ) {
         self.services = root.services.clone();
         if let (Some(current), Some(next)) =
             (self.snapshot.as_object_mut(), root.snapshot.as_object())
@@ -414,6 +509,7 @@ impl World {
             self.snapshot = root.snapshot.clone();
         }
         self.script_catalog_generation = root.script_catalog_generation.clone();
+        self.script_catalog = root.script_catalog.clone();
         self.camera_state
             .sync_from_root(&root.camera_state, &self.local_namespace);
         self.scale_state
@@ -477,6 +573,10 @@ impl World {
             actor_runnable_revision: 0,
             actor_last_root_topology_revision: None,
             script_catalog_generation: Arc::new(()),
+            script_catalog: Arc::new(HashMap::new()),
+            character_lookup: std::cell::RefCell::new(None),
+            attribute_holders: std::cell::RefCell::new(None),
+            actor_sync_stamp: None,
             lightweight_assets: root
                 .get("lightweight_assets")
                 .and_then(Json::as_bool)
@@ -809,9 +909,12 @@ impl World {
                 }
             }
         }
+        if let Some(catalog) = root.get("script_sources") {
+            world.script_catalog = Arc::new(super::lifecycle::catalog_entries(catalog).map_err(|e| e.to_string())?);
+        }
         world.snapshot = Json::Object(
             root.iter()
-                .filter(|(key, _)| key.as_str() != "nodes")
+                .filter(|(key, _)| !matches!(key.as_str(), "nodes" | "script_sources"))
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect(),
         );
@@ -843,9 +946,10 @@ impl World {
         let before_sequence = self.sequence;
         let before_order_len = self.node_order.len();
         let mut before_metadata = Vec::new();
+        let before_catalog = self.script_catalog.clone();
         if let Some(root) = delta.as_object() {
             for key in root.keys() {
-                if !matches!(key.as_str(), "actions" | "sequence" | "version" | "delta") {
+                if !matches!(key.as_str(), "actions" | "sequence" | "version" | "delta" | "script_sources") {
                     before_metadata.push((key.clone(), self.snapshot.get(key).cloned()));
                 }
             }
@@ -861,6 +965,7 @@ impl World {
                 self.services = services;
             }
             self.sequence = before_sequence;
+            self.script_catalog = before_catalog;
             self.node_order.truncate(before_order_len);
             if let Some(snapshot) = self.snapshot.as_object_mut() {
                 snapshot.insert("sequence".into(), json!(before_sequence));
@@ -1534,6 +1639,10 @@ impl World {
                     }
                 }
             }
+            if key == "script_sources" {
+                super::lifecycle::apply_catalog_update(&mut self.script_catalog, value).map_err(|e| e.to_string())?;
+                continue;
+            }
             if let Some(snapshot) = self.snapshot.as_object_mut() {
                 snapshot.insert(key.clone(), value.clone());
             }
@@ -2126,13 +2235,14 @@ pub(crate) fn sync_attribute_child(
         return Ok(());
     }
     let child_name = format!("$Attribute{name}");
-    let existing = {
-        let world = ctx.borrow();
-        world.nodes.child_named(id, &child_name, &world.node_order)
-    };
+    let existing = attribute_holder(&ctx.borrow(), id, &child_name);
     let Some(value) = value else {
         if let Some(child) = existing.filter(|c| is_synthetic_attribute_holder_id(c)) {
-            ctx.borrow_mut().nodes.remove(&child);
+            let mut world = ctx.borrow_mut();
+            world.nodes.remove(&child);
+            if let Some(index) = world.attribute_holders.get_mut().as_mut() {
+                index.remove(&(Box::<str>::from(id), Box::<str>::from(child_name.as_str())));
+            }
         }
         return Ok(());
     };
@@ -2211,6 +2321,35 @@ pub(crate) fn sync_attribute_child(
     Ok(())
 }
 
+/// The synthetic holder for `child_name` under `parent`, from the lazily built
+/// index (checked against the live world on every hit).
+fn attribute_holder(world: &World, parent: &str, child_name: &str) -> Option<String> {
+    let mut slot = world.attribute_holders.borrow_mut();
+    let index = slot.get_or_insert_with(|| {
+        let mut index = HashMap::new();
+        for id in world.nodes.ids() {
+            if !is_synthetic_attribute_holder_id(id) || !world.nodes.is_live(id) {
+                continue;
+            }
+            if let (Some(Some(owner)), Some(name)) = (world.nodes.parent(id), world.nodes.header_name(id)) {
+                index.insert((owner.into_boxed_str(), name.into_owned().into_boxed_str()), id.into());
+            }
+        }
+        index
+    });
+    let key = (Box::<str>::from(parent), Box::<str>::from(child_name));
+    let id = index.get(&key)?.to_string();
+    let valid = world.nodes.is_live(&id)
+        && world.nodes.parent(&id).flatten().as_deref() == Some(parent)
+        && world.nodes.name_matches(&id, child_name);
+    if valid {
+        Some(id)
+    } else {
+        index.remove(&key);
+        None
+    }
+}
+
 fn create_attribute_child(
     _lua: &Lua,
     ctx: &WorldRef,
@@ -2226,6 +2365,9 @@ fn create_attribute_child(
         return Ok(());
     }
     let id = allocate_attribute_holder_id(&mut world)?;
+    if let Some(index) = world.attribute_holders.get_mut().as_mut() {
+        index.insert((parent.into(), name.into()), id.as_str().into());
+    }
     let mut properties = JsonMap::new();
     properties.insert("Value".into(), value);
     let node = Node {
@@ -3174,6 +3316,28 @@ pub(crate) fn received_creation_complete(ctx: &WorldRef, id: &str) -> bool {
 
 /// Find a Workspace child Model whose name matches `player_name`.
 fn character_named_for(world: &World, player_name: &str) -> Option<String> {
+    if let Some((sequence, name, result)) = world.character_lookup.borrow().as_ref() {
+        let still_valid = result.as_deref().is_none_or(|id| {
+            world.nodes.is_live(id)
+                && world.nodes.name_matches(id, player_name)
+                && world.nodes.class_name(id) == Some("Model")
+                && world
+                    .nodes
+                    .parent(id)
+                    .flatten()
+                    .and_then(|parent| world.nodes.class_name(&parent).map(|c| c == "Workspace"))
+                    == Some(true)
+        });
+        if *sequence == world.sequence && name == player_name && still_valid {
+            return result.clone();
+        }
+    }
+    let result = character_named_for_uncached(world, player_name);
+    *world.character_lookup.borrow_mut() = Some((world.sequence, player_name.to_owned(), result.clone()));
+    result
+}
+
+fn character_named_for_uncached(world: &World, player_name: &str) -> Option<String> {
     for id in world.nodes.matching_class_ids(|class| class == "Model") {
         if world.nodes.name_matches(id, player_name)
             && world

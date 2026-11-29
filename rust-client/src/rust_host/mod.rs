@@ -123,6 +123,9 @@ mod input_actions_tests;
 #[path = "size_probe_tests.rs"]
 mod size_probe_tests;
 #[cfg(test)]
+#[path = "api_probe_tests.rs"]
+mod api_probe_tests;
+#[cfg(test)]
 #[path = "../asset_crypto_live_tests.rs"]
 mod asset_crypto_live_tests;
 #[cfg(test)]

@@ -299,11 +299,8 @@ fn clone_source_lookup_follows_catalog_origin_without_exposing_protected_text() 
 
     let protected_clone = world::clone_instance(&lua, &world, "protected").unwrap();
     let protected_id = world::instance_id(&protected_clone).unwrap();
-    lua.app_data_ref::<Rc<RefCell<Lifecycle>>>()
-        .unwrap()
-        .borrow_mut()
-        .catalog
-        .insert(protected_id, json!({"reason":"code_unavailable"}));
+    std::sync::Arc::make_mut(&mut world.borrow_mut().script_catalog)
+        .insert(protected_id, std::sync::Arc::new(crate::rust_host::world::CatalogEntry::from_json(json!({"reason":"code_unavailable"})).unwrap()));
     assert!(script_code(&lua, &world, protected_clone)
         .unwrap_err()
         .to_string()

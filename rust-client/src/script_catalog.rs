@@ -39,6 +39,13 @@ fn json_byte_len(v: &Value) -> usize {
     counter.0
 }
 
+/// Bytes an entry occupies once admitted: the VM keeps bytecode as raw bytes,
+/// so its hex text counts half.
+pub(crate) fn stored_len(v: &Value) -> usize {
+    let hex = v.get("bytecode_hex").and_then(Value::as_str).map_or(0, str::len);
+    json_byte_len(v).saturating_sub(hex / 2)
+}
+
 struct HashWriter(Sha256);
 
 impl io::Write for HashWriter {
@@ -152,7 +159,9 @@ fn prepared(
         "type_version": m["type_version"]
     });
     entry["bytecode_hex"] = Value::String(hex(&normalized.bytes));
-    entry["original_bytecode_hex"] = Value::String(hex(original));
+    // The original bytes aren't stored: they're the normalized bytes with the
+    // opcodes re-encoded by this multiplier (see `bytecode_format::encode_original`).
+    entry["opcode_decode_multiplier"] = m["opcode_decode_multiplier"].clone();
     entry["input_sha256"] = Value::String(input_hash);
     entry["original_sha256"] = Value::String(original_hash.clone());
     entry["normalized_sha256"] = Value::String(normalized_hash);
@@ -216,11 +225,23 @@ fn prepare(props: &Value, trust: Option<&PublicTrust>, allow_small: bool) -> Val
     failure
 }
 
+/// What the catalog remembers about one script after handing its entry to
+/// the VM: enough to skip unchanged scripts, account for size, and report.
+/// The entries themselves live only in the VM's world (one copy).
+struct Kept {
+    digest: [u8; 32],
+    size: usize,
+    reason: Option<String>,
+}
+
+/// Marks a catalog update that carries only changed (`upsert`) and removed
+/// (`remove`) scripts instead of the whole catalog.
+pub(crate) const DELTA_MARKER: &str = "$catalog_delta";
+
 pub(crate) struct Catalog {
     trust: Option<PublicTrust>,
     allow_small: bool,
-    entries: Map<String, Value>,
-    digests: HashMap<String, [u8; 32]>,
+    kept: HashMap<String, Kept>,
     bytes: usize,
     preparations: u64,
 }
@@ -233,12 +254,14 @@ impl Catalog {
             )
             .ok(),
             allow_small,
-            entries: Map::new(),
-            digests: HashMap::new(),
+            kept: HashMap::new(),
             bytes: 0,
             preparations: 0,
         }
     }
+    /// Initial frames return the whole catalog (a fresh VM needs it); later
+    /// frames return only what changed, as `{"$catalog_delta":true,
+    /// "upsert":{id:entry}, "remove":[id]}`, or `None` when nothing did.
     // Only the current frame's raw nodes are read. No WorldView survives this call.
     pub fn update(
         &mut self,
@@ -248,6 +271,9 @@ impl Catalog {
     ) -> Result<Option<Value>, String> {
         let mut ids = BTreeSet::new();
         if initial {
+            // A new VM starts empty: describe every script again.
+            self.kept = HashMap::new();
+            self.bytes = 0;
             view.for_each_node(|n| {
                 if matches!(n.class_name(), "Script" | "LocalScript" | "ModuleScript") {
                     ids.insert(n.id().to_owned());
@@ -262,7 +288,7 @@ impl Catalog {
                             || ["Source", "Bytecode", "ScriptBytecode", "Name"]
                                 .iter()
                                 .any(|f| a["fields"].get(*f).is_some()))
-                        && (self.entries.contains_key(id)
+                        && (self.kept.contains_key(id)
                             || view.lookup_node(id).is_some_and(|n| {
                                 matches!(n.class_name(), "Script" | "LocalScript" | "ModuleScript")
                             }))
@@ -272,18 +298,16 @@ impl Catalog {
                 }
             }
         }
-        let mut changed = initial;
-        let mut removed = 0usize;
+        let mut upsert = Map::new();
+        let mut removed = Vec::new();
         for id in ids {
             let node = view
                 .lookup_node(&id)
                 .filter(|n| matches!(n.class_name(), "Script" | "LocalScript" | "ModuleScript"));
             let Some(node) = node else {
-                if let Some(v) = self.entries.remove(&id) {
-                    self.bytes -= json_byte_len(&v);
-                    self.digests.remove(&id);
-                    removed += 1;
-                    changed = true;
+                if let Some(k) = self.kept.remove(&id) {
+                    self.bytes -= k.size;
+                    removed.push(Value::String(id));
                 }
                 continue;
             };
@@ -295,55 +319,54 @@ impl Catalog {
             let props = Value::Object(props_map);
             let digest = json_sha256(&(raw.created_sequence(), &props, node.name().ok()))
                 .map_err(|e| e.to_string())?;
-            if self.digests.get(&id) == Some(&digest) {
+            if self.kept.get(&id).map(|k| k.digest) == Some(digest) {
                 continue;
             }
-            if !self.entries.contains_key(&id) && self.entries.len() >= 16384 {
+            if !self.kept.contains_key(&id) && self.kept.len() >= 16384 {
                 return Err("script catalog exceeds 16384 entries".into());
             }
             let mut entry = prepare(&props, self.trust.as_ref(), self.allow_small);
             self.preparations += 1;
             entry["class_name"] = json!(node.class_name());
-            let old = self
-                .entries
-                .remove(&id)
-                .map_or(0, |v| json_byte_len(&v));
+            let old = self.kept.remove(&id).map_or(0, |k| k.size);
             self.bytes -= old;
-            let mut size = json_byte_len(&entry);
+            let mut size = stored_len(&entry);
             if self.bytes + size > MAX_CATALOG - 16384 * 64 {
                 entry = json!({"reason":"catalog_size_limit","class_name":node.class_name()});
-                size = json_byte_len(&entry);
+                size = stored_len(&entry);
             }
             self.bytes += size;
-            self.entries.insert(id.clone(), entry);
-            self.digests.insert(id, digest);
-            changed = true;
+            let reason = entry["reason"].as_str().map(str::to_owned);
+            self.kept.insert(id.clone(), Kept { digest, size, reason });
+            upsert.insert(id, entry);
         }
-        if removed > 0 {
-            if self.entries.is_empty() {
-                self.entries = Map::new();
-                self.digests = HashMap::new();
-            } else if self.digests.capacity() > 64
-                && self.digests.capacity() > self.digests.len().saturating_mul(4)
-            {
-                self.digests
-                    .shrink_to(self.digests.len().saturating_mul(2).max(32));
+        if !removed.is_empty() {
+            if self.kept.is_empty() {
+                self.kept = HashMap::new();
+            } else if self.kept.capacity() > 64 && self.kept.capacity() > self.kept.len().saturating_mul(4) {
+                self.kept.shrink_to(self.kept.len().saturating_mul(2).max(32));
             }
         }
-        Ok(changed.then(|| Value::Object(self.entries.clone())))
+        if initial {
+            return Ok(Some(Value::Object(upsert)));
+        }
+        if upsert.is_empty() && removed.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(json!({DELTA_MARKER: true, "upsert": upsert, "remove": removed})))
     }
     pub fn report(&self) -> Value {
         let mut reasons = Map::new();
         let mut admitted = 0;
-        for e in self.entries.values() {
-            if let Some(r) = e["reason"].as_str() {
+        for k in self.kept.values() {
+            if let Some(r) = k.reason.as_deref() {
                 let n = reasons.get(r).and_then(Value::as_u64).unwrap_or(0);
                 reasons.insert(r.into(), json!(n + 1));
             } else {
                 admitted += 1;
             }
         }
-        json!({"entries":self.entries.len(),"admitted":admitted,"bytes":self.bytes,"preparations":self.preparations,"blocked":reasons})
+        json!({"entries":self.kept.len(),"admitted":admitted,"bytes":self.bytes,"preparations":self.preparations,"blocked":reasons})
     }
 }
 #[cfg(test)]
@@ -435,17 +458,17 @@ mod integration_tests {
             catalog
                 .update(&view(&store), &change, false)
                 .unwrap()
-                .unwrap()["m"]["source"],
+                .unwrap()["upsert"]["m"]["source"],
             "return 99"
         );
         let remove = json!({"version":1,"delta":true,"sequence":3,"actions":[{"kind":"remove","sequence":3,"id":"m"}]});
         store.apply_delta(&remove).unwrap();
         assert_eq!(
             catalog.update(&view(&store), &remove, false).unwrap(),
-            Some(json!({}))
+            Some(json!({DELTA_MARKER: true, "upsert": {}, "remove": ["m"]}))
         );
         assert_eq!(catalog.bytes, 0);
-        assert_eq!(catalog.digests.capacity(), 0);
+        assert_eq!(catalog.kept.capacity(), 0);
     }
     #[test]
     fn mass_script_despawn_shrinks_digest_map_capacity_and_ignores_non_script_churn() {
@@ -455,8 +478,8 @@ mod integration_tests {
         let mut store = WorldStore::from_snapshot(&json!({"version":1,"nodes":nodes})).unwrap();
         let mut catalog = Catalog::new(Path::new("/nonexistent"), false);
         catalog.update(&view(&store), &json!({}), true).unwrap();
-        assert_eq!(catalog.entries.len(), 256);
-        let peak_cap = catalog.digests.capacity();
+        assert_eq!(catalog.kept.len(), 256);
+        let peak_cap = catalog.kept.capacity();
         assert!(peak_cap >= 256);
 
         let mut seq = 0u64;
@@ -469,11 +492,11 @@ mod integration_tests {
         let remove_delta = json!({"version":1,"delta":true,"sequence":seq,"actions":remove_actions});
         store.apply_delta(&remove_delta).unwrap();
         catalog.update(&view(&store), &remove_delta, false).unwrap();
-        assert_eq!(catalog.entries.len(), 8);
+        assert_eq!(catalog.kept.len(), 8);
         assert!(
-            catalog.digests.capacity() < peak_cap / 2,
+            catalog.kept.capacity() < peak_cap / 2,
             "expected digest capacity to shrink from {peak_cap}, got {}",
-            catalog.digests.capacity()
+            catalog.kept.capacity()
         );
 
         let part_delta = json!({"version":1,"delta":true,"sequence":seq + 1,"actions":[

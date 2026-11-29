@@ -69,6 +69,7 @@ impl ProcessIntervalGate {
 }
 
 pub(crate) fn between_batches() {
+    configure_allocator_once();
     let now = Instant::now();
     thread_local! {
         static LAST_THREAD_COLLECT: Cell<Option<Instant>> = const { Cell::new(None) };
@@ -83,6 +84,34 @@ pub(crate) fn between_batches() {
         relieve_os_allocator_zones();
     }
 }
+
+/// Return freed pages to the OS right away instead of after mimalloc's
+/// default delay, and commit arena memory on demand. In live sessions the
+/// delayed purge kept RSS climbing (about 2.6 MB/s in a busy game) with
+/// memory that was already free; with immediate purging it stayed flat.
+fn configure_allocator_once() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(configure_allocator);
+}
+
+#[cfg(feature = "allocator-mimalloc")]
+fn configure_allocator() {
+    #[link(name = "mimalloc", kind = "static")]
+    unsafe extern "C" {
+        fn mi_option_set(option: i32, value: std::ffi::c_long);
+    }
+    // Option numbers from the pinned mimalloc v2 header (`mi_option_e`).
+    const ARENA_EAGER_COMMIT: i32 = 4;
+    const PURGE_DELAY: i32 = 15;
+    // SAFETY: plain integer options on the pinned allocator; safe at any time.
+    unsafe {
+        mi_option_set(PURGE_DELAY, 0);
+        mi_option_set(ARENA_EAGER_COMMIT, 0);
+    }
+}
+
+#[cfg(not(feature = "allocator-mimalloc"))]
+fn configure_allocator() {}
 
 #[cfg(feature = "allocator-mimalloc")]
 fn collect_thread_allocator() {

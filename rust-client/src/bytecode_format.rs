@@ -544,6 +544,24 @@ pub const ROBLOX_DECODE_MULTIPLIER: u8 = 203;
 /// accepts standard opcodes first, then Roblox's encoding, otherwise demands
 /// exactly one valid odd map. Small programs can decode validly under several
 /// maps, so the known encoding is tried before the uniqueness search.
+/// Rebuild the original (opcode-encoded) bytes from normalized bytes and the
+/// odd multiplier `normalize` decoded them with. Lets a catalog keep one copy
+/// of each script instead of two.
+pub fn encode_original(normalized: &[u8], multiplier: u8) -> Result<Vec<u8>> {
+    require(multiplier & 1 == 1, "invalid-opcode-multiplier")?;
+    if multiplier == 1 {
+        return Ok(normalized.to_vec());
+    }
+    // The inverse of an odd number modulo 256 always exists.
+    let inverse = (1..=255u8).step_by(2).find(|i| i.wrapping_mul(multiplier) == 1).ok_or(FormatError("invalid-opcode-multiplier"))?;
+    let module = parse(normalized)?;
+    let mut bytes = normalized.to_vec();
+    for (offset, opcode) in decode(&module, 1)? {
+        bytes[offset] = opcode.wrapping_mul(inverse);
+    }
+    Ok(bytes)
+}
+
 pub fn normalize(data: &[u8], requested: Option<u8>) -> Result<Normalized> {
     let module = parse(data)?;
     let (multiplier, patches) = if let Some(multiplier) = requested {
@@ -603,6 +621,23 @@ mod tests {
             assert_eq!(&bytes[..2], &[6, 3]);
             assert_eq!(normalize(&bytes, Some(1)).unwrap().bytes, bytes);
         }
+    }
+
+    #[test]
+    fn original_bytes_rebuild_exactly_from_normalized_and_multiplier() {
+        for input in [TINY, CALC] {
+            let module = parse(input).unwrap();
+            let mut encoded = input.to_vec();
+            for (at, op) in decode(&module, 1).unwrap() {
+                encoded[at] = op.wrapping_mul(227);
+            }
+            encoded.extend([0x5a; 16]);
+            let normalized = normalize(&encoded, None).unwrap();
+            let multiplier = normalized.metadata["opcode_decode_multiplier"].as_u64().unwrap() as u8;
+            assert_eq!(encode_original(&normalized.bytes, multiplier).unwrap(), encoded);
+            assert_eq!(encode_original(input, 1).unwrap(), input);
+        }
+        assert!(encode_original(TINY, 2).is_err());
     }
 
     #[test]
