@@ -11,3 +11,4 @@ runtime/vendor/** -whitespace linguist-vendored=true
 rust-runtime-sys/vendor/** -whitespace linguist-vendored=true
 vendor/roblox-player-scripts-745/** -text
 rust-client/vendor/** -whitespace linguist-vendored=true
+*.bat text eol=crlf
