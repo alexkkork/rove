@@ -1,0 +1,77 @@
+name: Rove desktop (Windows installer)
+
+# Builds the Rove desktop app on a GitHub-hosted Windows machine and uploads
+# the installers: a setup .exe (NSIS) and an .msi. Start it from the Actions
+# tab ("Run workflow"). Unsigned: Windows SmartScreen asks "More info →
+# Run anyway" the first time.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-windows-app-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # .cargo/config.toml points CMAKE at the Mac's Homebrew cmake.
+  CMAKE: cmake
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: never
+
+jobs:
+  app:
+    runs-on: windows-2022
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Toolchains
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.92.0 --profile minimal --target x86_64-pc-windows-msvc
+          rustup default 1.92.0
+          cmake --version
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Cache the worker build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            terminal/target
+          key: win-worker-${{ hashFiles('terminal/Cargo.lock', 'rust-client/Cargo.lock') }}
+          restore-keys: win-worker-
+
+      - name: Build the session worker
+        shell: pwsh
+        run: |
+          cargo build --locked --release --features embedded-worker --manifest-path terminal/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw 'worker build failed' }
+          New-Item -ItemType Directory -Force desktop/src-tauri/binaries | Out-Null
+          Copy-Item terminal/target/release/rove-terminal.exe desktop/src-tauri/binaries/rove-session-worker-x86_64-pc-windows-msvc.exe -Force
+
+      - name: Build the installers
+        shell: pwsh
+        working-directory: desktop
+        run: |
+          npm ci
+          npx tauri build --bundles nsis,msi
+          if ($LASTEXITCODE -ne 0) { throw 'tauri build failed' }
+          New-Item -ItemType Directory -Force $env:RUNNER_TEMP/out | Out-Null
+          Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe, src-tauri/target/release/bundle/msi/*.msi | Copy-Item -Destination $env:RUNNER_TEMP/out
+          Get-ChildItem $env:RUNNER_TEMP/out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Rove-Windows
+          path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
