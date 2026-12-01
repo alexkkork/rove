@@ -527,6 +527,7 @@ fn allowed_codec(key: &str) -> bool {
             | "$rect"
             | "$brickcolor"
             | "$datetime"
+            | "$datetime_us"
             | "$number_keypoint"
             | "$number_sequence"
             | "$color_keypoint"

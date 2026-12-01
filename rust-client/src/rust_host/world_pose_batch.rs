@@ -122,7 +122,7 @@ pub(crate) fn apply_pose_command(
                     "WorldPivot" | EXPLICIT_PIVOT => model,
                     "CFrame" => part || camera || attachment,
                     "Axis" | "SecondaryAxis" => attachment,
-                    "Transform" => matches!(node.class_name.as_str(), "Bone" | "Motor6D"),
+                    "Transform" => matches!(node.class_name.as_str(), "Bone" | "Motor6D" | "AnimationConstraint"),
                     "C0" | "C1" => {
                         node.class_name != "WeldConstraint"
                             && super::super::joint_graph::rigid_class(&node.class_name)

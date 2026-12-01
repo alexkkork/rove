@@ -272,10 +272,11 @@ impl Parser {
     }
 }
 
+/// Selector evaluation over the live hierarchy. Relations are read from the
+/// world's child index as they are needed, instead of copying the parent and
+/// children of every node in the world into maps for each query.
 struct Eval<'a> {
     ctx: &'a WorldRef,
-    parents: std::collections::HashMap<String, String>,
-    children: std::collections::HashMap<String, Vec<String>>,
     work: usize,
     matches: std::collections::HashMap<(String, String, usize, usize), bool>,
 }
@@ -288,24 +289,42 @@ impl Eval<'_> {
             Ok(())
         }
     }
+    /// A node's parent in the live hierarchy: neither may be destroyed or an
+    /// attribute holder.
+    fn parent(&self, id: &str) -> Option<String> {
+        if super::is_synthetic_attribute_holder_id(id) {
+            return None;
+        }
+        let w = self.ctx.borrow();
+        w.nodes
+            .live_parent(id)
+            .filter(|p| !super::is_synthetic_attribute_holder_id(p) && w.nodes.is_live(p))
+    }
+    /// The live children of `id`, in world order.
+    fn children(&self, id: &str) -> Vec<String> {
+        let children = {
+            let w = self.ctx.borrow();
+            w.nodes.children(id, &w.node_order)
+        };
+        children
+            .into_iter()
+            .filter(|child| self.parent(child).as_deref() == Some(id))
+            .collect()
+    }
     fn descendants(&mut self, root: &str) -> Result<Vec<String>, String> {
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::from([root.to_owned()]);
         let mut pending = Vec::new();
-        if let Some(children) = self.children.get(root) {
-            pending.extend(children.iter().rev().cloned())
-        }
+        pending.extend(self.children(root).into_iter().rev());
         while let Some(id) = pending.pop() {
             self.tick()?;
             if !seen.insert(id.clone()) {
                 continue;
             }
-            out.push(id.clone());
+            pending.extend(self.children(&id).into_iter().rev());
+            out.push(id);
             if out.len() > 100_000 {
                 return Err("descendant limit exceeded".into());
-            }
-            if let Some(children) = self.children.get(&id) {
-                pending.extend(children.iter().rev().cloned())
             }
         }
         Ok(out)
@@ -421,7 +440,7 @@ impl Eval<'_> {
                 return Ok(false);
             }
         }
-        let parent = self.parents.get(id).cloned();
+        let parent = self.parent(id);
         if idx == 0 {
             return Ok(!chain[0].direct || parent.as_deref() == Some(scope));
         }
@@ -440,7 +459,7 @@ impl Eval<'_> {
             if self.match_chain(&current, chain, idx - 1, scope)? {
                 return Ok(true);
             }
-            p = self.parents.get(&current).cloned();
+            p = self.parent(&current);
             self.tick()?
         }
         Ok(false)
@@ -492,50 +511,18 @@ pub(super) fn query(lua: &Lua, ctx: &WorldRef, root: &str, selector: &str) -> ml
     let list = Parser::new(selector)
         .and_then(Parser::parse)
         .map_err(|e| mlua::Error::RuntimeError(format!("QueryDescendants failed: {e}")))?;
-    let (work, root_live, relations) = {
+    let (work, root_live) = {
         let w = ctx.borrow();
-        let live = w
-            .nodes
-            .ids()
-            .filter(|id| !super::is_synthetic_attribute_holder_id(id) && w.nodes.is_live(id))
-            .collect::<std::collections::HashSet<&str>>();
-        let root_live = live.contains(root);
-        let relations = if root_live {
-            w.node_order
-                .iter()
-                .filter_map(|id| {
-                    let id_str: &str = id.as_ref();
-                    if super::is_synthetic_attribute_holder_id(id_str) {
-                        return None;
-                    }
-                    w.nodes
-                        .live_parent(id_str)
-                        .filter(|p| live.contains(p.as_str()))
-                        .map(|p| (id_str.to_owned(), p))
-                })
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        (w.node_order.len(), root_live, relations)
+        let root_live = !super::is_synthetic_attribute_holder_id(root) && w.nodes.is_live(root);
+        (w.node_order.len(), root_live)
     };
     if work > 2_000_000 {
         return Err(mlua::Error::RuntimeError(
             "QueryDescendants failed: selector work limit exceeded".into(),
         ));
     }
-    let (mut parents, mut children) = (
-        std::collections::HashMap::new(),
-        std::collections::HashMap::<String, Vec<String>>::new(),
-    );
-    for (id, parent) in relations {
-        parents.insert(id.clone(), parent.clone());
-        children.entry(parent).or_default().push(id);
-    }
     let mut eval = Eval {
         ctx,
-        parents,
-        children,
         work,
         matches: std::collections::HashMap::new(),
     };

@@ -176,21 +176,47 @@ impl AnimationAssetBackend {
         read_bounded(file)
     }
     fn remote_bytes(&self, id: u64) -> Result<Vec<u8>, AssetError> {
+        // Assets don't change under an id: a cached copy (plain Roblox file)
+        // spares the rate-limited delivery service, as Roblox's client does.
+        if let Some(bytes) = cache_read(id) {
+            return Ok(bytes);
+        }
+        let bytes = self.download(id)?;
+        if bytes.starts_with(b"<roblox") {
+            cache_write(id, &bytes);
+        }
+        Ok(bytes)
+    }
+    fn download(&self, id: u64) -> Result<Vec<u8>, AssetError> {
         let account = self
             .account
             .as_ref()
             .ok_or(AssetError::AuthenticationRequired)?;
-        let response = account
-            .lock()
-            .map_err(|_| AssetError::DeliveryFailed)?
-            .request(
-                "assetdelivery.roblox.com",
-                &format!("/v2/assetId/{id}"),
-                "GET",
-                None,
-                false,
-            )
-            .map_err(|_| AssetError::DeliveryFailed)?;
+        // Delivery answers 429 (and occasionally 5xx) when many assets are
+        // asked for at once, e.g. a character's dozen animations on spawn:
+        // back off and retry instead of failing the animation for good.
+        let mut wait = Duration::from_millis(500);
+        let mut attempt = 0;
+        let response = loop {
+            let response = account
+                .lock()
+                .map_err(|_| AssetError::DeliveryFailed)?
+                .request(
+                    "assetdelivery.roblox.com",
+                    &format!("/v2/assetId/{id}"),
+                    "GET",
+                    None,
+                    false,
+                )
+                .map_err(|_| AssetError::DeliveryFailed)?;
+            let retry = response.http_status == 429 || (500..600).contains(&response.http_status);
+            if !retry || attempt >= 5 {
+                break response;
+            }
+            attempt += 1;
+            std::thread::sleep(wait);
+            wait = (wait * 2).min(Duration::from_secs(8));
+        };
         if response.challenge_present {
             return Err(AssetError::Challenge);
         }
@@ -241,6 +267,39 @@ impl AnimationAssetBackend {
     }
 }
 /// Decrypt a downloaded payload when its asset id is registered.
+/// Directory for downloaded animation assets: ROVE_ASSET_CACHE, else
+/// $XDG_CACHE_HOME/rove/assets or ~/.cache/rove/assets.
+fn cache_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("ROVE_ASSET_CACHE") {
+        return Some(PathBuf::from(dir));
+    }
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?;
+    Some(base.join("rove").join("assets"))
+}
+
+fn cache_read(id: u64) -> Option<Vec<u8>> {
+    let path = cache_dir()?.join(format!("{id}.rbxm"));
+    let file = File::open(path).ok()?;
+    if file.metadata().ok()?.len() > MAX_BYTES as u64 {
+        return None;
+    }
+    read_bounded(file).ok().filter(|bytes| bytes.starts_with(b"<roblox"))
+}
+
+fn cache_write(id: u64, bytes: &[u8]) {
+    let Some(dir) = cache_dir() else { return };
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join(format!("{id}.rbxm"));
+    let temp = dir.join(format!("{id}.rbxm.{}.tmp", std::process::id()));
+    if fs::write(&temp, bytes).is_ok() {
+        let _ = fs::rename(&temp, &path);
+    }
+}
+
 fn decrypt_registered(id: u64, raw: Vec<u8>) -> Result<Vec<u8>, AssetError> {
     match crate::asset_crypto::decrypt_asset(id, raw) {
         Ok((bytes, decrypted)) => {

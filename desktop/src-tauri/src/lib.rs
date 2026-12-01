@@ -1,3 +1,4 @@
+mod files;
 mod instances;
 #[cfg(target_os = "macos")]
 mod recorder;
@@ -56,6 +57,13 @@ impl AppState {
         let enabled = library.setting_bool("execution", "autoexec");
         self.manager.set_autoexec(library.autoexec_sources(), enabled);
     }
+
+    /// Clients started from now on send the saved HWID as Rove-Fingerprint
+    /// (Rove-User-Identifier stays derived from this machine).
+    fn sync_identity(&self) {
+        let hwid = self.library.lock().unwrap().hwid();
+        self.manager.set_identity(None, hwid);
+    }
 }
 
 fn worker_path() -> PathBuf {
@@ -63,7 +71,7 @@ fn worker_path() -> PathBuf {
         return path.into();
     }
     if let Ok(exe) = std::env::current_exe() {
-        let bundled = exe.with_file_name("rove-session-worker");
+        let bundled = exe.with_file_name(format!("rove-session-worker{}", std::env::consts::EXE_SUFFIX));
         if bundled.is_file() {
             return bundled;
         }
@@ -90,11 +98,40 @@ fn app_info(state: State<'_, AppState>) -> Value {
 
 #[tauri::command]
 fn open_data_dir(state: State<'_, AppState>) -> Res<()> {
-    std::process::Command::new("open")
+    // The system file manager: Finder, Explorer, or the desktop's default.
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(opener)
         .arg(&state.data_dir)
         .spawn()
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+/// "Report a problem" from the desktop app: sent to Rove's server (the same
+/// queue as the web app's report button). From Rust, so the webview's CSP
+/// and the server's browser-origin list don't apply.
+#[tauri::command]
+async fn report_send(text: String, errors: Value, context: Value) -> Res<Value> {
+    let body = json!({ "text": text, "errors": errors, "context": context });
+    let reply = reqwest::Client::new()
+        .post("https://149-28-67-232.sslip.io/api/report")
+        .json(&body)
+        .timeout(std::time::Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| format!("Couldn't reach Rove's server: {e}"))?;
+    let value: Value = reply.json().await.map_err(|_| "Rove's server sent an unreadable reply".to_owned())?;
+    if value["ok"] == true {
+        Ok(value["data"].clone())
+    } else {
+        Err(value["error"].as_str().unwrap_or("The report wasn't sent").to_owned())
+    }
 }
 
 #[tauri::command]
@@ -104,6 +141,7 @@ fn settings_get(state: State<'_, AppState>) -> Value {
 
 #[tauri::command]
 fn settings_set(state: State<'_, AppState>, patch: Value) -> Res<Value> {
+    library::check_settings_patch(&patch)?;
     let settings = {
         let mut library = state.library.lock().unwrap();
         util::merge(&mut library.settings, &patch);
@@ -111,6 +149,7 @@ fn settings_set(state: State<'_, AppState>, patch: Value) -> Res<Value> {
         library.settings.clone()
     };
     state.sync_autoexec();
+    state.sync_identity();
     Ok(settings)
 }
 
@@ -574,6 +613,56 @@ fn batch_cancel(state: State<'_, AppState>, id: String) {
     }
 }
 
+// ---------- workspace files ----------
+
+fn workspace(state: &AppState) -> Res<files::Workspace> {
+    files::Workspace::open(state.data_dir.join("workspace"))
+}
+
+#[tauri::command]
+fn files_list(state: State<'_, AppState>) -> Res<Value> {
+    Ok(workspace(&state)?.list())
+}
+
+#[tauri::command]
+fn file_read(state: State<'_, AppState>, path: String) -> Res<Value> {
+    workspace(&state)?.read(&path)
+}
+
+#[tauri::command]
+fn file_write(state: State<'_, AppState>, path: String, text: Option<String>, base64: Option<String>) -> Res<Value> {
+    use base64::Engine as _;
+    let bytes = match (text, base64) {
+        (Some(text), _) => text.into_bytes(),
+        (None, Some(b64)) => base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| "That file data is damaged")?,
+        (None, None) => Vec::new(),
+    };
+    workspace(&state)?.write(&path, &bytes)
+}
+
+#[tauri::command]
+fn folder_make(state: State<'_, AppState>, path: String) -> Res<Value> {
+    workspace(&state)?.mkdir(&path)
+}
+
+#[tauri::command]
+fn file_rename(state: State<'_, AppState>, from: String, to: String) -> Res<Value> {
+    workspace(&state)?.rename(&from, &to)
+}
+
+#[tauri::command]
+fn file_delete(state: State<'_, AppState>, path: String) -> Res<Value> {
+    workspace(&state)?.delete(&path)
+}
+
+/// The whole file as base64, for saving a copy (the browser download path
+/// does the same through rove-web).
+#[tauri::command]
+fn file_bytes(state: State<'_, AppState>, path: String) -> Res<String> {
+    use base64::Engine as _;
+    Ok(base64::engine::general_purpose::STANDARD.encode(workspace(&state)?.bytes(&path)?.1))
+}
+
 // ---------- instances & execution ----------
 
 #[tauri::command]
@@ -744,7 +833,20 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let data_dir = util::private_dir(&app.path().app_data_dir()?)?;
-            let library = Library::open(data_dir.clone())?;
+            // Clients read Roblox's pinned PlayerScripts and API dump from the
+            // data the app ships with (installed apps have no source tree).
+            if std::env::var_os("ROVE_DATA_ROOT").is_none() {
+                if let Ok(resources) = app.path().resource_dir() {
+                    let data = resources.join("data");
+                    if data.join("vendor/roblox-player-scripts-745").is_dir() {
+                        std::env::set_var("ROVE_DATA_ROOT", data);
+                    }
+                }
+            }
+            let mut library = Library::open(data_dir.clone())?;
+            // The HWID clients report (Settings > Security): picked once,
+            // then kept until the user changes it.
+            library.ensure_hwid(None, library::random_hwid)?;
             let (vault, vault_error) = match Vault::open(&data_dir) {
                 Ok(v) => (Some(v), None),
                 Err(e) => (None, Some(e)),
@@ -754,6 +856,13 @@ pub fn run() {
                 let _ = handle.emit(event, payload);
             });
             let manager = Manager::new(emit, worker_path(), data_dir.join("handoff"));
+            // writefile/readfile persist here, like a classic executor's
+            // workspace folder; the Files page edits it.
+            manager.set_workspace(Some(data_dir.join("workspace")));
+            // Scripts' setclipboard goes to this computer's clipboard and is
+            // also listed in the app's clipboard history.
+            manager.set_clipboard_to_app(true);
+            manager.set_clipboard_also_system(true);
             let state = AppState {
                 vault: Mutex::new(vault),
                 vault_error: Mutex::new(vault_error),
@@ -766,10 +875,19 @@ pub fn run() {
                 recording: Mutex::new(None),
             };
             state.sync_autoexec();
+            state.sync_identity();
             app.manage(state);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            report_send,
+            files_list,
+            file_read,
+            file_write,
+            folder_make,
+            file_rename,
+            file_delete,
+            file_bytes,
             app_info,
             open_data_dir,
             settings_get,

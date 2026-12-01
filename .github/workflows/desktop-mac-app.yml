@@ -1,0 +1,93 @@
+name: Rove.app (macOS)
+
+# Builds the Rove desktop app on a GitHub-hosted Apple Silicon Mac and
+# uploads Rove.app as a zip. Start it from the Actions tab ("Run workflow").
+#
+# Signing: add these repository secrets to sign with your Apple Development
+# certificate; without them the app is ad-hoc signed (right-click → Open the
+# first time on another Mac).
+#   APPLE_CERTIFICATE           base64 of the exported .p12
+#   APPLE_CERTIFICATE_PASSWORD  the .p12 password
+#   APPLE_SIGNING_IDENTITY      e.g. "Apple Development: Name (TEAMID)"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-mac-app-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  app:
+    runs-on: macos-14
+    timeout-minutes: 240
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: never
+      HAS_CERT: ${{ secrets.APPLE_CERTIFICATE != '' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Toolchains
+        run: |
+          rustup toolchain install 1.92.0 --profile minimal
+          rustup default 1.92.0
+          brew list cmake >/dev/null 2>&1 || brew install cmake
+          cmake --version
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Cache the worker build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            terminal/target
+          key: mac-worker-${{ hashFiles('terminal/Cargo.lock', 'rust-client/Cargo.lock') }}
+          restore-keys: mac-worker-
+
+      - name: Build the session worker
+        run: |
+          cargo build --locked --release --features embedded-worker --manifest-path terminal/Cargo.toml
+          mkdir -p desktop/src-tauri/binaries
+          cp terminal/target/release/rove-terminal desktop/src-tauri/binaries/rove-session-worker-aarch64-apple-darwin
+
+      - name: Import the signing certificate
+        if: ${{ env.HAS_CERT == 'true' }}
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 16)"
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/cert.p12"
+
+      - name: Build Rove.app
+        working-directory: desktop
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          npm ci
+          npx tauri build --bundles app
+          ditto -c -k --keepParent src-tauri/target/release/bundle/macos/Rove.app "$RUNNER_TEMP/Rove-macOS.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Rove-macOS
+          path: ${{ runner.temp }}/Rove-macOS.zip
+          retention-days: 14

@@ -78,7 +78,7 @@ export function Accounts() {
           try { await call("vault_retry"); useStore.setState({ info: { ...info, vault_error: null } }); void useStore.getState().refreshAccounts(); }
           catch (e) { toast("error", "Still locked", errorText(e)); }
         }}>try again</button>}>
-          {info.vault_error}. Rove keeps the vault key in your Keychain; allow access when macOS asks.
+          {info.vault_error}. Rove keeps the vault key in your system keychain; allow access when it asks.
         </Empty>
       </div>
     );
@@ -91,6 +91,9 @@ export function Accounts() {
           <h1 className="page-title">accounts<span className="accent">.</span></h1>
           <div className="page-sub">
             {accounts.length} saved · {valid} signed in · <span className="num">{compact(robux)}</span> Robux in total
+          </div>
+          <div className="faint" style={{ fontSize: 11.5, marginTop: 6 }}>
+            Rove shares each account's Roblox username (never its login) with rove.wtf to prevent abuse of the wizard.
           </div>
         </div>
         <div className="row">
@@ -249,7 +252,7 @@ function AddAccounts({ open, onClose, groups }: { open: boolean; onClose: () => 
       </label>
       <div className="note-row">
         <Icon name="shield" size={14} />
-        <span>Cookies are encrypted with AES-256-GCM; the key is stored in your macOS Keychain. They're only ever sent to roblox.com.</span>
+        <span>Cookies are encrypted with AES-256-GCM; the key is stored in your system keychain. They're only ever sent to roblox.com.</span>
       </div>
       {results && (
         <div className="results">

@@ -8,13 +8,17 @@ use serde_json::Value as Json;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
     rc::Rc,
+    time::{Duration, Instant, SystemTime},
 };
 
 use super::world::WorldRef;
 
 #[path = "source_crypto.rs"]
 mod source_crypto;
+#[path = "studio_schema.rs"]
+mod studio_schema;
 
 const MAX_SOURCE: usize = 100 * 1024 * 1024;
 const MAX_FILE: usize = 100 * 1024 * 1024;
@@ -46,6 +50,179 @@ struct LocalState {
     game_get_objects: Option<mlua::RegistryKey>,
     file_limit: usize,
     total_limit: usize,
+    disk: Option<DiskMirror>,
+}
+
+/// UniversalSynSaveInstance and its two helper modules, bundled unmodified (see
+/// vendor/universal-syn-save-instance/README.md for the licences and versions).
+const SYNSAVEINSTANCE_SOURCE: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../vendor/universal-syn-save-instance/saveinstance.luau"
+));
+const SYNSAVEINSTANCE_HELPERS: [(&str, &str); 2] = [
+    (
+        "StreamBuffer",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../vendor/universal-syn-save-instance/SomeHub-StreamBuffer.luau"
+        )),
+    ),
+    (
+        "UniversalMethodFinder",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../vendor/universal-syn-save-instance/SomeHub-UniversalMethodFinder.luau"
+        )),
+    ),
+];
+
+/// Returns a function that loads the bundled UniversalSynSaveInstance (once) and runs
+/// it with its arguments. Its helpers are written to `ussi_cache/`, where the script
+/// reads them when its own download fails, so a save needs no Codeberg or GitHub.
+const SYNSAVEINSTANCE_LOADER: &str = r#"
+local source_text, helper_texts = ...
+local loaded
+local function load()
+    if loaded then return loaded end
+    -- The bundled text is fetched from the host on first use, so it doesn't
+    -- sit in every VM's heap.
+    local source, helpers = source_text(), helper_texts()
+    pcall(makefolder, "ussi_cache")
+    for name, text in helpers do
+        local path = "ussi_cache/" .. name .. ".luau"
+        local ok, cached = pcall(readfile, path)
+        if not (ok and cached == text) then
+            pcall(writefile, path, text)
+        end
+    end
+    local fn, err = loadstring(source, "saveinstance")
+    if not fn then error("UniversalSynSaveInstance did not compile: " .. tostring(err), 2) end
+    loaded = fn()
+    if type(loaded) ~= "function" then loaded = nil; error("UniversalSynSaveInstance did not load", 2) end
+    return loaded
+end
+return function(...)
+    return load()(...)
+end
+"#;
+
+/// A folder on disk backing the workspace (`ROVE_WORKSPACE_DIR`). Memory stays
+/// the working copy; every change is written through, and reads pick up edits
+/// made outside this client (another client, the web file browser) by
+/// rescanning at most once a second, re-reading only files whose size or
+/// modification time changed.
+struct DiskMirror {
+    root: PathBuf,
+    scanned_at: Option<Instant>,
+    stamps: HashMap<String, (u64, Option<SystemTime>)>,
+}
+
+fn stamp(meta: &std::fs::Metadata) -> (u64, Option<SystemTime>) {
+    (meta.len(), meta.modified().ok())
+}
+
+impl DiskMirror {
+    fn path(&self, rel: &str) -> PathBuf {
+        let mut path = self.root.clone();
+        for part in rel.split('/').filter(|p| !p.is_empty()) {
+            path.push(part);
+        }
+        path
+    }
+}
+
+fn sync_disk(state: &mut LocalState) {
+    let Some(disk) = state.disk.as_mut() else { return };
+    if disk.scanned_at.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+        return;
+    }
+    disk.scanned_at = Some(Instant::now());
+    let mut folders = HashSet::from([String::new()]);
+    let mut seen = HashMap::new();
+    let mut stack = vec![(disk.root.clone(), String::new())];
+    while let Some((dir, rel)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            if folders.len() + seen.len() >= MAX_ENTRIES {
+                break;
+            }
+            let Ok(name) = entry.file_name().into_string() else { continue };
+            if name.starts_with(".rove-tmp-") {
+                continue;
+            }
+            // Never follow links out of the workspace.
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { continue };
+            let child = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+            if meta.is_dir() {
+                folders.insert(child.clone());
+                stack.push((entry.path(), child));
+            } else if meta.is_file() {
+                seen.insert(child, stamp(&meta));
+            }
+        }
+    }
+    let mut total = 0usize;
+    let mut files = HashMap::with_capacity(seen.len());
+    for (rel, st) in &seen {
+        let bytes = match (disk.stamps.get(rel) == Some(st), state.files.remove(rel)) {
+            (true, Some(bytes)) => bytes,
+            _ => match std::fs::read(disk.path(rel)) {
+                Ok(bytes) => bytes,
+                Err(_) => continue,
+            },
+        };
+        if bytes.len() > state.file_limit || total + bytes.len() > state.total_limit {
+            continue;
+        }
+        total += bytes.len();
+        files.insert(rel.clone(), bytes);
+    }
+    disk.stamps = seen;
+    state.files = files;
+    state.folders = folders;
+}
+
+fn disk_write(state: &mut LocalState, rel: &str) {
+    let Some(disk) = state.disk.as_mut() else { return };
+    let Some(bytes) = state.files.get(rel) else { return };
+    let path = disk.path(rel);
+    let Some(dir) = path.parent() else { return };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let tmp = dir.join(format!(".rove-tmp-{}", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+        if let Ok(meta) = std::fs::metadata(&path) {
+            disk.stamps.insert(rel.to_owned(), stamp(&meta));
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn disk_remove(state: &mut LocalState, rel: &str, folder: bool) {
+    let Some(disk) = state.disk.as_mut() else { return };
+    let path = disk.path(rel);
+    if folder {
+        let _ = std::fs::remove_dir_all(&path);
+        let prefix = format!("{rel}/");
+        disk.stamps.retain(|p, _| !p.starts_with(&prefix));
+    } else {
+        let _ = std::fs::remove_file(&path);
+        disk.stamps.remove(rel);
+    }
+}
+
+fn disk_mkdir(state: &LocalState, rel: &str) {
+    if let Some(disk) = state.disk.as_ref() {
+        let _ = std::fs::create_dir_all(disk.path(rel));
+    }
+}
+
+fn workspace_dir_from_env() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("ROVE_WORKSPACE_DIR")?);
+    std::fs::create_dir_all(&dir).ok()?;
+    Path::new(&dir).canonicalize().ok()
 }
 
 fn err(message: impl Into<String>) -> mlua::Error {
@@ -211,6 +388,9 @@ fn insert_dirs(state: &mut LocalState, path: &str) -> mlua::Result<()> {
     if state.files.len() + state.folders.len() + pending.len() > MAX_ENTRIES {
         return Err(err("workspace entry limit exceeded"));
     }
+    for folder in &pending {
+        disk_mkdir(state, folder);
+    }
     state.folders.extend(pending);
     Ok(())
 }
@@ -253,6 +433,7 @@ fn is_disallowed_extension(ext: &str) -> bool {
 }
 
 fn store_workspace_file(state: &mut LocalState, raw_path: &str, data: Vec<u8>) -> mlua::Result<String> {
+    sync_disk(state);
     let path = norm_path(raw_path)?;
     if path.is_empty() {
         return Err(err("file path is empty"));
@@ -298,7 +479,51 @@ fn store_workspace_file(state: &mut LocalState, raw_path: &str, data: Vec<u8>) -
     if state.files.len() + state.folders.len() > MAX_ENTRIES {
         return Err(err("workspace entry limit exceeded"));
     }
+    disk_write(state, &path);
     Ok(path)
+}
+
+/// Adds to the end of a file, creating it when it does not exist. The quotas are the same
+/// as for writing the whole file; only the new bytes are copied and written, so a file
+/// written in many pieces costs its size once, not once per piece.
+fn append_workspace_file(state: &mut LocalState, raw_path: &str, data: &[u8]) -> mlua::Result<()> {
+    sync_disk(state);
+    let path = norm_path(raw_path)?;
+    let Some(existing) = state.files.get(&path).map(Vec::len) else {
+        return store_workspace_file(state, raw_path, data.to_vec()).map(|_| ());
+    };
+    if existing + data.len() > state.file_limit {
+        return Err(err("file exceeds configured byte quota"));
+    }
+    let total: usize = state.files.values().map(Vec::len).sum();
+    if total + data.len() > state.total_limit {
+        return Err(err("workspace exceeds configured byte quota"));
+    }
+    if let Some(file) = state.files.get_mut(&path) {
+        file.extend_from_slice(data);
+    }
+    disk_append(state, &path, existing, data);
+    Ok(())
+}
+
+/// Writes the bytes just added to a file through to disk. The file on disk is appended to
+/// only while it is exactly what memory held before; otherwise it is written again whole.
+fn disk_append(state: &mut LocalState, rel: &str, previous_len: usize, data: &[u8]) {
+    let Some(disk) = state.disk.as_mut() else { return };
+    let path = disk.path(rel);
+    let in_step = std::fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() == previous_len as u64);
+    let appended = in_step
+        && std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, data))
+            .is_ok();
+    if !appended {
+        return disk_write(state, rel);
+    }
+    if let Ok(meta) = std::fs::metadata(&path) {
+        disk.stamps.insert(rel.to_owned(), stamp(&meta));
+    }
 }
 
 fn normalize_fflag_key(raw: &str) -> mlua::Result<String> {
@@ -373,6 +598,7 @@ fn game_get_objects_getter(
 }
 
 mod rbx_xml {
+    use super::studio_schema::{self, Kind, SharedStrings, StudioSchema};
     use super::{err, Json};
     use crate::rust_host::world::{self, World, WorldRef};
     use mlua::{AnyUserData, Lua, ObjectLike, Table, Value};
@@ -380,7 +606,20 @@ mod rbx_xml {
     use std::collections::{BTreeSet, HashMap, HashSet};
 
     pub(super) const MAX_XML_NODES: usize = 50_000;
-    pub(super) const MAX_XML_BYTES: usize = 32 * 1024 * 1024;
+    /// The largest file saved or loaded. The workspace takes files up to 100 MiB.
+    pub(super) const MAX_XML_BYTES: usize = 96 * 1024 * 1024;
+    const TOO_BIG: &str = "saveinstance XML output exceeds 96 MiB limit";
+    thread_local! {
+        // Tests lower the limit, to exercise the fallback without building 96 MiB of XML.
+        static XML_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_XML_BYTES) };
+    }
+    fn xml_limit() -> usize {
+        XML_LIMIT.with(std::cell::Cell::get)
+    }
+    #[cfg(test)]
+    pub(super) fn set_xml_limit(bytes: usize) {
+        XML_LIMIT.with(|limit| limit.set(bytes));
+    }
     const MAX_XML_DEPTH: usize = 256;
     const IDENTITY_ROT: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
@@ -390,6 +629,9 @@ mod rbx_xml {
         pub remove_player_characters: bool,
         pub nil_instances: bool,
         pub return_string: bool,
+        /// Write SharedString data (mesh, union and collision data). Off with
+        /// `IgnoreSharedStrings = true`, for a smaller file.
+        pub shared_strings: bool,
     }
 
     fn find_datamodel_id(world: &World) -> mlua::Result<String> {
@@ -476,6 +718,7 @@ mod rbx_xml {
         let mut remove_player_characters = false;
         let mut nil_instances = false;
         let mut return_string = false;
+        let mut shared_strings = true;
 
         if let Some(table) = opts_table {
             for key in ["FilePath", "FileName", "file_path"] {
@@ -497,6 +740,9 @@ mod rbx_xml {
             if let Some(flag) = opt_bool_field(&table, "ReturnString")? {
                 return_string = flag;
             }
+            if let Some(flag) = opt_bool_field(&table, "IgnoreSharedStrings")? {
+                shared_strings = !flag;
+            }
         }
 
         Ok((
@@ -507,6 +753,7 @@ mod rbx_xml {
                 remove_player_characters,
                 nil_instances,
                 return_string,
+                shared_strings,
             },
         ))
     }
@@ -956,34 +1203,6 @@ mod rbx_xml {
         false
     }
 
-    fn is_content_id_property(class_name: &str, prop: &str) -> bool {
-        matches!(
-            prop,
-            "MeshId"
-                | "TextureID"
-                | "TextureId"
-                | "SoundId"
-                | "AnimationId"
-                | "CursorIcon"
-                | "LinkedSource"
-                | "SkyboxBk"
-                | "SkyboxDn"
-                | "SkyboxFt"
-                | "SkyboxLf"
-                | "SkyboxRt"
-                | "SkyboxUp"
-        ) || (prop == "Image"
-            && (class_has_ancestor(class_name, "ImageLabel")
-                || class_has_ancestor(class_name, "ImageButton")))
-            || (prop == "Texture"
-                && (class_has_ancestor(class_name, "Decal")
-                    || class_has_ancestor(class_name, "Texture")
-                    || class_has_ancestor(class_name, "ParticleEmitter")
-                    || class_has_ancestor(class_name, "Beam")
-                    || class_has_ancestor(class_name, "Trail")))
-            || (prop == "TextureId" && class_has_ancestor(class_name, "Tool"))
-    }
-
     fn collect_node_property_keys(world: &World, id: &str, class_name: &str) -> BTreeSet<String> {
         let mut keys = BTreeSet::new();
         for ancestor in world::class_chain(class_name).iter() {
@@ -1035,8 +1254,8 @@ mod rbx_xml {
     }
 
     fn push_checked(out: &mut String, piece: &str) -> mlua::Result<()> {
-        if out.len().saturating_add(piece.len()) > MAX_XML_BYTES {
-            return Err(err("saveinstance XML output exceeds 32 MiB limit"));
+        if out.len().saturating_add(piece.len()) > xml_limit() {
+            return Err(err(TOO_BIG));
         }
         out.push_str(piece);
         Ok(())
@@ -1051,15 +1270,15 @@ mod rbx_xml {
                 '"' => push_checked(out, "&quot;")?,
                 '\'' => push_checked(out, "&apos;")?,
                 '\t' | '\n' | '\r' => {
-                    if out.len() + 1 > MAX_XML_BYTES {
-                        return Err(err("saveinstance XML output exceeds 32 MiB limit"));
+                    if out.len() + 1 > xml_limit() {
+                        return Err(err(TOO_BIG));
                     }
                     out.push(ch);
                 }
                 c if (c as u32) < 0x20 => {}
                 c => {
-                    if out.len() + c.len_utf8() > MAX_XML_BYTES {
-                        return Err(err("saveinstance XML output exceeds 32 MiB limit"));
+                    if out.len() + c.len_utf8() > xml_limit() {
+                        return Err(err(TOO_BIG));
                     }
                     out.push(c);
                 }
@@ -1154,6 +1373,32 @@ mod rbx_xml {
         Ok(())
     }
 
+    fn emit_cframe_components(
+        out: &mut String,
+        indent: usize,
+        pos: [f64; 3],
+        rot: [f64; 9],
+    ) -> mlua::Result<()> {
+        const LABELS: [&str; 12] = [
+            "X", "Y", "Z", "R00", "R01", "R02", "R10", "R11", "R12", "R20", "R21", "R22",
+        ];
+        let vals = [
+            pos[0], pos[1], pos[2], rot[0], rot[1], rot[2], rot[3], rot[4], rot[5], rot[6], rot[7],
+            rot[8],
+        ];
+        for (tag, val) in LABELS.iter().zip(vals) {
+            push_indent(out, indent)?;
+            push_checked(out, "<")?;
+            push_checked(out, tag)?;
+            push_checked(out, ">")?;
+            push_checked(out, &fmt_num(val))?;
+            push_checked(out, "</")?;
+            push_checked(out, tag)?;
+            push_checked(out, ">\n")?;
+        }
+        Ok(())
+    }
+
     fn emit_cframe_xml(
         out: &mut String,
         indent: usize,
@@ -1165,265 +1410,277 @@ mod rbx_xml {
         push_checked(out, "<CoordinateFrame name=\"")?;
         push_escaped(out, prop)?;
         push_checked(out, "\">\n")?;
-        const LABELS: [&str; 12] = [
-            "X", "Y", "Z", "R00", "R01", "R02", "R10", "R11", "R12", "R20", "R21", "R22",
-        ];
-        let vals = [
-            pos[0], pos[1], pos[2], rot[0], rot[1], rot[2], rot[3], rot[4], rot[5], rot[6], rot[7],
-            rot[8],
-        ];
-        for (tag, val) in LABELS.iter().zip(vals) {
-            push_indent(out, indent + 1)?;
-            push_checked(out, "<")?;
-            push_checked(out, tag)?;
-            push_checked(out, ">")?;
-            push_checked(out, &fmt_num(val))?;
-            push_checked(out, "</")?;
-            push_checked(out, tag)?;
-            push_checked(out, ">\n")?;
-        }
+        emit_cframe_components(out, indent + 1, pos, rot)?;
         push_indent(out, indent)?;
         push_checked(out, "</CoordinateFrame>\n")
     }
 
+    fn emit_tag(out: &mut String, indent: usize, tag: &str, prop: &str, text: &str) -> mlua::Result<()> {
+        push_indent(out, indent)?;
+        push_checked(out, "<")?;
+        push_checked(out, tag)?;
+        push_checked(out, " name=\"")?;
+        push_escaped(out, prop)?;
+        push_checked(out, "\">")?;
+        push_escaped(out, text)?;
+        push_checked(out, "</")?;
+        push_checked(out, tag)?;
+        push_checked(out, ">\n")
+    }
+
+    /// The bytes of a string-like value: text, or `{"$bytes_hex": …}` when the bytes aren't
+    /// valid UTF-8.
+    fn value_bytes(val: &Json) -> Option<Vec<u8>> {
+        if let Json::String(text) = val {
+            return Some(text.as_bytes().to_vec());
+        }
+        let hex = val.get("$bytes_hex")?.as_str()?;
+        if hex.len() % 2 != 0 {
+            return None;
+        }
+        hex.as_bytes()
+            .chunks_exact(2)
+            .map(|pair| {
+                let hi = (pair[0] as char).to_digit(16)?;
+                let lo = (pair[1] as char).to_digit(16)?;
+                Some(((hi << 4) | lo) as u8)
+            })
+            .collect()
+    }
+
+    /// The address of a content value: text, or `{"$content": {"uri_hex": …}}`. `None` when
+    /// it is empty.
+    fn content_uri(val: &Json) -> Option<String> {
+        let uri = match val {
+            Json::String(text) => text.clone(),
+            _ => decode_hex_utf8(val.get("$content")?.get("uri_hex")?.as_str()?)?,
+        };
+        (!uri.is_empty()).then_some(uri)
+    }
+
+    fn whole_number(val: &Json) -> Option<i64> {
+        if let Some(n) = val.as_i64() {
+            return Some(n);
+        }
+        let n = json_f64(val)?;
+        n.is_finite().then(|| n.round() as i64)
+    }
+
+    /// An enum item's number: `{"$enum": {"value": n}}`, or a plain number.
+    fn enum_number(val: &Json) -> Option<i64> {
+        val.get("$enum")
+            .and_then(|item| item.get("value"))
+            .and_then(Json::as_i64)
+            .or_else(|| whole_number(val))
+    }
+
+    fn json_f64_list<const N: usize>(val: &Json) -> Option<[f64; N]> {
+        let items = val.as_array().filter(|a| a.len() == N)?;
+        let mut out = [0.0; N];
+        for (slot, item) in out.iter_mut().zip(items) {
+            *slot = json_f64(item)?;
+        }
+        Some(out)
+    }
+
+    /// Writes one property as the type Studio expects for it (`kind`). A value that can't be
+    /// written as that type is left out: a missing property loads as its default, but one
+    /// saved under the wrong type makes Studio reject the whole file.
+    #[allow(clippy::too_many_arguments)]
     fn emit_property_xml(
         out: &mut String,
         indent: usize,
         world: &World,
         node_id: &str,
-        class_name: &str,
         prop: &str,
+        kind: Kind,
         val: &Json,
         referent_map: &HashMap<String, String>,
+        shared: &mut SharedStrings,
     ) -> mlua::Result<()> {
-        match val {
-            Json::Null => Ok(()),
-            Json::Bool(flag) => {
+        match kind {
+            Kind::Bool => match val {
+                Json::Bool(flag) => emit_tag(out, indent, "bool", prop, if *flag { "true" } else { "false" }),
+                _ => Ok(()),
+            },
+            Kind::Int | Kind::BrickColor => match whole_number(val) {
+                Some(n) => {
+                    let n = n.clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+                    emit_tag(out, indent, "int", prop, &n.to_string())
+                }
+                None => Ok(()),
+            },
+            Kind::Int64 => match whole_number(val) {
+                Some(n) => emit_tag(out, indent, "int64", prop, &n.to_string()),
+                None => Ok(()),
+            },
+            Kind::Float | Kind::Double => match json_f64(val) {
+                Some(n) => {
+                    let tag = if kind == Kind::Float { "float" } else { "double" };
+                    emit_tag(out, indent, tag, prop, &fmt_num(n))
+                }
+                None => Ok(()),
+            },
+            Kind::Token => match enum_number(val) {
+                Some(n) => emit_tag(out, indent, "token", prop, &n.to_string()),
+                None => Ok(()),
+            },
+            Kind::Str => match val {
+                Json::String(text) => emit_tag(out, indent, "string", prop, text),
+                _ => Ok(()),
+            },
+            Kind::Protected => match val {
+                Json::String(text) => emit_tag(out, indent, "ProtectedString", prop, text),
+                _ => Ok(()),
+            },
+            Kind::Content | Kind::ContentId => {
+                // An empty address is left out, so it can't clear the one its twin carries
+                // (MeshId next to MeshContent, for example).
+                let Some(uri) = content_uri(val) else {
+                    return Ok(());
+                };
+                let inner = if kind == Kind::Content { "uri" } else { "url" };
                 push_indent(out, indent)?;
-                push_checked(out, "<bool name=\"")?;
+                push_checked(out, "<Content name=\"")?;
                 push_escaped(out, prop)?;
-                push_checked(out, "\">")?;
-                push_checked(out, if *flag { "true" } else { "false" })?;
-                push_checked(out, "</bool>\n")
+                push_checked(out, "\"><")?;
+                push_checked(out, inner)?;
+                push_checked(out, ">")?;
+                push_escaped(out, &uri)?;
+                push_checked(out, "</")?;
+                push_checked(out, inner)?;
+                push_checked(out, "></Content>\n")
             }
-            Json::String(s) => {
-                if is_content_id_property(class_name, prop) {
-                    push_indent(out, indent)?;
-                    push_checked(out, "<Content name=\"")?;
-                    push_escaped(out, prop)?;
-                    if s.is_empty() {
-                        push_checked(out, "\"><null></null></Content>\n")
-                    } else {
-                        push_checked(out, "\"><url>")?;
-                        push_escaped(out, s)?;
-                        push_checked(out, "</url></Content>\n")
-                    }
-                } else {
-                    push_indent(out, indent)?;
-                    push_checked(out, "<string name=\"")?;
-                    push_escaped(out, prop)?;
-                    push_checked(out, "\">")?;
-                    push_escaped(out, s)?;
-                    push_checked(out, "</string>\n")
+            Kind::Binary => match value_bytes(val).filter(|bytes| !bytes.is_empty()) {
+                Some(bytes) => emit_tag(out, indent, "BinaryString", prop, &studio_schema::base64(&bytes)),
+                None => Ok(()),
+            },
+            Kind::Shared if shared.skipped() => Ok(()),
+            Kind::Shared => match value_bytes(val).filter(|bytes| !bytes.is_empty()) {
+                Some(bytes) => {
+                    let key = shared.add(&bytes);
+                    emit_tag(out, indent, "SharedString", prop, &key)
                 }
-            }
-            Json::Number(n) => {
-                let default_is_int = world::constructor_default(class_name, prop)
-                    .ok()
-                    .is_some_and(|(d, _)| d.is_i64() || d.is_u64());
-                let as_f = n.as_f64().unwrap_or(0.0);
-                if class_name == "NumberValue" && prop == "Value" {
+                None => Ok(()),
+            },
+            Kind::Vector3 => {
+                if let Some([x, y, z]) = parse_json_vec3(val) {
                     push_indent(out, indent)?;
-                    push_checked(out, "<double name=\"")?;
+                    push_checked(out, "<Vector3 name=\"")?;
                     push_escaped(out, prop)?;
-                    push_checked(out, "\">")?;
-                    push_checked(out, &fmt_num(as_f))?;
-                    push_checked(out, "</double>\n")
-                } else if (class_name == "IntValue" && prop == "Value")
-                    || (default_is_int && as_f.is_finite() && as_f.fract() == 0.0)
-                    || (n.is_i64() && world::constructor_default(class_name, prop).is_err())
-                {
-                    let iv = n.as_i64().unwrap_or(as_f as i64);
-                    let tag = if (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&iv) {
-                        "int"
-                    } else {
-                        "int64"
-                    };
-                    push_indent(out, indent)?;
-                    push_checked(out, "<")?;
-                    push_checked(out, tag)?;
-                    push_checked(out, " name=\"")?;
-                    push_escaped(out, prop)?;
-                    push_checked(out, "\">")?;
-                    push_checked(out, &iv.to_string())?;
-                    push_checked(out, "</")?;
-                    push_checked(out, tag)?;
-                    push_checked(out, ">\n")
-                } else {
-                    push_indent(out, indent)?;
-                    push_checked(out, "<float name=\"")?;
-                    push_escaped(out, prop)?;
-                    push_checked(out, "\">")?;
-                    push_checked(out, &fmt_num(as_f))?;
-                    push_checked(out, "</float>\n")
+                    push_checked(out, "\"><X>")?;
+                    push_checked(out, &fmt_num(x))?;
+                    push_checked(out, "</X><Y>")?;
+                    push_checked(out, &fmt_num(y))?;
+                    push_checked(out, "</Y><Z>")?;
+                    push_checked(out, &fmt_num(z))?;
+                    push_checked(out, "</Z></Vector3>\n")?;
                 }
+                Ok(())
             }
-            Json::Object(obj) if obj.len() == 1 => {
-                let (tag, body) = obj.iter().next().unwrap();
-                match tag.as_str() {
-                    "$number" => {
-                        if let Some(f) = json_f64(val) {
-                            push_indent(out, indent)?;
-                            push_checked(out, "<float name=\"")?;
-                            push_escaped(out, prop)?;
-                            push_checked(out, "\">")?;
-                            push_checked(out, &fmt_num(f))?;
-                            push_checked(out, "</float>\n")?;
-                        }
-                        Ok(())
-                    }
-                    "$vector3" => {
-                        if let Some([x, y, z]) = parse_json_vec3(val) {
-                            push_indent(out, indent)?;
-                            push_checked(out, "<Vector3 name=\"")?;
-                            push_escaped(out, prop)?;
-                            push_checked(out, "\"><X>")?;
-                            push_checked(out, &fmt_num(x))?;
-                            push_checked(out, "</X><Y>")?;
-                            push_checked(out, &fmt_num(y))?;
-                            push_checked(out, "</Y><Z>")?;
-                            push_checked(out, &fmt_num(z))?;
-                            push_checked(out, "</Z></Vector3>\n")?;
-                        }
-                        Ok(())
-                    }
-                    "$vector2" => {
-                        if let Some(arr) = body.as_array().filter(|a| a.len() == 2) {
-                            if let (Some(x), Some(y)) = (json_f64(&arr[0]), json_f64(&arr[1])) {
-                                push_indent(out, indent)?;
-                                push_checked(out, "<Vector2 name=\"")?;
-                                push_escaped(out, prop)?;
-                                push_checked(out, "\"><X>")?;
-                                push_checked(out, &fmt_num(x))?;
-                                push_checked(out, "</X><Y>")?;
-                                push_checked(out, &fmt_num(y))?;
-                                push_checked(out, "</Y></Vector2>\n")?;
-                            }
-                        }
-                        Ok(())
-                    }
-                    "$color3" => {
-                        if let Some(arr) = body.as_array().filter(|a| a.len() == 3) {
-                            if let (Some(r), Some(g), Some(b)) =
-                                (json_f64(&arr[0]), json_f64(&arr[1]), json_f64(&arr[2]))
-                            {
-                                push_indent(out, indent)?;
-                                push_checked(out, "<Color3 name=\"")?;
-                                push_escaped(out, prop)?;
-                                push_checked(out, "\"><R>")?;
-                                push_checked(out, &fmt_num(r))?;
-                                push_checked(out, "</R><G>")?;
-                                push_checked(out, &fmt_num(g))?;
-                                push_checked(out, "</G><B>")?;
-                                push_checked(out, &fmt_num(b))?;
-                                push_checked(out, "</B></Color3>\n")?;
-                            }
-                        }
-                        Ok(())
-                    }
-                    "$cframe" => {
-                        if let Some((pos, rot)) = parse_json_cframe_pose(world, node_id, val) {
-                            emit_cframe_xml(out, indent, prop, pos, rot)?;
-                        }
-                        Ok(())
-                    }
-                    "$udim2" => {
-                        if let Some(arr) = body.as_array().filter(|a| a.len() == 2) {
-                            let x = arr[0].get("$udim").and_then(Json::as_array);
-                            let y = arr[1].get("$udim").and_then(Json::as_array);
-                            if let (Some(xa), Some(ya)) = (x, y) {
-                                if xa.len() == 2 && ya.len() == 2 {
-                                    let xs = xa[0].as_f64().unwrap_or(0.0);
-                                    let xo = xa[1].as_f64().unwrap_or(0.0).trunc() as i32;
-                                    let ys = ya[0].as_f64().unwrap_or(0.0);
-                                    let yo = ya[1].as_f64().unwrap_or(0.0).trunc() as i32;
-                                    push_indent(out, indent)?;
-                                    push_checked(out, "<UDim2 name=\"")?;
-                                    push_escaped(out, prop)?;
-                                    push_checked(out, "\"><XS>")?;
-                                    push_checked(out, &fmt_num(xs))?;
-                                    push_checked(out, "</XS><XO>")?;
-                                    push_checked(out, &xo.to_string())?;
-                                    push_checked(out, "</XO><YS>")?;
-                                    push_checked(out, &fmt_num(ys))?;
-                                    push_checked(out, "</YS><YO>")?;
-                                    push_checked(out, &yo.to_string())?;
-                                    push_checked(out, "</YO></UDim2>\n")?;
-                                }
-                            }
-                        }
-                        Ok(())
-                    }
-                    "$udim" => {
-                        if let Some(arr) = body.as_array().filter(|a| a.len() == 2) {
-                            let s = arr[0].as_f64().unwrap_or(0.0);
-                            let o = arr[1].as_f64().unwrap_or(0.0).trunc() as i32;
-                            push_indent(out, indent)?;
-                            push_checked(out, "<UDim name=\"")?;
-                            push_escaped(out, prop)?;
-                            push_checked(out, "\"><S>")?;
-                            push_checked(out, &fmt_num(s))?;
-                            push_checked(out, "</S><O>")?;
-                            push_checked(out, &o.to_string())?;
-                            push_checked(out, "</O></UDim>\n")?;
-                        }
-                        Ok(())
-                    }
-                    "$enum" => {
-                        if let Some(v) = body.get("value").and_then(Json::as_i64) {
-                            push_indent(out, indent)?;
-                            push_checked(out, "<token name=\"")?;
-                            push_escaped(out, prop)?;
-                            push_checked(out, "\">")?;
-                            push_checked(out, &v.to_string())?;
-                            push_checked(out, "</token>\n")?;
-                        }
-                        Ok(())
-                    }
-                    "$content" => {
-                        let uri = body
-                            .get("uri_hex")
-                            .and_then(Json::as_str)
-                            .and_then(decode_hex_utf8);
-                        push_indent(out, indent)?;
-                        push_checked(out, "<Content name=\"")?;
-                        push_escaped(out, prop)?;
-                        if let Some(u) = uri.filter(|u| !u.is_empty()) {
-                            push_checked(out, "\"><url>")?;
-                            push_escaped(out, &u)?;
-                            push_checked(out, "</url></Content>\n")?;
-                        } else {
-                            push_checked(out, "\"><null></null></Content>\n")?;
-                        }
-                        Ok(())
-                    }
-                    "$ref" => {
-                        let ref_text = body
-                            .as_str()
-                            .and_then(|id| referent_map.get(id))
-                            .map(String::as_str)
-                            .unwrap_or("null");
-                        push_indent(out, indent)?;
-                        push_checked(out, "<Ref name=\"")?;
-                        push_escaped(out, prop)?;
-                        push_checked(out, "\">")?;
-                        push_escaped(out, ref_text)?;
-                        push_checked(out, "</Ref>\n")
-                    }
-                    _ => Ok(()),
+            Kind::Vector2 => {
+                if let Some([x, y]) = val.get("$vector2").and_then(json_f64_list::<2>) {
+                    push_indent(out, indent)?;
+                    push_checked(out, "<Vector2 name=\"")?;
+                    push_escaped(out, prop)?;
+                    push_checked(out, "\"><X>")?;
+                    push_checked(out, &fmt_num(x))?;
+                    push_checked(out, "</X><Y>")?;
+                    push_checked(out, &fmt_num(y))?;
+                    push_checked(out, "</Y></Vector2>\n")?;
                 }
+                Ok(())
             }
-            _ => Ok(()),
+            Kind::Color3 => {
+                if let Some([r, g, b]) = val.get("$color3").and_then(json_f64_list::<3>) {
+                    push_indent(out, indent)?;
+                    push_checked(out, "<Color3 name=\"")?;
+                    push_escaped(out, prop)?;
+                    push_checked(out, "\"><R>")?;
+                    push_checked(out, &fmt_num(r))?;
+                    push_checked(out, "</R><G>")?;
+                    push_checked(out, &fmt_num(g))?;
+                    push_checked(out, "</G><B>")?;
+                    push_checked(out, &fmt_num(b))?;
+                    push_checked(out, "</B></Color3>\n")?;
+                }
+                Ok(())
+            }
+            Kind::Color3U8 => {
+                // One integer: opaque alpha, then red, green and blue bytes.
+                if let Some(rgb) = val.get("$color3").and_then(json_f64_list::<3>) {
+                    let [r, g, b] = rgb.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u32);
+                    let packed = 0xFF00_0000u32 | (r << 16) | (g << 8) | b;
+                    emit_tag(out, indent, "Color3uint8", prop, &packed.to_string())?;
+                }
+                Ok(())
+            }
+            Kind::CFrame => {
+                if let Some((pos, rot)) = parse_json_cframe_pose(world, node_id, val) {
+                    emit_cframe_xml(out, indent, prop, pos, rot)?;
+                }
+                Ok(())
+            }
+            Kind::OptionalCFrame => {
+                if let Some((pos, rot)) = parse_json_cframe_pose(world, node_id, val) {
+                    push_indent(out, indent)?;
+                    push_checked(out, "<OptionalCoordinateFrame name=\"")?;
+                    push_escaped(out, prop)?;
+                    push_checked(out, "\">\n")?;
+                    push_indent(out, indent + 1)?;
+                    push_checked(out, "<CFrame>\n")?;
+                    emit_cframe_components(out, indent + 2, pos, rot)?;
+                    push_indent(out, indent + 1)?;
+                    push_checked(out, "</CFrame>\n")?;
+                    push_indent(out, indent)?;
+                    push_checked(out, "</OptionalCoordinateFrame>\n")?;
+                }
+                Ok(())
+            }
+            Kind::UDim2 => {
+                let axes = val.get("$udim2").and_then(Json::as_array).filter(|a| a.len() == 2);
+                let x = axes.and_then(|a| a[0].get("$udim")).and_then(json_f64_list::<2>);
+                let y = axes.and_then(|a| a[1].get("$udim")).and_then(json_f64_list::<2>);
+                if let (Some([xs, xo]), Some([ys, yo])) = (x, y) {
+                    push_indent(out, indent)?;
+                    push_checked(out, "<UDim2 name=\"")?;
+                    push_escaped(out, prop)?;
+                    push_checked(out, "\"><XS>")?;
+                    push_checked(out, &fmt_num(xs))?;
+                    push_checked(out, "</XS><XO>")?;
+                    push_checked(out, &(xo.trunc() as i32).to_string())?;
+                    push_checked(out, "</XO><YS>")?;
+                    push_checked(out, &fmt_num(ys))?;
+                    push_checked(out, "</YS><YO>")?;
+                    push_checked(out, &(yo.trunc() as i32).to_string())?;
+                    push_checked(out, "</YO></UDim2>\n")?;
+                }
+                Ok(())
+            }
+            Kind::UDim => {
+                if let Some([scale, offset]) = val.get("$udim").and_then(json_f64_list::<2>) {
+                    push_indent(out, indent)?;
+                    push_checked(out, "<UDim name=\"")?;
+                    push_escaped(out, prop)?;
+                    push_checked(out, "\"><S>")?;
+                    push_checked(out, &fmt_num(scale))?;
+                    push_checked(out, "</S><O>")?;
+                    push_checked(out, &(offset.trunc() as i32).to_string())?;
+                    push_checked(out, "</O></UDim>\n")?;
+                }
+                Ok(())
+            }
+            Kind::Ref => {
+                let Some(target) = val.get("$ref") else {
+                    return Ok(());
+                };
+                let referent = target
+                    .as_str()
+                    .and_then(|id| referent_map.get(id))
+                    .map(String::as_str)
+                    .unwrap_or("null");
+                emit_tag(out, indent, "Ref", prop, referent)
+            }
         }
     }
 
@@ -1434,6 +1691,8 @@ mod rbx_xml {
         node: &SerialNode,
         referent_map: &HashMap<String, String>,
         decompiled: &HashMap<String, String>,
+        schema: &StudioSchema,
+        shared: &mut SharedStrings,
     ) -> mlua::Result<()> {
         push_indent(out, indent)?;
         push_checked(out, "<Item class=\"")?;
@@ -1491,28 +1750,44 @@ mod rbx_xml {
                 push_checked(out, "</ProtectedString>\n")?;
             }
 
+            // A class newer than the table is saved with its nearest known ancestor's
+            // properties.
+            let chain = world::class_chain(class_name);
+            let schema_class = if schema.knows_class(class_name) {
+                class_name
+            } else {
+                chain
+                    .iter()
+                    .map(String::as_str)
+                    .find(|class| schema.knows_class(class))
+                    .unwrap_or(class_name)
+            };
             let candidate_keys = collect_node_property_keys(world, id, class_name);
-            for prop in candidate_keys {
+            let mut written: HashSet<&str> = HashSet::new();
+            for prop in &candidate_keys {
                 if prop == "CFrame" && cframe_pose.is_some() {
                     continue;
                 }
                 if prop == "Source" && is_script_class(class_name) {
                     continue;
                 }
-                if should_skip_property(class_name, &prop, cframe_pose.is_some()) {
+                if should_skip_property(class_name, prop, cframe_pose.is_some()) {
                     continue;
                 }
-                if let Ok(val) = world::get_property_from_world(world, id, &prop) {
-                    emit_property_xml(
-                        out,
-                        indent + 2,
-                        world,
-                        id,
-                        class_name,
-                        &prop,
-                        &val,
-                        referent_map,
-                    )?;
+                // Only what Studio loads, under the name and type it loads it as.
+                let name = studio_schema::saved_name(prop);
+                let Some(kind) = schema.kind(schema_class, name) else {
+                    continue;
+                };
+                if written.contains(name) {
+                    continue;
+                }
+                if let Ok(val) = world::get_property_from_world(world, id, prop) {
+                    let before = out.len();
+                    emit_property_xml(out, indent + 2, world, id, name, kind, &val, referent_map, shared)?;
+                    if out.len() > before {
+                        written.insert(name);
+                    }
                 }
             }
         }
@@ -1521,20 +1796,39 @@ mod rbx_xml {
         push_checked(out, "</Properties>\n")?;
 
         for child in &node.children {
-            emit_serial_node(out, indent + 1, world, child, referent_map, decompiled)?;
+            emit_serial_node(out, indent + 1, world, child, referent_map, decompiled, schema, shared)?;
         }
 
         push_indent(out, indent)?;
         push_checked(out, "</Item>\n")
     }
 
+    /// The XML for an instance and its descendants. The flag is true when SharedString data
+    /// (mesh, union and collision data) had to be left out for the file to fit the size limit.
     pub(super) fn serialize_hierarchy(
         world: &World,
         target_id: &str,
         opts: &SaveOptions,
         decompiled: &HashMap<String, String>,
-    ) -> mlua::Result<String> {
+    ) -> mlua::Result<(String, bool)> {
         let (roots, referent_map) = build_serial_tree(world, target_id, opts)?;
+        if opts.shared_strings {
+            match write_document(world, &roots, &referent_map, decompiled, SharedStrings::default()) {
+                Err(error) if error.to_string().contains(TOO_BIG) => {}
+                result => return result.map(|xml| (xml, false)),
+            }
+        }
+        let xml = write_document(world, &roots, &referent_map, decompiled, SharedStrings::skipping())?;
+        Ok((xml, opts.shared_strings))
+    }
+
+    fn write_document(
+        world: &World,
+        roots: &[SerialNode],
+        referent_map: &HashMap<String, String>,
+        decompiled: &HashMap<String, String>,
+        mut shared: SharedStrings,
+    ) -> mlua::Result<String> {
         let mut out = String::with_capacity(1024);
         push_checked(
             &mut out,
@@ -1542,8 +1836,21 @@ mod rbx_xml {
         )?;
         push_checked(&mut out, "\t<External>null</External>\n")?;
         push_checked(&mut out, "\t<External>nil</External>\n")?;
-        for root in &roots {
-            emit_serial_node(&mut out, 1, world, root, &referent_map, decompiled)?;
+        let schema = StudioSchema::load();
+        for root in roots {
+            emit_serial_node(&mut out, 1, world, root, referent_map, decompiled, &schema, &mut shared)?;
+        }
+        // SharedString values, once each, after the instances that refer to them.
+        if !shared.is_empty() {
+            push_checked(&mut out, "\t<SharedStrings>\n")?;
+            for (key, data) in shared.iter() {
+                push_checked(&mut out, "\t\t<SharedString md5=\"")?;
+                push_checked(&mut out, key)?;
+                push_checked(&mut out, "\">")?;
+                push_checked(&mut out, data)?;
+                push_checked(&mut out, "</SharedString>\n")?;
+            }
+            push_checked(&mut out, "\t</SharedStrings>\n")?;
         }
         push_checked(&mut out, "</roblox>\n")?;
         Ok(out)
@@ -1830,13 +2137,17 @@ mod rbx_xml {
         let name = prop_node.attr("name")?.to_owned();
         let tag = prop_node.tag.as_str();
         let val = match tag {
-            "string" | "BinaryString" => XmlPropValue::Str(prop_node.text.clone()),
+            "string" => XmlPropValue::Str(prop_node.text.clone()),
+            // Base64. Kept when the bytes are text; other bytes have no value to load into.
+            "BinaryString" => XmlPropValue::Str(
+                studio_schema::base64_decode(&prop_node.text).and_then(|bytes| String::from_utf8(bytes).ok())?,
+            ),
             "ProtectedString" => XmlPropValue::ProtectedStr(prop_node.text.clone()),
             "Content" => {
                 let url = prop_node
                     .children
                     .iter()
-                    .find(|c| c.tag.eq_ignore_ascii_case("url"))
+                    .find(|c| c.tag.eq_ignore_ascii_case("url") || c.tag.eq_ignore_ascii_case("uri"))
                     .map(|c| c.text.clone())
                     .or_else(|| {
                         let t = prop_node.text.trim();
@@ -1995,7 +2306,7 @@ mod rbx_xml {
 
     fn parse_rbx_xml_document(bytes: &[u8]) -> mlua::Result<Vec<ParsedItem>> {
         if bytes.len() > MAX_XML_BYTES {
-            return Err(err("Roblox XML file exceeds 32 MiB limit"));
+            return Err(err("Roblox XML file exceeds 96 MiB limit"));
         }
         let text = std::str::from_utf8(bytes)
             .map_err(|_| err("Roblox XML file is not valid UTF-8"))?;
@@ -2587,6 +2898,11 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
     state.borrow_mut().folders.insert(String::new());
     state.borrow_mut().file_limit = MAX_FILE;
     state.borrow_mut().total_limit = MAX_TOTAL;
+    if let Some(root) = workspace_dir_from_env() {
+        let mut st = state.borrow_mut();
+        st.disk = Some(DiskMirror { root, scanned_at: None, stamps: HashMap::new() });
+        sync_disk(&mut st);
+    }
     lua.set_app_data(state.clone());
 
     super::world::register_getter(world, "MessageOut", |lua, world, id| {
@@ -2749,6 +3065,7 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
             name,
             lua.create_function(move |_, path: String| {
                 let path = norm_path(&path)?;
+                sync_disk(&mut state.borrow_mut());
                 let state = state.borrow();
                 Ok(if is_file {
                     state.files.contains_key(&path)
@@ -2763,7 +3080,9 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
         "makefolder",
         lua.create_function(move |_, path: String| {
             let path = norm_path(&path)?;
-            insert_dirs(&mut state_mk.borrow_mut(), &path)
+            let mut state = state_mk.borrow_mut();
+            sync_disk(&mut state);
+            insert_dirs(&mut state, &path)
         })?,
     )?;
     let state_read = state.clone();
@@ -2771,6 +3090,7 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
         "readfile",
         lua.create_function(move |lua, path: String| {
             let path = norm_path(&path)?;
+            sync_disk(&mut state_read.borrow_mut());
             let bytes = state_read
                 .borrow()
                 .files
@@ -2796,6 +3116,7 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
                 ));
             }
             let path = norm_path(&path)?;
+            sync_disk(&mut state_chunk.borrow_mut());
             let state = state_chunk.borrow();
             let bytes = state
                 .files
@@ -2814,6 +3135,7 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
         "getfileinfo",
         lua.create_function(move |_, path: String| {
             let path = norm_path(&path)?;
+            sync_disk(&mut state_info.borrow_mut());
             let state = state_info.borrow();
             let bytes = state
                 .files
@@ -2868,19 +3190,8 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
     let state_append = state.clone();
     set_executor_global(
         "appendfile",
-        lua.create_function(move |lua, (path, data): (String, mlua::LuaString)| {
-            let path_norm = norm_path(&path)?;
-            let prior = state_append
-                .borrow()
-                .files
-                .get(&path_norm)
-                .cloned()
-                .unwrap_or_default();
-            let mut combined = prior;
-            combined.extend_from_slice(data.as_bytes().as_ref());
-            let lua_data = lua.create_string(combined)?;
-            let write: Function = lua.globals().get("writefile")?;
-            write.call::<()>((path, lua_data))
+        lua.create_function(move |_, (path, data): (String, mlua::LuaString)| {
+            append_workspace_file(&mut state_append.borrow_mut(), &path, data.as_bytes().as_ref())
         })?,
     )?;
     let state_list = state.clone();
@@ -2888,6 +3199,7 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
         "listfiles",
         lua.create_function(move |lua, path: String| {
             let path = norm_path(&path)?;
+            sync_disk(&mut state_list.borrow_mut());
             let state = state_list.borrow();
             if !state.folders.contains(&path) {
                 return Err(err("folder does not exist"));
@@ -2912,11 +3224,13 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
         "delfile",
         lua.create_function(move |_, path: String| {
             let path = norm_path(&path)?;
-            state_delete
-                .borrow_mut()
+            let mut state = state_delete.borrow_mut();
+            sync_disk(&mut state);
+            state
                 .files
                 .remove(&path)
                 .ok_or_else(|| err("file does not exist"))?;
+            disk_remove(&mut state, &path, false);
             Ok(())
         })?,
     )?;
@@ -2930,6 +3244,7 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
             }
             let prefix = format!("{path}/");
             let mut state = state_delete.borrow_mut();
+            sync_disk(&mut state);
             if !state.folders.contains(&path) {
                 return Err(err("folder does not exist"));
             }
@@ -2937,6 +3252,7 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
             state
                 .folders
                 .retain(|p| p != &path && !p.starts_with(&prefix));
+            disk_remove(&mut state, &path, true);
             Ok(())
         })?,
     )?;
@@ -2968,6 +3284,7 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
         lua.create_function(move |_, path: String| {
             let path = norm_path(&path)?;
             let mut state = asset_state.borrow_mut();
+            sync_disk(&mut state);
             if !state.files.contains_key(&path) {
                 return Err(err("asset file does not exist"));
             }
@@ -3008,7 +3325,6 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
     for (name, op) in [
         ("base64encode", 0u32),
         ("base64decode", 1u32),
-        ("zstdcompress", 2u32),
         ("zstddecompress", 3u32),
     ] {
         set_executor_global(
@@ -3018,6 +3334,19 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
             })?,
         )?;
     }
+    // zstdcompress(data, level?): the level is Zstandard's own, -7 to 22; without one the
+    // library's default is used.
+    set_executor_global(
+        "zstdcompress",
+        lua.create_function(|lua, (input, level): (mlua::LuaString, Option<f64>)| {
+            let level = match level {
+                None => 0,
+                Some(level) if level.is_finite() && (-7.0..=22.0).contains(&level) => level as i32,
+                Some(_) => return Err(err("zstdcompress level must be from -7 to 22")),
+            };
+            lua.create_string(codec(2, input.as_bytes().as_ref(), level)?)
+        })?,
+    )?;
     set_executor_global(
         "lz4compress",
         lua.create_function(|lua, input: mlua::LuaString| {
@@ -3195,17 +3524,22 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
                     }
                 }
             }
-            let xml = {
+            let (xml, reduced) = {
                 let world_ref = ctx.borrow();
                 rbx_xml::serialize_hierarchy(&world_ref, &target_id, &opts, &decompiled)?
             };
-            let saved_path = {
-                let mut st = save_exec_state.borrow_mut();
-                store_workspace_file(&mut st, &normalized_path, xml.as_bytes().to_vec())?
-            };
+            let mut st = save_exec_state.borrow_mut();
+            if reduced && st.console.len() < 4096 {
+                st.console.push((
+                    "warn".to_owned(),
+                    "saveinstance: the full save is over 96 MiB, so mesh, union and collision data was left out. Save part of the place (for example saveinstance(workspace.Map)) to keep it.".to_owned(),
+                ));
+            }
             if opts.return_string {
+                store_workspace_file(&mut st, &normalized_path, xml.as_bytes().to_vec())?;
                 lua.create_string(&xml)
             } else {
+                let saved_path = store_workspace_file(&mut st, &normalized_path, xml.into_bytes())?;
                 lua.create_string(&saved_path)
             }
         },
@@ -3241,8 +3575,107 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
     super::closures::mark_executor_closure(lua, &save_wrapper_factory)?;
     let save_fn: Function = save_wrapper_factory.call((collect_scripts_fn, finish_save_fn))?;
     super::closures::mark_executor_closure(lua, &save_fn)?;
-    globals.set("saveinstance", save_fn.clone())?;
-    globals.set("saveplace", save_fn)?;
+    // `saveinstance` runs UniversalSynSaveInstance, the save script most executors use: it
+    // decompiles scripts, saves binary files and covers more of the place. It is bundled
+    // unmodified with its licence and credit (vendor/universal-syn-save-instance), so a save
+    // needs no download.
+    // Rove's own writer stays as `saveinstance(..., { Native = true })`, for `ReturnString`,
+    // and as the fallback whenever the script cannot run.
+    let synsave_factory: Function = lua
+        .load(SYNSAVEINSTANCE_LOADER)
+        .set_name("=saveinstance")
+        .into_function()?;
+    let source_text = lua.create_function(|lua, ()| lua.create_string(SYNSAVEINSTANCE_SOURCE))?;
+    let helper_texts = lua.create_function(|lua, ()| {
+        let helpers = lua.create_table()?;
+        for (name, text) in SYNSAVEINSTANCE_HELPERS {
+            helpers.set(name, text)?;
+        }
+        Ok(helpers)
+    })?;
+    let synsave: Function = synsave_factory.call((source_text, helper_texts))?;
+    let routed_factory: Function = lua
+        .load(
+            r#"
+            local native, synsave = ...
+            return function(...)
+                local args = table.pack(...)
+                local options
+                for i = 1, args.n do
+                    if type(args[i]) == "table" and typeof(args[i][1]) ~= "Instance" then options = args[i] end
+                end
+                if options and (options.Native == true or options.ReturnString == true) then
+                    return native(...)
+                end
+                -- The save decompiles scripts one at a time; start them all now on background
+                -- threads so each request finds its source ready.
+                local skipScripts = options and (options.noscripts == true or options.NoScripts == true)
+                if not skipScripts and type(__rove_decompile_prefetch) == "function" then
+                    pcall(function()
+                        local scripts = {}
+                        for _, item in game:GetDescendants() do
+                            if item:IsA("LocalScript") or item:IsA("ModuleScript")
+                                or (item:IsA("Script") and item.RunContext == Enum.RunContext.Client) then
+                                table.insert(scripts, item)
+                            end
+                        end
+                        __rove_decompile_prefetch(scripts)
+                    end)
+                end
+                -- Rove's decompile and getscriptbytecode stop on their own (10 s), so the save
+                -- script's per-call timeout workers only add a frame or more per script. Turn
+                -- them off unless the caller chose a timeout (option names are case-insensitive).
+                local function named(t, names)
+                    for key in t do
+                        if type(key) == "string" and names[string.lower(key)] then return true end
+                    end
+                    return false
+                end
+                local extra = {}
+                if not (options and named(options, { decompiletimeout = true, decompilertimeout = true, timeout = true })) then
+                    extra.DecompileTimeout = -1
+                end
+                if not (options and named(options, { bytecodetimeout = true })) then
+                    extra.BytecodeTimeout = -1
+                end
+                if next(extra) then
+                    if options then
+                        local copy = table.clone(options)
+                        for key, value in extra do copy[key] = value end
+                        for i = 1, args.n do
+                            if args[i] == options then args[i] = copy end
+                        end
+                    else
+                        args.n += 1
+                        args[args.n] = extra
+                    end
+                end
+                -- A live game keeps changing while a save runs, so one failed attempt is
+                -- retried before Rove's own writer takes over.
+                local ok, result = pcall(synsave, table.unpack(args, 1, args.n))
+                if ok then
+                    return result
+                end
+                local first = result
+                if not string.find(tostring(first), "did not compile", 1, true) then
+                    ok, result = pcall(synsave, table.unpack(args, 1, args.n))
+                    if ok then
+                        return result
+                    end
+                end
+                warn("saveinstance: UniversalSynSaveInstance failed (" .. tostring(result) .. "); saving with Rove's built-in writer instead")
+                return native(...)
+            end
+        "#,
+        )
+        .set_name("=saveinstance")
+        .into_function()?;
+    let routed: Function = routed_factory.call((save_fn.clone(), synsave.clone()))?;
+    super::closures::mark_executor_closure(lua, &routed)?;
+    super::closures::mark_executor_closure(lua, &synsave)?;
+    globals.set("saveinstance", routed.clone())?;
+    globals.set("saveplace", routed)?;
+    globals.set("synsaveinstance", synsave)?;
 
     let get_obj_world = Rc::downgrade(world);
     let get_obj_state = state.clone();
@@ -3292,7 +3725,9 @@ pub(super) fn executor_job_environment(lua: &Lua) -> mlua::Result<Table> {
     let metatable = lua.create_table()?;
     metatable.set("__index", lua.globals())?;
     environment.set_metatable(Some(metatable))?;
-    super::closures::raw_vm_debug::mark_environment_unsafe(lua, environment.clone())?;
+    // Safe like a Roblox script environment until getfenv/setfenv: builtins
+    // are fastcalls and pcall is a fast protected call.
+    super::closures::raw_vm_debug::mark_environment_safe(lua, environment.clone())?;
     Ok(environment)
 }
 

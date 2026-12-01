@@ -1,9 +1,10 @@
 import { motion } from "motion/react";
 import { useState, type ReactNode } from "react";
-import { Range, Segmented, Switch } from "../components/Controls";
+import { Modal, Range, Segmented, Switch } from "../components/Controls";
 import { Icon, type IconName } from "../components/Icon";
 import { ParticleR } from "../components/ParticleR";
-import { call, errorText } from "../lib/ipc";
+import { validHwid } from "../lib/hwid";
+import { call, errorText, inWeb } from "../lib/ipc";
 import { useStore } from "../lib/store";
 import type { Accent, ServerMode } from "../lib/types";
 import { startTour } from "../tour/state";
@@ -115,10 +116,29 @@ export function Settings() {
               </Row>
             </Group>
           )}
-          {section === "security" && (
+          {section === "security" && inWeb && (
+            <Group title="Rove on the web">
+              <Row title="Your sign-ins" desc={`${accounts.length} accounts. Saved in this browser so you don't have to add them again; the Rove server keeps them only in memory and erases them, and stops your clients, after ${info?.web?.idle_minutes ?? 10} minutes with this tab closed. Cookies only ever go to roblox.com.`}>
+                <span className="pill ok"><Icon name="shield" size={12} />memory only</span>
+              </Row>
+              <Row title="Clients" desc={`Up to ${info?.web?.max_clients ?? 3} clients at a time per visitor, on Rove's shared server.`}>
+                <span className="pill acc">shared</span>
+              </Row>
+              <Row title="Workspace files" desc="What your scripts save with writefile stays on Rove's server, linked to this browser's profile. It's kept as long as you open Rove at least once every 7 days.">
+                <span className="pill acc">7 days</span>
+              </Row>
+              <Row title="Forget this browser" desc="Stops your clients and removes your saved sign-ins from this browser and the server.">
+                <button className="btn sm" onClick={async () => { const { webForget } = await import("../lib/web"); await webForget(); location.reload(); }}>
+                  <Icon name="trash" size={14} /> forget
+                </button>
+              </Row>
+            </Group>
+          )}
+          {section === "security" && <HwidGroup />}
+          {section === "security" && !inWeb && (
             <>
               <Group title="Account vault">
-                <Row title="Status" desc={info?.vault_error ?? `${accounts.length} accounts, encrypted with AES-256-GCM. The key lives in your macOS Keychain, so a copied vault file can't be opened elsewhere.`}>
+                <Row title="Status" desc={info?.vault_error ?? `${accounts.length} accounts, encrypted with AES-256-GCM. The key lives in your system keychain, so a copied vault file can't be opened elsewhere.`}>
                   <span className={`pill ${info?.vault_error ? "bad" : "ok"}`}><Icon name={info?.vault_error ? "lock" : "shield"} size={12} />{info?.vault_error ? "locked" : "unlocked"}</span>
                 </Row>
                 <Row title="Sign-in handoff" desc="A client gets its account's cookie through a single-use, owner-only file that's deleted as soon as it has signed in. Cookies are never logged and only go to roblox.com.">
@@ -150,6 +170,70 @@ export function Settings() {
         </motion.div>
       </div>
     </div>
+  );
+}
+
+/** A new random HWID: 64 upper-case hex digits, like the ones Rove picks. */
+function randomHwid(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+}
+
+function HwidGroup() {
+  const settings = useStore((s) => s.settings);
+  const save = useStore((s) => s.saveSettings);
+  const toast = useStore((s) => s.toast);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [confirming, setConfirming] = useState(false);
+  const hwid = settings?.identity?.hwid ?? "";
+  const close = () => { setEditing(false); setConfirming(false); };
+  const valid = validHwid(draft) && draft !== hwid;
+  return (
+    <Group title="Identity" note={`Scripts that call request() send these to websites, so script keys and whitelists can recognise you. ${inWeb ? "Your HWID is saved in your Rove profile and kept in this browser's cookies and storage, so it stays the same." : "Your HWID is saved with Rove's settings, so it stays the same."}`}>
+      <Row title="HWID" desc={<span className="mono" style={{ fontSize: 12, wordBreak: "break-all" }}>{hwid || "picked on first launch"}</span>}>
+        <div style={{ display: "flex", gap: 8 }}>
+          <button className="btn sm" disabled={!hwid} onClick={async () => { await navigator.clipboard.writeText(hwid); toast("ok", "HWID copied"); }}>
+            <Icon name="copy" size={14} /> copy
+          </button>
+          <button className="btn sm" onClick={() => { setDraft(hwid); setEditing(true); }}>
+            <Icon name="edit" size={14} /> change
+          </button>
+        </div>
+      </Row>
+      <Modal open={editing} onClose={close} width={520} title={confirming ? "Change your HWID?" : "Change HWID"}
+        subtitle={confirming ? undefined : "Letters, digits, - and _, up to 128 characters."}
+        footer={confirming ? (
+          <>
+            <button className="btn" onClick={() => setConfirming(false)}>back</button>
+            <button className="btn danger" onClick={async () => { await save({ identity: { hwid: draft } }); close(); toast("ok", "HWID changed", "Clients you start from now on use it."); }}>
+              <Icon name="key" size={14} /> change it
+            </button>
+          </>
+        ) : (
+          <>
+            <button className="btn" onClick={close}>cancel</button>
+            <button className="btn primary" disabled={!valid} onClick={() => setConfirming(true)}>continue</button>
+          </>
+        )}>
+        {confirming ? (
+          <div className="hwid-warning">
+            <p><b>Script keys and whitelists tied to your current HWID will stop working.</b> Paid scripts may treat you as a new device, and you may have to ask their owners to reset your key, which some only allow a few times.</p>
+            <p className="muted">Clients that are already running keep the old HWID until they restart. You can change it back later by entering the old one, so copy it first if you might need it:</p>
+            <p className="mono" style={{ fontSize: 12, wordBreak: "break-all" }}>{hwid}</p>
+          </div>
+        ) : (
+          <div className="field">
+            <span>New HWID</span>
+            <input className="input mono" value={draft} onChange={(e) => setDraft(e.target.value.trim())} spellCheck={false} autoFocus />
+            <button className="btn sm" style={{ justifySelf: "start" }} onClick={() => setDraft(randomHwid())}>
+              <Icon name="refresh" size={14} /> random
+            </button>
+            {draft && !validHwid(draft) && <span style={{ color: "var(--red)" }}>Only letters, digits, - and _ (1 to 128).</span>}
+          </div>
+        )}
+      </Modal>
+    </Group>
   );
 }
 

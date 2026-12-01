@@ -22,16 +22,25 @@ fn function_env(lua: &Lua, function: &Function) -> mlua::Result<Table> {
 fn info_table(lua: &Lua, function: Function, current_line: i32) -> mlua::Result<Table> {
     let info = function.info();
     let table = lua.create_table()?;
+    let is_c = info.what == "C";
     table.set("what", info.what)?;
     table.set("source", info.source.unwrap_or_default())?;
     table.set("short_src", info.short_src.unwrap_or_default())?;
     table.set("name", info.name.unwrap_or_default())?;
-    table.set("linedefined", info.line_defined.unwrap_or(0))?;
-    table.set("lastlinedefined", info.last_line_defined.unwrap_or(0))?;
+    table.set("namewhat", "")?;
+    // Like Luau's lua_getinfo: C functions have no lines (-1). Host
+    // functions carry an internal upvalue that Roblox builtins don't have.
+    table.set("linedefined", if is_c { -1 } else { info.line_defined.map_or(0, |l| l as i64) })?;
+    table.set("lastlinedefined", if is_c { -1 } else { info.last_line_defined.map_or(0, |l| l as i64) })?;
     table.set("currentline", current_line)?;
-    table.set("nups", info.num_upvalues)?;
+    let nups = if is_c { 0 } else { info.num_upvalues };
+    table.set("nups", nups)?;
+    table.set("nupvals", nups)?;
+    // UNC names and Luau's own names for the same fields.
     table.set("numparams", info.num_params)?;
+    table.set("nparams", info.num_params)?;
     table.set("is_vararg", u8::from(info.is_vararg))?;
+    table.set("isvararg", u8::from(info.is_vararg))?;
     table.set("func", function)?;
     Ok(table)
 }
@@ -79,6 +88,12 @@ fn read_upvalue(lua: &Lua, function: Function, index: i32) -> mlua::Result<Value
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     let globals = lua.globals();
 
+    // Luau's own getfenv is what Roblox runs (same results, same error text),
+    // and it is one native frame: the host version below made nested
+    // protected calls, so at the 20000-frame call-stack edge it overflowed
+    // where Roblox's does not (Luraph probes exactly that edge).
+    let native_getfenv = matches!(globals.raw_get::<Value>("getfenv")?, Value::Function(ref f) if f.info().what == "C");
+    if !native_getfenv {
     globals.set(
         "getfenv",
         lua.create_function(|lua, target: Option<Value>| {
@@ -91,7 +106,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 value @ (Value::Integer(_) | Value::Number(_)) => {
                     let level = integer_level(value)?;
                     if level < 0 {
-                        return Err(err("stack level must be nonnegative"));
+                        return Err(err("invalid argument #1 to 'getfenv' (level must be non-negative)"));
                     }
                     let environment = if level == 0 {
                         raw_vm_debug::stack_environment(lua, level)?
@@ -108,6 +123,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             }
         })?,
     )?;
+    }
 
     globals.set(
         "setfenv",
@@ -126,7 +142,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     value @ (Value::Integer(_) | Value::Number(_)) => {
                         let level = integer_level(value)?;
                         if level < 0 {
-                            return Err(err("stack level must be nonnegative"));
+                            return Err(err("invalid argument #1 to 'setfenv' (level must be non-negative)"));
                         }
                         if level == 0 {
                             if raw_vm_debug::set_stack_environment(lua, level, env.clone())? {
@@ -254,4 +270,62 @@ pub(super) fn mark_executor_closure(lua: &Lua, function: &Function) -> mlua::Res
 
 pub(super) fn wrap_coroutine_entries(lua: &Lua) -> mlua::Result<()> {
     vm_closures::wrap_coroutines(lua)
+}
+
+/// Name unnamed host functions after their table keys (see vm_closures).
+pub(super) fn name_unnamed(lua: &Lua, table: mlua::Table) -> mlua::Result<()> {
+    vm_closures::name_unnamed(lua, table)
+}
+pub(super) fn name_aliases(lua: &Lua, table: mlua::Table) -> mlua::Result<()> {
+    vm_closures::name_aliases(lua, table)
+}
+
+/// The C function returning a fresh copy of a native function (see vm_closures).
+pub(super) fn clone_function(lua: &Lua) -> mlua::Result<mlua::Function> {
+    vm_closures::clone_function(lua)
+}
+
+/// Name a native function in place (debug.info "n").
+pub(super) fn set_cname(lua: &Lua, function: &mlua::Function, name: &str) -> mlua::Result<()> {
+    vm_closures::set_cname(lua, function, name)
+}
+
+/// wrap_builtin with an argument validator (see vm_closures).
+pub(super) fn wrap_builtin_checked(lua: &Lua, function: mlua::Function, check: mlua::Function, name: &str) -> mlua::Result<mlua::Function> {
+    vm_closures::wrap_builtin_checked(lua, function, check, name)
+}
+
+/// Wrap a Luau-written built-in in a plain named C closure.
+pub(super) fn wrap_builtin(lua: &Lua, function: mlua::Function, name: &str) -> mlua::Result<mlua::Function> {
+    vm_closures::wrap_builtin(lua, function, name)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CoroutineHook {
+    Create,
+    Resume,
+}
+
+/// Register a function the native coroutine.create/wrap (Create) or
+/// coroutine.resume/wrapped calls (Resume) run with the coroutine.
+pub(super) fn add_coroutine_hook(lua: &Lua, kind: CoroutineHook, hook: mlua::Function) -> mlua::Result<()> {
+    let key = match kind {
+        CoroutineHook::Create => "Rove.CoroutineCreateHooks",
+        CoroutineHook::Resume => "Rove.CoroutineResumeHooks",
+    };
+    let hooks = match lua.named_registry_value::<Option<mlua::Table>>(key)? {
+        Some(hooks) => hooks,
+        None => {
+            let hooks = lua.create_table()?;
+            lua.set_named_registry_value(key, hooks.clone())?;
+            hooks
+        }
+    };
+    hooks.raw_push(hook)?;
+    wrap_coroutine_entries(lua)
+}
+
+/// task.wait as a native closure over the scheduler's yield marker.
+pub(super) fn make_task_wait(lua: &Lua, marker: mlua::Value) -> mlua::Result<mlua::Function> {
+    vm_closures::make_task_wait(lua, marker)
 }

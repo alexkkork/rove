@@ -209,7 +209,7 @@ fn property_args(
 
 fn hidden_get(lua: &Lua, ctx: &WorldRef, args: MultiValue) -> mlua::Result<MultiValue> {
     let (instance, raw_key, _) = property_args(args, "gethiddenproperty", 2)?;
-    let id = checked_instance(&instance, ctx)?;
+    let id = readable_instance(&instance, ctx)?;
     let class = ctx
         .borrow()
         .nodes
@@ -217,30 +217,82 @@ fn hidden_get(lua: &Lua, ctx: &WorldRef, args: MultiValue) -> mlua::Result<Multi
         .map(ToOwned::to_owned)
         .unwrap_or_default();
     let key = canonical_hidden_property(&class, &raw_key);
+    // The name a place file stores a property by.
+    if let Some(value) = super::saved_properties::read(lua, ctx, &instance, &id, &raw_key)? {
+        return Ok(MultiValue::from_vec(vec![value, Value::Boolean(true)]));
+    }
+    if raw_key == "Tags" {
+        return Ok(MultiValue::from_vec(vec![hidden_tags(lua, ctx, &id)?, Value::Boolean(true)]));
+    }
     if !property_is_known(ctx, &id, &class, &raw_key) && !property_is_known(ctx, &id, &class, &key)
     {
-        return Err(mlua::Error::RuntimeError(format!(
-            "unknown property '{raw_key}'"
-        )));
+        return match unreceived_property(lua, ctx, &instance, &id, &class, &raw_key)? {
+            Some(value) => Ok(MultiValue::from_vec(vec![value, Value::Boolean(true)])),
+            None => Err(mlua::Error::RuntimeError(format!(
+                "unknown property '{raw_key}'"
+            ))),
+        };
     }
     let hidden =
         is_reflected_hidden(&class, &raw_key) || schema_marks_hidden(ctx, &class, &raw_key);
-    let value = if raw_key == "Tags" {
-        let bytes = ctx
-            .borrow()
-            .nodes
-            .get(&id)
-            .map(|node| node.collection_tags.join("\0"))
-            .ok_or_else(|| mlua::Error::RuntimeError("Instance is unavailable".into()))?;
-        Value::String(lua.create_string(bytes.as_bytes())?)
-    } else {
-        let value = match world::get_property(ctx, &id, &key) {
-            Ok(v) => v,
-            Err(err) => fallback_property_default(ctx, &id, &class, &key).ok_or(err)?,
-        };
-        world::value_from_json(lua, ctx, &value)?
+    let value = match world::get_property(ctx, &id, &key) {
+        Ok(value) => {
+            let value = super::reflection::declared(&ctx.borrow(), &id, &class, &key, value);
+            world::value_from_json(lua, ctx, &value)?
+        }
+        Err(err) => match fallback_property_default(ctx, &id, &class, &key) {
+            Some(value) => world::value_from_json(lua, ctx, &value)?,
+            None => unreceived_property(lua, ctx, &instance, &id, &class, &raw_key)?.ok_or(err)?,
+        },
     };
     Ok(MultiValue::from_vec(vec![value, Value::Boolean(hidden)]))
+}
+
+/// The instance's tags as a place file stores them: joined by NUL bytes.
+fn hidden_tags(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Value> {
+    let known = {
+        let world = ctx.borrow();
+        world.nodes.get(id).and_then(|node| {
+            node.collection_tags_known
+                .then(|| node.collection_tags.join("\0"))
+        })
+    };
+    let bytes = match known {
+        Some(tags) => tags.into_bytes(),
+        // Tag state that was never tracked: what was received, else none.
+        None => match world::stored_property(ctx, id, "Tags") {
+            Some(Json::String(text)) => text.into_bytes(),
+            _ => Vec::new(),
+        },
+    };
+    Ok(Value::String(lua.create_string(bytes)?))
+}
+
+/// A property Roblox's API gives the class but the world holds no value for. A real client
+/// always has one, so a read must not fail: answer what an ordinary read of the property
+/// gives (hooks and class defaults included), else Roblox's default for it.
+fn unreceived_property(
+    lua: &Lua,
+    ctx: &WorldRef,
+    instance: &Value,
+    id: &str,
+    class: &str,
+    key: &str,
+) -> mlua::Result<Option<Value>> {
+    let Some((_, property)) = super::reflection::property(class, key) else {
+        return Ok(None);
+    };
+    if property.scriptable() {
+        if let Value::UserData(userdata) = instance {
+            if let Ok(value) = userdata.get::<Value>(key) {
+                return Ok(Some(value));
+            }
+        }
+    }
+    match super::reflection::missing_property_value(ctx, id, key) {
+        Some(value) => Ok(Some(world::value_from_json(lua, ctx, &value)?)),
+        None => Ok(None),
+    }
 }
 
 fn hidden_set(lua: &Lua, ctx: &WorldRef, args: MultiValue) -> mlua::Result<bool> {
@@ -269,6 +321,7 @@ fn hidden_set(lua: &Lua, ctx: &WorldRef, args: MultiValue) -> mlua::Result<bool>
         )));
     }
     let value = value.expect("three argument property call");
+    let value = world::coerce_text_assignment(lua, &class, &key, value)?;
     let json = if world::is_a(ctx, &id, "Player")
         && matches!(key.as_str(), "SimulationRadius" | "MaximumSimulationRadius")
     {
@@ -389,6 +442,22 @@ fn thread_store(lua: &Lua) -> ThreadStore {
     lua.app_data_ref::<ThreadStore>()
         .expect("callback thread store installed")
         .clone()
+}
+
+/// An instance whose properties can still be read: live, or destroyed while a script still
+/// holds it. Roblox keeps a destroyed instance's properties readable.
+fn readable_instance(value: &Value, ctx: &WorldRef) -> mlua::Result<String> {
+    if !world::instance_belongs_to(value, ctx) {
+        return Err(mlua::Error::RuntimeError(
+            "expected Instance from this world".into(),
+        ));
+    }
+    let id = world::instance_id(value)
+        .ok_or_else(|| mlua::Error::RuntimeError("expected Instance".into()))?;
+    if !ctx.borrow().nodes.contains_key(&id) {
+        return Err(mlua::Error::RuntimeError("Instance is no longer available".into()));
+    }
+    Ok(id)
 }
 
 fn checked_instance(value: &Value, ctx: &WorldRef) -> mlua::Result<String> {

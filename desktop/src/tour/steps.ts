@@ -91,7 +91,7 @@ export interface Step {
 }
 
 export const PAGE_KEYS: Record<Page, string> = {
-  home: "1", accounts: "2", play: "3", servers: "4", execute: "5", monitor: "6", settings: "7",
+  home: "1", accounts: "2", play: "3", servers: "4", execute: "5", files: "8", monitor: "6", settings: "7",
 };
 
 /** The client this tour started: the first one launched after `after`. */

@@ -11,6 +11,7 @@
 #include "lfunc.h"
 #include "ltable.h"
 #include <Luau/Bytecode.h>
+#include <cstring>
 #include <Luau/BytecodeUtils.h>
 #include <algorithm>
 #include <cmath>

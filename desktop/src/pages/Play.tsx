@@ -9,6 +9,7 @@ import { detect } from "../lib/detect";
 import { accountLabel, useStore } from "../lib/store";
 import type { GameCard, GameRef, Presence, ServerMode } from "../lib/types";
 import { tourEmit } from "../tour/bus";
+import { modKey } from "../lib/platform";
 
 interface Follow {
   user_id: number;
@@ -148,7 +149,7 @@ export function Play() {
 
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if (e.metaKey && e.key === "Enter") { e.preventDefault(); void doLaunch(); }
+      if (modKey(e) && e.key === "Enter") { e.preventDefault(); void doLaunch(); }
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);

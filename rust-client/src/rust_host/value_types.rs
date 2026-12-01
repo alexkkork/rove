@@ -4,11 +4,12 @@
 //! directly and never calls a global Lua constructor (which scripts can replace).
 
 use mlua::{
-    AnyUserData, Error, Lua, MetaMethod, Result, UserData, UserDataFields, UserDataMethods, Value,
-    Variadic, Vector,
+    AnyUserData, Error, Lua, MetaMethod, MultiValue, Result, UserData, UserDataFields,
+    UserDataMethods, Value, Variadic, Vector,
 };
 use serde_json::{json, Value as Json};
 
+use super::arg_cast::component;
 use super::values::{self, Codec};
 
 const MAX_COMPONENT: f64 = 1.0e9;
@@ -19,7 +20,7 @@ mod tests;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct UDim {
-    scale: f64,
+    scale: f32,
     offset: i32,
 }
 
@@ -27,6 +28,46 @@ struct UDim {
 struct UDim2 {
     x: UDim,
     y: UDim,
+}
+
+/// A Path2D control point: a position and two tangents, all UDim2.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Path2DControlPoint {
+    position: UDim2,
+    left: UDim2,
+    right: UDim2,
+}
+
+impl UserData for Path2DControlPoint {
+    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
+        fields.add_meta_field("__type", "Path2DControlPoint");
+        fields.add_field_method_get("Position", |lua, s| lua.create_userdata(s.position));
+        fields.add_field_method_get("LeftTangent", |lua, s| lua.create_userdata(s.left));
+        fields.add_field_method_get("RightTangent", |lua, s| lua.create_userdata(s.right));
+    }
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method("__eq", |_, a, b: Value| {
+            Ok(matches!(
+                b,
+                Value::UserData(ud) if ud.borrow::<Path2DControlPoint>().map(|b| a == &*b).unwrap_or(false)
+            ))
+        });
+        methods.add_meta_method("__tostring", |_, a, ()| {
+            let u = |v: &UDim2| format!("{{{}, {}}}, {{{}, {}}}", v.x.scale, v.x.offset, v.y.scale, v.y.offset);
+            Ok(format!(
+                "Path2DControlPoint {{ Position = {}, LeftTangent = {}, RightTangent = {} }}",
+                u(&a.position),
+                u(&a.left),
+                u(&a.right)
+            ))
+        });
+        methods.add_meta_method(
+            MetaMethod::NewIndex,
+            |_, _, (key, _): (Value, Value)| -> Result<()> {
+                Err(err(format!("Path2DControlPoint values are immutable ({key:?})")))
+            },
+        );
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -46,14 +87,23 @@ struct Rect {
 fn err(message: impl Into<String>) -> Error {
     Error::RuntimeError(message.into())
 }
+/// A required number argument, like Luau's luaL_checknumber: a numeric
+/// string converts, nil does not.
 fn number(value: &Value) -> Result<f64> {
     match value {
         Value::Integer(n) => Ok(*n as f64),
         Value::Number(n) => Ok(*n),
+        Value::String(s) => s
+            .to_str()
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .ok_or_else(|| err("expected a number")),
         _ => Err(err("expected a number")),
     }
 }
-fn checked_udim(scale: f64, offset: f64) -> Result<UDim> {
+/// Roblox stores a UDim's scale as a 32-bit float.
+fn checked_udim(scale: impl Into<f64>, offset: f64) -> Result<UDim> {
+    let scale: f64 = scale.into();
     if !scale.is_finite()
         || scale.abs() > MAX_COMPONENT
         || !offset.is_finite()
@@ -62,9 +112,17 @@ fn checked_udim(scale: f64, offset: f64) -> Result<UDim> {
         return Err(err("UDim components are out of range"));
     }
     Ok(UDim {
-        scale,
+        scale: scale as f32,
         offset: offset.trunc() as i32,
     })
+}
+/// A UDim from constructor components: a float scale and a 32-bit offset
+/// truncated the way Roblox does (NaN or out of range is -2147483648).
+fn udim_from(scale: f64, offset: f64) -> UDim {
+    UDim {
+        scale: scale as f32,
+        offset: super::arg_cast::int32_trunc(offset),
+    }
 }
 fn checked_float(value: f64, label: &str) -> Result<f32> {
     if !value.is_finite() || value.abs() > f32::MAX as f64 {
@@ -96,6 +154,24 @@ fn tagged_payload<'a>(value: &'a Json, key: &str) -> Result<&'a Json> {
         .ok_or_else(|| err(format!("invalid {key} value")))
 }
 
+fn udim_add(a: UDim, b: UDim, subtract: bool) -> UDim {
+    if subtract {
+        UDim { scale: a.scale - b.scale, offset: a.offset.wrapping_sub(b.offset) }
+    } else {
+        UDim { scale: a.scale + b.scale, offset: a.offset.wrapping_add(b.offset) }
+    }
+}
+fn udim_neg(a: UDim) -> UDim {
+    UDim { scale: 0.0 - a.scale, offset: a.offset.wrapping_neg() }
+}
+fn udim_operand(lua: &Lua, args: &MultiValue, index: usize) -> Result<UDim> {
+    let value = args.get(index).cloned().unwrap_or(Value::Nil);
+    borrow_udim(&value, &format!("invalid argument #{} (UDim expected, got {})", index + 1, super::world::luau_typeof(lua, &value)))
+}
+fn udim2_operand(lua: &Lua, args: &MultiValue, index: usize) -> Result<UDim2> {
+    let value = args.get(index).cloned().unwrap_or(Value::Nil);
+    borrow_udim2(&value, &format!("invalid argument #{} (UDim2 expected, got {})", index + 1, super::world::luau_typeof(lua, &value)))
+}
 fn borrow_udim(value: &Value, message: &str) -> Result<UDim> {
     let Value::UserData(ud) = value else {
         return Err(err(message));
@@ -108,19 +184,6 @@ fn borrow_udim2(value: &Value, message: &str) -> Result<UDim2> {
     };
     ud.borrow::<UDim2>().map(|v| *v).map_err(|_| err(message))
 }
-fn checked_vec3(value: &Value) -> Result<[f32; 3]> {
-    match value {
-        Value::Vector(v) => {
-            let c = [v.x(), v.y(), v.z()];
-            if c.iter().any(|x| !x.is_finite()) {
-                return Err(err("Vector3 components must be finite"));
-            }
-            Ok(c)
-        }
-        _ => Err(err("Vector3 expected")),
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FallbackRegion3 {
     min: [f32; 3],
@@ -145,7 +208,7 @@ impl UserData for FallbackRegion3 {
                     (v.min[2] as f64 + v.max[2] as f64) * 0.5,
                 ],
                 [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
-            ))
+            ).to_f32())
         });
     }
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
@@ -204,17 +267,17 @@ impl UserData for UDim {
         fields.add_field_method_get("Offset", |_, s| Ok(s.offset));
     }
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_meta_method("__add", |_, a, b: Value| {
-            let b = borrow_udim(&b, "UDim addition requires two UDim values")?;
-            checked_udim(a.scale + b.scale, a.offset as f64 + b.offset as f64)
+        // Roblox: float scale, wrapping 32-bit offset; "invalid argument #1
+        // (UDim expected, got number)" names the wrong operand.
+        methods.add_meta_function("__add", |lua, args: MultiValue| {
+            let (a, b) = (udim_operand(lua, &args, 0)?, udim_operand(lua, &args, 1)?);
+            Ok(udim_add(a, b, false))
         });
-        methods.add_meta_method("__sub", |_, a, b: Value| {
-            let b = borrow_udim(&b, "UDim subtraction requires two UDim values")?;
-            checked_udim(a.scale - b.scale, a.offset as f64 - b.offset as f64)
+        methods.add_meta_function("__sub", |lua, args: MultiValue| {
+            let (a, b) = (udim_operand(lua, &args, 0)?, udim_operand(lua, &args, 1)?);
+            Ok(udim_add(a, b, true))
         });
-        methods.add_meta_method(MetaMethod::Unm, |_, a, ()| {
-            checked_udim(0.0 - a.scale, -(a.offset as f64))
-        });
+        methods.add_meta_method(MetaMethod::Unm, |_, a, ()| Ok(udim_neg(*a)));
         methods.add_meta_method("__eq", |_, a, b: Value| {
             Ok(matches!(
                 b,
@@ -222,7 +285,7 @@ impl UserData for UDim {
             ))
         });
         methods.add_meta_method("__tostring", |_, a, ()| {
-            Ok(format!("{}, {}", a.scale, a.offset))
+            Ok(format!("{}, {}", super::cframe::roblox_float_text_caps(a.scale as f64), a.offset))
         });
         methods.add_meta_method(
             MetaMethod::NewIndex,
@@ -242,25 +305,16 @@ impl UserData for UDim2 {
         fields.add_field_method_get("Height", |lua, s| lua.create_userdata(s.y));
     }
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_meta_method("__add", |_, a, b: Value| {
-            let b = borrow_udim2(&b, "UDim2 addition requires two UDim2 values")?;
-            Ok(UDim2 {
-                x: checked_udim(a.x.scale + b.x.scale, a.x.offset as f64 + b.x.offset as f64)?,
-                y: checked_udim(a.y.scale + b.y.scale, a.y.offset as f64 + b.y.offset as f64)?,
-            })
+        methods.add_meta_function("__add", |lua, args: MultiValue| {
+            let (a, b) = (udim2_operand(lua, &args, 0)?, udim2_operand(lua, &args, 1)?);
+            Ok(UDim2 { x: udim_add(a.x, b.x, false), y: udim_add(a.y, b.y, false) })
         });
-        methods.add_meta_method("__sub", |_, a, b: Value| {
-            let b = borrow_udim2(&b, "UDim2 subtraction requires two UDim2 values")?;
-            Ok(UDim2 {
-                x: checked_udim(a.x.scale - b.x.scale, a.x.offset as f64 - b.x.offset as f64)?,
-                y: checked_udim(a.y.scale - b.y.scale, a.y.offset as f64 - b.y.offset as f64)?,
-            })
+        methods.add_meta_function("__sub", |lua, args: MultiValue| {
+            let (a, b) = (udim2_operand(lua, &args, 0)?, udim2_operand(lua, &args, 1)?);
+            Ok(UDim2 { x: udim_add(a.x, b.x, true), y: udim_add(a.y, b.y, true) })
         });
         methods.add_meta_method(MetaMethod::Unm, |_, a, ()| {
-            Ok(UDim2 {
-                x: checked_udim(0.0 - a.x.scale, -(a.x.offset as f64))?,
-                y: checked_udim(0.0 - a.y.scale, -(a.y.offset as f64))?,
-            })
+            Ok(UDim2 { x: udim_neg(a.x), y: udim_neg(a.y) })
         });
         methods.add_meta_method("__eq", |_, a, b: Value| {
             Ok(matches!(
@@ -271,7 +325,7 @@ impl UserData for UDim2 {
         methods.add_meta_method("__tostring", |_, a, ()| {
             Ok(format!(
                 "{{{}, {}}}, {{{}, {}}}",
-                a.x.scale, a.x.offset, a.y.scale, a.y.offset
+                super::cframe::roblox_float_text_caps(a.x.scale as f64), a.x.offset, super::cframe::roblox_float_text_caps(a.y.scale as f64), a.y.offset
             ))
         });
         methods.add_meta_method(
@@ -280,26 +334,24 @@ impl UserData for UDim2 {
                 Err(err(format!("UDim2 values are immutable ({key:?})")))
             },
         );
-        methods.add_method("Lerp", |lua, a, args: Variadic<Value>| {
-            if args.len() != 2 {
-                return Err(err("UDim2:Lerp expects a goal UDim2 and finite alpha"));
-            }
-            let goal = borrow_udim2(&args[0], "UDim2:Lerp expects a goal UDim2")?;
-            let alpha = number(&args[1])?;
-            if !alpha.is_finite() || alpha.abs() > MAX_COMPONENT {
-                return Err(err("UDim2:Lerp alpha must be finite and bounded"));
-            }
-            let lerp = |p: UDim, q: UDim| {
-                checked_udim(
-                    p.scale + (q.scale - p.scale) * alpha,
-                    (p.offset as f64) + (q.offset as f64 - p.offset as f64) * alpha,
-                )
-            };
-            lua.create_userdata(UDim2 {
-                x: lerp(a.x, goal.x)?,
-                y: lerp(a.y, goal.y)?,
-            })
-        });
+        // Reflection-bound: "Argument 2 missing or nil", "Unable to cast
+        // double to UDim2", and a float alpha that takes booleans and strtod
+        // strings. Any alpha works: the offset is lerped in float, rounded
+        // half away from zero, and NaN or out of range is -2147483648.
+        for name in ["Lerp", "lerp"] {
+            methods.add_function(name, |lua, args: MultiValue| {
+                use super::arg_cast::{reflect_float, reflect_userdata};
+                let a = reflect_userdata::<UDim2>(lua, &args, 0, "UDim2")?;
+                let goal = reflect_userdata::<UDim2>(lua, &args, 1, "UDim2")?;
+                let t = reflect_float(lua, &args, 2)?;
+                let lerp = |p: UDim, q: UDim| {
+                    let scale = p.scale + (q.scale - p.scale) * t;
+                    let offset = (p.offset as f32) + ((q.offset as f32) - (p.offset as f32)) * t;
+                    UDim { scale, offset: super::arg_cast::int32_trunc(offset.round() as f64) }
+                };
+                lua.create_userdata(UDim2 { x: lerp(a.x, goal.x), y: lerp(a.y, goal.y) })
+            });
+        }
     }
 }
 
@@ -313,7 +365,11 @@ impl UserData for NumberRange {
         methods.add_meta_method("__eq", |_, a, b: mlua::AnyUserData| {
             Ok(b.borrow::<NumberRange>().map(|b| a == &*b).unwrap_or(false))
         });
-        methods.add_meta_method("__tostring", |_, a, ()| Ok(format!("{}, {}", a.min, a.max)));
+        // Roblox formats with "%g": NumberRange.new(1/3) is "0.333333 0.333333 ".
+        methods.add_meta_method("__tostring", |_, a, ()| {
+            let g = super::ctor_args::fmt_g;
+            Ok(format!("{} {} ", g(a.min as f64), g(a.max as f64)))
+        });
         methods.add_meta_method(
             MetaMethod::NewIndex,
             |_, _, (key, _): (Value, Value)| -> Result<()> {
@@ -342,10 +398,8 @@ impl UserData for Rect {
             Ok(b.borrow::<Rect>().map(|b| a == &*b).unwrap_or(false))
         });
         methods.add_meta_method("__tostring", |_, a, ()| {
-            Ok(format!(
-                "{}, {}, {}, {}",
-                a.min_x, a.min_y, a.max_x, a.max_y
-            ))
+            let g = |v: f32| super::cframe::roblox_float_text_caps(v as f64);
+            Ok(format!("{}, {}, {}, {}", g(a.min_x), g(a.min_y), g(a.max_x), g(a.max_y)))
         });
         methods.add_meta_method(
             MetaMethod::NewIndex,
@@ -532,63 +586,10 @@ fn encode_fallback_ray(ud: &AnyUserData) -> Result<Option<Json>> {
     Ok(Some(json!({"$ray":[v.origin,v.direction]})))
 }
 
-fn extend_color3(lua: &Lua) -> Result<()> {
-    let Value::Table(col) = lua.globals().get::<Value>("Color3")? else {
-        return Ok(());
-    };
-    col.set_readonly(false);
-    col.set(
-        "fromHex",
-        lua.create_function(|lua, args: Variadic<Value>| {
-            if args.len() != 1 {
-                return Err(err("Color3.fromHex expects one hexadecimal string"));
-            }
-            let Value::String(s) = &args[0] else {
-                return Err(err("Color3.fromHex expects a string"));
-            };
-            let bytes = s.as_bytes();
-            let bare = bytes.strip_prefix(b"#").unwrap_or(&bytes);
-            if bare.len() != 3 && bare.len() != 6 {
-                return Err(err("Color3.fromHex expects three or six hexadecimal digits"));
-            }
-            let value = crate::engine_color3::from_hex(&bytes)
-                .ok_or_else(|| err("Color3.fromHex expects hexadecimal digits"))?;
-            lua.create_userdata(super::numeric::Color3 {
-                r: value.r,
-                g: value.g,
-                b: value.b,
-            })
-        })?,
-    )?;
-    col.set(
-        "toHSV",
-        lua.create_function(|_, args: Variadic<Value>| {
-            if args.len() != 1 {
-                return Err(err("Color3.toHSV expects one Color3 value"));
-            }
-            let Value::UserData(ud) = &args[0] else {
-                return Err(err("Color3.toHSV expects a Color3 value"));
-            };
-            let c = *ud
-                .borrow::<super::numeric::Color3>()
-                .map_err(|_| err("Color3.toHSV expects a Color3 value"))?;
-            let hsv = crate::engine_color3::to_hsv(crate::engine_color3::Color3Value {
-                r: c.r,
-                g: c.g,
-                b: c.b,
-            })
-            .ok_or_else(|| err("Color3 components must be finite"))?;
-            Ok((hsv.h, hsv.s, hsv.v))
-        })?,
-    )?;
-    col.set_readonly(true);
-    Ok(())
-}
-
 fn make_ctor(
     lua: &Lua,
     global: &str,
-    func: impl Fn(&Lua, Variadic<Value>) -> Result<Value> + 'static,
+    func: impl Fn(&Lua, MultiValue) -> Result<Value> + 'static,
 ) -> Result<()> {
     let table = lua.create_table()?;
     table.set("new", lua.create_function(func)?)?;
@@ -643,183 +644,138 @@ pub fn install(lua: &Lua) -> Result<()> {
             encode: encode_physical,
         },
     )?;
+    // Roblox: each component converts like tonumber (anything else is 0);
+    // the offset is truncated to 32 bits, NaN or out of range giving
+    // -2147483648. Extra arguments are ignored.
     make_ctor(lua, "UDim", |lua, args| {
-        if args.len() > 2 {
-            return Err(err("UDim.new accepts at most two numbers"));
-        }
-        let scale = if args.is_empty() {
-            0.0
-        } else {
-            number(&args[0])?
-        };
-        let offset = if args.len() < 2 {
-            0.0
-        } else {
-            number(&args[1])?
-        };
-        Ok(Value::UserData(
-            lua.create_userdata(checked_udim(scale, offset)?)?,
-        ))
+        Ok(Value::UserData(lua.create_userdata(udim_from(
+            component(lua, &args, 0),
+            component(lua, &args, 1),
+        ))?))
     })?;
     let udim2 = lua.create_table()?;
+    // UDim2.new(UDim, UDim) when the first argument is a UDim (a second
+    // argument that is not one reads as zero); otherwise four components
+    // as for UDim.new.
     udim2.set(
         "new",
-        lua.create_function(|lua, args: Variadic<Value>| {
-            let v = match args.len() {
-                0 => UDim2 {
-                    x: UDim {
-                        scale: 0.0,
-                        offset: 0,
-                    },
-                    y: UDim {
-                        scale: 0.0,
-                        offset: 0,
-                    },
+        lua.create_function(|lua, args: MultiValue| {
+            let as_udim = |v: Option<&Value>| match v {
+                Some(Value::UserData(u)) => u.borrow::<UDim>().ok().map(|u| *u),
+                _ => None,
+            };
+            let v = match as_udim(args.front()) {
+                Some(x) => UDim2 {
+                    x,
+                    y: as_udim(args.get(1)).unwrap_or(UDim { scale: 0.0, offset: 0 }),
                 },
-                2 if args[0]
-                    .as_userdata()
-                    .and_then(|u| u.borrow::<UDim>().ok())
-                    .is_some()
-                    && args[1]
-                        .as_userdata()
-                        .and_then(|u| u.borrow::<UDim>().ok())
-                        .is_some() =>
-                {
-                    UDim2 {
-                        x: *args[0].as_userdata().unwrap().borrow::<UDim>()?,
-                        y: *args[1].as_userdata().unwrap().borrow::<UDim>()?,
-                    }
-                }
-                1..=4 => {
-                    let mut c = [0.0; 4];
-                    for (i, x) in args.iter().enumerate() {
-                        c[i] = number(x)?;
-                    }
-                    UDim2 {
-                        x: checked_udim(c[0], c[1])?,
-                        y: checked_udim(c[2], c[3])?,
-                    }
-                }
-                _ => {
-                    return Err(err(
-                        "UDim2.new accepts zero, two UDim values, or up to four numbers",
-                    ))
-                }
+                None => UDim2 {
+                    x: udim_from(component(lua, &args, 0), component(lua, &args, 1)),
+                    y: udim_from(component(lua, &args, 2), component(lua, &args, 3)),
+                },
             };
             Ok(Value::UserData(lua.create_userdata(v)?))
         })?,
     )?;
     udim2.set(
         "fromScale",
-        lua.create_function(|lua, args: Variadic<Value>| {
-            if args.len() != 2 {
-                return Err(err("UDim2.fromScale expects two finite numbers"));
-            }
-            let (x, y) = (number(&args[0])?, number(&args[1])?);
+        lua.create_function(|lua, args: MultiValue| {
             Ok(lua.create_userdata(UDim2 {
-                x: checked_udim(x, 0.0)?,
-                y: checked_udim(y, 0.0)?,
+                x: udim_from(component(lua, &args, 0), 0.0),
+                y: udim_from(component(lua, &args, 1), 0.0),
             })?)
         })?,
     )?;
     udim2.set(
         "fromOffset",
-        lua.create_function(|lua, args: Variadic<Value>| {
-            if args.len() != 2 {
-                return Err(err("UDim2.fromOffset expects two bounded numbers"));
-            }
-            let (x, y) = (number(&args[0])?, number(&args[1])?);
+        lua.create_function(|lua, args: MultiValue| {
             Ok(lua.create_userdata(UDim2 {
-                x: checked_udim(0.0, x)?,
-                y: checked_udim(0.0, y)?,
+                x: udim_from(0.0, component(lua, &args, 0)),
+                y: udim_from(0.0, component(lua, &args, 1)),
             })?)
         })?,
     )?;
     udim2.set_readonly(true);
     lua.globals().set("UDim2", udim2)?;
-    make_ctor(lua, "NumberRange", |lua, args| {
-        if !(1..=2).contains(&args.len()) {
-            return Err(err("NumberRange.new expects one or two numbers"));
+    // Path2DControlPoint.new([position [, leftTangent [, rightTangent]]]):
+    // Roblox (checked on a server) takes zero, one or three arguments; every
+    // passed argument must be a UDim2 (an explicit nil included).
+    make_ctor(lua, "Path2DControlPoint", |lua, args| {
+        if args.len() == 2 || args.len() > 3 {
+            return Err(err("Trying to create a Path2DControlPoint with wrong number of arguments"));
         }
-        let min = checked_float(number(&args[0])?, "NumberRange minimum")?;
-        let max = if args.len() == 1 {
-            min
-        } else {
-            checked_float(number(&args[1])?, "NumberRange maximum")?
+        let zero = UDim2 { x: UDim { scale: 0.0, offset: 0 }, y: UDim { scale: 0.0, offset: 0 } };
+        let arg = |i: usize| -> Result<UDim2> {
+            match args.get(i) {
+                None => Ok(zero),
+                Some(Value::UserData(u)) if u.borrow::<UDim2>().is_ok() => Ok(*u.borrow::<UDim2>()?),
+                Some(_) => Err(super::ctor_args::arg_error(lua, &args.iter().cloned().collect::<Vec<_>>(), i, "new", "UDim2")),
+            }
         };
+        Ok(Value::UserData(lua.create_userdata(Path2DControlPoint {
+            position: arg(0)?,
+            left: arg(1)?,
+            right: arg(2)?,
+        })?))
+    })?;
+    // NumberRange.new(min [, max]) (checked on a server): min is
+    // luaL_checknumber; a max that is not a number or numeric string means
+    // max = min. Values are floats; NaN is kept and only min > max fails.
+    make_ctor(lua, "NumberRange", |lua, args| {
+        let min = super::ctor_args::check_number(lua, &args.iter().cloned().collect::<Vec<_>>(), 0, "new")? as f32;
+        let max = args
+            .get(1)
+            .and_then(|v| super::ctor_args::to_number(lua, v))
+            .map(|v| v as f32)
+            .unwrap_or(min);
         if min > max {
-            return Err(err("NumberRange minimum must not exceed maximum"));
+            return Err(err("NumberRange: invalid range"));
         }
         Ok(Value::UserData(
             lua.create_userdata(NumberRange { min, max })?,
         ))
     })?;
+    // Rect.new(), Rect.new(Vector2, Vector2) or Rect.new(x0, y0, x1, y1);
+    // numbers convert like tonumber (else 0) and each axis is ordered so
+    // that a NaN bound takes the other bound's place. Checked on Roblox.
     make_ctor(lua, "Rect", |lua, args| {
-        let (x1, y1, x2, y2) = match args.len() {
-            4 => (
-                number(&args[0])?,
-                number(&args[1])?,
-                number(&args[2])?,
-                number(&args[3])?,
-            ),
+        let [x1, y1, x2, y2] = match args.len() {
+            0 => [0.0f32; 4],
             2 => {
-                let read = |v: &Value| -> Result<(f64, f64)> {
-                    let ud = v
-                        .as_userdata()
-                        .ok_or_else(|| err("Rect.new expects Vector2 values"))?;
-                    let point = *ud.borrow::<super::numeric::Vector2>()?;
-                    Ok((point.x, point.y))
+                let read = |i: usize| -> Result<(f32, f32)> {
+                    match args.get(i) {
+                        Some(Value::UserData(ud)) => {
+                            if let Ok(p) = ud.borrow::<super::numeric::Vector2>() {
+                                return Ok((p.x as f32, p.y as f32));
+                            }
+                        }
+                        _ => {}
+                    }
+                    Err(super::arg_cast::type_error(lua, &args, i, "new", "Vector2"))
                 };
-                let (x1, y1) = read(&args[0])?;
-                let (x2, y2) = read(&args[1])?;
-                (x1, y1, x2, y2)
+                // Roblox orders two Vector2s the other way round from four
+                // numbers, which only shows when a bound is NaN.
+                let (x2, y2) = read(0)?;
+                let (x1, y1) = read(1)?;
+                [x1, y1, x2, y2]
             }
-            0 => (0.0, 0.0, 0.0, 0.0),
-            _ => return Err(err("Rect.new expects two Vector2 values or four numbers")),
+            4 => std::array::from_fn(|i| component(lua, &args, i) as f32),
+            n => return Err(err(format!("Invalid number of arguments: {n}"))),
         };
-        let (x1, y1, x2, y2) = (
-            checked_float(x1, "Rect x")?,
-            checked_float(y1, "Rect y")?,
-            checked_float(x2, "Rect x")?,
-            checked_float(y2, "Rect y")?,
-        );
+        let low = |a: f32, b: f32| if b < a { b } else { a };
+        let high = |a: f32, b: f32| if b > a { b } else { a };
         Ok(Value::UserData(lua.create_userdata(Rect {
-            min_x: x1.min(x2),
-            min_y: y1.min(y2),
-            max_x: x1.max(x2),
-            max_y: y1.max(y2),
+            min_x: low(x1, x2),
+            min_y: low(y1, y2),
+            max_x: high(x1, x2),
+            max_y: high(y1, y2),
         })?))
     })?;
-    // PhysicalProperties uses the existing shared clamping/default rules.
+    // PhysicalProperties uses the shared Roblox argument rules.
     make_ctor(lua, "PhysicalProperties", |lua, args| {
-        if args.len() == 1 {
-            if !matches!(&args[0], Value::UserData(ud) if super::enums::enum_item_matches(ud,"Material")?)
-            {
-                return Err(err("PhysicalProperties.new expects an Enum.Material"));
-            }
-            let value = super::values::to_json(lua, &args[0])?;
-            let material = value
-                .get("$enum")
-                .filter(|e| e["type"] == "Material")
-                .and_then(|e| e["value"].as_i64())
-                .ok_or_else(|| err("PhysicalProperties.new expects an Enum.Material"))?;
-            let p =
-                crate::engine_physical_properties::PhysicalPropertiesValue::from_material(material)
-                    .ok_or_else(|| err("physical defaults for this material are unavailable"))?;
-            return lua.create_userdata(p).map(Value::UserData);
-        }
-        let nums = args.iter().map(number).collect::<Result<Vec<_>>>()?;
-        let p = crate::engine_physical_properties::PhysicalPropertiesValue::from_arguments(&nums)
-            .map_err(|i| {
-            if i == 0 {
-                err("PhysicalProperties.new expects 3, 5, or 6 numbers")
-            } else {
-                err(format!("PhysicalProperties argument {i} must be finite"))
-            }
-        })?;
-        lua.create_userdata(p).map(Value::UserData)
+        super::misc_values::physical_properties_new(lua, &args.iter().cloned().collect::<Vec<_>>(), None).map(Value::UserData)
     })?;
-    extend_color3(lua)?;
+    super::color3_ctors::install(lua)?;
     if matches!(lua.globals().get::<Value>("Ray")?, Value::Nil) {
         values::register_codec(
             lua,
@@ -831,13 +787,10 @@ pub fn install(lua: &Lua) -> Result<()> {
             },
         )?;
         make_ctor(lua, "Ray", |lua, args| {
-            if args.len() != 2 {
-                return Err(err("Ray.new expects origin and direction Vector3 values"));
-            }
             Ok(Value::UserData(lua.create_userdata(
                 super::misc_values::Ray {
-                    origin: checked_vec3(&args[0])?,
-                    direction: checked_vec3(&args[1])?,
+                    origin: super::arg_cast::opt_vector3(lua, &args, 0, "new", [0.0; 3])?,
+                    direction: super::arg_cast::opt_vector3(lua, &args, 1, "new", [0.0; 3])?,
                 },
             )?))
         })?;
@@ -853,12 +806,9 @@ pub fn install(lua: &Lua) -> Result<()> {
             },
         )?;
         make_ctor(lua, "Region3", |lua, args| {
-            if args.len() != 2 {
-                return Err(err("Region3.new expects minimum and maximum Vector3 values"));
-            }
             Ok(Value::UserData(lua.create_userdata(FallbackRegion3 {
-                min: checked_vec3(&args[0])?,
-                max: checked_vec3(&args[1])?,
+                min: super::arg_cast::opt_vector3(lua, &args, 0, "new", [0.0; 3])?,
+                max: super::arg_cast::opt_vector3(lua, &args, 1, "new", [0.0; 3])?,
             })?))
         })?;
     }
@@ -880,6 +830,24 @@ impl UserData for crate::engine_physical_properties::PhysicalPropertiesValue {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_meta_method("__eq", |_, a, b: AnyUserData| {
             Ok(b.borrow::<Self>().map(|b| a == &*b).unwrap_or(false))
+        });
+        // Roblox: "0.699999988, 0.300000012, 0.5, 1, 1, 1".
+        // PhysicalProperties.new(<not a Material>) is the empty value, shown as
+        // "default"; NaN components print as "NAN" (both checked on Roblox).
+        methods.add_meta_method("__tostring", |_, s, ()| {
+            if *s == crate::engine_physical_properties::PhysicalPropertiesValue::default() {
+                return Ok("default".to_owned());
+            }
+            let g = |v: f64| if v.is_nan() { "NAN".to_owned() } else { super::cframe::roblox_float_text(v) };
+            Ok(format!(
+                "{}, {}, {}, {}, {}, {}",
+                g(s.density as f64),
+                g(s.friction as f64),
+                g(s.elasticity as f64),
+                g(s.friction_weight as f64),
+                g(s.elasticity_weight as f64),
+                g(s.acoustic_absorption as f64)
+            ))
         });
         methods.add_meta_method(
             MetaMethod::NewIndex,

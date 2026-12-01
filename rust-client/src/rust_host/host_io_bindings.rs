@@ -524,6 +524,12 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         if text.len() > 128 * 1024 {
             return Err(err("clipboard text exceeds 128 KiB"));
         }
+        if crate::session_control::clipboard_to_host() {
+            crate::session_control::push_clipboard(text.clone());
+            if !crate::session_control::clipboard_to_system() {
+                return Ok(());
+            }
+        }
         let response: Json =
             serde_json::from_slice(&crate::host_io::set_clipboard(text.as_bytes()))
                 .map_err(|error| err(format!("clipboard response was invalid: {error}")))?;
@@ -829,12 +835,12 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         end
         return merged
       end
-      local function sendRequest(options)
+      local function sendRequest(options, identify, robloxHeaders)
         assert(type(options)=="table","request options required")
         local method=options.Method or "GET"
         assert(type(method)=="string","HTTP method must be text"); method=string.upper(method)
         assert(methods[method],"Invalid HTTP method")
-        local req={operation="http",Url=options.Url,Method=method,Headers=mergeHeaders(options.Headers,options.Cookies)}
+        local req={operation="http",Url=options.Url,Method=method,Headers=mergeHeaders(options.Headers,options.Cookies),Identify=identify==true,RobloxHeaders=robloxHeaders==true}
         if options.Body~=nil then req.BodyBase64=base64encode(options.Body) end
         local result=await(req); result.Body=base64decode(result.BodyBase64 or ""); result.BodyBase64=nil
         return result
@@ -845,14 +851,22 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         assert(type(__rove_script_bytecode)=="function", "local script-bytecode reader is unavailable")
         local bytecode=__rove_script_bytecode(script)
         assert(type(bytecode)=="string" and #bytecode>0, "script bytecode is unavailable")
-        local result=await({operation="decompile",BytecodeBase64=base64encode(bytecode)})
-        local source=result.Source
+        local source=type(__rove_decompile_cached)=="function" and __rove_decompile_cached(bytecode) or nil
+        if source==nil then
+          source=await({operation="decompile",BytecodeBase64=base64encode(bytecode)}).Source
+        end
         assert(type(source)=="string" and #source>0, "decompiler returned no source")
         local compiled,compileError=loadstring(source,"=decompiled-source")
-        assert(compiled,"decompiler returned invalid Luau: "..tostring(compileError))
+        if not compiled then
+          -- Keep the reconstruction: it is still the best text there is for this script.
+          source="-- Rove: this reconstruction does not compile as Luau ("..tostring(compileError):gsub("\n"," ").."); saved as is.\n"..source
+        end
         return source
       end
-      request=sendRequest; http_request=sendRequest; http={request=sendRequest}
+      -- UNC request: also sends the executor's identification headers
+      -- (game:HttpGet/HttpPost don't).
+      local function publicRequest(options) return sendRequest(options, true) end
+      request=publicRequest; http_request=publicRequest; http={request=publicRequest}
       WebSocket = {}
       function WebSocket.connect(url)
         assert(type(url)=="string", "WebSocket URL must be text")
@@ -898,7 +912,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
       local function doHttpGet(url,cache)
         assert(type(url)=="string","HttpGet URL must be text")
         assert(cache==nil or type(cache)=="boolean","HttpGet cache flag must be boolean")
-        local result=sendRequest({Url=url,Method="GET"})
+        local result=sendRequest({Url=url,Method="GET"}, false, true)
         assert(result.Success,"HttpGet failed with HTTP status "..tostring(result.StatusCode).." "..tostring(result.StatusMessage))
         return result.Body
       end
@@ -945,7 +959,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         elseif merged[ctKey]==nil then
           merged[ctKey]="application/json"
         end
-        local result=sendRequest({Url=url,Method="POST",Body=data,Headers=merged})
+        local result=sendRequest({Url=url,Method="POST",Body=data,Headers=merged}, false, true)
         assert(result.Success,"HttpPost failed with HTTP status "..tostring(result.StatusCode).." "..tostring(result.StatusMessage))
         return result.Body
       end

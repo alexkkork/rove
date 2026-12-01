@@ -67,6 +67,7 @@ img { -webkit-user-drag: none; }
   padding: 0 16px 0 88px; border-bottom: 1px solid var(--line);
   background: var(--bg);
 }
+html:not([data-os="mac"]) .topbar { padding-left: 16px; }
 .brand { display: flex; align-items: center; gap: 9px; font-weight: 600; font-size: 15.5px; letter-spacing: -.035em; flex: none; }
 .brand img { width: 22px; height: 22px; border-radius: 6px; }
 .topnav { position: relative; display: flex; margin-left: auto; }
@@ -308,3 +309,20 @@ img { -webkit-user-drag: none; }
 .grow { flex: 1; min-width: 0; }
 .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .divider { height: 1px; background: var(--line); }
+
+/* Clipboard history (top bar). */
+.clips-wrap { position: relative; }
+.clips-btn { position: relative; }
+.clips-badge {
+  position: absolute; top: 2px; right: 0; min-width: 15px; height: 15px; padding: 0 4px; border-radius: 8px;
+  background: var(--accent); color: var(--ink); font-size: 10px; line-height: 15px; text-align: center;
+}
+.clips-panel { left: auto; right: 0; width: 400px; }
+.clips-list { max-height: 420px; overflow: auto; display: grid; gap: 2px; }
+.clip-row { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 10px; padding: 8px; border-radius: 8px; }
+.clip-row:hover { background: var(--bg-3); }
+.clip-text {
+  font-size: 12px; color: var(--text); white-space: pre-wrap; word-break: break-all;
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+}
+.clip-row .meta { font-family: var(--mono); font-size: 11px; color: var(--faint); margin-top: 3px; }

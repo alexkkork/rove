@@ -51,8 +51,33 @@ pub fn default_settings() -> Value {
         },
         "execution": { "autoexec": true, "clear_on_run": false },
         "appearance": { "accent": "lavender", "cursor": true, "grain": true, "reduced_motion": false, "sounds": true },
-        "onboarding": { "completed": false, "skipped": false }
+        "onboarding": { "completed": false, "skipped": false },
+        // The HWID clients send as Rove-Fingerprint (UNC request headers).
+        // Empty until Rove picks one; then it stays until the user changes it.
+        "identity": { "hwid": "" }
     })
+}
+
+/// A HWID the request headers can carry: 1-128 letters, digits, '-' or '_'.
+pub fn valid_hwid(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 128 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Settings changes are checked before they're saved: a bad HWID is refused.
+pub fn check_settings_patch(patch: &Value) -> Result<(), String> {
+    match patch.get("identity").and_then(|i| i.get("hwid")) {
+        None => Ok(()),
+        Some(Value::String(h)) if valid_hwid(h) => Ok(()),
+        Some(_) => Err("A HWID is 1 to 128 letters, digits, - or _".into()),
+    }
+}
+
+/// A new random HWID: 64 upper-case hex digits.
+pub fn random_hwid() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02X}")).collect()
 }
 
 const WELCOME: &str = r#"-- Welcome to Rove.
@@ -96,6 +121,23 @@ impl Library {
             library.save_scripts()?;
         }
         Ok(library)
+    }
+
+    /// The saved HWID, if Rove has picked one.
+    pub fn hwid(&self) -> Option<String> {
+        self.settings["identity"]["hwid"].as_str().filter(|h| valid_hwid(h)).map(str::to_owned)
+    }
+
+    /// Keeps the saved HWID; without one, takes `hint` (a copy the user's
+    /// browser kept) if it's valid, else `default()`, and saves it.
+    pub fn ensure_hwid(&mut self, hint: Option<&str>, default: impl FnOnce() -> String) -> Result<String, String> {
+        if let Some(hwid) = self.hwid() {
+            return Ok(hwid);
+        }
+        let hwid = hint.filter(|h| valid_hwid(h)).map(str::to_owned).unwrap_or_else(default);
+        self.settings["identity"] = serde_json::json!({ "hwid": hwid });
+        self.save_settings()?;
+        Ok(hwid)
     }
 
     pub fn save_settings(&self) -> Result<(), String> {

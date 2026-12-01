@@ -57,8 +57,18 @@ pub fn format_datetime(
     if format.len() > MAX_FORMAT_BYTES {
         return Err(DateTimeFormatError::InvalidFormat);
     }
-    if locale.len() > MAX_LOCALE_BYTES || !english_locale(locale) {
+    let Some(locale) = (locale.len() <= MAX_LOCALE_BYTES)
+        .then(|| english_locale(locale))
+        .flatten()
+    else {
         return Err(DateTimeFormatError::UnsupportedLocale);
+    };
+    // Roblox's own format strings ("YYYY-MM-DD", "LL LTS") have no '%'. The
+    // strftime tokens below are kept for the callers that already use them.
+    if !format.contains(&b'%') {
+        let mut out = Vec::with_capacity(format.len().min(256) + 16);
+        append_roblox_format(&mut out, format, parts, locale, 0)?;
+        return Ok(out);
     }
     let days = days_from_civil(parts.year, parts.month, parts.day);
     let weekday = (days + 4).rem_euclid(7) as usize;
@@ -89,10 +99,172 @@ pub fn format_datetime(
     Ok(out)
 }
 
-fn english_locale(locale: &[u8]) -> bool {
-    locale.eq_ignore_ascii_case(b"en")
-        || locale.eq_ignore_ascii_case(b"en-us")
-        || locale.eq_ignore_ascii_case(b"en_us")
+/// `DateTime:FormatUniversalTime` / `FormatLocalTime`: Roblox's tokens only
+/// ('%' is plain text), and a locale without a config formats as en-us.
+pub fn format_roblox(
+    parts: DateTimeParts,
+    format: &[u8],
+    locale: &[u8],
+) -> Result<Vec<u8>, DateTimeFormatError> {
+    if !parts.valid() {
+        return Err(DateTimeFormatError::InvalidDateTime);
+    }
+    if format.len() > MAX_FORMAT_BYTES {
+        return Err(DateTimeFormatError::InvalidFormat);
+    }
+    let locale = english_locale(locale).unwrap_or(Locale::EnUs);
+    let mut out = Vec::with_capacity(format.len().min(256) + 16);
+    append_roblox_format(&mut out, format, parts, locale, 0)?;
+    Ok(out)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Locale {
+    /// "January 2, 2020 1:25 PM"
+    EnUs,
+    /// "2 January 2020 13:25"
+    EnGb,
+}
+
+fn english_locale(locale: &[u8]) -> Option<Locale> {
+    let is = |name: &[u8]| locale.eq_ignore_ascii_case(name);
+    if is(b"en") || is(b"en-us") || is(b"en_us") {
+        Some(Locale::EnUs)
+    } else if is(b"en-gb") || is(b"en_gb") {
+        Some(Locale::EnGb)
+    } else {
+        None
+    }
+}
+
+const WEEKDAY_NAMES: [&str; 7] = [
+    "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+];
+const MONTH_NAMES: [&str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September",
+    "October", "November", "December",
+];
+
+/// The tokens of `DateTime:FormatUniversalTime` and `FormatLocalTime`, longest
+/// first so that "MMMM" is not read as "MM" twice.
+const ROBLOX_TOKENS: [&str; 37] = [
+    "YYYY", "MMMM", "DDDD", "dddd", "LLLL", "llll", "MMM", "DDD", "ddd", "SSS", "LTS", "LLL",
+    "lll", "YY", "MM", "DD", "dd", "HH", "hh", "mm", "ss", "SS", "LT", "LL", "ll", "M", "D", "d",
+    "H", "h", "m", "s", "S", "A", "a", "L", "l",
+];
+
+/// What a long-format token ("LL", "LTS") stands for in a locale.
+fn long_format(token: &str, locale: Locale) -> Option<&'static str> {
+    Some(match (locale, token) {
+        (Locale::EnUs, "LT") => "h:mm A",
+        (Locale::EnUs, "LTS") => "h:mm:ss A",
+        (Locale::EnUs, "L") => "MM/DD/YYYY",
+        (Locale::EnUs, "LL") => "MMMM D, YYYY",
+        (Locale::EnUs, "LLL") => "MMMM D, YYYY h:mm A",
+        (Locale::EnUs, "LLLL") => "dddd, MMMM D, YYYY h:mm A",
+        (Locale::EnUs, "l") => "M/D/YYYY",
+        (Locale::EnUs, "ll") => "MMM D, YYYY",
+        (Locale::EnUs, "lll") => "MMM D, YYYY h:mm A",
+        (Locale::EnUs, "llll") => "ddd, MMM D, YYYY h:mm A",
+        (Locale::EnGb, "LT") => "HH:mm",
+        (Locale::EnGb, "LTS") => "HH:mm:ss",
+        (Locale::EnGb, "L") => "DD/MM/YYYY",
+        (Locale::EnGb, "LL") => "D MMMM YYYY",
+        (Locale::EnGb, "LLL") => "D MMMM YYYY HH:mm",
+        (Locale::EnGb, "LLLL") => "dddd, D MMMM YYYY HH:mm",
+        (Locale::EnGb, "l") => "D/M/YYYY",
+        (Locale::EnGb, "ll") => "D MMM YYYY",
+        (Locale::EnGb, "lll") => "D MMM YYYY HH:mm",
+        (Locale::EnGb, "llll") => "ddd, D MMM YYYY HH:mm",
+        _ => return None,
+    })
+}
+
+fn append_roblox_format(
+    out: &mut Vec<u8>,
+    format: &[u8],
+    parts: DateTimeParts,
+    locale: Locale,
+    depth: u8,
+) -> Result<(), DateTimeFormatError> {
+    let days = days_from_civil(parts.year, parts.month, parts.day);
+    let weekday = (days + 4).rem_euclid(7) as usize;
+    let year_day = days - days_from_civil(parts.year, 1, 1) + 1;
+    let month = MONTH_NAMES[parts.month as usize - 1];
+    let hour12 = match parts.hour % 12 {
+        0 => 12,
+        value => value,
+    };
+    let mut at = 0;
+    while at < format.len() {
+        if out.len() > MAX_OUTPUT_BYTES {
+            return Err(DateTimeFormatError::OutputTooLarge);
+        }
+        // "[text]" is copied as it is; an unclosed "[" makes the rest of
+        // the format plain text.
+        if format[at] == b'[' {
+            if let Some(end) = format[at + 1..].iter().position(|&byte| byte == b']') {
+                out.extend_from_slice(&format[at + 1..at + 1 + end]);
+                at += end + 2;
+                continue;
+            }
+            out.extend_from_slice(&format[at + 1..]);
+            break;
+        }
+        let rest = &format[at..];
+        let Some(token) = ROBLOX_TOKENS
+            .iter()
+            .copied()
+            .find(|token| rest.starts_with(token.as_bytes()))
+        else {
+            out.push(format[at]);
+            at += 1;
+            continue;
+        };
+        at += token.len();
+        if let Some(expansion) = long_format(token, locale) {
+            // Expansions hold only plain tokens, so one level is all there is.
+            if depth == 0 {
+                append_roblox_format(out, expansion.as_bytes(), parts, locale, 1)?;
+            }
+            continue;
+        }
+        let text = match token {
+            "YYYY" => format!("{:04}", parts.year),
+            "YY" => format!("{:02}", parts.year.rem_euclid(100)),
+            "MMMM" => month.to_owned(),
+            "MMM" => month[..3].to_owned(),
+            "MM" => format!("{:02}", parts.month),
+            "M" => parts.month.to_string(),
+            "DDDD" => format!("{year_day:03}"),
+            "DDD" => year_day.to_string(),
+            "DD" => format!("{:02}", parts.day),
+            "D" => parts.day.to_string(),
+            "dddd" => WEEKDAY_NAMES[weekday].to_owned(),
+            "ddd" => WEEKDAY_NAMES[weekday][..3].to_owned(),
+            "dd" => WEEKDAY_NAMES[weekday][..2].to_owned(),
+            "d" => weekday.to_string(),
+            "HH" => format!("{:02}", parts.hour),
+            "H" => parts.hour.to_string(),
+            "hh" => format!("{hour12:02}"),
+            "h" => hour12.to_string(),
+            "mm" => format!("{:02}", parts.minute),
+            "m" => parts.minute.to_string(),
+            "ss" => format!("{:02}", parts.second),
+            "s" => parts.second.to_string(),
+            "SSS" => format!("{:03}", parts.millisecond),
+            "SS" => format!("{:02}", parts.millisecond / 10),
+            "S" => (parts.millisecond / 100).to_string(),
+            "A" => if parts.hour < 12 { "AM" } else { "PM" }.to_owned(),
+            "a" => if parts.hour < 12 { "am" } else { "pm" }.to_owned(),
+            _ => unreachable!("every token is formatted or expanded"),
+        };
+        out.extend_from_slice(text.as_bytes());
+    }
+    if out.len() > MAX_OUTPUT_BYTES {
+        return Err(DateTimeFormatError::OutputTooLarge);
+    }
+    Ok(())
 }
 
 fn days_in_month(year: i64, month: u32) -> u32 {

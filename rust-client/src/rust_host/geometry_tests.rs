@@ -360,10 +360,10 @@ fn assembly_query_reports_an_invalidated_joint_endpoint() {
         .unwrap()
         .properties
         .insert("Part1".into(), json!({"$ref":"missing-part"}));
-    let error = super::mass_assembly_value(&world, "p1", "AssemblyMass")
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("joint endpoint is unresolved"));
+    // Like Roblox, a weld whose other part is missing joins nothing: the
+    // assembly is the part alone.
+    let mass = super::mass_assembly_value(&world, "p1", "AssemblyMass").unwrap();
+    assert_eq!(mass, serde_json::json!(8.0));
 }
 
 #[test]
@@ -1275,6 +1275,58 @@ fn raycast_sweeps_and_part_bounds_queries_hit_sparse_terrain_and_respect_ignore_
             terrain:Clear()
             assert(workspace:Raycast(Vector3.new(2, 10, 2), Vector3.new(0, -20, 0)) == nil)
             assert(#workspace:GetPartBoundsInBox(CFrame.new(2, -2, 2), Vector3.new(2, 2, 2)) == 0)
+            return true
+        "#,
+        )
+        .eval()?;
+    assert!(ok);
+    Ok(())
+}
+
+#[test]
+fn raycast_cache_follows_moved_destroyed_and_new_parts() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![]);
+    let ok: bool = lua
+        .load(
+            r#"
+            local down = Vector3.new(0, -50, 0)
+            local a = Instance.new("Part")
+            a.Anchored = true
+            a.Size = Vector3.new(4, 1, 4)
+            a.Position = Vector3.new(0, 0, 0)
+            a.Parent = workspace
+            local hit = workspace:Raycast(Vector3.new(0, 10, 0), down)
+            assert(hit and hit.Instance == a and math.abs(hit.Position.Y - 0.5) < 1e-4)
+            -- Moved: the next ray must use the new position, not the cached one.
+            a.Position = Vector3.new(0, 3, 0)
+            hit = workspace:Raycast(Vector3.new(0, 10, 0), down)
+            assert(hit and math.abs(hit.Position.Y - 3.5) < 1e-4, "moved part")
+            -- Resized and rotated.
+            a.Size = Vector3.new(4, 5, 4)
+            hit = workspace:Raycast(Vector3.new(0, 10, 0), down)
+            assert(hit and math.abs(hit.Position.Y - 5.5) < 1e-4, "resized part")
+            a.CFrame = CFrame.new(0, 3, 0) * CFrame.Angles(0, 0, math.rad(90))
+            hit = workspace:Raycast(Vector3.new(0, 10, 0), down)
+            assert(hit and math.abs(hit.Position.Y - 5) < 1e-4, "rotated part")
+            -- A new part above it wins; destroying it brings the first back.
+            local b = Instance.new("Part")
+            b.Anchored = true
+            b.Size = Vector3.new(4, 1, 4)
+            b.Position = Vector3.new(0, 8, 0)
+            b.Parent = workspace
+            hit = workspace:Raycast(Vector3.new(0, 10, 0), down)
+            assert(hit and hit.Instance == b, "new part")
+            b:Destroy()
+            hit = workspace:Raycast(Vector3.new(0, 10, 0), down)
+            assert(hit and hit.Instance == a, "destroyed part")
+            -- Unparented parts aren't hit; reparented ones are again.
+            a.Parent = nil
+            assert(workspace:Raycast(Vector3.new(0, 10, 0), down) == nil, "unparented part")
+            a.Parent = workspace
+            assert(workspace:Raycast(Vector3.new(0, 10, 0), down), "reparented part")
+            -- The legacy API shares the cache.
+            local part = workspace:FindPartOnRayWithIgnoreList(Ray.new(Vector3.new(0, 10, 0), down), {})
+            assert(part == a)
             return true
         "#,
         )

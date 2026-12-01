@@ -83,7 +83,38 @@ fn rig(ctx: &WorldRef, animator: &str) -> mlua::Result<Option<Rig>> {
                 .push(id.clone());
             continue;
         }
-        let (a, b, child) = if class == "Motor6D" {
+        let (a, b, child) = if class == "AnimationConstraint" {
+            // The avatar joint upgrade's joint: it connects the parents of
+            // Attachment0 and Attachment1 and is posed through Transform.
+            let part_of = |key: &str| -> Option<String> {
+                let attachment = world::get_property(ctx, id, key).ok().and_then(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("$ref").and_then(Json::as_str))
+                        .map(str::to_owned)
+                })?;
+                ctx.borrow()
+                    .nodes
+                    .get(&attachment)
+                    .filter(|n| !n.destroyed)
+                    .and_then(|n| n.parent.clone())
+            };
+            let (Some(a), Some(b)) = (part_of("Attachment0"), part_of("Attachment1")) else {
+                continue;
+            };
+            if !members.contains(a.as_str()) || !members.contains(b.as_str()) {
+                continue;
+            }
+            let Some(child) = ctx
+                .borrow()
+                .nodes
+                .get(&b)
+                .filter(|n| !n.destroyed)
+                .map(|n| n.name.clone())
+            else {
+                continue;
+            };
+            (a, b, child)
+        } else if class == "Motor6D" {
             let Some(a) = world::get_property(ctx, id, "Part0").ok().and_then(|v| {
                 v.as_str()
                     .or_else(|| v.get("$ref").and_then(Json::as_str))

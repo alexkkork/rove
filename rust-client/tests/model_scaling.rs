@@ -110,7 +110,8 @@ fn joints_bones_effects_and_mesh_dimensions_scale_once() {
  same(bone.Transform.Position,Vector3.new(4,6,8));same(motor.C0.Position,Vector3.new(4,6,8));same(motor.C1.Position,Vector3.new(-2,-4,-6));same(motor.Transform.Position,Vector3.new(1,0,0))
  same(file.Scale,Vector3.new(4,6,8));same(box.Scale,Vector3.new(3,4,5));assert(emitter.Size.Keypoints[1].Value==4 and emitter.Size.Keypoints[1].Envelope==1)
  assert(emitter.Speed.Min==4 and emitter.Speed.Max==12 and beam.Width0==6 and beam.CurveSize1==8 and sound.RollOffMaxDistance==200)
- m:ScaleTo(1);assert(a.CFrame==before)
+ -- Attachment.CFrame is rebuilt from its axes; float32 storage leaves at most one ulp.
+ m:ScaleTo(1);same(a.CFrame,before,1e-6)
 "#);
 }
 #[test]

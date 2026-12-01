@@ -8,6 +8,11 @@ use std::{cell::Cell, ptr, time::Instant};
 
 type Interrupt = Option<unsafe extern "C-unwind" fn(*mut ffi::lua_State, i32)>;
 
+unsafe extern "C" {
+    /// Nonzero while a coroutine runs under a thread that cannot yield.
+    fn rove_vm_preempt_held() -> std::os::raw::c_int;
+}
+
 pub(super) const MARKER_KEY: &str = "__rove_host_deadline_interrupt";
 const MARKER_KEY_C: &[u8] = b"__rove_host_deadline_interrupt";
 
@@ -17,7 +22,20 @@ struct Budget {
     hard_deadline: Instant,
     preempted: Cell<bool>,
     aborted: Cell<bool>,
+    /// Interrupts left before the clock is read again.
+    countdown: Cell<u32>,
+    /// Current interval between clock reads, and when the clock was last read.
+    stride: Cell<u32>,
+    last_read: Cell<Instant>,
 }
+
+/// Luau calls the interrupt on every loop iteration and call. Reading the
+/// clock each time made tight loops ~20x slower than Luau (Luraph's unpacker
+/// ran past the 10 s budget). The interval adapts: it doubles (up to 256)
+/// while checks come faster than 50 us apart and halves when they don't, so
+/// loops around slow native calls still see every deadline.
+const MAX_STRIDE: u32 = 256;
+const FAST_GAP: std::time::Duration = std::time::Duration::from_micros(50);
 
 thread_local! {
     // A scheduler resume is synchronous on its VM's owner thread. Nested
@@ -39,8 +57,24 @@ unsafe extern "C-unwind" fn interrupt(state: *mut ffi::lua_State, gc: i32) {
     if unsafe { ffi::lua_callbacks(state) } != budget.callbacks {
         return;
     }
-    if Instant::now() >= budget.deadline {
+    let left = budget.countdown.get();
+    if left > 1 {
+        budget.countdown.set(left - 1);
+        return;
+    }
+    let now = Instant::now();
+    let stride = budget.stride.get();
+    let stride = if now.duration_since(budget.last_read.get()) < FAST_GAP {
+        (stride * 2).min(MAX_STRIDE)
+    } else {
+        (stride / 2).max(1)
+    };
+    budget.stride.set(stride);
+    budget.countdown.set(stride);
+    budget.last_read.set(now);
+    if now >= budget.deadline {
         if unsafe { ffi::lua_isyieldable(state) } != 0
+            && unsafe { rove_vm_preempt_held() } == 0
             && unsafe { ffi::lua_checkstack(state, 2) } != 0
         {
             budget.preempted.set(true);
@@ -98,6 +132,9 @@ impl DeadlineInterrupt {
             hard_deadline: hard_deadline.max(deadline),
             preempted: Cell::new(false),
             aborted: Cell::new(false),
+            countdown: Cell::new(0),
+            stride: Cell::new(1),
+            last_read: Cell::new(Instant::now()),
         });
         let previous = unsafe { (*callbacks).interrupt };
         let previous_active = ACTIVE.with(|active| active.replace(&*budget));

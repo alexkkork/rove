@@ -17,3 +17,4 @@ mlua = { version = "=0.12.2", features = ["luau"] }
 
 [patch.crates-io]
 mlua-sys = { path = "vendor/mlua-sys" }
+mlua = { path = "vendor/mlua" }

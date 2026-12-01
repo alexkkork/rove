@@ -47,16 +47,37 @@ pub(super) fn refresh(
         }
         Some(root.id.clone())
     });
+    // The real DataModel stays the answer while it is live: finding it again by
+    // scanning every instance after each received batch was a full scan per batch.
+    let still_game = |id: &str| {
+        id != "__world_snapshot_datamodel__"
+            && world.nodes.class_name(id) == Some("DataModel")
+            && world.nodes.get(id).is_some_and(|n| !n.destroyed)
+    };
+    let cached = cached.or_else(|| {
+        let roots = lua.app_data_ref::<Roots>()?;
+        let root = roots.0.get(&key)?;
+        let same_owner = root.owner.upgrade().is_some_and(|owner| Rc::ptr_eq(&owner, ctx));
+        let id = root.id.as_deref().filter(|id| same_owner && still_game(id))?;
+        Some(Some(id.to_owned()))
+    });
     let game = cached.unwrap_or_else(|| {
-        world
-            .node_order
-            .iter()
-            .filter(|id| {
-                world.nodes.class_name(id) == Some("DataModel")
-                    && world.nodes.get(id).is_some_and(|n| !n.destroyed)
-            })
-            .min_by_key(|id| id.as_ref() == "__world_snapshot_datamodel__")
-            .map(|id| id.to_string())
+        // The node map keeps the DataModel ids current; prefer a real one over the
+        // snapshot root, then the earliest received.
+        let mut ids = world.nodes.class_ids_unordered(&["DataModel"]);
+        ids.retain(|id| world.nodes.is_live(id));
+        let (real, snapshot): (Vec<String>, Vec<String>) =
+            ids.into_iter().partition(|id| id.as_str() != "__world_snapshot_datamodel__");
+        match real.len() {
+            0 => snapshot.into_iter().next(),
+            1 => real.into_iter().next(),
+            // Rare: several real DataModels; keep the earliest received, as before.
+            _ => world
+                .node_order
+                .iter()
+                .find(|id| real.iter().any(|real| real.as_str() == id.as_ref()))
+                .map(|id| id.to_string()),
+        }
     });
     let workspace = world.services.get("Workspace").cloned();
     let root = Root {

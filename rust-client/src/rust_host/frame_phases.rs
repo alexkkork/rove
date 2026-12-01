@@ -105,6 +105,17 @@ pub(crate) fn timings(lua: &Lua) -> serde_json::Value {
 struct FrameAdmission {
     callbacks: Vec<(Thread, u64)>,
     elapsed: f64,
+    /// Time owed to (positive) or borrowed from (negative) the FPS cap's interval by
+    /// earlier frames. Polls arrive about one interval apart with timer jitter; requiring
+    /// a full interval each time skipped every frame that came a little early (about half
+    /// of them at 120 FPS), so frames may come up to `cap_tolerance` early and the
+    /// difference is paid back, keeping the average at the cap.
+    credit: f64,
+}
+
+/// How early a capped frame may run: 15% of the interval, at most 2.5 ms.
+fn cap_tolerance(interval: f64) -> f64 {
+    (interval * 0.15).min(0.0025)
 }
 
 pub(crate) fn step(
@@ -117,11 +128,12 @@ pub(crate) fn step(
 ) -> mlua::Result<scheduler::StepReport> {
     let mut admission = lua.remove_app_data::<FrameAdmission>().unwrap_or_default();
     admission.elapsed += elapsed;
+    admission.credit += elapsed;
     admission.callbacks.retain(|(thread, yields)| {
         scheduler::frame_callback_unfinished(scheduler, thread, *yields)
     });
     if !admission.callbacks.is_empty()
-        || enforced_interval(lua).is_some_and(|min_dt| admission.elapsed < min_dt)
+        || enforced_interval(lua).is_some_and(|min_dt| admission.credit < min_dt - cap_tolerance(min_dt))
     {
         // VM preemption is not a script yield. Finish the already admitted
         // frame (or wait for the configured FPS interval) before producing
@@ -131,6 +143,9 @@ pub(crate) fn step(
         return Ok(report);
     }
     let elapsed = admission.elapsed;
+    let credit = enforced_interval(lua).map_or(0.0, |min_dt| {
+        (admission.credit - min_dt).clamp(-cap_tolerance(min_dt), min_dt)
+    });
     let callbacks = RefCell::new(Vec::new());
     let stage = Instant::now();
     super::bindables::prune_inactive_callers(lua);
@@ -202,7 +217,7 @@ pub(crate) fn step(
         result.preempted += phase.preempted;
         result.errors.extend(phase.errors);
     }
-    lua.set_app_data(FrameAdmission { callbacks: callbacks.into_inner(), elapsed: 0.0 });
+    lua.set_app_data(FrameAdmission { callbacks: callbacks.into_inner(), elapsed: 0.0, credit });
     Ok(result)
 }
 
@@ -303,7 +318,7 @@ mod tests {
         let lua = Lua::new();
         let scheduler = Rc::new(RefCell::new(scheduler::Scheduler::new()));
         scheduler::install(&lua, &scheduler).unwrap();
-        lua.load("order={};task.spawn(function() table.insert(order,'ordinary') end);task.delay(0,function() table.insert(order,'sleeper') end)").exec().unwrap();
+        lua.load("order={};task.defer(function() table.insert(order,'ordinary') end);task.delay(0,function() table.insert(order,'sleeper') end)").exec().unwrap();
         scheduler::step_phase(&lua, &scheduler, Duration::from_millis(30), || {
             scheduler::enqueue(
                 &lua,
@@ -327,7 +342,7 @@ mod tests {
         let scheduler = Rc::new(RefCell::new(scheduler::Scheduler::new()));
         scheduler::install(&lua, &scheduler).unwrap();
         lua.load(
-            "count=0;task.spawn(function() count+=1 end);task.delay(0,function() count+=10 end)",
+            "count=0;task.defer(function() count+=1 end);task.delay(0,function() count+=10 end)",
         )
         .exec()
         .unwrap();

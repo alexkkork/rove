@@ -9,7 +9,8 @@ import { useTour, type Track } from "./state";
 import { CHAPTERS, PAGE_KEYS, stepsFor, type Api, type Base, type Ctx, type PlayState, type Problem, type Step } from "./steps";
 import type { VoiceId } from "./lines";
 import { playSfx, setMusicEnabled, useMusicEnabled } from "../lib/sound";
-import { hush, say as speak, setVoiceEnabled, useVoiceEnabled, whenQuiet } from "./voice";
+import { accentsReady, hush, say as speak, setAccent, setVoiceEnabled, useAccent, useVoiceEnabled, whenQuiet } from "./voice";
+import type { AccentId } from "./accents";
 import { Rich, useTyped, WizardSprite, type Pose } from "./Wizard";
 
 const NAV_ORDER: Page[] = ["home", "accounts", "play", "servers", "execute", "monitor", "settings"];
@@ -471,6 +472,24 @@ export function VoiceToggle({ className = "iconbtn tiny" }: { className?: string
     <button className={className} title={on ? "Mute the wizard" : "Let the wizard talk"} aria-pressed={on} onClick={() => setVoiceEnabled(!on)}>
       <Icon name={on ? "volume" : "mute"} size={13} />
     </button>
+  );
+}
+
+/** The wizard's accent: "auto" follows the country of your IP; picking one says a word in it. */
+export function AccentPicker() {
+  const { choice, inUse, detected } = useAccent();
+  if (accentsReady.length < 2) return null;
+  const auto = accentsReady.find((a) => a.id === detected.id) ?? accentsReady[0];
+  return (
+    <label className="ts-accent" title={`The wizard's accent. Auto follows where you are (${detected.from}).`}>
+      <select aria-label="Wizard accent" value={choice} data-in-use={inUse} onChange={(e) => {
+        setAccent(e.target.value as AccentId | "auto");
+        speak("yay.nice1", { now: true });
+      }}>
+        <option value="auto">Auto · {auto.label}</option>
+        {accentsReady.map((a) => <option key={a.id} value={a.id}>{a.label}</option>)}
+      </select>
+    </label>
   );
 }
 

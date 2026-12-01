@@ -264,8 +264,11 @@ fn camera_properties_provide_non_intrusive_fallbacks_and_validate_writes() {
         assert(not pcall(function() c.CameraType = 99 end))
         assert(c.CameraType == Enum.CameraType.Scriptable)
         assert(not pcall(function() c.Focus = Vector3.zero end))
-        assert(not pcall(function() c.HeadLocked = 1 end))
-        assert(not pcall(function() c.VRTiltAndRollEnabled = "no" end))
+        -- Roblox (checked with oc-luau): bool properties take any value by truthiness.
+        c.HeadLocked = 1
+        assert(c.HeadLocked == true)
+        c.VRTiltAndRollEnabled = nil
+        assert(c.VRTiltAndRollEnabled == false)
 
         local fresh = Instance.new("Camera")
         assert(fresh.CameraType == Enum.CameraType.Custom)

@@ -1008,7 +1008,14 @@ struct WorldData {
     order: Arc<ReceiptOrder>,
     events: Arc<Vec<Arc<Value>>>,
     node_count: usize,
+    /// Each parent id's children, sharded like `shards` by the parent's id so a batch copies
+    /// only the shards and child lists it touches. Kept by `insert`, `replace_record` and
+    /// `remove`, the only writers of records. Like a scan of the records, it lists every
+    /// record whose parent names the key, whether or not that parent exists.
+    children: Vec<Arc<ChildShard>>,
 }
+
+type ChildShard = HashMap<Arc<str>, Arc<Vec<Arc<str>>>>;
 
 impl WorldData {
     fn new() -> Self {
@@ -1019,6 +1026,49 @@ impl WorldData {
             order: Arc::new(ReceiptOrder::default()),
             events: Arc::new(Vec::new()),
             node_count: 0,
+            children: (0..SHARD_COUNT).map(|_| Arc::new(ChildShard::new())).collect(),
+        }
+    }
+
+    /// Ids whose record names `parent` as its parent, in no particular order.
+    fn child_ids(&self, parent: &str) -> &[Arc<str>] {
+        self.children[Self::shard_index(parent)]
+            .get(parent)
+            .map_or(&[], |list| list.as_slice())
+    }
+
+    fn link_child(&mut self, parent: &Arc<str>, id: &Arc<str>) {
+        let shard = Arc::make_mut(&mut self.children[Self::shard_index(parent)]);
+        Arc::make_mut(shard.entry(Arc::clone(parent)).or_default()).push(Arc::clone(id));
+    }
+
+    fn unlink_child(&mut self, parent: &str, id: &str) {
+        let index = Self::shard_index(parent);
+        let Some(position) = self.children[index]
+            .get(parent)
+            .and_then(|list| list.iter().position(|child| child.as_ref() == id))
+        else {
+            return;
+        };
+        let shard = Arc::make_mut(&mut self.children[index]);
+        let Some(list) = shard.get_mut(parent) else { return };
+        let list = Arc::make_mut(list);
+        list.swap_remove(position);
+        if list.is_empty() {
+            shard.remove(parent);
+        }
+    }
+
+    /// Move `id` in the child index from `old` to `new` (either may be none).
+    fn relink_child(&mut self, id: &Arc<str>, old: Option<&Arc<str>>, new: Option<&Arc<str>>) {
+        if old == new {
+            return;
+        }
+        if let Some(old) = old {
+            self.unlink_child(old, id);
+        }
+        if let Some(new) = new {
+            self.link_child(new, id);
         }
     }
 
@@ -1034,6 +1084,8 @@ impl WorldData {
 
     fn insert(&mut self, node: NodeRecord) {
         let index = Self::shard_index(&node.id);
+        let old_parent = self.shards[index].get(&node.id).and_then(|old| old.parent.clone());
+        self.relink_child(&node.id.clone(), old_parent.as_ref(), node.parent.clone().as_ref());
         let existing = self.shards[index].position(&node.id);
         let position = if let Some(position) = existing {
             position
@@ -1048,6 +1100,8 @@ impl WorldData {
 
     fn replace_record(&mut self, record: NodeRecord) {
         let index = Self::shard_index(&record.id);
+        let old_parent = self.shards[index].get(&record.id).and_then(|old| old.parent.clone());
+        self.relink_child(&record.id.clone(), old_parent.as_ref(), record.parent.clone().as_ref());
         let position = self.shards[index].position(&record.id).expect("replaced world record exists");
         Arc::make_mut(&mut self.shards[index]).insert(Arc::new(record), position);
     }
@@ -1056,6 +1110,9 @@ impl WorldData {
         let index = Self::shard_index(id);
         let removed = Arc::make_mut(&mut self.shards[index]).remove(id);
         let Some((record, position)) = removed else { return false };
+        if let Some(parent) = &record.parent {
+            self.unlink_child(parent, id);
+        }
         self.node_count = self.node_count.saturating_sub(1);
         if self.node_count == 0 {
             self.order = Arc::new(ReceiptOrder::default());
@@ -1132,8 +1189,10 @@ impl WorldData {
 pub struct WorldStore {
     data: Arc<WorldData>,
     pool: InternPool,
-    /// Sets whose instance had not been created yet (streaming order).
-    pending_sets: Vec<Value>,
+    /// Sets whose instance had not been created yet (streaming order). Shared like the
+    /// rest of the store: a received packet is applied to a clone of the store, and a
+    /// deep copy of thousands of waiting sets per packet dominated the network thread.
+    pending_sets: Arc<Vec<Arc<Value>>>,
 }
 
 impl WorldStore {
@@ -1180,7 +1239,7 @@ impl WorldStore {
         Ok(Self {
             data: Arc::new(data),
             pool,
-            pending_sets: Vec::new(),
+            pending_sets: Arc::new(Vec::new()),
         })
     }
 
@@ -1267,7 +1326,7 @@ impl WorldStore {
         }
         // Replay sets whose node has since streamed in.
         if !self.pending_sets.is_empty() {
-            let pending = std::mem::take(&mut self.pending_sets);
+            let pending = std::mem::take(Arc::make_mut(&mut self.pending_sets));
             let mut still = Vec::new();
             for action in pending {
                 let Some(id) = action.get("id").and_then(Value::as_str) else { continue };
@@ -1302,10 +1361,9 @@ impl WorldStore {
                 }
                 next.replace_record(changed);
             }
-            self.pending_sets = still;
+            self.pending_sets = Arc::new(still);
         }
         let mut last_action_sequence = self.data.sequence;
-        let mut lazy_children: Option<HashMap<Arc<str>, Vec<Arc<str>>>> = None;
         let mut removed_any = false;
         for (action_index, action) in actions.iter().enumerate() {
             let object = action
@@ -1409,7 +1467,6 @@ impl WorldStore {
                         node.metadata = PackedMetadata::new(&metadata)?;
                     }
                     next.insert(node);
-                    lazy_children = None;
                     if next.node_count > MAX_NODES {
                         return Err("world delta exceeds 400000 nodes".into());
                     }
@@ -1422,10 +1479,11 @@ impl WorldStore {
                         .ok_or("set action fields must be an object")?;
                     let Some(record) = next.get(id).cloned() else {
                         compact_by_action.retain(|(index, _), _| *index != action_index);
-                        if self.pending_sets.len() >= 20_000 {
-                            self.pending_sets.remove(0);
+                        let pending = Arc::make_mut(&mut self.pending_sets);
+                        if pending.len() >= 20_000 {
+                            pending.remove(0);
                         }
-                        self.pending_sets.push(delta["actions"][action_index].clone());
+                        pending.push(Arc::new(delta["actions"][action_index].clone()));
                         continue;
                     };
                     let mut changed = record.as_ref().clone();
@@ -1443,8 +1501,7 @@ impl WorldStore {
                                     &mut self.pool,
                                 )?;
                                 changed.set_parent(next_parent);
-                                lazy_children = None;
-                            }
+                                        }
                             "Name" => {
                                 let next_name = resolve_name_slot(
                                     value,
@@ -1524,8 +1581,7 @@ impl WorldStore {
                 "remove" => {
                     let id = required_str(object.get("id"), "remove id")?;
                     if next.get(id).is_some() {
-                        let children = lazy_children.get_or_insert_with(|| build_children_map(&next));
-                        remove_subtree_with_children(&mut next, children, id);
+                        remove_subtree(&mut next, id);
                         removed_any = true;
                     }
                 }
@@ -1586,13 +1642,13 @@ impl WorldStore {
         if removed_any {
             next.compact_if_sparse();
         }
-        if self.pending_sets.is_empty() && self.pending_sets.capacity() > 0 {
-            self.pending_sets.shrink_to_fit();
-        } else if self.pending_sets.capacity() >= 64
-            && self.pending_sets.capacity() > self.pending_sets.len().saturating_mul(4)
-        {
-            let target = self.pending_sets.len().saturating_mul(2);
-            self.pending_sets.shrink_to(target);
+        if let Some(pending) = Arc::get_mut(&mut self.pending_sets) {
+            if pending.is_empty() && pending.capacity() > 0 {
+                pending.shrink_to_fit();
+            } else if pending.capacity() >= 64 && pending.capacity() > pending.len().saturating_mul(4) {
+                let target = pending.len().saturating_mul(2);
+                pending.shrink_to(target);
+            }
         }
         next.sequence = target_sequence;
         self.data = Arc::new(next);
@@ -1821,16 +1877,20 @@ impl WorldView {
     /// Visit nodes in canonical snapshot order without allocating an ID or
     /// JSON array. Handles pin one node record each and do not retain this view.
     pub fn for_each_node(&self, mut visit: impl FnMut(ReadOnlyNode)) {
-        for id in self.base.order.iter().flatten() {
-            if !self.removed.contains(id.as_ref()) {
-                if let Some(node) = self
-                    .overlay
-                    .get(id)
-                    .cloned()
-                    .or_else(|| self.base.get(id).cloned())
-                {
-                    visit(ReadOnlyNode(node));
+        // Base records in receipt order, placed by the receipt positions the shards keep
+        // instead of looking every id up through its shard (two hashes per instance).
+        let mut slots: Vec<Option<&Arc<NodeRecord>>> = vec![None; self.base.order.len()];
+        for shard in &self.base.shards {
+            for (record, position) in shard.entries.iter() {
+                if let Some(slot) = slots.get_mut(*position) {
+                    *slot = Some(record);
                 }
+            }
+        }
+        for record in slots.into_iter().flatten() {
+            if !self.removed.contains(record.id.as_ref()) {
+                let node = self.overlay.get(&record.id).cloned().unwrap_or_else(|| Arc::clone(record));
+                visit(ReadOnlyNode(node));
             }
         }
         for id in &self.new_order {
@@ -2115,6 +2175,13 @@ impl ReadOnlyNode {
     /// Share the immutable identity without allocating another string.
     pub fn shared_id(&self) -> Arc<str> { self.0.id.clone() }
 
+    /// Records are replaced, never edited, when a node changes: the same
+    /// record means the same properties and parent. Callers cache per-node
+    /// results keyed on it.
+    pub fn same_record(&self, other: &ReadOnlyNode) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn id(&self) -> &str {
         &self.0.id
     }
@@ -2335,26 +2402,8 @@ fn required_string(value: Option<&Value>, label: &str) -> Result<String, String>
     required_str(value, label).map(ToOwned::to_owned)
 }
 
-fn build_children_map(data: &WorldData) -> HashMap<Arc<str>, Vec<Arc<str>>> {
-    let mut children: HashMap<Arc<str>, Vec<Arc<str>>> = HashMap::new();
-    for shard in &data.shards {
-        for node in shard.values() {
-            if let Some(parent) = &node.parent {
-                children
-                    .entry(Arc::clone(parent))
-                    .or_default()
-                    .push(Arc::clone(&node.id));
-            }
-        }
-    }
-    children
-}
-
-fn remove_subtree_with_children(
-    data: &mut WorldData,
-    children: &HashMap<Arc<str>, Vec<Arc<str>>>,
-    root: &str,
-) {
+/// Remove `root` and every record below it, found through the child index.
+fn remove_subtree(data: &mut WorldData, root: &str) {
     let Some(root_record) = data.get(root) else {
         return;
     };
@@ -2367,14 +2416,12 @@ fn remove_subtree_with_children(
         if !seen.insert(Arc::clone(&parent)) {
             continue;
         }
-        if let Some(descendants) = children.get(parent.as_ref()) {
-            pending.extend(
-                descendants
-                    .iter()
-                    .filter(|id| !seen.contains(*id))
-                    .cloned(),
-            );
-        }
+        pending.extend(
+            data.child_ids(&parent)
+                .iter()
+                .filter(|id| !seen.contains(*id))
+                .cloned(),
+        );
     }
     for id in seen {
         data.remove(&id);
@@ -2485,6 +2532,98 @@ mod tests {
         assert!(Arc::ptr_eq(other.name.as_ref().unwrap(), &other.class_name));
     }
     use super::*;
+
+    /// The child index lists exactly what a scan of the records finds, after creates (new and
+    /// repeated ids, missing and absent parents), reparents and subtree removals, and an
+    /// older version kept by a view still matches its own records.
+    #[test]
+    fn child_index_matches_a_scan_through_random_batches() {
+        use serde_json::json;
+        fn scanned(data: &WorldData) -> BTreeMap<String, Vec<String>> {
+            let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for shard in &data.shards {
+                for node in shard.values() {
+                    if let Some(parent) = &node.parent {
+                        out.entry(parent.to_string()).or_default().push(node.id.to_string());
+                    }
+                }
+            }
+            out.values_mut().for_each(|list| list.sort());
+            out
+        }
+        fn indexed(data: &WorldData) -> BTreeMap<String, Vec<String>> {
+            let mut out = BTreeMap::new();
+            for shard in &data.children {
+                for (parent, list) in shard.iter() {
+                    assert!(!list.is_empty(), "empty child list kept for {parent}");
+                    let mut list: Vec<String> = list.iter().map(|id| id.to_string()).collect();
+                    list.sort();
+                    let before = list.len();
+                    list.dedup();
+                    assert_eq!(before, list.len(), "duplicate child under {parent}");
+                    out.insert(parent.to_string(), list);
+                }
+            }
+            out
+        }
+        let mut nodes = vec![json!({"id":"root","class_name":"Folder","parent":null,"properties":{}})];
+        for i in 0..20 {
+            let parent = if i == 0 { "root".to_owned() } else { format!("n{}", i / 3) };
+            nodes.push(json!({"id":format!("n{i}"),"class_name":"Folder","parent":parent,"properties":{}}));
+        }
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":0,"nodes":nodes})).unwrap();
+        assert_eq!(indexed(&store.data), scanned(&store.data));
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut sequence = 0;
+        for _batch in 0..600 {
+            let kept = Arc::clone(&store.data);
+            let kept_index = indexed(&kept);
+            let mut actions = Vec::new();
+            for _ in 0..1 + next(8) {
+                sequence += 1;
+                let id = format!("n{}", next(60));
+                let parent = match next(5) {
+                    0 => json!(null),
+                    1 => json!(format!("ghost{}", next(3))),
+                    _ => json!(format!("n{}", next(60))),
+                };
+                actions.push(match next(4) {
+                    0 => json!({"kind":"create","sequence":sequence,"node":{"id":id,"class_name":"Folder","parent":parent,"properties":{}}}),
+                    1 | 2 => json!({"kind":"set","sequence":sequence,"id":id,"fields":{"Parent":parent}}),
+                    _ => json!({"kind":"remove","sequence":sequence,"id":id}),
+                });
+            }
+            store
+                .apply_delta(&json!({"version":1,"delta":true,"sequence":sequence,"actions":actions}))
+                .unwrap();
+            assert_eq!(indexed(&store.data), scanned(&store.data));
+            let mut visited = Vec::new();
+            store.view().for_each_node(|node| visited.push(node.id().to_owned()));
+            let in_order: Vec<String> = store.data.order.iter().flatten()
+                .filter(|id| store.data.get(id).is_some()).map(|id| id.to_string()).collect();
+            assert_eq!(visited, in_order);
+            assert_eq!(indexed(&kept), kept_index);
+            assert_eq!(indexed(&kept), scanned(&kept));
+        }
+        // Removing a subtree removes everything below it, orphans of a missing parent included.
+        let ids: Vec<String> = store.data.shards.iter().flat_map(|s| s.values().map(|n| n.id.to_string())).collect();
+        for id in ids {
+            if store.data.get(&id).is_some() {
+                let below = scanned(&store.data).get(&id).cloned().unwrap_or_default();
+                sequence += 1;
+                store.apply_delta(&json!({"version":1,"delta":true,"sequence":sequence,"actions":[{"kind":"remove","sequence":sequence,"id":id}]})).unwrap();
+                assert!(store.data.get(&id).is_none());
+                assert!(below.iter().all(|child| store.data.get(child).is_none()));
+                assert_eq!(indexed(&store.data), scanned(&store.data));
+            }
+        }
+    }
 
     fn fixture() -> Value {
         serde_json::from_str(include_str!("../../tests/fixtures/world_snapshot.json")).unwrap()

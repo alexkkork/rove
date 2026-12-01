@@ -4,7 +4,7 @@ import { Switch } from "../components/Controls";
 import { Icon, type IconName } from "../components/Icon";
 import { accountLabel, useStore } from "../lib/store";
 import type { Accent } from "../lib/types";
-import { Coach, MusicToggle, VoiceToggle } from "./Coach";
+import { AccentPicker, Coach, MusicToggle, VoiceToggle } from "./Coach";
 import { music, playSfx } from "../lib/sound";
 import type { VoiceId } from "./lines";
 import { hush, say as speak } from "./voice";
@@ -83,7 +83,7 @@ export function Tour() {
               </motion.div>
             </AnimatePresence>
             <Progress stage={stage} />
-            <div className="ts-voice"><MusicToggle className="iconbtn" /><VoiceToggle className="iconbtn" /></div>
+            <div className="ts-voice"><AccentPicker /><MusicToggle className="iconbtn" /><VoiceToggle className="iconbtn" /></div>
           </motion.div>
         )}
       </AnimatePresence>

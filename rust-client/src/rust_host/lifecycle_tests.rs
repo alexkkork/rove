@@ -239,6 +239,23 @@ fn executor_and_engine_environments_are_distinct_and_script_scopes_are_clean() {
 }
 
 #[test]
+fn script_environment_has_roblox_proxy_and_metatable_globals() {
+    let snapshot = json!({"nodes":[{"id":"root","class_name":"DataModel","name":"game","server_owned":true}]});
+    let (lua, _world) = session(&snapshot);
+    // Janitor (in HD Admin and many games) does this at load time.
+    let ok = lua
+        .load(r#"
+            local engine = getrenv()
+            local p = engine.newproxy(true)
+            engine.getmetatable(p).__tostring = function() return "IndicesReference" end
+            return tostring(p), engine.getmetatable(setmetatable({}, {__metatable = "locked"}))
+        "#)
+        .eval::<(String, String)>()
+        .unwrap();
+    assert_eq!(ok, ("IndicesReference".into(), "locked".into()));
+}
+
+#[test]
 fn engine_service_globals_follow_late_world_refreshes() {
     let snapshot = json!({
         "nodes":[
@@ -726,4 +743,124 @@ fn reconcile_over_projected_world_keeps_untouched_records_unmaterialized() {
     let after = world.borrow().nodes.materialized_count();
     // Reconcile only inspects script records through the node index.
     assert!(after <= before + 1, "reconcile materialized {before} -> {after} of {} nodes", world.borrow().nodes.len());
+}
+
+#[test]
+fn catalog_bytecode_is_compressed_at_rest_and_round_trips_exactly() {
+    use crate::rust_host::world::CatalogEntry;
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    // Repetitive, like real bytecode (repeated opcodes, constants, names).
+    let big: Vec<u8> = (0..20_000u32).map(|i| (i % 7) as u8 * 3 + (i % 5) as u8).collect();
+    let entry = json!({"class_name":"ModuleScript","bytecode_hex":hex(&big),"provenance":"verified_bytecode"});
+    let stored = CatalogEntry::from_json(entry.clone()).unwrap();
+    assert!(stored.has_code());
+    assert!(stored.stored_bytecode_len() * 4 <= big.len(), "{} of {}", stored.stored_bytecode_len(), big.len());
+    assert_eq!(stored.to_json(), entry);
+
+    // Small or incompressible bytecode stays as it arrived.
+    let small: Vec<u8> = (0..100u8).collect();
+    let entry = json!({"bytecode_hex":hex(&small)});
+    let stored = CatalogEntry::from_json(entry.clone()).unwrap();
+    assert_eq!(stored.stored_bytecode_len(), small.len());
+    assert_eq!(stored.to_json(), entry);
+    let mut seed = 1u64;
+    let noise: Vec<u8> = (0..4096).map(|_| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1); (seed >> 56) as u8 }).collect();
+    let entry = json!({"bytecode_hex":hex(&noise)});
+    let stored = CatalogEntry::from_json(entry.clone()).unwrap();
+    assert_eq!(stored.stored_bytecode_len(), noise.len());
+    assert_eq!(stored.to_json(), entry);
+
+    // Empty bytecode is no code.
+    assert!(!CatalogEntry::from_json(json!({"bytecode_hex":""})).unwrap().has_code());
+}
+
+#[test]
+fn deprecated_aliases_and_compat_members_resolve_like_roblox() {
+    let snapshot = json!({"nodes":[{"id":"root","class_name":"DataModel","name":"game","server_owned":true}]});
+    let (lua, world) = session(&snapshot);
+    super::super::compat_members::install(&world);
+    let ok: bool = lua
+        .load(r#"
+            local p = Instance.new("Part")
+            local v = Instance.new("Vector3Value")
+            v.Parent = p
+            assert(type(p.clone) == "function" and typeof(p:clone()) == "Instance")
+            assert(#p:children() == 1 and #p:getChildren() == 1)
+            assert(p:findFirstChild("Value") == v)
+            v:remove()
+            assert(v.Parent == nil)
+            p:Clone():destroy()
+            local team = Instance.new("Team")
+            assert(#team:GetPlayers() == 0)
+            local frame = Instance.new("Frame")
+            assert(type(frame.TweenPosition) == "function")
+            return true
+        "#)
+        .eval()
+        .unwrap();
+    assert!(ok);
+}
+
+#[test]
+fn diag_host_error_shape_in_pcall() {
+    let snapshot = json!({"nodes":[{"id":"root","class_name":"DataModel","name":"game","server_owned":true}]});
+    let (lua, _world) = session(&snapshot);
+    let out: String = lua
+        .load(r#"
+            local ok, e = pcall(Instance.new, "NotAClass")
+            return type(e) .. "|" .. tostring(e)
+        "#)
+        .eval()
+        .unwrap();
+    println!("DIAGSHAPE {out}");
+}
+
+#[test]
+fn ancestor_memo_matches_walking_each_start() {
+    fn walk(world: &World, id: &str, class: &str) -> bool {
+        let mut cursor = world.nodes.parent(id).flatten();
+        let mut steps = 0usize;
+        while let Some(current) = cursor {
+            let Some(node_class) = world.nodes.class_name(&current) else { break };
+            if node_class == class {
+                return true;
+            }
+            steps += 1;
+            if steps > world.nodes.len() {
+                break;
+            }
+            cursor = world.nodes.parent(&current).flatten();
+        }
+        false
+    }
+    let node = |id: &str, class: &str, parent: Option<&str>| {
+        json!({"id": id, "class_name": class, "name": id, "parent": parent, "properties": {}})
+    };
+    let snapshot = json!({"version": 1, "sequence": 0, "nodes": [
+        node("game", "DataModel", None),
+        node("ws", "Workspace", Some("game")),
+        node("actor", "Actor", Some("ws")),
+        node("m1", "Model", Some("actor")),
+        node("s1", "LocalScript", Some("m1")),
+        node("m2", "Model", Some("ws")),
+        node("s2", "LocalScript", Some("m2")),
+        node("loose", "Folder", None),
+        node("s3", "Script", Some("loose")),
+        node("orphan", "LocalScript", Some("missing")),
+        node("c1", "Folder", Some("c2")),
+        node("c2", "Folder", Some("c1")),
+        node("s4", "LocalScript", Some("c1")),
+    ]});
+    let world = World::from_snapshot(&snapshot, None).unwrap();
+    let ids = ["game", "ws", "actor", "m1", "s1", "m2", "s2", "loose", "s3", "orphan", "c1", "c2", "s4", "nope"];
+    for order in [ids.to_vec(), ids.iter().rev().copied().collect()] {
+        let mut memo = AncestorMemo::default();
+        for _ in 0..2 {
+            for id in &order {
+                for class in ["DataModel", "Actor"] {
+                    assert_eq!(memo.has_ancestor_class(&world, id, class), walk(&world, id, class), "{id} {class}");
+                }
+            }
+        }
+    }
 }

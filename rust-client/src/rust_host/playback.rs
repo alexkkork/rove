@@ -64,7 +64,16 @@ impl UserData for TweenInfo {
         fields.add_field_method_get("DelayTime", |_, s| Ok(s.delay));
     }
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_meta_method(MetaMethod::ToString, |_, _, ()| Ok("TweenInfo"));
+        methods.add_meta_method(MetaMethod::ToString, |_, s, ()| {
+            Ok(super::sequences::tween_info_text(&super::sequences::TweenInfo {
+                time: s.time,
+                style: s.style,
+                direction: s.direction,
+                repeats: s.repeats,
+                reverses: s.reverses,
+                delay: s.delay,
+            }))
+        });
         methods.add_meta_method(MetaMethod::Eq, |_, a, b: AnyUserData| {
             if let Ok(other) = b.borrow::<Self>() {
                 return Ok(a == &*other);
@@ -128,79 +137,15 @@ fn enum_id(value: &Value, kind: &str, names: &[&str]) -> mlua::Result<i32> {
         .ok_or_else(|| err(format!("Enum.{kind} expected")))
 }
 fn tween_info_new(lua: &Lua, args: MultiValue) -> mlua::Result<AnyUserData> {
-    let a = args.into_vec();
-    if a.len() > 6 {
-        return Err(err("TweenInfo.new accepts at most 6 arguments"));
-    }
-    let number = |i: usize, default: f64| -> mlua::Result<f64> {
-        match a.get(i) {
-            None | Some(Value::Nil) => Ok(default),
-            Some(Value::Number(n)) => Ok(*n),
-            Some(Value::Integer(n)) => Ok(*n as f64),
-            _ => Err(err("TweenInfo number expected")),
-        }
-    };
-    let time = number(0, 1.)?;
-    let delay = number(5, 0.)?;
-    if !time.is_finite()
-        || time < 0.
-        || time > 86400.
-        || !delay.is_finite()
-        || delay < 0.
-        || delay > 86400.
-    {
-        return Err(err(
-            "TweenInfo time and delay must be finite and within 86400 seconds",
-        ));
-    }
-    let style = if a.get(1).is_none_or(|v| matches!(v, Value::Nil)) {
-        3
-    } else {
-        enum_id(
-            &a[1],
-            "EasingStyle",
-            &[
-                "Linear",
-                "Sine",
-                "Back",
-                "Quad",
-                "Quart",
-                "Quint",
-                "Bounce",
-                "Elastic",
-                "Exponential",
-                "Circular",
-                "Cubic",
-            ],
-        )?
-    };
-    let direction = if a.get(2).is_none_or(|v| matches!(v, Value::Nil)) {
-        1
-    } else {
-        enum_id(&a[2], "EasingDirection", &["In", "Out", "InOut"])?
-    };
-    let repeats = match a.get(3) {
-        None | Some(Value::Nil) => 0,
-        Some(Value::Integer(n)) if *n >= -1 && *n <= i32::MAX as i64 => *n as i32,
-        Some(Value::Number(n))
-            if n.is_finite() && n.fract() == 0. && *n >= -1. && *n <= i32::MAX as f64 =>
-        {
-            *n as i32
-        }
-        _ => return Err(err("TweenInfo.RepeatCount must be an integer >= -1")),
-    };
-    let reverses = match a.get(4) {
-        None | Some(Value::Nil) => false,
-        Some(Value::Boolean(b)) => *b,
-        _ => return Err(err("TweenInfo.Reverses must be a boolean")),
-    };
+    // Argument rules are shared with the standalone TweenInfo (Roblox-checked).
+    let info = super::sequences::parse_tween_info(&args.into_vec())?;
     lua.create_userdata(TweenInfo {
-        time,
-        style,
-        direction,
-        repeats,
-        reverses,
-        delay,
+        time: info.time,
+        style: info.style,
+        direction: info.direction,
+        repeats: info.repeats,
+        reverses: info.reverses,
+        delay: info.delay,
     })
 }
 
@@ -357,7 +302,7 @@ impl UserData for TweenHandle {
                 s.last_error = None;
                 let mut starts = Vec::with_capacity(s.goals.len());
                 for (key, goal) in &s.goals {
-                    let start = world::get_property(&s.world, &s.target, key)?;
+                    let start = full_cframe(world::get_property(&s.world, &s.target, key)?);
                     if !compatible(&start, goal) {
                         return Err(err("Tween target property changed type"));
                     }
@@ -429,7 +374,13 @@ fn extract_tween_info(value: &Value) -> mlua::Result<TweenInfo> {
         return Err(err("TweenInfo expected"));
     };
     if let Ok(info) = u.borrow::<TweenInfo>() {
-        return Ok(info.clone());
+        // TweenInfo.new keeps NaN, negative and infinite times (as Roblox
+        // does); the tween clock treats them as instant / very long.
+        let mut info = info.clone();
+        let sane = |v: f64| if v.is_nan() || v < 0. { 0. } else { v.min(1e9) };
+        info.time = sane(info.time);
+        info.delay = sane(info.delay);
+        return Ok(info);
     }
     if let Ok(seq_info) = u.borrow::<super::sequences::TweenInfo>() {
         if !seq_info.time.is_finite()
@@ -487,11 +438,16 @@ fn tween_create(
         if key.is_empty() || key.len() > 128 || values.len() >= TWEEN_GOAL_LIMIT {
             return Err(err("Tween goals exceed property limits"));
         }
-        let goal = values::to_json(lua, &value)?;
-        let start = world::get_property(ctx, &target, &key)?;
+        // Received CFrames (properties and attributes) can carry a compact
+        // rotation id or packed quaternion; tween between full matrices.
+        let goal = full_cframe(values::to_json(lua, &value)?);
+        let start = full_cframe(world::get_property(ctx, &target, &key)?);
         if !compatible(&start, &goal) {
+            let shown = |v: &serde_json::Value| v.to_string().chars().take(160).collect::<String>();
             return Err(err(format!(
-                "Tween goal for {key} must match an existing supported property"
+                "Tween goal for {key} must match an existing supported property (current {}, goal {})",
+                shown(&start),
+                shown(&goal)
             )));
         }
         values.push((key, goal));
@@ -639,6 +595,20 @@ fn parse_number_range_payload(v: &Json) -> Option<[f64; 2]> {
         return None;
     }
     Some([min, max])
+}
+fn full_cframe(value: Json) -> Json {
+    let Some(frame) = value
+        .get("$cframe")
+        .filter(|f| f.get("rotation").and_then(Json::as_array).is_none())
+    else {
+        return value;
+    };
+    match (crate::live_physics::parse_frame_rotation(frame), frame.get("position")) {
+        (Some(rotation), Some(position)) => {
+            serde_json::json!({"$cframe": {"position": position, "rotation": rotation}})
+        }
+        _ => value,
+    }
 }
 fn parse_cframe_payload(v: &Json) -> Option<([f64; 3], [f64; 9])> {
     let obj = v.as_object()?;
@@ -983,6 +953,7 @@ struct SoundState {
 #[derive(Clone)]
 struct TrackState {
     id: String,
+    name: String,
     world: WorldRef,
     animator: String,
     animation: String,
@@ -2055,6 +2026,11 @@ fn queue_animation_intent(
     parameters: Json,
 ) -> mlua::Result<()> {
     let ctx = &track.world;
+    // Server-played tracks mirrored from the Animator's replicated state are
+    // the server's own: echoing them back would make the server play them twice.
+    if track.id.starts_with(REPLICATED_TRACK_PREFIX) {
+        return Ok(());
+    }
     if !animator_is_local_character(ctx, &track.animator) {
         return Ok(());
     }
@@ -2168,9 +2144,84 @@ fn fire_animation_frames(
 struct TrackHandle {
     state: Rc<RefCell<TrackState>>,
 }
+/// The one userdata for a track: Roblox hands out the same AnimationTrack
+/// object from LoadAnimation, GetPlayingAnimationTracks and AnimationPlayed,
+/// so `track == other` holds. Kept in a weak-valued registry table keyed by
+/// the track's address.
+fn track_userdata(lua: &Lua, state: &Rc<RefCell<TrackState>>) -> mlua::Result<AnyUserData> {
+    const KEY: &str = "Rove.AnimationTrackHandles";
+    let cache: mlua::Table = match lua.named_registry_value::<Option<mlua::Table>>(KEY)? {
+        Some(t) => t,
+        None => {
+            let t = lua.create_table()?;
+            let meta = lua.create_table()?;
+            meta.raw_set("__mode", "v")?;
+            t.set_metatable(Some(meta))?;
+            lua.set_named_registry_value(KEY, &t)?;
+            t
+        }
+    };
+    let key = mlua::LightUserData(Rc::as_ptr(state) as *mut std::ffi::c_void);
+    if let Some(ud) = cache.raw_get::<Option<AnyUserData>>(key)? {
+        if ud.borrow::<TrackHandle>().is_ok_and(|h| Rc::ptr_eq(&h.state, state)) {
+            return Ok(ud);
+        }
+    }
+    let ud = lua.create_userdata(TrackHandle { state: state.clone() })?;
+    cache.raw_set(key, &ud)?;
+    Ok(ud)
+}
+fn track_attributes(lua: &Lua, ud: &AnyUserData) -> mlua::Result<mlua::Table> {
+    if let Some(t) = ud.named_user_value::<Option<mlua::Table>>("attributes")? {
+        return Ok(t);
+    }
+    let t = lua.create_table()?;
+    ud.set_named_user_value("attributes", &t)?;
+    Ok(t)
+}
+fn stop_track(lua: &Lua, s: &TrackHandle, fade: Option<f64>) -> mlua::Result<()> {
+    let mut t = s.state.borrow_mut();
+    let fade = fade.unwrap_or(0.1);
+    if !fade.is_finite() || fade < 0. || fade > 1e6 {
+        return Err(err("fade must be finite and nonnegative"));
+    }
+    if !t.playing {
+        return Ok(());
+    }
+    let was_playing = t.playing;
+    t.playing = false;
+    t.active = was_playing && fade > 0.;
+    t.fade_from = t.weight;
+    t.target_weight = 0.;
+    t.fade_duration = fade;
+    t.fade_elapsed = 0.;
+    if t.fade_duration == 0. {
+        t.weight = 0.;
+    }
+    let snapshot = t.clone();
+    drop(t);
+    if was_playing {
+        queue_animation_intent(lua, &snapshot, "Stop", json!({"fade_time":fade}))?;
+        playback_event(lua, &snapshot.world, &snapshot.id, "Stopped", vec![])?;
+    }
+    if was_playing && fade == 0. {
+        playback_event(lua, &snapshot.world, &snapshot.id, "Ended", vec![])?;
+    }
+    Ok(())
+}
+
 impl UserData for TrackHandle {
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
-        f.add_meta_field("__type", "AnimationTrack");
+        // AnimationTrack is an Instance in Roblox: typeof says "Instance".
+        f.add_meta_field("__type", "Instance");
+        f.add_field_method_get("Name", |_, s| Ok(s.state.borrow().name.clone()));
+        f.add_field_method_set("Name", |_, s, name: String| {
+            s.state.borrow_mut().name = name;
+            Ok(())
+        });
+        f.add_field_method_get("ClassName", |_, _| Ok("AnimationTrack"));
+        f.add_field_method_get("Parent", |_, _| Ok(Value::Nil));
+        f.add_field_method_get("Archivable", |_, _| Ok(true));
         f.add_field_method_get("IsPlaying", |_, s| Ok(s.state.borrow().playing));
         f.add_field_method_get("TimePosition", |_, s| Ok(s.state.borrow().position));
         f.add_field_method_get("Length", |_, s| Ok(s.state.borrow().length.unwrap_or(0.)));
@@ -2261,11 +2312,22 @@ impl UserData for TrackHandle {
             "Play",
             |lua, s, (fade, weight, speed): (Option<f64>, Option<f64>, Option<f64>)| {
                 let mut t = s.state.borrow_mut();
-                if lua
+                // Like Roblox, a track whose asset failed to load does not
+                // throw on Play: it warns once and stays stopped, so a single
+                // bad asset can't kill the character's Animate script.
+                let failure = lua
                     .app_data_ref::<Store>()
-                    .is_some_and(|store| store.animation_errors.contains_key(&t.reference))
-                {
-                    return Err(err("animation asset failed to load"));
+                    .and_then(|store| store.animation_errors.get(&t.reference).cloned());
+                if let Some(failure) = failure {
+                    let world = t.world.clone();
+                    let reference = t.reference.clone();
+                    drop(t);
+                    super::source_helpers::engine_warning(
+                        lua,
+                        &world,
+                        &format!("Failed to load animation with sanitized ID {reference}: {failure}"),
+                    )?;
+                    return Ok(());
                 }
                 let fade = fade.unwrap_or(0.1);
                 let weight = weight.unwrap_or(1.);
@@ -2302,9 +2364,7 @@ impl UserData for TrackHandle {
                     "Play",
                     json!({"fade_time":fade,"weight":weight,"speed":speed}),
                 )?;
-                let track_value = Value::UserData(lua.create_userdata(TrackHandle {
-                    state: s.state.clone(),
-                })?);
+                let track_value = Value::UserData(track_userdata(lua, &s.state)?);
                 playback_event(
                     lua,
                     &snapshot.world,
@@ -2330,35 +2390,49 @@ impl UserData for TrackHandle {
                 Ok(())
             },
         );
-        m.add_method("Stop", |lua, s, fade: Option<f64>| {
-            let mut t = s.state.borrow_mut();
-            let fade = fade.unwrap_or(0.1);
-            if !fade.is_finite() || fade < 0. || fade > 1e6 {
-                return Err(err("fade must be finite and nonnegative"));
+        // AnimationTrack is an Instance: Animate destroys the tracks it
+        // replaces. Destroying stops the track at once.
+        m.add_method("Destroy", |lua, s, ()| stop_track(lua, s, Some(0.)));
+        m.add_method("Stop", |lua, s, fade: Option<f64>| stop_track(lua, s, fade));
+        // The Instance side of AnimationTrack. A track has no parent and no
+        // children; attributes live on the (cached, unique) userdata itself.
+        m.add_meta_method(MetaMethod::ToString, |_, s, ()| Ok(s.state.borrow().name.clone()));
+        m.add_method("IsA", |_, _, class: String| {
+            Ok(matches!(class.as_str(), "AnimationTrack" | "Instance"))
+        });
+        for name in [
+            "FindFirstChild",
+            "FindFirstChildOfClass",
+            "FindFirstChildWhichIsA",
+            "FindFirstAncestor",
+            "FindFirstAncestorOfClass",
+            "FindFirstAncestorWhichIsA",
+            "FindFirstDescendant",
+        ] {
+            m.add_method(name, |_, _, _: MultiValue| Ok(Value::Nil));
+        }
+        m.add_method("GetChildren", |lua, _, ()| lua.create_table());
+        m.add_method("GetDescendants", |lua, _, ()| lua.create_table());
+        m.add_method("GetTags", |lua, _, ()| lua.create_table());
+        m.add_method("HasTag", |_, _, _: MultiValue| Ok(false));
+        m.add_method("GetFullName", |_, s, ()| Ok(s.state.borrow().name.clone()));
+        m.add_method("IsDescendantOf", |_, _, _: MultiValue| Ok(false));
+        m.add_method("IsAncestorOf", |_, _, _: MultiValue| Ok(false));
+        m.add_method("ClearAllChildren", |_, _, ()| Ok(()));
+        m.add_method("Destroy", |lua, s, ()| stop_track(lua, s, Some(0.)));
+        m.add_function("GetAttribute", |lua, (ud, key): (AnyUserData, String)| {
+            track_attributes(lua, &ud)?.raw_get::<Value>(key)
+        });
+        m.add_function("SetAttribute", |lua, (ud, key, value): (AnyUserData, String, Value)| {
+            track_attributes(lua, &ud)?.raw_set(key, value)
+        });
+        m.add_function("GetAttributes", |lua, ud: AnyUserData| {
+            let out = lua.create_table()?;
+            for pair in track_attributes(lua, &ud)?.pairs::<Value, Value>() {
+                let (k, v) = pair?;
+                out.raw_set(k, v)?;
             }
-            if !t.playing {
-                return Ok(());
-            }
-            let was_playing = t.playing;
-            t.playing = false;
-            t.active = was_playing && fade > 0.;
-            t.fade_from = t.weight;
-            t.target_weight = 0.;
-            t.fade_duration = fade;
-            t.fade_elapsed = 0.;
-            if t.fade_duration == 0. {
-                t.weight = 0.;
-            }
-            let snapshot = t.clone();
-            drop(t);
-            if was_playing {
-                queue_animation_intent(lua, &snapshot, "Stop", json!({"fade_time":fade}))?;
-                playback_event(lua, &snapshot.world, &snapshot.id, "Stopped", vec![])?;
-            }
-            if was_playing && fade == 0. {
-                playback_event(lua, &snapshot.world, &snapshot.id, "Ended", vec![])?;
-            }
-            Ok(())
+            Ok(out)
         });
         m.add_method("AdjustSpeed", |lua, s, speed: f64| {
             if !speed.is_finite() || speed.abs() > 1e6 {
@@ -2485,18 +2559,14 @@ fn animator_load(
     if !world::is_a(ctx, &animation, "Animation") {
         return Err(err("LoadAnimation expects an Animation"));
     }
-    let workspace = ctx
-        .borrow()
-        .services
-        .get("Workspace")
-        .cloned()
-        .ok_or_else(|| err("Workspace is unavailable"))?;
+    // Roblox only requires the Animator to be in the DataModel (Animate
+    // preloads animations before the character is parented to Workspace).
     let mut current = Some(id.to_owned());
-    let mut in_workspace = false;
+    let mut in_game = false;
     let mut guard = 0;
     while let Some(node) = current {
-        if node == workspace {
-            in_workspace = true;
+        if ctx.borrow().nodes.class_name(&node) == Some("DataModel") {
+            in_game = true;
             break;
         }
         current = ctx.borrow().nodes.parent(&node).flatten();
@@ -2505,8 +2575,8 @@ fn animator_load(
             break;
         }
     }
-    if !in_workspace {
-        return Err(err("Animator must be in Workspace"));
+    if !in_game {
+        return Err(err("LoadAnimation requires the Animator object to be a descendant of the game object"));
     }
     let animator = animator_for(lua, ctx, id, true)?;
     let reference = animation_content_reference(ctx, &animation)?;
@@ -2519,9 +2589,17 @@ fn animator_load(
     if !reference.is_empty() {
         request_animation(&mut store, ctx, &reference)?;
     }
-    let track_id = format!("local-track-{}", store.tracks.len() + 1);
+    // A counter, not the live count: ids must stay unique after pruning,
+    // since a track's signals are keyed by its id.
+    static NEXT_TRACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let track_id = format!(
+        "local-track-{}",
+        NEXT_TRACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let name = ctx.borrow().nodes.peek(&animation).map(|n| n.name.to_string()).unwrap_or_else(|| "Animation".into());
     let state = Rc::new(RefCell::new(TrackState {
         id: track_id,
+        name,
         world: ctx.clone(),
         animator,
         animation,
@@ -2556,9 +2634,7 @@ fn animator_load(
     }));
     store.tracks.push(state.clone());
     drop(store);
-    Ok(MultiValue::from_vec(vec![Value::UserData(
-        lua.create_userdata(TrackHandle { state })?,
-    )]))
+    Ok(MultiValue::from_vec(vec![Value::UserData(track_userdata(lua, &state)?)]))
 }
 fn animator_for(lua: &Lua, ctx: &WorldRef, id: &str, create: bool) -> mlua::Result<String> {
     if world::is_a(ctx, id, "Animator") {
@@ -2593,9 +2669,7 @@ fn animator_playing(
         if animator.as_deref() == Some(t.animator.as_str()) && t.active {
             table.raw_set(
                 i,
-                Value::UserData(lua.create_userdata(TrackHandle {
-                    state: track.clone(),
-                })?),
+                Value::UserData(track_userdata(lua, track)?),
             )?;
             i += 1;
         }
@@ -2617,11 +2691,7 @@ fn animator_find_track(
     for track in &store.tracks {
         let t = track.borrow();
         if animator.as_deref() == Some(t.animator.as_str()) && t.reference == reference {
-            return Ok(MultiValue::from_vec(vec![Value::UserData(
-                lua.create_userdata(TrackHandle {
-                    state: track.clone(),
-                })?,
-            )]));
+            return Ok(MultiValue::from_vec(vec![Value::UserData(track_userdata(lua, track)?)]));
         }
     }
     Ok(MultiValue::from_vec(vec![Value::Nil]))
@@ -2692,6 +2762,9 @@ fn complete_loaded_one(lua: &Lua, response: &Json) -> mlua::Result<()> {
     }
     Ok(())
 }
+
+/// Bytes of loaded animation clips one VM may hold.
+const ANIMATION_CLIP_BUDGET: usize = 128 * 1024 * 1024;
 
 fn complete_animation_entries(lua: &Lua, entries: &[Json]) -> mlua::Result<()> {
     if entries.len() > 32 {
@@ -2795,7 +2868,9 @@ fn complete_animation_entries(lua: &Lua, entries: &[Json]) -> mlua::Result<()> {
                     .map_err(|_| err("animation clip serialization failed"))?
                     .len(),
             );
-            if total > 16 * 1024 * 1024 - store.animation_clip_bytes {
+            // Counted as clip JSON, well above the compiled size: the default
+            // Animate script alone loads 28 animations (about 20 MB of JSON).
+            if total > ANIMATION_CLIP_BUDGET.saturating_sub(store.animation_clip_bytes) {
                 return Err(err("animation timeline cache limit exceeded"));
             }
             validated.push((
@@ -2936,6 +3011,7 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
             "playback elapsed must be finite and between 0 and 86400 seconds",
         ));
     }
+    sync_replicated_tracks(lua, ctx, elapsed)?;
     let mut store = ensure_store(lua);
     store.clock += elapsed;
     for state in &store.tweens {
@@ -3270,3 +3346,186 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
 #[cfg(test)]
 #[path = "playback_tests.rs"]
 mod tests;
+
+
+// ---------------------------------------------------------------------------
+// Server-played animation tracks.
+//
+// When a server Script plays an animation, Roblox replicates the track to the
+// clients as Animator properties: `AnimationId<n>` (the asset id, -1 for a
+// free slot), `AnimTrackPlayState<n>`, `AnimTrackWeight<n>` and
+// `AnimTrackMetadata<n>`. A Roblox client turns each slot into an
+// AnimationTrack that plays on the rig and is listed by
+// GetPlayingAnimationTracks. Rove mirrors them the same way.
+
+const REPLICATED_TRACK_PREFIX: &str = "replicated-track-";
+const REPLICATED_SYNC_INTERVAL: f64 = 0.1;
+const REPLICATED_MAX_SLOTS: u32 = 32;
+const REPLICATED_MAX_ANIMATORS: usize = 128;
+
+struct ReplicatedSlot {
+    asset: i64,
+    track: Rc<RefCell<TrackState>>,
+    playing: bool,
+    speed: f64,
+    weight: f64,
+}
+
+#[derive(Default)]
+struct ReplicatedTracks {
+    since_sync: f64,
+    next_id: u64,
+    slots: HashMap<(String, u32), ReplicatedSlot>,
+}
+
+fn replicated_field<'a>(value: &'a Option<Json>, outer: &str) -> Option<&'a Json> {
+    value.as_ref().and_then(|v| v.get(outer))
+}
+
+fn sync_replicated_tracks(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
+    {
+        if lua.app_data_ref::<ReplicatedTracks>().is_none() {
+            lua.set_app_data(ReplicatedTracks::default());
+        }
+        let mut state = lua.app_data_mut::<ReplicatedTracks>().expect("replicated tracks");
+        state.since_sync += elapsed;
+        if state.since_sync < REPLICATED_SYNC_INTERVAL {
+            return Ok(());
+        }
+        state.since_sync = 0.;
+    }
+    let animators: Vec<String> = {
+        let world = ctx.borrow();
+        world
+            .nodes
+            .class_ids("Animator")
+            .into_iter()
+            .filter(|id| world.nodes.is_live(id))
+            .take(REPLICATED_MAX_ANIMATORS)
+            .collect()
+    };
+    let mut seen: HashSet<(String, u32)> = HashSet::new();
+    for animator in &animators {
+        for slot in 0..REPLICATED_MAX_SLOTS {
+            let Some(asset) = world::stored_property(ctx, animator, &format!("AnimationId{slot}")) else {
+                // Slots are filled from 0 upwards; a missing one ends the list.
+                break;
+            };
+            let asset = asset.as_i64().or_else(|| asset.as_f64().map(|f| f as i64)).unwrap_or(-1);
+            if asset <= 0 {
+                continue;
+            }
+            let play = world::stored_property(ctx, animator, &format!("AnimTrackPlayState{slot}"));
+            let weight = world::stored_property(ctx, animator, &format!("AnimTrackWeight{slot}"));
+            let meta = world::stored_property(ctx, animator, &format!("AnimTrackMetadata{slot}"));
+            let play = replicated_field(&play, "anim_track_play_state");
+            let weight = replicated_field(&weight, "anim_track_weight");
+            let meta = replicated_field(&meta, "anim_track_metadata");
+            let playing = play.and_then(|p| p.get("playing")).and_then(Json::as_bool).unwrap_or(false);
+            let speed = play.and_then(|p| p.get("playback_speed")).and_then(Json::as_f64).unwrap_or(1.);
+            let target = weight.and_then(|w| w.get("weight_target")).and_then(Json::as_f64).unwrap_or(1.);
+            let fade = weight.and_then(|w| w.get("weighted_fade_time")).and_then(Json::as_f64).unwrap_or(0.);
+            let looped = meta.and_then(|m| m.get("looped")).and_then(Json::as_bool);
+            let priority = meta.and_then(|m| m.get("priority")).and_then(Json::as_i64);
+            let key = (animator.clone(), slot);
+            seen.insert(key.clone());
+            sync_slot(lua, ctx, key, asset, playing, speed, target, fade, looped, priority)?;
+        }
+    }
+    // Slots the server freed (or whose Animator went away) stop their track.
+    let stale: Vec<ReplicatedSlot> = {
+        let mut state = lua.app_data_mut::<ReplicatedTracks>().expect("replicated tracks");
+        let keys: Vec<(String, u32)> = state.slots.keys().filter(|k| !seen.contains(*k)).cloned().collect();
+        keys.into_iter().filter_map(|k| state.slots.remove(&k)).collect()
+    };
+    for slot in stale {
+        if slot.playing {
+            let handle = TrackHandle { state: slot.track.clone() };
+            stop_track(lua, &handle, Some(0.1))?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_slot(
+    lua: &Lua,
+    ctx: &WorldRef,
+    key: (String, u32),
+    asset: i64,
+    playing: bool,
+    speed: f64,
+    weight: f64,
+    fade: f64,
+    looped: Option<bool>,
+    priority: Option<i64>,
+) -> mlua::Result<()> {
+    let existing = {
+        let state = lua.app_data_ref::<ReplicatedTracks>().expect("replicated tracks");
+        state.slots.get(&key).map(|s| (s.asset, s.track.clone(), s.playing, s.speed, s.weight))
+    };
+    let (track, was_playing, old_speed, old_weight) = match existing {
+        Some((old_asset, track, was_playing, old_speed, old_weight)) if old_asset == asset => {
+            (track, was_playing, old_speed, old_weight)
+        }
+        other => {
+            // A new asset in this slot: the old track (if any) is done.
+            if let Some((_, old, was_playing, _, _)) = other {
+                if was_playing {
+                    stop_track(lua, &TrackHandle { state: old }, Some(0.1))?;
+                }
+            }
+            let animation = world::create_instance(lua, ctx, "Animation", None)?;
+            let Some(animation_id) = world::instance_id(&animation) else {
+                return Ok(());
+            };
+            world::set_property(lua, ctx, &animation_id, "AnimationId", json!(format!("rbxassetid://{asset}")))?;
+            let loaded = match animator_load(lua, ctx, &key.0, MultiValue::from_vec(vec![animation])) {
+                Ok(v) => v,
+                // An Animator outside the DataModel, or the track limit: skip
+                // this slot until the next sync.
+                Err(_) => return Ok(()),
+            };
+            let Some(Value::UserData(ud)) = loaded.into_iter().next() else {
+                return Ok(());
+            };
+            let track = ud.borrow::<TrackHandle>()?.state.clone();
+            let next = {
+                let mut state = lua.app_data_mut::<ReplicatedTracks>().expect("replicated tracks");
+                state.next_id += 1;
+                state.next_id
+            };
+            track.borrow_mut().id = format!("{REPLICATED_TRACK_PREFIX}{next}");
+            (track, false, f64::NAN, f64::NAN)
+        }
+    };
+    {
+        let mut t = track.borrow_mut();
+        if let Some(looped) = looped {
+            t.looped = looped;
+            t.loop_override = true;
+        }
+        if let Some(priority) = priority.and_then(|p| i32::try_from(p).ok()) {
+            t.priority = priority;
+            t.priority_override = true;
+        }
+    }
+    use mlua::ObjectLike as _;
+    let handle = Value::UserData(track_userdata(lua, &track)?);
+    let Value::UserData(ud) = &handle else { unreachable!() };
+    if playing && !was_playing {
+        ud.call_method::<()>("Play", (fade.max(0.), weight, speed))?;
+    } else if !playing && was_playing {
+        ud.call_method::<()>("Stop", fade.max(0.))?;
+    } else if playing {
+        if old_speed != speed {
+            ud.call_method::<()>("AdjustSpeed", speed)?;
+        }
+        if old_weight != weight {
+            ud.call_method::<()>("AdjustWeight", (weight, fade.max(0.)))?;
+        }
+    }
+    let mut state = lua.app_data_mut::<ReplicatedTracks>().expect("replicated tracks");
+    state.slots.insert(key, ReplicatedSlot { asset, track, playing, speed, weight });
+    Ok(())
+}

@@ -77,6 +77,22 @@ pub(super) fn emit(
             movement::state_item(lua, next)?,
         ]),
     )?;
+    // Seated(active, seatPart) carries the seat as its second argument.
+    if old == 13 || next == 13 {
+        let seat = world::get_property(ctx, id, "SeatPart")
+            .ok()
+            .and_then(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned))
+            .map(|seat| world::instance(lua, ctx, &seat))
+            .transpose()?
+            .unwrap_or(Value::Nil);
+        signals::fire(
+            lua,
+            ctx,
+            id,
+            "Seated",
+            MultiValue::from_vec(vec![Value::Boolean(next == 13), seat]),
+        )?;
+    }
     for (state, active) in [(old, false), (next, true)] {
         if let Some(event) = active_event(state) {
             signals::fire(

@@ -18,6 +18,11 @@ export function Toasts() {
               <div className="t-title">{t.title}</div>
               {t.body && <div className="t-body">{t.body}</div>}
             </div>
+            {t.action && (
+              <button className="btn sm" onClick={() => { t.action?.run(); dismiss(t.id); }}>
+                <Icon name={t.action.label === "report" ? "upload" : "copy"} size={13} /> {t.action.label}
+              </button>
+            )}
             <button className="iconbtn" onClick={() => dismiss(t.id)} aria-label="Dismiss">
               <Icon name="x" size={13} />
             </button>

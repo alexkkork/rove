@@ -148,6 +148,8 @@ pub struct PredictionFrame {
     pub ground_contacts: usize,
     /// Always false: only a new received snapshot can establish server state.
     pub server_acceptance_confirmed: bool,
+    /// This tick applied a script's CFrame write: the pose is new even with no step.
+    pub pivoted: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -269,11 +271,22 @@ struct PhysicsJobScheduler {
     skipped_intervals: u64,
 }
 
+/// How often the local character's movement is predicted and sent to the server, per
+/// second: 120 by default, so the server sees smooth movement; a Roblox client at its
+/// default 60 FPS uses 60 (`ROVE_PHYSICS_HZ=60`). Clamped to 30..=240.
+pub(crate) fn physics_hz() -> f64 {
+    std::env::var("ROVE_PHYSICS_HZ")
+        .ok()
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|hz| hz.is_finite())
+        .map_or(120.0, |hz| hz.clamp(30.0, 240.0))
+}
+
 impl Default for PhysicsJobScheduler {
     fn default() -> Self {
         Self {
             configured_interval_enabled: true,
-            configured_interval_seconds: 1.0 / 60.0,
+            configured_interval_seconds: 1.0 / physics_hz(),
             deadline_us: None,
             last_clock_us: None,
             admitted_jobs: 0,
@@ -297,16 +310,21 @@ impl PhysicsJobScheduler {
         }
         self.last_clock_us = Some(now_us);
         let deadline = *self.deadline_us.get_or_insert(now_us);
-        if now_us < deadline {
-            return Ok(false);
-        }
         let interval = if self.configured_interval_enabled {
             self.configured_interval_seconds
         } else {
             1.0 / 240.0
         };
         let interval_us = interval * 1_000_000.0;
-        let missed = ((now_us - deadline) as f64 / interval_us) as u64;
+        // Callers poll about once per interval with timer jitter; a poll that lands just
+        // before the deadline would otherwise lose the whole interval. Up to 15% (at most
+        // 2.5 ms) early is admitted; the deadline still advances by whole intervals, so
+        // the average rate is unchanged.
+        let tolerance_us = (interval_us * 0.15).min(2_500.0) as u64;
+        if now_us + tolerance_us < deadline {
+            return Ok(false);
+        }
+        let missed = (now_us.saturating_sub(deadline) as f64 / interval_us) as u64;
         self.deadline_us = Some(deadline + (interval_us * (missed + 1) as f64) as u64);
         self.skipped_intervals = self.skipped_intervals.saturating_add(missed);
         self.admitted_jobs = self.admitted_jobs.saturating_add(1);
@@ -732,6 +750,7 @@ impl LivePhysicsSimulator {
             velocity: self.state.velocity,
             grounded: self.state.grounded,
             fixed_steps: 0,
+            pivoted: false,
             simulated_seconds: 0.0,
             dropped_seconds: 0.0,
             ground_contacts: 0,
@@ -995,7 +1014,7 @@ fn pv_selector_matrix(selector: u64) -> Option<[f64; 9]> {
     basis_pair_matrix(PAIRS[selector as usize])
 }
 
-fn unpack_hex_quaternion_matrix(hex_str: &str) -> Option<[f64; 9]> {
+pub(crate) fn unpack_hex_quaternion_matrix(hex_str: &str) -> Option<[f64; 9]> {
     if hex_str.len() != 12 {
         return None;
     }
@@ -1040,7 +1059,7 @@ fn unpack_hex_quaternion_matrix(hex_str: &str) -> Option<[f64; 9]> {
     crate::physics_sender::validate_rotation(matrix).then_some(matrix)
 }
 
-fn parse_frame_rotation(frame: &serde_json::Value) -> Option<[f64; 9]> {
+pub(crate) fn parse_frame_rotation(frame: &serde_json::Value) -> Option<[f64; 9]> {
     if let Some(rot) = frame.get("rotation") {
         if let Some(r) = rot.as_array() {
             if r.len() != 9 {
@@ -1128,7 +1147,7 @@ pub fn received_snapshot(
         None,
         |character, root| {
             let (surfaces, server_owner_id) =
-                received_surfaces_excluding_and_terrain(view, class_parents, Some(character), Some(root));
+                received_surfaces_excluding_and_terrain(view, class_parents, Some(character), Some(root), None);
             (surfaces.into(), server_owner_id)
         },
     )?;
@@ -1399,6 +1418,50 @@ fn resolve_snapshot_parts(
     })
 }
 
+/// `is_descendant_of` for many instances in one pass over an unchanged view. `known` holds,
+/// for nodes already passed, how many parent steps lie between them and `ancestor` (None:
+/// their chain ends without it), so instances that share a model stop at the first known
+/// ancestor and still get exactly the plain walk's answer, 64-step bound included. A walk
+/// cut off by the bound learns nothing about the nodes it passed and records nothing.
+fn is_descendant_memo<'v>(
+    view: &'v WorldView,
+    id: &str,
+    ancestor: &str,
+    known: &mut HashMap<&'v str, Option<usize>, foldhash::fast::RandomState>,
+) -> bool {
+    const BOUND: usize = 64;
+    if id == ancestor {
+        return true;
+    }
+    let mut path: Vec<&'v str> = Vec::new();
+    let mut current = view.parent(id);
+    // Parent steps from `id` to `ancestor`, once resolved.
+    let mut resolved = None;
+    for step in 1..=BOUND {
+        let Some(parent) = current else {
+            resolved = Some(None);
+            break;
+        };
+        if parent == ancestor {
+            resolved = Some(Some(step));
+            break;
+        }
+        if let Some(&found) = known.get(parent) {
+            resolved = Some(found.map(|rest| step + rest));
+            break;
+        }
+        path.push(parent);
+        current = view.parent(parent);
+    }
+    let Some(distance) = resolved else { return false };
+    for (index, parent) in path.into_iter().enumerate() {
+        // path[index] is index + 1 steps above `id`.
+        known.insert(parent, distance.map(|d| d - (index + 1)));
+    }
+    distance.is_some_and(|d| d <= BOUND)
+}
+
+#[cfg(test)]
 fn is_descendant_of(view: &WorldView, id: &str, ancestor: &str) -> bool {
     if id == ancestor {
         return true;
@@ -1427,7 +1490,65 @@ fn received_surfaces_excluding(
     exclude_character: Option<&str>,
     exclude_root: Option<&str>,
 ) -> Vec<Aabb> {
-    received_surfaces_excluding_and_terrain(view, parents, exclude_character, exclude_root).0
+    received_surfaces_excluding_and_terrain(view, parents, exclude_character, exclude_root, None).0
+}
+
+/// `terrain_floor_top`: where to put ground for a Terrain whose extent was
+/// not replicated. Rove does not decode terrain voxels, so without a value
+/// (no terrain data received) Terrain adds no collider at all.
+/// Per-part collider results from the last build, keyed by node id and valid
+/// while the node keeps the same immutable record. Rebuilding colliders used
+/// to decode every part's Anchored/CanCollide/CFrame/Size on each world
+/// change (every packet); now only changed parts are decoded again.
+#[derive(Default)]
+pub(crate) struct ColliderMemo {
+    /// id -> (record the result came from, collider, build stamp)
+    parts: HashMap<Arc<str>, (rove_client_core::world::ReadOnlyNode, Option<Aabb>, u32), foldhash::fast::RandomState>,
+    class_is_part: HashMap<Box<str>, bool, foldhash::fast::RandomState>,
+    stamp: u32,
+}
+
+impl std::fmt::Debug for ColliderMemo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ColliderMemo").field("parts", &self.parts.len()).finish()
+    }
+}
+
+fn is_base_part_class<'a>(parents: &'a HashMap<String, String>, mut class: &'a str) -> bool {
+    for _ in 0..64 {
+        if class == "BasePart" {
+            return true;
+        }
+        let Some(parent) = parents.get(class) else {
+            return false;
+        };
+        class = parent;
+    }
+    false
+}
+
+/// The collider an anchored, collidable part contributes, from its own record.
+fn part_collider(view: &WorldView, node: &rove_client_core::world::ReadOnlyNode) -> Option<Aabb> {
+    if read_node_bool_with_default(view, node, "Anchored") != Some(true)
+        || read_node_bool_with_default(view, node, "CanCollide") != Some(true)
+    {
+        return None;
+    }
+    let frame = read_node_frame(node)?;
+    let rotation = parse_frame_rotation(&frame)?;
+    let position = received_vector_ref(frame.get("position"))?;
+    let size = read_node_vec3_with_default(view, node, "Size")?;
+    let half = [size[0] / 2.0, size[1] / 2.0, size[2] / 2.0];
+    let world_half: [f64; 3] = std::array::from_fn(|i| {
+        (0..3)
+            .map(|j| rotation[i * 3 + j].abs() * half[j])
+            .sum::<f64>()
+    });
+    Aabb::new(
+        std::array::from_fn(|i| position[i] - world_half[i]),
+        std::array::from_fn(|i| position[i] + world_half[i]),
+    )
+    .ok()
 }
 
 fn received_surfaces_excluding_and_terrain(
@@ -1435,9 +1556,26 @@ fn received_surfaces_excluding_and_terrain(
     parents: &HashMap<String, String>,
     exclude_character: Option<&str>,
     exclude_root: Option<&str>,
+    terrain_floor_top: Option<f64>,
+) -> (Vec<Aabb>, Option<u64>) {
+    received_surfaces_memo(view, parents, exclude_character, exclude_root, terrain_floor_top, &mut ColliderMemo::default())
+}
+
+fn received_surfaces_memo(
+    view: &WorldView,
+    parents: &HashMap<String, String>,
+    exclude_character: Option<&str>,
+    exclude_root: Option<&str>,
+    terrain_floor_top: Option<f64>,
+    memo: &mut ColliderMemo,
 ) -> (Vec<Aabb>, Option<u64>) {
     let mut surfaces = Vec::new();
     let mut terrain_owner = None;
+    memo.stamp = memo.stamp.wrapping_add(1);
+    let stamp = memo.stamp;
+    let parts = &mut memo.parts;
+    let class_is_part = &mut memo.class_is_part;
+    let mut in_character_known = HashMap::with_hasher(foldhash::fast::RandomState::default());
     view.for_each_node(|node| {
         // The server's session-local network id: Terrain is always server-owned.
         if node.class_name() == "Terrain" {
@@ -1447,21 +1585,29 @@ fn received_surfaces_excluding_and_terrain(
             if exclude_root.is_some_and(|root| node.id() == root) {
                 return;
             }
-            // Terrain is the ground on most places and is not a BasePart; model it
-            // as one huge unrotated box so bodies land instead of falling through.
+            // Terrain is not a BasePart. With a replicated extent, model it as
+            // one unrotated box. Otherwise the old 2048x512x2048 guess put a
+            // floor at y=256 on every place (bodies hovered there, e.g. 68
+            // studs above Natural Disaster Survival's tower), so only add a
+            // floor when terrain data arrived, at the height given.
             if surfaces.len() < 65_536 {
-                if let Some(size) = received_vector(
+                let size = received_vector(
                     node.property("Size")
                         .or_else(|| received::property(view, node.id(), "Size")),
-                )
-                .or_else(|| Some([2048., 512., 2048.]))
-                {
-                    if let Ok(bounds) = Aabb::new(
+                );
+                let bounds = match (size, terrain_floor_top) {
+                    (Some(size), _) => Aabb::new(
                         std::array::from_fn(|i| -size[i] / 2.),
                         std::array::from_fn(|i| size[i] / 2.),
-                    ) {
-                        surfaces.push(bounds);
+                    )
+                    .ok(),
+                    (None, Some(top)) if top.is_finite() => {
+                        Aabb::new([-16_384., top - 512., -16_384.], [16_384., top, 16_384.]).ok()
                     }
+                    (None, _) => None,
+                };
+                if let Some(bounds) = bounds {
+                    surfaces.push(bounds);
                 }
             }
             return;
@@ -1469,52 +1615,47 @@ fn received_surfaces_excluding_and_terrain(
         if exclude_root.is_some_and(|root| node.id() == root) {
             return;
         }
-        let mut class = node.class_name();
-        for _ in 0..64 {
-            if class == "BasePart" {
-                break;
+        let class = node.class_name();
+        let is_part = match class_is_part.get(class) {
+            Some(&known) => known,
+            None => {
+                let known = is_base_part_class(parents, class);
+                class_is_part.insert(class.into(), known);
+                known
             }
-            let Some(parent) = parents.get(class) else {
-                return;
-            };
-            class = parent;
+        };
+        if !is_part {
+            return;
         }
-        if class != "BasePart"
-            || surfaces.len() >= 65_536
-            || read_node_bool_with_default(view, &node, "Anchored") != Some(true)
-            || read_node_bool_with_default(view, &node, "CanCollide") != Some(true)
-            || exclude_character.is_some_and(|char_id| {
+        let collider = match parts.get_mut(node.id()) {
+            Some(entry) => {
+                if !entry.0.same_record(&node) {
+                    entry.1 = part_collider(view, &node);
+                    entry.0 = node.clone();
+                }
+                entry.2 = stamp;
+                entry.1
+            }
+            None => {
+                let collider = part_collider(view, &node);
+                parts.insert(node.shared_id(), (node.clone(), collider, stamp));
+                collider
+            }
+        };
+        if let Some(bounds) = collider {
+            // Membership in the character can change through an ancestor, so
+            // it is checked on every build (only for colliders).
+            let in_character = exclude_character.is_some_and(|char_id| {
                 matches!(node.parent(), rove_client_core::world::ReadOnlyField::Value(p) if p == char_id)
-                    || is_descendant_of(view, node.id(), char_id)
-            })
-        {
-            return;
-        }
-        let Some(frame) = read_node_frame(&node) else {
-            return;
-        };
-        let Some(rotation) = parse_frame_rotation(&frame) else {
-            return;
-        };
-        let Some(position) = received_vector_ref(frame.get("position")) else {
-            return;
-        };
-        let Some(size) = read_node_vec3_with_default(view, &node, "Size") else {
-            return;
-        };
-        let half = [size[0] / 2.0, size[1] / 2.0, size[2] / 2.0];
-        let world_half: [f64; 3] = std::array::from_fn(|i| {
-            (0..3)
-                .map(|j| rotation[i * 3 + j].abs() * half[j])
-                .sum::<f64>()
-        });
-        if let Ok(bounds) = Aabb::new(
-            std::array::from_fn(|i| position[i] - world_half[i]),
-            std::array::from_fn(|i| position[i] + world_half[i]),
-        ) {
-            surfaces.push(bounds);
+                    || is_descendant_memo(view, node.id(), char_id, &mut in_character_known)
+            });
+            if !in_character && surfaces.len() < 65_536 {
+                surfaces.push(bounds);
+            }
         }
     });
+    // Parts that are gone (or no longer parts) were not visited this build.
+    memo.parts.retain(|_, entry| entry.2 == stamp);
     (surfaces, terrain_owner)
 }
 
@@ -1675,7 +1816,17 @@ struct CachedColliderSet {
     player_shared_id: Arc<str>,
     surfaces: Arc<[Aabb]>,
     server_owner_id: Option<u64>,
+    built_at: f64,
 }
+
+/// How long colliders may be reused while only properties changed (same instance count).
+/// Surfaces are anchored, collidable parts, which rarely move; parts arriving or leaving
+/// change the count and rebuild at once. A full rebuild scans every received instance,
+/// and a busy game sends ~70 batches a second.
+const COLLIDER_REUSE_SECONDS: f64 = 0.2;
+/// The least time between rebuilds when instances arrive or leave: a streaming game
+/// changes the instance count in nearly every batch.
+const COLLIDER_REBUILD_MIN_SECONDS: f64 = 0.05;
 
 #[derive(Clone, Debug)]
 struct CachedWorldState {
@@ -1694,6 +1845,12 @@ struct CachedWorldState {
 
 #[derive(Debug)]
 pub struct LocalPrediction {
+    /// Set by the session when the server sent terrain cluster data.
+    pub terrain_voxels_received: bool,
+    /// Fallback terrain floor per character: just under where the server
+    /// first placed it (never above the old y=256 guess).
+    terrain_floor: Option<(String, f64)>,
+    collider_memo: ColliderMemo,
     simulator: Option<LivePhysicsSimulator>,
     intent: MovementIntent,
     cursor: u64,
@@ -1709,6 +1866,9 @@ pub struct LocalPrediction {
     last_received_walk_speed: Option<(f64, u64)>,
     gravity_setting: prediction_gravity::GravitySetting,
     accepted_jumps: u64,
+    /// A jump was accepted and the body hasn't touched ground since: the
+    /// humanoid reports Jumping while it rises, then Freefall.
+    jumping: bool,
     rejected_jumps: u64,
     move_to: Option<MoveToState>,
     completed_move_to: u64,
@@ -1735,6 +1895,9 @@ pub struct LocalPrediction {
 impl Default for LocalPrediction {
     fn default() -> Self {
         Self {
+            terrain_voxels_received: false,
+            terrain_floor: None,
+            collider_memo: ColliderMemo::default(),
             simulator: None,
             intent: MovementIntent {
                 direction: [0.0; 3],
@@ -1752,6 +1915,7 @@ impl Default for LocalPrediction {
             last_received_walk_speed: None,
             gravity_setting: prediction_gravity::GravitySetting::default(),
             accepted_jumps: 0,
+            jumping: false,
             rejected_jumps: 0,
             move_to: None,
             completed_move_to: 0,
@@ -2069,13 +2233,19 @@ impl LocalPrediction {
                 };
                 continue;
             }
-            self.move_to = None;
             let relative_to_camera = intent
                 .get("relative_to_camera")
                 .and_then(serde_json::Value::as_bool)
                 .ok_or(LivePhysicsError::InvalidIntent)?;
             let direction = received_vector_ref(intent.get("vector"))
                 .ok_or(LivePhysicsError::InvalidIntent)?;
+            // The default ControlModule calls Move(zero) every frame while
+            // there is no input. As in Roblox, only real movement input
+            // cancels a MoveTo; a zero Move leaves it walking.
+            if self.move_to.is_some() && direction.iter().all(|v| *v == 0.0) {
+                continue;
+            }
+            self.move_to = None;
             let direction = if relative_to_camera {
                 camera_relative_direction(direction, intent.get("camera"))
                     .ok_or(LivePhysicsError::InvalidIntent)?
@@ -2101,6 +2271,9 @@ impl LocalPrediction {
         } else {
             let cached_colliders = &mut self.cached_colliders;
             let collider_builds = &mut self.collider_builds;
+            let terrain_voxels_received = self.terrain_voxels_received;
+            let terrain_floor = &mut self.terrain_floor;
+            let collider_memo = &mut self.collider_memo;
             let computed = resolve_snapshot_parts(
                 view,
                 class_parents,
@@ -2115,9 +2288,12 @@ impl LocalPrediction {
                     let root_key = received_instance_key(root_str).unwrap_or(u64::MAX);
                     if let Some(shared) = player_shared_id.as_ref() {
                         if let Some(entry) = cached_colliders.as_ref().filter(|entry| {
+                            let age = now_monotonic - entry.built_at;
                             entry.world_generation == client_scope
-                                && entry.world_sequence == view.sequence()
-                                && entry.world_node_count == world_node_count
+                                && (entry.world_sequence == view.sequence()
+                                    || ((0.0..COLLIDER_REUSE_SECONDS).contains(&age)
+                                        && (entry.world_node_count == world_node_count
+                                            || (0.0..COLLIDER_REBUILD_MIN_SECONDS).contains(&age))))
                                 && entry.class_parents_hash == parents_hash
                                 && entry.character_id == char_key
                                 && entry.root_part_id == root_key
@@ -2126,11 +2302,28 @@ impl LocalPrediction {
                             return (Arc::clone(&entry.surfaces), entry.server_owner_id);
                         }
                     }
-                    let (vec_surfaces, server_owner_id) = received_surfaces_excluding_and_terrain(
+                    let terrain_top = terrain_voxels_received
+                        .then(|| {
+                            if let Some((owner, top)) = terrain_floor.as_ref() {
+                                if owner == char_str {
+                                    return Some(*top);
+                                }
+                            }
+                            let node = view.read_only_node(root_str)?;
+                            let frame = read_node_frame(&node)?;
+                            let y = received_vector_ref(frame.get("position"))?[1];
+                            let top = (y - 3.5).min(256.);
+                            *terrain_floor = Some((char_str.to_owned(), top));
+                            Some(top)
+                        })
+                        .flatten();
+                    let (vec_surfaces, server_owner_id) = received_surfaces_memo(
                         view,
                         class_parents,
                         Some(char_str),
                         Some(root_str),
+                        terrain_top,
+                        collider_memo,
                     );
                     *collider_builds = collider_builds.saturating_add(1);
                     let surfaces: Arc<[Aabb]> = vec_surfaces.into();
@@ -2145,6 +2338,7 @@ impl LocalPrediction {
                             player_shared_id: shared,
                             surfaces: Arc::clone(&surfaces),
                             server_owner_id,
+                            built_at: now_monotonic,
                         });
                     } else {
                         *cached_colliders = None;
@@ -2270,10 +2464,12 @@ impl LocalPrediction {
             simulator.stepper.gravity = gravity;
         }
         if reset_rotation { if let Some(rotation)=received_rotation { simulator.rotation=rotation; } }
+        let mut pivoted = false;
         if let Some((root,position,rotation,sequence))=pending_pivot {
             if root==root_key {
                 simulator.apply_pivot(position,rotation,now_monotonic)?;
                 self.accepted_pivots+=1;
+                pivoted = true;
                 // A later MoveTo in the same batch belongs to the new pose.
                 if self.move_to.as_ref().is_some_and(|target| target.sequence < sequence) {
                     self.move_to = None;
@@ -2390,7 +2586,7 @@ impl LocalPrediction {
                         Some(speed) if speed>0. && !simulator.free_motion => simulator.apply_jump(speed)?,
                         _=>false,
                     };
-                    if accepted {self.accepted_jumps+=1;} else {
+                    if accepted {self.accepted_jumps+=1; self.jumping=true;} else {
                         self.rejected_jumps+=1;
                     }
                 }
@@ -2429,7 +2625,8 @@ impl LocalPrediction {
                 self.intent = MovementIntent { direction: [0.; 3] };
             }
         }
-        let frame = simulator.advance_with_policy(now_monotonic, self.intent, true)?;
+        let mut frame = simulator.advance_with_policy(now_monotonic, self.intent, true)?;
+        frame.pivoted = pivoted;
         self.fixed_steps = self.fixed_steps.saturating_add(frame.fixed_steps as u64);
         self.simulated_seconds += frame.simulated_seconds;
         self.dropped_seconds += frame.dropped_seconds;
@@ -2437,6 +2634,9 @@ impl LocalPrediction {
             .ground_contacts
             .saturating_add(frame.ground_contacts as u64);
         self.last_reason = "active";
+        if frame.grounded && frame.velocity[1] <= 0.0 {
+            self.jumping = false;
+        }
         self.frame = Some(frame);
         Ok(self.frame)
     }
@@ -2464,6 +2664,7 @@ impl LocalPrediction {
                 humanoid_state_name(u64::from(code)).unwrap_or("Running"),
                 i32::from(code),
             ),
+            None if self.jumping && frame.velocity[1] > 0.0 => ("Jumping", 3),
             None if frame.grounded => ("Running", 8),
             None => ("Freefall", 5),
         };
@@ -2561,6 +2762,40 @@ fn map_physics_error(_: PhysicsError) -> LivePhysicsError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memo_never_caches_a_walk_cut_off_by_the_bound() {
+        // A character with an 80-deep chain under it, and a sibling model outside it.
+        let mut nodes = vec![
+            serde_json::json!({"id":"ws","class_name":"Workspace","parent":null,"properties":{}}),
+            serde_json::json!({"id":"char","class_name":"Model","parent":"ws","properties":{}}),
+            serde_json::json!({"id":"other","class_name":"Model","parent":"ws","properties":{}}),
+            serde_json::json!({"id":"o1","class_name":"Part","parent":"other","properties":{}}),
+        ];
+        for depth in 1..=80 {
+            let parent = if depth == 1 { "char".to_owned() } else { format!("d{}", depth - 1) };
+            nodes.push(serde_json::json!({"id":format!("d{depth}"),"class_name":"Folder","parent":parent,"properties":{}}));
+        }
+        let world = rove_client_core::world::WorldStore::from_snapshot(
+            &serde_json::json!({"version":1,"sequence":1,"nodes":nodes}),
+        )
+        .unwrap();
+        let view = world.view();
+        let ids: Vec<String> = (1..=80).rev().map(|d| format!("d{d}"))
+            .chain(["o1", "other", "char", "ws", "missing"].map(String::from)).collect();
+        let mut known = HashMap::with_hasher(foldhash::fast::RandomState::default());
+        // Deepest first: the cut-off walks must not poison the shallower nodes they pass.
+        for id in &ids {
+            assert_eq!(
+                is_descendant_memo(&view, id, "char", &mut known),
+                is_descendant_of(&view, id, "char"),
+                "{id}"
+            );
+        }
+        for id in ids.iter().rev() {
+            assert_eq!(is_descendant_memo(&view, id, "char", &mut known), is_descendant_of(&view, id, "char"), "{id} again");
+        }
+    }
 
     fn received_world(owner: f64) -> rove_client_core::world::WorldStore {
         rove_client_core::world::WorldStore::from_snapshot(&serde_json::json!({
@@ -3077,9 +3312,20 @@ mod tests {
         assert!(frame.position[0] > 0.0);
         assert_eq!(prediction.report()["move_to"]["sequence"], 1);
 
-        let cancel = [
+        // The default controls send Move(zero) every frame: MoveTo keeps going.
+        let idle = [
             serde_json::json!({"sequence":2,"kind":"Move","instance_id":"1:5",
             "vector":[0,0,0],"relative_to_camera":false}),
+        ];
+        prediction
+            .advance(&world.view(), &test_parents(), "1:2", 42, 7, true, &idle, 1.03)
+            .unwrap();
+        assert_eq!(prediction.report()["move_to"]["sequence"], 1);
+
+        // Real movement input cancels it.
+        let cancel = [
+            serde_json::json!({"sequence":3,"kind":"Move","instance_id":"1:5",
+            "vector":[0,0,1],"relative_to_camera":false}),
         ];
         let frame = prediction
             .advance(
@@ -3096,6 +3342,7 @@ mod tests {
             .unwrap();
         assert!(prediction.report()["move_to"].is_null());
         assert_eq!(frame.velocity[0], 0.0);
+        assert!(frame.velocity[2] > 0.0);
 
         let mut reached = LocalPrediction::default();
         let near = [
@@ -3410,6 +3657,57 @@ mod tests {
                 .abs()
                 < 1.0e-12
         );
+    }
+
+    #[test]
+    fn collider_memo_matches_a_fresh_build_after_moves_toggles_and_removals() {
+        let mut world = received_world(7.0);
+        let parents = test_parents();
+        let mut memo = ColliderMemo::default();
+        let check = |world: &rove_client_core::world::WorldStore, memo: &mut ColliderMemo| {
+            let view = world.view();
+            let cached = received_surfaces_memo(&view, &parents, Some("1:3"), Some("1:6"), None, memo).0;
+            let fresh = received_surfaces_excluding_and_terrain(&view, &parents, Some("1:3"), Some("1:6"), None).0;
+            assert_eq!(format!("{cached:?}"), format!("{fresh:?}"));
+            cached
+        };
+        let first = check(&world, &mut memo);
+        assert!(!first.is_empty());
+        world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":11,"actions":[
+            {"kind":"set","sequence":11,"id":"1:7","fields":{"CFrame":{"position":[5,-3,1],"rotation_id":1}}}
+        ]})).unwrap();
+        let moved = check(&world, &mut memo);
+        assert_ne!(format!("{first:?}"), format!("{moved:?}"));
+        world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":12,"actions":[
+            {"kind":"set","sequence":12,"id":"1:7","fields":{"CanCollide":false}}
+        ]})).unwrap();
+        check(&world, &mut memo);
+        world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":13,"actions":[
+            {"kind":"set","sequence":13,"id":"1:7","fields":{"CanCollide":true}}
+        ]})).unwrap();
+        check(&world, &mut memo);
+        world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":14,"actions":[
+            {"kind":"remove","sequence":14,"id":"1:7"}
+        ]})).unwrap();
+        check(&world, &mut memo);
+    }
+
+    #[test]
+    fn terrain_without_extent_or_voxels_adds_no_floor_at_256() {
+        // Natural Disaster Survival: an empty Terrain (no Size, no cluster
+        // data). The old 2048x512x2048 guess floated bodies at y=259.44.
+        let mut source = received_world(7.0).to_snapshot();
+        source["nodes"].as_array_mut().unwrap().push(serde_json::json!({
+            "id":"1:99","class_name":"Terrain","parent":"1:4",
+            "properties":{"NetworkOwnerV3":1}
+        }));
+        let world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let view = world.view();
+        let parents = test_parents();
+        let none = received_surfaces_excluding_and_terrain(&view, &parents, None, None, None).0;
+        assert!(none.iter().all(|b| b.maximum[1] < 200.), "{none:?}");
+        let floor = received_surfaces_excluding_and_terrain(&view, &parents, None, None, Some(4.0)).0;
+        assert!(floor.iter().any(|b| b.maximum[1] == 4.0));
     }
 
     #[test]

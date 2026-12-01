@@ -24,3 +24,11 @@ animation assets use rojo's rbx-dom libraries (mit), xml-rs and flate2 through c
 - `rust-client/vendor/libmimalloc-sys`: pinned MIT allocator dependency. `ROVE-PATCH.md` documents the macOS page reclamation changes; upstream licenses remain alongside the sources.
 
 - `vendor/quinn-proto`: pinned Quinn protocol 0.11.19, MIT/Apache-2.0. `ROVE-PATCH.md` documents the optional per-connection datagram delivery observer.
+
+## UniversalSynSaveInstance
+
+`vendor/universal-syn-save-instance/saveinstance.luau`, unmodified, from
+https://codeberg.org/phoriah/UniversalSynSaveInstance (commit 6639321110d3) by phoriah and
+contributors. GNU Affero General Public License v3.0 (`vendor/universal-syn-save-instance/LICENSE`).
+Its helper modules `SomeHub-*.luau` come from https://codeberg.org/phoriah/SomeHub
+(commit ba076d029a9b) under CC0 1.0 (`vendor/universal-syn-save-instance/SomeHub-LICENSE`).

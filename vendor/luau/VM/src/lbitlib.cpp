@@ -91,12 +91,17 @@ static int b_shift(lua_State* L, b_uint r, int i)
 
 static int b_lshift(lua_State* L)
 {
-    return b_shift(L, luaL_checkunsigned(L, 1), luaL_checkinteger(L, 2));
+    // Check left to right like Roblox's clang build (argument order is unspecified in C).
+    b_uint r = luaL_checkunsigned(L, 1);
+    int i = luaL_checkinteger(L, 2);
+    return b_shift(L, r, i);
 }
 
 static int b_rshift(lua_State* L)
 {
-    return b_shift(L, luaL_checkunsigned(L, 1), -luaL_checkinteger(L, 2));
+    b_uint r = luaL_checkunsigned(L, 1);
+    int i = luaL_checkinteger(L, 2);
+    return b_shift(L, r, -i);
 }
 
 static int b_arshift(lua_State* L)

@@ -31,29 +31,30 @@ pub fn from_rgb(r: f64, g: f64, b: f64) -> Option<Color3Value> {
     make(r / 255.0, g / 255.0, b / 255.0)
 }
 
+/// Roblox's Color3.fromHSV, in float like the engine: the sector index is
+/// not wrapped (h = 1.5 extrapolates sector 5, h < 0, NaN and inf give black).
 pub fn from_hsv(h: f64, s: f64, v: f64) -> Option<Color3Value> {
-    if !h.is_finite() || !s.is_finite() || !v.is_finite() {
-        return None;
+    let (h, s, v) = (h as f32, s as f32, v as f32);
+    let h6 = h * 6.0;
+    let floor = h6.floor();
+    let mut i = if floor >= i32::MIN as f32 && floor < 2_147_483_648.0 { floor as i32 } else { i32::MIN };
+    if i < 0 {
+        return Some(Color3Value::default());
     }
-    let h = h - h.floor();
-    let chroma = v * s;
-    let sector = h * 6.0;
-    let x = chroma * (1.0 - ((sector % 2.0) - 1.0).abs());
-    let m = v - chroma;
-    let (r, g, b) = if sector < 1.0 {
-        (chroma, x, 0.0)
-    } else if sector < 2.0 {
-        (x, chroma, 0.0)
-    } else if sector < 3.0 {
-        (0.0, chroma, x)
-    } else if sector < 4.0 {
-        (0.0, x, chroma)
-    } else if sector < 5.0 {
-        (x, 0.0, chroma)
-    } else {
-        (chroma, 0.0, x)
+    i = i.min(5);
+    let f = h6 - i as f32;
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - s * f);
+    let t = v * (1.0 - s * (1.0 - f));
+    let (r, g, b) = match i {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
     };
-    make(r + m, g + m, b + m)
+    Some(Color3Value { r: r as f64, g: g as f64, b: b as f64 })
 }
 
 pub fn from_hex(text: &[u8]) -> Option<Color3Value> {
@@ -85,35 +86,39 @@ pub fn lerp(a: Color3Value, b: Color3Value, t: f64) -> Option<Color3Value> {
     )
 }
 
+/// Roblox's Color3:ToHSV, computed in float with the engine's operation order
+/// (verified bit-for-bit against a Roblox server; NaN and inf propagate).
 pub fn to_hsv(c: Color3Value) -> Option<Color3Hsv> {
-    if !is_finite(c) {
-        return None;
-    }
-    let max = c.r.max(c.g).max(c.b);
-    let min = c.r.min(c.g).min(c.b);
-    let delta = max - min;
-    let mut h = 0.0;
-    if delta != 0.0 {
-        if max == c.r {
-            h = ((c.g - c.b) / delta) % 6.0;
-        } else if max == c.g {
-            h = (c.b - c.r) / delta + 2.0;
+    let (r, g, b) = (c.r as f32, c.g as f32, c.b as f32);
+    // std::max / std::min semantics: a NaN first operand wins.
+    let max = |a: f32, b: f32| if a < b { b } else { a };
+    let min = |a: f32, b: f32| if b < a { b } else { a };
+    let hi = max(max(r, g), b);
+    let lo = min(min(r, g), b);
+    let delta = hi - lo;
+    let s = if hi != 0.0 { delta / hi } else { 0.0 };
+    let mut h = 0.0f32;
+    if s != 0.0 {
+        let rc = (hi - r) / delta;
+        let gc = (hi - g) / delta;
+        let bc = (hi - b) / delta;
+        let sector = if r == hi {
+            bc as f64 - gc as f64
+        } else if g == hi {
+            2.0 + rc as f64 - bc as f64
         } else {
-            h = (c.r - c.g) / delta + 4.0;
+            4.0 + gc as f64 - rc as f64
+        };
+        h = sector as f32;
+        if h < 0.0 {
+            h += 6.0;
         }
         h /= 6.0;
-        if h < 0.0 {
+        if h <= 0.0 {
             h += 1.0;
         }
-        if h == 0.0 {
-            h = 1.0;
-        }
     }
-    Some(Color3Hsv {
-        h,
-        s: if max == 0.0 { 0.0 } else { delta / max },
-        v: max,
-    })
+    Some(Color3Hsv { h: h as f64, s: s as f64, v: hi as f64 })
 }
 
 pub fn to_hex(c: Color3Value) -> Option<[u8; 6]> {
@@ -327,7 +332,11 @@ mod tests {
     #[test]
     fn rejects_nonfinite_overflow_and_bad_hex() {
         assert!(from_rgb(f64::NAN, 1.0, 2.0).is_none());
-        assert!(from_hsv(0.0, 1.0, f64::INFINITY).is_none());
+        // Roblox (checked on a server): fromHSV(0.5, 1, inf) is (nan, inf, inf),
+        // and a negative or non-finite hue gives black instead of an error.
+        let c = from_hsv(0.5, 1.0, f64::INFINITY).unwrap();
+        assert!(c.r.is_nan() && c.g == f64::INFINITY && c.b == f64::INFINITY);
+        assert_eq!(from_hsv(f64::NAN, 1.0, 1.0), Some(Color3Value::default()));
         assert!(lerp(
             Color3Value::default(),
             Color3Value {

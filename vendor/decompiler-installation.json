@@ -8,5 +8,16 @@
   "binary_sha256": "7246f611ab76d3805618e7f220de42caeed509957f2e0fa4555525ee8bde443c",
   "cargo_lock_sha256": "b5bd6aefbe27f7d2debab5b25594b3e6220d837d05f2705462ddfb3b1ed1a59e",
   "rustc": "rustc 1.97.0-nightly (e8e4541ff 2026-04-15)",
-  "local_build_rustc": "RUSTC_BOOTSTRAP=1 cargo build --profile fastrel (homebrew rustc 1.99.1)"
+  "local_build_rustc": "RUSTC_BOOTSTRAP=1 cargo build --profile fastrel (homebrew rustc 1.99.1)",
+  "platforms": {
+    "macos-aarch64": {
+      "binary": "vendor/Tovek/target/fastrel/luau-lifter",
+      "binary_sha256": "7246f611ab76d3805618e7f220de42caeed509957f2e0fa4555525ee8bde443c"
+    },
+    "linux-x86_64": {
+      "binary": "vendor/Tovek/target/fastrel-linux-x86_64/luau-lifter",
+      "binary_sha256": "6756f233070bf005fac391c3af0754397114e8d38adf40216d92aee5c107c112",
+      "local_build_rustc": "RUSTUP_TOOLCHAIN=1.99.1 RUSTC_BOOTSTRAP=1 cargo build --locked --profile fastrel -p luau-lifter (rove-build, 30 Nov 2026)"
+    }
+  }
 }

@@ -56,6 +56,8 @@ const MAX_STREAMS: usize = 256;
 const MAX_CHANNELS: usize = 64;
 const BYTECODE_RANGE_CAPABILITY: u64 = 0x10_0000;
 
+use crate::live_physics::physics_hz;
+
 #[derive(Default)]
 struct PhysicsOutput {
     latest: Option<(PredictionFrame, Instant)>,
@@ -1695,6 +1697,7 @@ impl ReceivedWorld {
             })
             .unwrap_or(false);
         let stage = Instant::now();
+        self.prediction.terrain_voxels_received = self.received_cluster_packets > 0;
         let frame = match self.prediction.advance(
             &view,
             &self.rpc_class_parents,
@@ -2804,16 +2807,24 @@ fn worker(
     world.engine = engine;
     world.physics_enabled = physics_enabled;
     let mut next_physics = Instant::now();
+    let physics_interval = Duration::from_secs_f64(1.0 / physics_hz());
     let mut program_requests = 0u64;
     let mut discarded = 0u64;
     let mut failure = None;
     loop {
         if physics_enabled && !stop.load(Ordering::Acquire) && Instant::now() >= next_physics {
-            next_physics = Instant::now() + Duration::from_micros(16_667);
+            // A fixed cadence (not "now + interval"), so the rate holds despite the idle
+            // sleep's granularity; after a stall it restarts from now instead of bursting.
+            next_physics += physics_interval;
+            if next_physics + physics_interval * 3 < Instant::now() {
+                next_physics = Instant::now() + physics_interval;
+            }
             let stage = Instant::now();
             let frame = if world.physics_error.is_none() {
                 match world.advance_prediction() {
-                    Ok(frame) => frame.filter(|frame| frame.fixed_steps > 0),
+                    // A tick that moved the character to a script's CFrame is sent even
+                    // though the pivot reset the step clock (no fixed step this tick).
+                    Ok(frame) => frame.filter(|frame| frame.fixed_steps > 0 || frame.pivoted),
                     Err(warning) => {
                         world.last_physics_warning = Some(warning);
                         world.physics_warnings = world.physics_warnings.saturating_add(1);
@@ -2879,7 +2890,7 @@ fn worker(
                     let _ = outgoing.send(Effect::Failed(error));
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(2));
+                std::thread::sleep(Duration::from_millis(1));
                 continue;
             }
             Err(mpsc::error::TryRecvError::Disconnected) => break,
@@ -3199,6 +3210,13 @@ pub fn run_with_options(
     }
     // Seed any encryption material the join carried before the first fetch.
     seed_asset_keys(issued);
+    // game:HttpGet sends the join's session headers, as a real client does.
+    if let Some(obj) = issued.game_join_fields.as_object() {
+        crate::session_control::set_roblox_session(
+            obj.get("SessionId").and_then(serde_json::Value::as_str),
+            obj.get("GameId").and_then(serde_json::Value::as_str),
+        );
+    }
     let allocation = live_transport_allocation(issued)?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let trust = PublicTrust::from_files(
@@ -3285,6 +3303,7 @@ pub fn run_with_options(
         let mut unreliable_channels_received=BTreeMap::<String,u64>::new();
         let mut last_received=accepted_at; let mut duration_reached=false;
         let mut user_left=false;
+        let mut kicked: Option<String>=None;
         let mut dashboard_at=Instant::now();
         let mut ram_budget=crate::memory_budget::GrowingMemoryBudget::default();
         let mut ram_sample_at=Instant::now();
@@ -3309,7 +3328,10 @@ pub fn run_with_options(
             sync.start(&clock).map_err(|_| "clock-probe-start-failed")?;
             for packet in packets { sender.send(4,1,&packet).await.map_err(|_| "login-send-failed")?; login_sent+=1; }
             let deadline=tokio::time::sleep_until((accepted_at+Duration::from_secs(seconds)).into()); tokio::pin!(deadline);
-            let mut tick=tokio::time::interval(Duration::from_millis(20)); tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // The tick also sends the newest character frame, so with physics on it runs
+            // about twice per frame interval (frames are produced at `physics_hz`).
+            let tick_period=if physics_enabled {Duration::from_secs_f64((0.5/physics_hz()).max(0.002))} else {Duration::from_millis(20)};
+            let mut tick=tokio::time::interval(tick_period); tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 // Service all ready sources fairly. Python drains received
                 // traffic before the next tick; prioritizing continuously-ready
@@ -3322,6 +3344,7 @@ pub fn run_with_options(
                             ram_sample_at=Instant::now()+Duration::from_millis(250);
                             ram_budget.sample_process();
                         }
+                        if let Some(message)=crate::session_control::take_kick() { kicked=Some(message); user_left=true; return Ok(()); }
                         if let Some(dashboard)=dashboard.as_ref() {
                             if dashboard.leave_requested() { user_left=true; return Ok(()); }
                             if Instant::now()>=dashboard_at {
@@ -3601,7 +3624,11 @@ pub fn run_with_options(
             report["owned_part_physics"]["queue_policy"]=json!("bounded_ordered_physical_batches");
         }
         report["stage"]=json!(if user_left {"user_left"} else if completed {"receive_duration_complete"} else {"receive_session_ended"});
-        report["stopped_by_user"]=json!(user_left);
+        report["stopped_by_user"]=json!(user_left && kicked.is_none());
+        if let Some(message)=&kicked {
+            report["stage"]=json!("kicked_by_script");
+            report["kick_message"]=json!(format!("You were kicked from this experience: {message}"));
+        }
         report["stayed_open_for_requested_duration"]=json!(duration_reached);
         report["requested_seconds"]=json!(seconds); report["connected_seconds"]=json!(connected_seconds);
         report["elapsed_seconds"]=json!(started.elapsed().as_secs_f64());report["application_messages_received"]=json!(received);

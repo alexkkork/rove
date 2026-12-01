@@ -11,13 +11,23 @@ mod tests;
 
 const MIN_MS: i64 = -17_987_443_200_000;
 const MAX_MS: i64 = 253_402_300_799_999;
+const US: i64 = 1_000_000;
+const MIN_US: i64 = MIN_MS * 1000;
+const MAX_US: i64 = MAX_MS * 1000 + 999;
+/// Last whole second Roblox converts with localtime() (3000-12-31T23:59:59Z).
+const LOCALTIME_MAX_SECS: i64 = 32_535_215_999;
 const MULTIPLIER: u64 = 6_364_136_223_846_793_005;
 const INCREMENT: u64 = 105;
 const MAX_SEED: f64 = 9_007_199_254_740_991.0;
 
+/// Roblox keeps a DateTime as two boost ptimes with microsecond ticks: the
+/// UTC time and the local wall time, each computed when the value is made
+/// (decompiled player, checked on a server). Equality, the timestamps and
+/// the universal fields read `utc`; ToLocalTime/FormatLocalTime read `local`.
 #[derive(Clone, Copy)]
 struct DateTimeValue {
-    millis: i64,
+    utc: i64,
+    local: i64,
 }
 #[derive(Clone, Copy)]
 struct RandomValue {
@@ -71,14 +81,95 @@ fn days_month(y: i64, m: u32) -> u32 {
         31,
     ][(m - 1) as usize]
 }
+impl DateTimeValue {
+    /// UTC microseconds; the local time comes from `local_of`.
+    fn universal(utc: i64) -> Self {
+        DateTimeValue { utc, local: local_of(utc) }
+    }
+    /// DateTime.fromUnixTimestamp: whole seconds.
+    fn from_secs(secs: i64) -> Self {
+        Self::universal(secs * US)
+    }
+    /// DateTime.fromUnixTimestampMillis: the seconds truncated toward zero
+    /// are converted, then the signed millisecond remainder is added to both
+    /// times (so -500 ms reads 23:59:59.500 local, unlike an ISO time).
+    fn from_millis(ms: i64) -> Self {
+        let base = Self::from_secs(ms / 1000);
+        let rem = ms % 1000 * 1000;
+        DateTimeValue { utc: base.utc + rem, local: base.local + rem }
+    }
+    /// DateTime.fromLocalTime: the wall time is kept as given.
+    fn from_local(wall: i64) -> Self {
+        DateTimeValue { utc: utc_of_local(wall), local: wall }
+    }
+    /// UnixTimestampMillis (and tostring): truncated toward zero.
+    fn millis(&self) -> i64 {
+        self.utc / 1000
+    }
+}
 fn checked_millis(n: i64) -> Result<DateTimeValue> {
     if !(MIN_MS..=MAX_MS).contains(&n) {
         Err(error(
             "DateTime timestamp is outside the supported 1400-9999 range",
         ))
     } else {
-        Ok(DateTimeValue { millis: n })
+        Ok(DateTimeValue::from_millis(n))
     }
+}
+/// Roblox's UTC to local conversion: when the whole seconds (truncated
+/// toward zero) are in [0, 3000-12-31T23:59:59], localtime() of those
+/// seconds plus the UTC time's floored sub-second fraction; otherwise the
+/// current UTC offset is added. So a time in (-1 s, 0) reads back as
+/// 1970-01-01T00:00:00.xxx local even in UTC (checked on a server).
+fn local_of(utc: i64) -> i64 {
+    let secs = utc / US;
+    if !(0..=LOCALTIME_MAX_SECS).contains(&secs) {
+        return utc + local_offset_ms() * 1000;
+    }
+    (secs + offset_at(secs)) * US + utc.rem_euclid(US)
+}
+/// The host's UTC offset in seconds at `secs` (localtime()).
+fn offset_at(secs: i64) -> i64 {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd"))]
+    {
+        let t = secs as libc::time_t;
+        let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+        if unsafe { libc::localtime_r(&t, tm.as_mut_ptr()) }.is_null() {
+            return 0;
+        }
+        return unsafe { tm.assume_init() }.tm_gmtoff;
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = secs;
+        local_offset_ms() / 1000
+    }
+}
+/// Roblox's local to UTC conversion: mktime() of the wall time's fields
+/// with tm_isdst 0; when that is at least 1, mktime() again with the
+/// tm_isdst it found, plus the wall time's sub-second fraction. Otherwise
+/// (before 1970-01-01T00:00:01 local, or an error) the current offset.
+fn utc_of_local(wall: i64) -> i64 {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd"))]
+    {
+        let secs = wall.div_euclid(US);
+        let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
+        let tod = secs.rem_euclid(86_400);
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        tm.tm_year = (y - 1900) as libc::c_int;
+        tm.tm_mon = m as libc::c_int - 1;
+        tm.tm_mday = d as libc::c_int;
+        tm.tm_hour = (tod / 3600) as libc::c_int;
+        tm.tm_min = (tod / 60 % 60) as libc::c_int;
+        tm.tm_sec = (tod % 60) as libc::c_int;
+        let mut probe = tm;
+        if unsafe { libc::mktime(&mut probe) } >= 1 {
+            tm.tm_isdst = probe.tm_isdst;
+            let t = unsafe { libc::mktime(&mut tm) } as i64;
+            return t * US + wall.rem_euclid(US);
+        }
+    }
+    wall - local_offset_ms() * 1000
 }
 fn finite(v: f64) -> Result<f64> {
     if v.is_finite() {
@@ -87,31 +178,29 @@ fn finite(v: f64) -> Result<f64> {
         Err(error("number must be finite"))
     }
 }
-fn components_unclamped(args: Vec<Value>) -> Result<i64> {
-    if args.len() > 7 {
-        return Err(error("fromUniversalTime expects at most 7 time components"));
-    }
+/// Roblox (checked): an omitted component takes its default, an explicit
+/// nil or non-number is a luaL_checknumber error, numeric strings convert,
+/// extra arguments are ignored and bad fields share one message.
+fn components_unclamped(lua: &Lua, args: Vec<Value>, function: &str) -> Result<i64> {
+    let fields = || error(FIELDS_OUT_OF_RANGE);
     let mut v = [1970i64, 1, 1, 0, 0, 0, 0];
-    for (i, a) in args.iter().enumerate() {
-        let n = match a {
-            Value::Nil => continue,
-            Value::Integer(i) => *i as f64,
-            Value::Number(n) => *n,
-            _ => return Err(error("DateTime components must be numbers")),
-        };
-        let n = finite(n)?.floor();
-        if !(-1e12..=1e12).contains(&n) {
-            return Err(error("DateTime components must be finite and bounded"));
+    for (i, slot) in v.iter_mut().enumerate() {
+        if i >= args.len() {
+            break;
         }
-        v[i] = n as i64;
+        let n = super::ctor_args::check_number(lua, &args, i, function)?;
+        // cvttsd2si: truncate; NaN and values outside i32 become i32::MIN.
+        let n = if n > -2_147_483_649.0 && n < 2_147_483_648.0 { n as i32 } else { i32::MIN };
+        // Milliseconds are kept in 31 bits (2^31-1 reads back as -1).
+        let n = if i == 6 { n.wrapping_shl(1) >> 1 } else { n };
+        *slot = i64::from(n);
     }
     let (y, m, d) = (v[0], v[1], v[2]);
-    if !(1400..=9999).contains(&y)
-        || !(1..=12).contains(&m)
-        || d < 1
-        || d as u32 > days_month(y, m as u32)
-    {
-        return Err(error("Invalid Gregorian date or year outside 1400-9999"));
+    if y > 9999 {
+        return Err(error(OVER_MAX));
+    }
+    if y < 1400 || !(1..=12).contains(&m) || d < 1 || d as u32 > days_month(y, m as u32) {
+        return Err(fields());
     }
     let neg = v[3..].iter().any(|x| *x < 0);
     let mut t = [0i64; 4];
@@ -125,22 +214,29 @@ fn components_unclamped(args: Vec<Value>) -> Result<i64> {
         .and_then(|v| v.checked_add(t[2]))
         .and_then(|v| v.checked_mul(1000))
         .and_then(|v| v.checked_add(t[3]))
-        .ok_or_else(|| error("DateTime time components overflow"))?;
+        .ok_or_else(|| error(FIELDS_OUT_OF_RANGE))?;
     let signed_millis = if neg { -millis } else { millis };
     days_from_civil(y, m as u32, d as u32)
         .checked_mul(86_400_000)
         .and_then(|day_ms| day_ms.checked_add(signed_millis))
-        .ok_or_else(|| error("DateTime time components overflow"))
+        .ok_or_else(|| error(FIELDS_OUT_OF_RANGE))
 }
-fn components(args: Vec<Value>) -> Result<i64> {
-    let result = components_unclamped(args)?;
-    checked_millis(result)?;
+const FIELDS_OUT_OF_RANGE: &str = "Error interpreting year, month, day, hour, minute, second as a precise point in time. Fields out of range.";
+const OVER_MAX: &str = "Over the max DateTime supported: 9999-12-31T23:59:59Z";
+const BELOW_MIN: &str = "Below the min DateTime supported: 1400-01-01T00:00:00Z";
+fn components(lua: &Lua, args: Vec<Value>, function: &str) -> Result<i64> {
+    let result = components_unclamped(lua, args, function)?;
+    if result > MAX_MS {
+        return Err(error(OVER_MAX));
+    }
+    if result < MIN_MS {
+        return Err(error(BELOW_MIN));
+    }
     Ok(result)
 }
 fn local_offset_ms() -> i64 {
-    // Match the existing native rule: apply the system's current UTC offset
-    // even when converting a date in a different daylight-saving season.
-    // localtime_r avoids spawning a helper process for every DateTime call.
+    // The system's current UTC offset: Roblox uses it for DateTime.now()'s
+    // local clock and for times outside localtime()'s range (local_of).
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd"))]
     {
         let now = SystemTime::now()
@@ -179,37 +275,34 @@ fn local_offset_ms() -> i64 {
         0
     }
 }
-fn millis_parts(millis: i64, offset: i64) -> Result<(i64, u32, u32, u32, u32, u32, u32)> {
-    let shifted = millis
-        .checked_add(offset)
-        .ok_or_else(|| error("DateTime components overflow"))?;
-    if !(MIN_MS..=MAX_MS).contains(&shifted) {
-        return Err(error(
-            "DateTime components are outside the supported 1400-9999 range",
-        ));
+/// Calendar fields of a microsecond time, floored; Millisecond drops the
+/// sub-millisecond part. Out of range is Roblox's range error.
+fn us_parts(us: i64) -> Result<(i64, u32, u32, u32, u32, u32, u32)> {
+    if us > MAX_US {
+        return Err(error(OVER_MAX));
     }
-    let days = floor_div(shifted, 86_400_000);
-    let mut rem = shifted - days * 86_400_000;
+    if us < MIN_US {
+        return Err(error(BELOW_MIN));
+    }
+    let days = floor_div(us, 86_400 * US);
+    let rem = us - days * 86_400 * US;
     let (y, m, d) = civil_from_days(days);
-    let h = (rem / 3_600_000) as u32;
-    rem %= 3_600_000;
-    let min = (rem / 60_000) as u32;
-    rem %= 60_000;
-    let sec = (rem / 1000) as u32;
-    let ms = (rem % 1000) as u32;
-    Ok((y, m, d, h, min, sec, ms))
+    let secs = rem / US;
+    let ms = (rem % US / 1000) as u32;
+    Ok((y, m, d, (secs / 3600) as u32, (secs / 60 % 60) as u32, (secs % 60) as u32, ms))
 }
 impl UserData for DateTimeValue {
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "DateTime");
-        f.add_field_method_get("UnixTimestampMillis", |_, v| Ok(v.millis as f64));
-        f.add_field_method_get("UnixTimestamp", |_, v| Ok(floor_div(v.millis, 1000) as f64));
+        // Both truncate toward zero (Roblox: -999 ms has UnixTimestamp 0).
+        f.add_field_method_get("UnixTimestampMillis", |_, v| Ok(v.millis() as f64));
+        f.add_field_method_get("UnixTimestamp", |_, v| Ok((v.utc / US) as f64));
     }
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
-        m.add_meta_method(MetaMethod::ToString, |_, v, ()| Ok(v.millis.to_string()));
+        m.add_meta_method(MetaMethod::ToString, |_, v, ()| Ok(v.millis().to_string()));
         m.add_meta_method(MetaMethod::Eq, |_, a, b: AnyUserData| {
             Ok(b.borrow::<Self>()
-                .map(|b| a.millis == b.millis)
+                .map(|b| a.utc == b.utc)
                 .unwrap_or(false))
         });
         m.add_meta_method(
@@ -218,43 +311,93 @@ impl UserData for DateTimeValue {
                 Err(error(format!("DateTime is immutable ({k:?})")))
             },
         );
-        m.add_method("ToUniversalTime", |lua, v, ()| {
-            time_table(lua, millis_parts(v.millis, 0)?)
+        // The conversions take self as a reflection cast: "Argument 1
+        // missing or nil", "Unable to cast double to DateTime".
+        m.add_function("ToUniversalTime", |lua, args: mlua::MultiValue| {
+            let v = datetime_self(lua, &args)?;
+            time_table(lua, us_parts(v.utc)?)
         });
-        m.add_method("ToLocalTime", |lua, v, ()| {
-            time_table(lua, millis_parts(v.millis, local_offset_ms())?)
+        m.add_function("ToLocalTime", |lua, args: mlua::MultiValue| {
+            let v = datetime_self(lua, &args)?;
+            time_table(lua, us_parts(v.local)?)
         });
-        m.add_method("ToIsoDate", |_, v, ()| {
-            let (y, mo, d, h, mi, s, _) = millis_parts(v.millis, 0)?;
+        m.add_function("ToIsoDate", |lua, args: mlua::MultiValue| {
+            let v = datetime_self(lua, &args)?;
+            let (y, mo, d, h, mi, s, _) = us_parts(v.utc)?;
             Ok(format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z"))
         });
+        // FormatUniversalTime(format, locale): both strings are required
+        // (Luau-style errors); an unknown locale formats as en-us.
         for (method, local) in [("FormatUniversalTime", false), ("FormatLocalTime", true)] {
-            m.add_method(
-                method,
-                move |_, v, (fmt, locale): (String, Option<String>)| {
-                    let offset = if local { local_offset_ms() } else { 0 };
-                    let (y, mo, d, h, mi, s, ms) = millis_parts(v.millis, offset)?;
-                    let parts = crate::engine_datetime::DateTimeParts {
-                        year: y,
-                        month: mo,
-                        day: d,
-                        hour: h,
-                        minute: mi,
-                        second: s,
-                        millisecond: ms,
-                        offset_seconds: (offset / 1000) as i32,
-                    };
-                    let out = crate::engine_datetime::format_datetime(
-                        parts,
-                        fmt.as_bytes(),
-                        locale.as_deref().unwrap_or("en").as_bytes(),
-                    )
-                    .map_err(|e| error(format!("DateTime format error: {e:?}")))?;
-                    String::from_utf8(out).map_err(|_| error("formatted DateTime was not UTF-8"))
-                },
-            );
+            m.add_function(method, move |lua, args: mlua::MultiValue| {
+                use super::arg_cast::{check_string, check_userdata};
+                let v = check_userdata::<DateTimeValue>(lua, &args, 0, method, "DateTime")?;
+                let fmt = check_string(lua, &args, 1, method)?;
+                let locale = check_string(lua, &args, 2, method)?;
+                let us = if local { v.local } else { v.utc };
+                let (y, mo, d, h, mi, s, ms) = us_parts(us)?;
+                let parts = crate::engine_datetime::DateTimeParts {
+                    year: y,
+                    month: mo,
+                    day: d,
+                    hour: h,
+                    minute: mi,
+                    second: s,
+                    millisecond: ms,
+                    offset_seconds: ((us - v.utc).div_euclid(US)) as i32,
+                };
+                // The engine reads both as C strings.
+                let c_str = |s: &[u8]| s[..s.iter().position(|&b| b == 0).unwrap_or(s.len())].to_vec();
+                let out = crate::engine_datetime::format_roblox(
+                    parts,
+                    &c_str(&fmt.as_bytes()),
+                    &c_str(&locale.as_bytes()),
+                )
+                .map_err(|e| error(format!("DateTime format error: {e:?}")))?;
+                lua.create_string(out)
+            });
         }
     }
+}
+/// Self of a DateTime conversion method, cast the way Roblox's reflection
+/// casts it: a string is read as an integer count of milliseconds
+/// (DateTime.ToIsoDate("1000") is "1970-01-01T00:00:01Z", "x" is the epoch).
+fn datetime_self(lua: &Lua, args: &mlua::MultiValue) -> Result<DateTimeValue> {
+    match args.front() {
+        Some(Value::String(s)) => {
+            let millis = c_strtoll(&s.as_bytes());
+            if !(MIN_MS..=MAX_MS).contains(&millis) {
+                return Err(error(format!(
+                    "Error interpreting timestampMillis as a precise point in time. Fields out of range. UnixTimestampMillis should be between {MIN_MS} and {MAX_MS}."
+                )));
+            }
+            Ok(DateTimeValue::from_millis(millis))
+        }
+        _ => super::arg_cast::reflect_userdata::<DateTimeValue>(lua, args, 0, "DateTime"),
+    }
+}
+/// C `strtoll` base 10: leading whitespace, a sign and digits; 0 when no
+/// digits start the string, saturating on overflow.
+fn c_strtoll(bytes: &[u8]) -> i64 {
+    let mut i = 0;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+        i += 1;
+    }
+    let negative = i < bytes.len() && bytes[i] == b'-';
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let mut value: i64 = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        let digit = (bytes[i] - b'0') as i64;
+        value = if negative {
+            value.saturating_mul(10).saturating_sub(digit)
+        } else {
+            value.saturating_mul(10).saturating_add(digit)
+        };
+        i += 1;
+    }
+    value
 }
 fn time_table(
     lua: &Lua,
@@ -279,177 +422,448 @@ fn date_constructor(lua: &Lua, method: &str, args: mlua::Variadic<Value>) -> Res
             x => Ok(x),
         })
         .collect::<Result<Vec<_>>>()?;
-    let millis = match method {
-        "now" => SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| error("system clock precedes Unix epoch"))?
-            .as_millis() as i64,
+    let value = match method {
+        // Roblox (decompiled): both clocks are cut to whole milliseconds.
+        "now" => {
+            let utc = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| error("system clock precedes Unix epoch"))?
+                .as_millis() as i64
+                * 1000;
+            DateTimeValue { utc, local: utc + local_offset_ms() * 1000 }
+        }
+        // Roblox (checked): no argument means 0, an explicit nil or
+        // non-number is a luaL_checknumber error, numeric strings convert,
+        // the value is truncated and extra arguments are ignored.
         "fromUnixTimestamp" => {
-            if nums.len() != 1 {
-                return Err(error("fromUnixTimestamp expects one argument"));
-            };
-            let n = finite(match &nums[0] {
-                Value::Number(n) => *n,
-                _ => return Err(error("timestamp must be a number")),
-            })?
-            .trunc();
-            let ms = n * 1000.0;
-            if ms < MIN_MS as f64 || ms > MAX_MS as f64 {
+            let n = if nums.is_empty() { 0.0 } else { super::ctor_args::check_number(lua, &nums, 0, method)?.trunc() };
+            if !(n >= (MIN_MS / 1000) as f64 && n <= (MAX_MS / 1000) as f64) {
                 return Err(error(
-                    "Unix timestamp is outside the supported 1400-9999 range",
+                    "Error interpreting timestamp as a precise point in time. Fields out of range. UnixTimestamp should be between -17987443200 and 253402300799.",
                 ));
             };
-            ms as i64
+            DateTimeValue::from_secs(n as i64)
         }
         "fromUnixTimestampMillis" => {
-            if nums.len() != 1 {
-                return Err(error("fromUnixTimestampMillis expects one argument"));
-            };
-            let n = finite(match &nums[0] {
-                Value::Number(n) => *n,
-                _ => return Err(error("timestamp must be a number")),
-            })?
-            .floor();
-            if n < MIN_MS as f64 || n > MAX_MS as f64 {
+            let n = if nums.is_empty() { 0.0 } else { super::ctor_args::check_number(lua, &nums, 0, method)?.trunc() };
+            if !(n >= MIN_MS as f64 && n <= MAX_MS as f64) {
                 return Err(error(
-                    "Unix millisecond timestamp is outside the supported 1400-9999 range",
+                    "Error interpreting timestampMillis as a precise point in time. Fields out of range. UnixTimestampMillis should be between -17987443200000 and 253402300799999.",
                 ));
             };
-            n as i64
+            DateTimeValue::from_millis(n as i64)
         }
-        "fromUniversalTime" => components(nums)?,
-        "fromLocalTime" => {
-            let wall = components_unclamped(nums)?;
-            if !(MIN_MS..=MAX_MS).contains(&wall) {
-                return Err(error(
-                    "Local DateTime is outside the supported 1400-9999 range",
-                ));
-            }
-            let millis = wall
-                .checked_sub(local_offset_ms())
-                .ok_or_else(|| error("DateTime timestamp overflow"))?;
-            return Ok(Value::UserData(
-                lua.create_userdata(DateTimeValue { millis })?,
-            ));
-        }
+        "fromUniversalTime" => DateTimeValue::universal(components(lua, nums, method)? * 1000),
+        "fromLocalTime" => DateTimeValue::from_local(components(lua, nums, method)? * 1000),
+        // Roblox (checked): no argument gives nil; otherwise luaL_checkstring.
         "fromIsoDate" => {
-            if nums.len() != 1 {
-                return Err(error("fromIsoDate expects a string"));
-            };
-            let Value::String(s) = &nums[0] else {
-                return Err(error("fromIsoDate expects a string"));
-            };
-            match parse_iso(s.to_str()?.as_ref()) {
-                Some(v) => v,
+            if nums.is_empty() {
+                return Ok(Value::Nil);
+            }
+            let s = super::ctor_args::check_string(lua, &nums, 0, method)?;
+            match parse_iso(&s.as_bytes()) {
+                Some(us) => DateTimeValue::universal(us),
                 None => return Ok(Value::Nil),
             }
         }
         _ => return Err(error("unknown DateTime constructor")),
     };
-    Ok(Value::UserData(
-        lua.create_userdata(checked_millis(millis)?)?,
-    ))
+    Ok(Value::UserData(lua.create_userdata(value)?))
 }
-fn parse_iso(s: &str) -> Option<i64> {
-    if s.len() < 4 || s.len() > 4096 {
+/// DateTime.fromIsoDate, as Roblox does it (checked on a server, and against
+/// the decompiled player): the string up to its first NUL is streamed through
+/// a boost::date_time `time_input_facet` with the format
+/// "%Y-%m-%d %H:%M:%S%F %ZP" into a `local_date_time`; any parse failure or
+/// exception is nil. The result is UTC microseconds.
+/// - Each literal in the format skips one input character, whatever it is.
+/// - %Y reads exactly 4 digits, %m 1-2 digits, %d and %H/%M/%S exactly 2;
+///   date fields skip leading whitespace first. Hours, minutes and seconds are
+///   added as a duration, so "T25:00:00" and ":99" roll forward.
+/// - %F reads '.' and every following digit (first 6 kept); when there is no
+///   '.', nothing is consumed and the following literal does not skip.
+/// - A failed field falls back to boost's special values ("minimum-date-time"
+///   and "maximum-date-time" are the range ends; the others are nil).
+/// - %ZP is the rest up to whitespace, read as a POSIX TZ string with boost's
+///   posix_time_zone ("+01", "Z", "EST-5EDT,M3.2.0,M11.1.0", ...).
+fn parse_iso(input: &[u8]) -> Option<i64> {
+    let b = &input[..input.iter().position(|&c| c == 0).unwrap_or(input.len())];
+    let n = b.len();
+    let space = |c: u8| matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r');
+    let mut p = 0;
+    while p < n && space(b[p]) {
+        p += 1;
+    }
+    if p == n {
         return None;
     }
-    let b = s.as_bytes();
-    let parse = |start: usize, n: usize| -> Option<i64> {
-        let sub = std::str::from_utf8(b.get(start..start + n)?).ok()?;
-        if !sub.bytes().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        sub.parse().ok()
+    let finish = |us: i64| (MIN_US..=MAX_US).contains(&us).then_some(us);
+    let special = |p: usize| {
+        let names: [(&[u8], Option<i64>); 5] = [
+            (b"not-a-date-time", None),
+            (b"-infinity", None),
+            (b"+infinity", None),
+            (b"minimum-date-time", Some(MIN_US)),
+            (b"maximum-date-time", Some(MAX_US)),
+        ];
+        names
+            .iter()
+            .find(|(name, _)| b.len() - p >= name.len() && b[p..p + name.len()].eq_ignore_ascii_case(name))
+            .and_then(|&(_, us)| us)
+            .and_then(finish)
     };
-    let y = parse(0, 4)?;
-    let (mut m, mut d) = (1u32, 1u32);
-    let mut i = 4;
-    if b.get(i) == Some(&b'-') {
-        m = parse(i + 1, 2)? as u32;
-        i += 3;
-        if b.get(i) == Some(&b'-') {
-            d = parse(i + 1, 2)? as u32;
-            i += 3;
+    // Up to `len` digits; `exact` fails (-1) unless all `len` were present.
+    let digits = |p: &mut usize, len: usize, exact: bool| -> i64 {
+        let start = *p;
+        while *p < n && *p - start < len && b[*p].is_ascii_digit() {
+            *p += 1;
         }
+        let got = *p - start;
+        if got == 0 || (exact && got < len) {
+            return -1;
+        }
+        b[start..*p].iter().fold(0, |v, &c| v * 10 + i64::from(c - b'0'))
+    };
+    let (mut y, mut mo, mut d) = (1400, 1, 1);
+    let (mut h, mut mi, mut sec, mut frac) = (0, 0, 0, 0);
+    let mut tz: &[u8] = &[];
+    let fmt = b"%Y-%m-%d %H:%M:%S%F %ZP";
+    let (mut fi, mut use_current) = (0, false);
+    while fi < fmt.len() && p < n {
+        if fmt[fi] != b'%' {
+            fi += 1;
+            if use_current {
+                use_current = false;
+            } else {
+                p += 1;
+            }
+            continue;
+        }
+        fi += 1;
+        if matches!(fmt[fi], b'Y' | b'm' | b'd') {
+            while p < n && space(b[p]) {
+                p += 1;
+            }
+        }
+        match fmt[fi] {
+            b'Y' => {
+                let start = p;
+                y = digits(&mut p, 4, true);
+                if !(1400..=9999).contains(&y) {
+                    // The consumed digits stay in the special-value match.
+                    return if p == start { special(p) } else { None };
+                }
+            }
+            b'm' => {
+                mo = digits(&mut p, 2, false);
+                if !(1..=12).contains(&mo) {
+                    return special(p);
+                }
+            }
+            b'd' => {
+                d = digits(&mut p, 2, true);
+                if !(1..=31).contains(&d) {
+                    return special(p);
+                }
+            }
+            b'H' | b'M' | b'S' => {
+                let v = digits(&mut p, 2, true);
+                if v < 0 {
+                    return special(p);
+                }
+                *match fmt[fi] {
+                    b'H' => &mut h,
+                    b'M' => &mut mi,
+                    _ => &mut sec,
+                } = v;
+            }
+            b'F' => {
+                if b[p] == b'.' {
+                    p += 1;
+                    let start = p;
+                    while p < n && b[p].is_ascii_digit() {
+                        p += 1;
+                    }
+                    let kept = &b[start..p.min(start + 6)];
+                    frac = kept.iter().fold(0, |v, &c| v * 10 + i64::from(c - b'0'))
+                        * 10i64.pow(6 - kept.len() as u32);
+                }
+                use_current = true;
+            }
+            _ => {
+                // %ZP
+                fi += 1;
+                while p < n && space(b[p]) {
+                    p += 1;
+                }
+                let start = p;
+                while p < n && !space(b[p]) {
+                    p += 1;
+                }
+                tz = &b[start..p];
+            }
+        }
+        fi += 1;
     }
-    if !(1400..=9999).contains(&y) || !(1..=12).contains(&m) || d == 0 || d > days_month(y, m) {
+    if d > i64::from(days_month(y, mo as u32)) {
         return None;
     }
-    let (mut h, mut mi, mut sec, mut ms) = (0i64, 0i64, 0i64, 0i64);
-    if i < b.len() {
-        if !matches!(b[i], b'T' | b't' | b' ') {
-            return None;
+    let local = days_from_civil(y, mo as u32, d as u32) * US_PER_DAY
+        + ((h * 60 + mi) * 60 + sec) * 1_000_000
+        + frac;
+    if tz.is_empty() {
+        return finish(local);
+    }
+    finish(PosixZone::parse(tz)?.to_utc(local)?)
+}
+
+const US_PER_DAY: i64 = 86_400_000_000;
+const US_PER_HOUR: i64 = 3_600_000_000;
+
+/// boost::local_time::posix_time_zone, as fromIsoDate builds it from the text
+/// after the time.
+struct PosixZone {
+    base: i64,
+    dst: Option<PosixDst>,
+}
+struct PosixDst {
+    adjust: i64,
+    start: DstRule,
+    end: DstRule,
+    start_offset: i64,
+    end_offset: i64,
+}
+#[derive(Clone, Copy)]
+enum DstRule {
+    /// Mm.w.d: weekday `dow` of week `week` (boost's nth_kday_of_month).
+    Nth { month: u32, week: u16, dow: u16 },
+    /// A fixed month and day (boost's partial_date).
+    Partial { month: u32, day: u32 },
+}
+
+impl PosixZone {
+    fn parse(s: &[u8]) -> Option<PosixZone> {
+        let parts: Vec<&[u8]> = s.split(|&c| c == b',').filter(|t| !t.is_empty()).collect();
+        let zone = *parts.first()?;
+        let alpha = |c: u8| c.is_ascii_alphabetic();
+        let mut i = 0;
+        while i < zone.len() && alpha(zone[i]) {
+            i += 1;
         }
-        i += 1;
-        if i < b.len() {
-            h = parse(i, 2)?;
-            if h > 23 {
+        let mut base = 0;
+        if i < zone.len() {
+            let start = i;
+            while i < zone.len() && !alpha(zone[i]) {
+                i += 1;
+            }
+            base = posix_duration(&zone[start..i])?;
+            if !(-12 * US_PER_HOUR..=14 * US_PER_HOUR).contains(&base) {
                 return None;
             }
-            i += 2;
-            if b.get(i) == Some(&b':') {
+        }
+        if i == zone.len() {
+            return Some(PosixZone { base, dst: None });
+        }
+        while i < zone.len() && alpha(zone[i]) {
+            i += 1;
+        }
+        let mut adjust = US_PER_HOUR;
+        if i < zone.len() {
+            let start = i;
+            while i < zone.len() && !alpha(zone[i]) {
                 i += 1;
-                mi = parse(i, 2)?;
-                if mi > 59 {
+            }
+            adjust = posix_duration(&zone[start..i])?;
+        }
+        if adjust <= -24 * US_PER_HOUR || adjust >= 24 * US_PER_HOUR {
+            return None;
+        }
+        let slash = |t: &[u8]| -> Vec<Vec<u8>> {
+            t.split(|&c| c == b'/').filter(|x| !x.is_empty()).map(<[u8]>::to_vec).collect()
+        };
+        let (begin, finish) = (slash(parts.get(1)?), slash(parts.get(2)?));
+        let (s0, e0) = (begin.first()?, finish.first()?);
+        let (start, end) = match s0[0] {
+            b'M' => {
+                let fields = |t: &[u8]| -> Option<DstRule> {
+                    // A missing field reuses the last token, like boost's
+                    // tokenizer iterator dereferenced past the end.
+                    let toks: Vec<&[u8]> =
+                        t.split(|&c| c == b'M' || c == b'.').filter(|x| !x.is_empty()).collect();
+                    let last = *toks.last()?;
+                    let mut v = [0u16; 3];
+                    for (k, slot) in v.iter_mut().enumerate() {
+                        *slot = lexical_u16(toks.get(k).copied().unwrap_or(last))?;
+                    }
+                    ((1..=12).contains(&v[0]) && v[2] <= 6)
+                        .then_some(DstRule::Nth { month: u32::from(v[0]), week: v[1], dow: v[2] })
+                };
+                (fields(s0)?, fields(e0)?)
+            }
+            b'J' => {
+                // Jn, counted in 2001; the start loop uses >=, the end loop >.
+                let walk = |t: &[u8], inclusive: bool| -> Option<DstRule> {
+                    let mut day = i64::from(lexical_i32(t.get(1..)?)?);
+                    let mut month = 1;
+                    loop {
+                        if month > 12 {
+                            return None;
+                        }
+                        let len = i64::from(days_month(2001, month));
+                        if day > len || (inclusive && day == len) {
+                            day -= len;
+                            month += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let day = u32::from(day as u16);
+                    (1..=31).contains(&day).then_some(DstRule::Partial { month, day })
+                };
+                (walk(s0, true)?, walk(e0, false)?)
+            }
+            _ => {
+                // n: zero-based day of a leap year.
+                let nth = |t: &[u8]| -> Option<DstRule> {
+                    let days = lexical_i32(t)?.wrapping_add(1);
+                    let offset = if days > 1 { i64::from(days.min(366) - 1) } else { 0 };
+                    let (_, month, day) = civil_from_days(days_from_civil(2000, 1, 1) + offset);
+                    Some(DstRule::Partial { month, day })
+                };
+                (nth(s0)?, nth(e0)?)
+            }
+        };
+        let offset = |t: Option<&Vec<u8>>| -> Option<i64> {
+            let v = t.map_or(Some(2 * US_PER_HOUR), |t| posix_duration(t))?;
+            (0..24 * US_PER_HOUR).contains(&v).then_some(v)
+        };
+        let (start_offset, end_offset) = (offset(begin.get(1))?, offset(finish.get(1))?);
+        Some(PosixZone {
+            base,
+            dst: Some(PosixDst { adjust, start, end, start_offset, end_offset }),
+        })
+    }
+
+    /// local_date_time(date, time, zone, EXCEPTION_ON_ERROR): ambiguous and
+    /// nonexistent local times fail.
+    fn to_utc(&self, local: i64) -> Option<i64> {
+        let Some(dst) = &self.dst else {
+            return Some(local - self.base);
+        };
+        let day = local.div_euclid(US_PER_DAY);
+        let tod = local - day * US_PER_DAY;
+        let (year, _, _) = civil_from_days(day);
+        let start = dst.start.date(year)?;
+        let end = dst.end.date(year)?;
+        let minutes = |us: i64| us / 60_000_000;
+        let (start_min, end_min, len) =
+            (minutes(dst.start_offset), minutes(dst.end_offset), minutes(dst.adjust));
+        let at = |m: i64| m * 60_000_000;
+        // boost dst_calculator::local_is_dst: Some(in dst) or None (invalid
+        // or ambiguous).
+        let in_dst = if start < end && day > start && day < end {
+            Some(true)
+        } else if start < end && (day < start || day > end) {
+            Some(false)
+        } else if start >= end && day < start && day > end {
+            Some(false)
+        } else if start >= end && (day > start || day < end) {
+            Some(true)
+        } else if day == start {
+            if tod < at(start_min) {
+                Some(false)
+            } else if tod >= at(start_min + len) {
+                Some(true)
+            } else {
+                None
+            }
+        } else if day == end {
+            if tod < at(i64::from((end_min - len) as i32)) {
+                Some(true)
+            } else if tod >= at(end_min) {
+                Some(false)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Some(local - self.base - if in_dst? { dst.adjust } else { 0 })
+    }
+}
+
+impl DstRule {
+    /// The rule's day (days since 1970) in `year`; None where boost throws.
+    fn date(self, year: i64) -> Option<i64> {
+        match self {
+            DstRule::Nth { month, week, dow } => {
+                let mut d = days_from_civil(year, month, 1);
+                d += (i64::from(dow) - (d + 4).rem_euclid(7)).rem_euclid(7);
+                d += 7 * (i64::from(week) - 1).max(0);
+                let (y, m, _) = civil_from_days(d);
+                // boost's greg_year here allows up to 10000.
+                if y > 10000 {
                     return None;
                 }
-                i += 2;
-                if b.get(i) == Some(&b':') {
-                    i += 1;
-                    sec = parse(i, 2)?;
-                    if sec > 60 {
-                        return None;
-                    }
-                    i += 2;
-                }
+                Some(if m != month { d - 7 } else { d })
             }
-            if b.get(i) == Some(&b'.') {
-                i += 1;
-                let mut digits = 0u32;
-                while i < b.len() && b[i].is_ascii_digit() {
-                    if digits < 3 {
-                        ms = ms * 10 + i64::from(b[i] - b'0');
-                    }
-                    digits += 1;
-                    i += 1;
-                }
-                for _ in digits..3 {
-                    ms *= 10;
-                }
+            DstRule::Partial { month, day } => {
+                (day <= days_month(year, month)).then(|| days_from_civil(year, month, day))
             }
         }
     }
-    let mut off = 0i64;
-    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
-        let sign = if b[i] == b'-' { -1 } else { 1 };
-        i += 1;
-        let oh = parse(i, 2)?;
-        i += 2;
-        let mut om = 0;
-        if b.get(i) == Some(&b':') {
-            i += 1;
-            om = parse(i, 2)?;
-            i += 2;
-        } else if i + 2 == b.len() {
-            om = parse(i, 2)?;
-            i += 2;
-        }
-        if i != b.len() || oh > 23 || om > 59 {
-            return None;
-        }
-        off = sign * (oh * 60 + om);
-        if !(-720..=840).contains(&off) {
-            return None;
+}
+
+/// boost::date_time::str_from_delimited_time_duration: "-" anywhere first
+/// negates; fields split on - : , . are hours, minutes, seconds, fraction.
+fn posix_duration(s: &[u8]) -> Option<i64> {
+    let negative = s.first() == Some(&b'-');
+    let (mut hours, mut minutes, mut seconds, mut frac) = (0i64, 0i64, 0i64, 0i64);
+    let fields = s.split(|c| b"-:,.".contains(c)).filter(|t| !t.is_empty());
+    for (pos, t) in fields.enumerate() {
+        match pos {
+            0 => hours = i64::from(lexical_i32(t)?),
+            1 => minutes = i64::from(lexical_u16(t)?),
+            2 => seconds = i64::from(lexical_u16(t)?),
+            3 if t.len() >= 6 => frac = lexical_i64(&t[..6])?,
+            3 => frac = lexical_i64(t)? * 10i64.pow(6 - t.len() as u32),
+            _ => {}
         }
     }
-    let value = days_from_civil(y, m, d as u32) * 86_400_000
-        + h * 3_600_000
-        + mi * 60_000
-        + sec * 1000
-        + ms
-        - off * 60_000;
-    (MIN_MS..=MAX_MS).contains(&value).then_some(value)
+    let total = ((hours * 60 + minutes) * 60 + seconds) * 1_000_000 + frac;
+    Some(if negative { -total } else { total })
+}
+
+/// boost::lexical_cast to an integer: an optional sign, then only digits.
+fn lexical_digits(t: &[u8]) -> Option<(bool, u64)> {
+    let (negative, digits) = match t.first()? {
+        b'-' => (true, &t[1..]),
+        b'+' => (false, &t[1..]),
+        _ => (false, t),
+    };
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut v = 0u64;
+    for &c in digits {
+        v = v.checked_mul(10)?.checked_add(u64::from(c - b'0'))?;
+    }
+    Some((negative, v))
+}
+fn lexical_i32(t: &[u8]) -> Option<i32> {
+    let (negative, v) = lexical_digits(t)?;
+    let v = if negative { -i64::try_from(v).ok()? } else { i64::try_from(v).ok()? };
+    i32::try_from(v).ok()
+}
+fn lexical_i64(t: &[u8]) -> Option<i64> {
+    let (negative, v) = lexical_digits(t)?;
+    let v = i64::try_from(v).ok()?;
+    Some(if negative { -v } else { v })
+}
+/// Unsigned casts accept a minus sign and wrap ("-1" is 65535).
+fn lexical_u16(t: &[u8]) -> Option<u16> {
+    let (negative, v) = lexical_digits(t)?;
+    let v = u16::try_from(v).ok()?;
+    Some(if negative { v.wrapping_neg() } else { v })
 }
 
 impl UserData for RandomValue {
@@ -458,61 +872,86 @@ impl UserData for RandomValue {
     }
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         m.add_meta_method(MetaMethod::ToString, |_, _, ()| Ok("Random"));
+        // Roblox: two generators compare equal when their states match.
+        m.add_meta_method(MetaMethod::Eq, |_, a, b: Value| {
+            Ok(match b {
+                Value::UserData(ud) => ud.borrow::<RandomValue>().map(|b| a.state == b.state).unwrap_or(false),
+                _ => false,
+            })
+        });
         m.add_meta_method(
             MetaMethod::NewIndex,
             |_, _, (k, _): (Value, Value)| -> Result<()> {
                 Err(error(format!("Random is immutable ({k:?})")))
             },
         );
-        m.add_method("Clone", |lua, v, args: mlua::Variadic<Value>| {
-            if !args.is_empty() {
-                return Err(error("Random:Clone expects zero arguments"));
-            }
+        // Self is checked Luau-style ("invalid argument #1 to 'NextNumber'
+        // (Random expected, got nil)"); extra arguments are ignored.
+        m.add_function("Clone", |lua, args: mlua::MultiValue| {
+            let v = random_self(lua, &args, "Clone")?;
             lua.create_userdata(*v)
         });
-        m.add_method_mut("NextNumber", |_, v, args: mlua::Variadic<f64>| {
-            if args.len() != 0 && args.len() != 2 {
-                return Err(error("Random:NextNumber expects zero or two arguments"));
-            };
-            let fraction = next_fraction(v);
-            if args.is_empty() {
-                return Ok(fraction);
+        m.add_function("NextNumber", |lua, args: mlua::MultiValue| {
+            use super::arg_cast::check_number;
+            let mut v = random_self(lua, &args, "NextNumber")?;
+            if args.len() == 2 {
+                return Err(error("Random:NextNumber requires 0 or 2 arguments"));
             }
-            let (mut a, mut b) = (finite(args[0])?, finite(args[1])?);
+            let bounds = if args.len() > 2 {
+                Some((check_number(lua, &args, 1, "NextNumber")?, check_number(lua, &args, 2, "NextNumber")?))
+            } else {
+                None
+            };
+            let fraction = next_fraction(&mut v);
+            let Some((mut a, mut b)) = bounds else {
+                return Ok(fraction);
+            };
             if a > b {
                 std::mem::swap(&mut a, &mut b)
             }
-            Ok((a * (1.0 - fraction) + b * fraction).clamp(a, b))
+            // NaN and infinite bounds give NaN or inf, as on Roblox.
+            let x = a * (1.0 - fraction) + b * fraction;
+            Ok(if x < a { a } else if x > b { b } else { x })
         });
-        m.add_method_mut("NextInteger", |_, v, args: mlua::Variadic<f64>| {
-            if args.len() != 2 {
-                return Err(error("Random:NextInteger expects two arguments"));
-            }
-            let conv = |n: f64| -> Result<i64> {
-                let n = finite(n)?.trunc();
-                if n < i32::MIN as f64 || n > i32::MAX as f64 {
-                    return Err(error("integer bound is outside signed int32"));
+        m.add_function("NextInteger", |lua, args: mlua::MultiValue| {
+            use super::arg_cast::check_number;
+            let mut v = random_self(lua, &args, "NextInteger")?;
+            let (lo, hi) = (check_number(lua, &args, 1, "NextInteger")?, check_number(lua, &args, 2, "NextInteger")?);
+            // Roblox truncates bounds to int64 the x86 way: out of range (or
+            // NaN) becomes i64::MIN.
+            let conv = |n: f64| -> i64 {
+                if n.is_nan() || !(-9.223372036854775808e18..9.223372036854775808e18).contains(&n) {
+                    i64::MIN
+                } else {
+                    n as i64
                 }
-                Ok(n as i64)
             };
-            let (mut min, mut max) = (conv(args[0])?, conv(args[1])?);
+            let (mut min, mut max) = (conv(lo), conv(hi));
             if min > max {
                 std::mem::swap(&mut min, &mut max)
             }
-            let width = (max - min + 1) as u64;
-            if width >= 4_294_967_295 {
-                let _ = next_u32(v);
+            let width = (max as i128 - min as i128 + 1) as u128;
+            if width <= u32::MAX as u128 {
+                let width = width as u64;
+                if width >= 4_294_967_295 {
+                    let _ = next_u32(&mut v);
+                }
+                let sample = next_u32(&mut v) as u64;
+                return Ok((min as i128 + ((width * sample) >> 32) as i128) as f64);
             }
-            let sample = next_u32(v) as u64;
-            Ok((min + ((width * sample) >> 32) as i64) as i32)
+            // Wider ranges: a 64-bit sample (low word first) times the range
+            // size rounded to a float, as Roblox does (2^40+1 acts as 2^40).
+            let lo = next_u32(&mut v) as u128;
+            let hi = next_u32(&mut v) as u128;
+            let sample = lo | (hi << 32);
+            let scaled = (width as f32) as u128;
+            Ok((min as i128 + ((scaled * sample) >> 64) as i128) as f64)
         });
-        m.add_method_mut("NextUnitVector", |_, v, args: mlua::Variadic<Value>| {
-            if !args.is_empty() {
-                return Err(error("Random:NextUnitVector expects zero arguments"));
-            }
+        m.add_function("NextUnitVector", |lua, args: mlua::MultiValue| {
+            let mut v = random_self(lua, &args, "NextUnitVector")?;
             let scale = 1.0 / 4_294_967_296.0;
-            let af = (next_u32(v) as f64 * scale) as f32;
-            let hf = (next_u32(v) as f64 * scale) as f32;
+            let af = (next_u32(&mut v) as f64 * scale) as f32;
+            let hf = (next_u32(&mut v) as f64 * scale) as f32;
             let angle = af * (2.0 * std::f64::consts::PI) as f32;
             let height = hf * 2.0 - 1.0;
             let radius = (1.0 - height * height).max(0.0).sqrt();
@@ -522,43 +961,31 @@ impl UserData for RandomValue {
                 height,
             ))
         });
-        m.add_method_mut("Shuffle", |_, v, t: mlua::Table| {
-            if t.is_readonly() {
-                return Err(error("Random:Shuffle cannot modify a frozen table"));
-            }
-            let mut max = 0usize;
-            let mut count = 0usize;
-            for p in t.clone().pairs::<Value, Value>() {
-                let (k, _) = p?;
-                match k {
-                    Value::Integer(i) if i > 0 => {
-                        max = max.max(i as usize);
-                        count += 1;
-                    }
-                    Value::Number(n)
-                        if n.is_finite()
-                            && n.fract() == 0.0
-                            && n >= 1.0
-                            && n <= 1_000_001.0 =>
-                    {
-                        max = max.max(n as usize);
-                        count += 1;
-                    }
-                    _ => {}
-                }
-            }
-            if max > 1_000_000 {
+        m.add_function("Shuffle", |lua, args: mlua::MultiValue| {
+            let mut v = random_self(lua, &args, "Shuffle")?;
+            let t = match args.get(1) {
+                Some(Value::Table(t)) => t.clone(),
+                _ => return Err(super::arg_cast::type_error(lua, &args, 1, "Shuffle", "table")),
+            };
+            // Roblox shuffles the array part (#t), which must hold no nil.
+            let len = t.raw_len();
+            if len > 1_000_000 {
                 return Err(error(
                     "Random:Shuffle array exceeds the local 1,000,000 item limit",
                 ));
             }
-            if count != max {
-                return Err(error(
-                    "Attempted to shuffle table containing nil values. This is not allowed because the table length may change.",
-                ));
+            for i in 1..=len {
+                if t.raw_get::<Value>(i)?.is_nil() {
+                    return Err(error(
+                        "Attempted to shuffle table containing nil values. This is not allowed because the table length may change.",
+                    ));
+                }
             }
-            for i in (2..=max).rev() {
-                let j = 1 + ((i as u64 * next_u32(v) as u64) >> 32) as usize;
+            if len > 1 && t.is_readonly() {
+                return Err(error("attempt to modify a readonly table"));
+            }
+            for i in (2..=len).rev() {
+                let j = 1 + ((i as u64 * next_u32(&mut v) as u64) >> 32) as usize;
                 let a: Value = t.raw_get(i)?;
                 let b: Value = t.raw_get(j)?;
                 t.raw_set(i, b)?;
@@ -566,6 +993,17 @@ impl UserData for RandomValue {
             }
             Ok(())
         });
+    }
+}
+/// The generator a Random method was called on, borrowed for update.
+fn random_self(
+    lua: &Lua,
+    args: &mlua::MultiValue,
+    method: &str,
+) -> Result<mlua::UserDataRefMut<RandomValue>> {
+    match args.front() {
+        Some(Value::UserData(ud)) if ud.borrow::<RandomValue>().is_ok() => ud.borrow_mut::<RandomValue>(),
+        _ => Err(super::arg_cast::type_error(lua, args, 0, method, "Random")),
     }
 }
 fn next_u32(v: &mut RandomValue) -> u32 {
@@ -592,9 +1030,6 @@ fn seed(n: f64) -> Result<u64> {
         .wrapping_add(INCREMENT))
 }
 fn random_new(lua: &Lua, args: mlua::Variadic<Value>) -> Result<AnyUserData> {
-    if args.len() > 1 {
-        return Err(error("Random.new expects zero or one argument"));
-    }
     let state = match args.first() {
         None | Some(Value::Nil) => {
             let mut b = [0u8; 8];
@@ -604,22 +1039,46 @@ fn random_new(lua: &Lua, args: mlua::Variadic<Value>) -> Result<AnyUserData> {
         }
         Some(Value::Integer(i)) => seed(*i as f64)?,
         Some(Value::Number(n)) => seed(*n)?,
-        Some(_) => return Err(error("Random.new seed must be a number")),
+        Some(v @ Value::String(_)) => match lua.coerce_number(v.clone())? {
+            Some(n) => seed(n)?,
+            None => return Err(error("invalid argument #1 to 'new' (number expected, got string)")),
+        },
+        Some(other) => {
+            return Err(error(&format!(
+                "invalid argument #1 to 'new' (number expected, got {})",
+                super::world::luau_typeof(lua, other)
+            )))
+        }
     };
     lua.create_userdata(RandomValue { state })
 }
+/// `{"$datetime": ms}` for whole milliseconds (the old format, and what the
+/// wire carries); `{"$datetime_us": us}` when the UTC time has microseconds.
+/// Both decode the way the matching constructor builds the local time.
 fn codec_encode(u: &AnyUserData) -> Result<Option<Json>> {
     match u.borrow::<DateTimeValue>() {
-        Ok(v) => Ok(Some(json!({"$datetime":v.millis}))),
+        Ok(v) if v.utc % 1000 == 0 => Ok(Some(json!({"$datetime": v.utc / 1000}))),
+        Ok(v) => Ok(Some(json!({"$datetime_us": v.utc}))),
         Err(_) => Ok(None),
     }
 }
 fn codec_decode(lua: &Lua, j: &Json) -> Result<Value> {
-    let n = j
-        .get("$datetime")
-        .and_then(Json::as_i64)
-        .ok_or_else(|| error("$datetime must be an integer millisecond timestamp"))?;
-    Ok(Value::UserData(lua.create_userdata(checked_millis(n)?)?))
+    let value = if let Some(us) = j.get("$datetime_us") {
+        let us = us
+            .as_i64()
+            .ok_or_else(|| error("$datetime_us must be an integer microsecond timestamp"))?;
+        if !(MIN_US..=MAX_US).contains(&us) {
+            return Err(error("DateTime timestamp is outside the supported 1400-9999 range"));
+        }
+        DateTimeValue::universal(us)
+    } else {
+        let n = j
+            .get("$datetime")
+            .and_then(Json::as_i64)
+            .ok_or_else(|| error("$datetime must be an integer millisecond timestamp"))?;
+        checked_millis(n)?
+    };
+    Ok(Value::UserData(lua.create_userdata(value)?))
 }
 
 // The restricted program VM needs Random without the full DateTime/codec surface.
@@ -654,13 +1113,16 @@ pub fn install(lua: &Lua) -> Result<()> {
     dt.set_readonly(true);
     lua.globals().set("DateTime", dt)?;
     install_random(lua)?;
-    super::values::register_codec(
-        lua,
-        super::values::Codec {
-            key: "$datetime",
-            type_name: "DateTime",
-            decode: codec_decode,
-            encode: codec_encode,
-        },
-    )
+    for key in ["$datetime", "$datetime_us"] {
+        super::values::register_codec(
+            lua,
+            super::values::Codec {
+                key,
+                type_name: "DateTime",
+                decode: codec_decode,
+                encode: codec_encode,
+            },
+        )?;
+    }
+    Ok(())
 }

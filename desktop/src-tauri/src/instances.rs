@@ -242,6 +242,17 @@ pub struct Manager {
     autoexec: Mutex<Vec<(String, String)>>,
     autoexec_enabled: AtomicBool,
     shutting_down: AtomicBool,
+    /// Folder backing writefile/readfile for this manager's clients
+    /// (ROVE_WORKSPACE_DIR), sandboxes included.
+    workspace: Mutex<Option<PathBuf>>,
+    /// (user identifier, fingerprint/HWID) for the UNC `request` headers.
+    /// A None lets the client derive that value from this machine's ID.
+    identity: Mutex<(Option<String>, Option<String>)>,
+    /// Scripts' setclipboard comes back as rove://clipboard events: instead
+    /// of this machine's clipboard on rove-web (the browser copies), as well
+    /// as it in the desktop app (for its clipboard history).
+    clipboard_to_app: AtomicBool,
+    clipboard_also_system: AtomicBool,
 }
 
 fn send(stdin: &mut ChildStdin, value: &Value) -> std::io::Result<()> {
@@ -278,6 +289,10 @@ impl Manager {
             autoexec: Mutex::new(Vec::new()),
             autoexec_enabled: AtomicBool::new(true),
             shutting_down: AtomicBool::new(false),
+            workspace: Mutex::new(None),
+            identity: Mutex::new((None, None)),
+            clipboard_to_app: AtomicBool::new(false),
+            clipboard_also_system: AtomicBool::new(false),
         });
         let ticker = manager.clone();
         thread::Builder::new()
@@ -358,6 +373,26 @@ impl Manager {
         Ok(id)
     }
 
+    /// Clients started from now on send setclipboard to the app.
+    pub fn set_clipboard_to_app(&self, on: bool) {
+        self.clipboard_to_app.store(on, Ordering::Relaxed);
+    }
+
+    /// With set_clipboard_to_app: also copy to this machine's clipboard.
+    pub fn set_clipboard_also_system(&self, on: bool) {
+        self.clipboard_also_system.store(on, Ordering::Relaxed);
+    }
+
+    /// Clients started from now on send these identification headers.
+    pub fn set_identity(&self, user: Option<String>, fingerprint: Option<String>) {
+        *self.identity.lock().unwrap() = (user, fingerprint);
+    }
+
+    /// Clients started from now on share this workspace folder.
+    pub fn set_workspace(&self, dir: Option<PathBuf>) {
+        *self.workspace.lock().unwrap() = dir;
+    }
+
     fn start_process(self: &Arc<Self>, id: u32) -> Result<(), String> {
         let mut inner = self.inner.lock().unwrap();
         let worker = self.worker.clone();
@@ -369,6 +404,22 @@ impl Manager {
         // server sent it out of order). Queue it until the object arrives
         // instead of stopping the Luau engine over it.
         command.env("ROVE_TOLERATE_UNKNOWN_SETS", "1");
+        command.env_remove("ROVE_WORKSPACE_DIR");
+        if let Some(dir) = self.workspace.lock().unwrap().as_ref() {
+            command.env("ROVE_WORKSPACE_DIR", dir);
+        }
+        command.env_remove("ROVE_USER_IDENTIFIER").env_remove("ROVE_FINGERPRINT").env_remove("ROVE_CLIPBOARD_TO_HOST");
+        if self.clipboard_to_app.load(Ordering::Relaxed) {
+            let both = self.clipboard_also_system.load(Ordering::Relaxed);
+            command.env("ROVE_CLIPBOARD_TO_HOST", if both { "both" } else { "1" });
+        }
+        let (user, fingerprint) = self.identity.lock().unwrap().clone();
+        if let Some(user) = user {
+            command.env("ROVE_USER_IDENTIFIER", user);
+        }
+        if let Some(fingerprint) = fingerprint {
+            command.env("ROVE_FINGERPRINT", fingerprint);
+        }
         command.arg("--worker").args([
             "--seconds",
             &spec.options.seconds().to_string(),
@@ -495,6 +546,12 @@ impl Manager {
             return;
         };
         match frame["kind"].as_str().unwrap_or("") {
+            // A script's setclipboard, for the app to copy (rove-web clients).
+            "clipboard" => {
+                let Some(text) = frame["text"].as_str().map(str::to_owned) else { return };
+                drop(inner);
+                (self.emit)("rove://clipboard", json!({"id": id, "text": text}));
+            }
             "telemetry" => {
                 let data = &frame["data"];
                 let became_ready;
@@ -567,7 +624,9 @@ impl Manager {
                 let report = &frame["report"];
                 let ok = report["ok"] == true;
                 let stopped = report["stopped_by_user"] == true;
-                let reason = if stopped {
+                let reason = if let Some(kick) = report["kick_message"].as_str() {
+                    kick.to_owned()
+                } else if stopped {
                     "Left the game".to_owned()
                 } else if ok {
                     report["stage"].as_str().map(|s| s.replace('_', " ")).unwrap_or_else(|| "Session ended".into())

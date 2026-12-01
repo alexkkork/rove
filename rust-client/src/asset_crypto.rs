@@ -253,10 +253,33 @@ pub fn decrypt_with_key(key: &[u8], payload: &[u8]) -> Result<Vec<u8>, DecryptEr
 /// Decrypt for a specific asset, or pass the payload through when the asset is
 /// not registered. Returns whether decryption happened.
 pub fn decrypt_asset(asset_id: u64, payload: Vec<u8>) -> Result<(Vec<u8>, bool), DecryptError> {
-    let Some(key) = key_for(asset_id) else {
+    let (key, own_key) = {
+        let state = lock();
+        match state.by_asset.get(&asset_id) {
+            Some(key) => (Some(key.clone()), true),
+            None => (state.default_key.clone(), false),
+        }
+    };
+    let Some(key) = key else {
         return Ok((payload, false));
     };
-    decrypt_with_key(&key, &payload).map(|plain| (plain, true))
+    // The session's default key covers assets the server encrypted; public
+    // assets (the default character animations ...) still arrive in plain
+    // Roblox format and must load as they are.
+    if !own_key && is_plain_roblox_asset(&payload) {
+        return Ok((payload, false));
+    }
+    match decrypt_with_key(&key, &payload) {
+        Ok(plain) => Ok((plain, true)),
+        Err(DecryptError::TagMismatch) if !own_key => Ok((payload, false)),
+        Err(error) => Err(error),
+    }
+}
+
+/// A Roblox model/asset file in binary (`<roblox!`) or XML (`<roblox `) form.
+fn is_plain_roblox_asset(payload: &[u8]) -> bool {
+    let start = payload.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(payload.len());
+    payload[start..].starts_with(b"<roblox")
 }
 
 #[cfg(test)]

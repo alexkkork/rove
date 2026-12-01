@@ -14,6 +14,14 @@ struct ProtectedCallCompatibility;
 /// through unchanged. The wrappers are Lua functions, so yielded calls remain
 /// managed by the official Luau VM.
 pub fn install(lua: &Lua) -> Result<()> {
+    // Errors from native callbacks are raised as plain strings by Rove's
+    // mlua (rust-runtime-sys/vendor/mlua), like Luau C functions. The old
+    // Lua pcall/xpcall wrappers showed up in debug.info (line 7/18, no
+    // name) where scripts check the built-ins, so they are no longer used.
+    if true {
+        lua.set_app_data(ProtectedCallCompatibility);
+        return Ok(());
+    }
     if lua.app_data_ref::<ProtectedCallCompatibility>().is_some() {
         return Ok(());
     }

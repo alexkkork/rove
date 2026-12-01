@@ -320,7 +320,7 @@ fn cancellation_prevents_queued_task_from_running() {
     lua.load(
         r#"
         cancelled_ran = false
-        local thread = task.spawn(function() cancelled_ran = true end)
+        local thread = task.defer(function() cancelled_ran = true end)
         task.cancel(thread)
     "#,
     )

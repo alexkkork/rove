@@ -141,21 +141,26 @@ fn vector3_constants_enum_constructors_and_modern_methods() {
         assert(Vector3.new(7, -7, 9) // 2 == Vector3.new(3, -4, 4))
 
         assert(Vector3.xAxis:Cross(Vector3.yAxis) == Vector3.zAxis)
-        assert(Vector3.xAxis:cross(Vector3.yAxis) == Vector3.zAxis)
+        -- Roblox (checked): Vector3 has a lowercase lerp but no dot or cross.
+        assert(not pcall(function() return Vector3.xAxis.cross end))
         assert(Vector3.new(1, 2, 3):Dot(Vector3.new(4, 5, 6)) == 32)
-        assert(Vector3.new(1, 2, 3):dot(Vector3.new(4, 5, 6)) == 32)
+        assert(not pcall(function() return Vector3.xAxis.dot end))
         assert(Vector3.zero:Lerp(Vector3.new(2, 4, 6), 0.5) == Vector3.new(1, 2, 3))
         assert(Vector3.zero:lerp(Vector3.new(2, 4, 6), 0.5) == Vector3.new(1, 2, 3))
 
         assert(math.abs(Vector3.xAxis:Angle(Vector3.yAxis) - math.pi / 2) < 1e-6)
-        assert(math.abs(Vector3.yAxis:Angle(Vector3.xAxis, nil) - math.pi / 2) < 1e-6)
+        -- Roblox (checked): an explicit nil axis is an error, a missing one is not.
+        assert(not pcall(function() return Vector3.yAxis:Angle(Vector3.xAxis, nil) end))
         assert(math.abs(Vector3.xAxis:Angle(Vector3.yAxis, Vector3.zAxis) - math.pi / 2) < 1e-6)
         assert(math.abs(Vector3.yAxis:Angle(Vector3.xAxis, Vector3.zAxis) + math.pi / 2) < 1e-6)
 
         assert(Vector3.new(1, 2, 3):FuzzyEq(Vector3.new(1 + 1e-6, 2, 3)))
         assert(not Vector3.new(1, 2, 3):FuzzyEq(Vector3.new(1.01, 2, 3)))
         assert(Vector3.new(1, 2, 3):FuzzyEq(Vector3.new(1.01, 2, 3), 0.05))
-        assert(not pcall(function() Vector3.zero:FuzzyEq(Vector3.zero, 0.2) end))
+        -- Roblox (checked): Vector3:FuzzyEq takes any epsilon; a non-number leaves the default.
+        assert(Vector3.zero:FuzzyEq(Vector3.zero, 0.2))
+        assert(Vector3.new(1, 2, 3):FuzzyEq(Vector3.new(1.5, 2, 3), -0.3))
+        assert(not Vector3.new(1, 2, 3):FuzzyEq(Vector3.new(1.01, 2, 3), "x"))
     "#,
     )
     .exec()
@@ -174,7 +179,8 @@ fn vector2_constants_methods_cross_angle_fuzzy_idiv_and_int16_guards() {
         assert(not pcall(function() Vector2.zero = Vector2.one end))
 
         local v = Vector2.new(-2.3, 4.8)
-        assert(v.x == -2.3 and v.y == 4.8)
+        -- Roblox stores Vector2 as 32-bit floats.
+        assert(math.abs(v.x + 2.3) < 1e-6 and math.abs(v.y - 4.8) < 1e-6 and v.x ~= -2.3)
         assert(Vector2.new(3, 4).Unit == Vector2.new(0.6, 0.8))
         assert(Vector2.new(3, 4).unit == Vector2.new(0.6, 0.8))
         local zeroUnit = Vector2.zero.Unit
@@ -188,29 +194,35 @@ fn vector2_constants_methods_cross_angle_fuzzy_idiv_and_int16_guards() {
 
         assert(v:Min(Vector2.new(0, 1), Vector2.new(-5, 9)) == Vector2.new(-5, 1))
         assert(v:Max(Vector2.new(0, 1), Vector2.new(-5, 9)) == Vector2.new(0, 9))
-        assert(Vector2.Min(v, Vector2.new(0, 1), Vector2.new(-5, 9)) == Vector2.new(-5, 1))
-        assert(Vector2.Max(v, Vector2.new(0, 1), Vector2.new(-5, 9)) == Vector2.new(0, 9))
+        -- Roblox's static forms are lowercase; Vector2.Max/Min are nil.
+        assert(Vector2.min(v, Vector2.new(0, 1), Vector2.new(-5, 9)) == Vector2.new(-5, 1))
+        assert(Vector2.max(v, Vector2.new(0, 1), Vector2.new(-5, 9)) == Vector2.new(0, 9))
+        assert(Vector2.Max == nil and Vector2.Min == nil)
 
         -- Scalar Cross z-component, Dot, Lerp, division, and floor division
         assert(Vector2.xAxis:Cross(Vector2.yAxis) == 1)
-        assert(Vector2.yAxis:cross(Vector2.xAxis) == -1)
+        -- Roblox (checked): Vector2 has a lowercase lerp but no dot or cross.
+        assert(not pcall(function() return Vector2.yAxis.cross end))
         assert(Vector2.new(2, 3):Cross(Vector2.new(4, 5)) == -2)
         assert(Vector2.new(2, 3):Dot(Vector2.new(4, 5)) == 23)
-        assert(Vector2.new(2, 3):dot(Vector2.new(4, 5)) == 23)
+        assert(not pcall(function() return Vector2.yAxis.dot end))
         assert(Vector2.zero:Lerp(Vector2.new(4, -6), 0.25) == Vector2.new(1, -1.5))
         assert(Vector2.zero:lerp(Vector2.new(4, -6), 0.25) == Vector2.new(1, -1.5))
         assert(12 / Vector2.new(3, -4) == Vector2.new(4, -3))
         assert(Vector2.new(7, -7) // 2 == Vector2.new(3, -4))
         assert(Vector2.new(7, -7) // Vector2.new(2, 3) == Vector2.new(3, -3))
         assert(7 // Vector2.new(2, -3) == Vector2.new(3, -3))
-        assert(not pcall(function() return Vector2.one / 0 end))
-        assert(not pcall(function() return Vector2.one // 0 end))
-        assert(not pcall(function() return 1 / Vector2.new(0, 2) end))
+        -- Roblox (checked): division by zero gives INF; numeric strings scale.
+        assert((Vector2.one / 0).X == math.huge)
+        assert((Vector2.one // 0).Y == math.huge)
+        assert((1 / Vector2.new(0, 2)).X == math.huge)
+        assert(Vector2.new(1, 2) * "2" == Vector2.new(2, 4))
 
         -- Angle (unsigned and signed) + FuzzyEq
         assert(math.abs(Vector2.xAxis:Angle(Vector2.yAxis) - math.pi / 2) < 1e-6)
         assert(math.abs(Vector2.yAxis:Angle(Vector2.xAxis, false) - math.pi / 2) < 1e-6)
-        assert(math.abs(Vector2.yAxis:Angle(Vector2.xAxis, nil) - math.pi / 2) < 1e-6)
+        -- Roblox (checked): an explicit nil "signed" flag is an error.
+        assert(not pcall(function() return Vector2.yAxis:Angle(Vector2.xAxis, nil) end))
         assert(math.abs(Vector2.xAxis:Angle(Vector2.yAxis, true) - math.pi / 2) < 1e-6)
         assert(math.abs(Vector2.yAxis:Angle(Vector2.xAxis, true) + math.pi / 2) < 1e-6)
         assert(not pcall(function() Vector2.xAxis:Angle(Vector2.yAxis, 1) end))

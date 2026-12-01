@@ -53,7 +53,6 @@ fn invalid_frames_paths_enums_and_duplicate_keys_are_rejected() {
         ("path", json!([])),
         ("position", json!([0., 0.])),
         ("rotation", json!(vec![0.; 9])),
-        ("weight", json!(-1)),
         ("easing_style", json!(9)),
         ("easing_direction", json!(9)),
     ] {
@@ -61,9 +60,14 @@ fn invalid_frames_paths_enums_and_duplicate_keys_are_rejected() {
         clip["keyframes"][0]["poses"][0][field] = value;
         assert!(Clip::compile(&clip).is_err(), "{field}");
     }
+    // Like Roblox: an out-of-range weight is clamped, and a key at the same
+    // time as an earlier one replaces it instead of failing the animation.
+    let mut clip = input();
+    clip["keyframes"][0]["poses"][0]["weight"] = json!(-1);
+    assert!(Clip::compile(&clip).is_ok());
     let mut clip = input();
     clip["keyframes"][1]["time"] = json!(0.);
-    assert!(Clip::compile(&clip).is_err());
+    assert!(Clip::compile(&clip).is_ok());
 }
 #[test]
 fn cubic_v2_and_legacy_directions_are_distinct() {
@@ -92,9 +96,10 @@ fn number_channels_interpolate_clamp_and_validate() {
     assert_eq!(clip.numbers[0].sample(3.).unwrap(), (1., 1.));
     assert!(clip["keyframes"][0].get("number_poses").is_some());
 
+    // A second key at the same time replaces the first, as in Roblox.
     let mut duplicate = value.clone();
     duplicate["keyframes"][1]["time"] = json!(0.);
-    assert!(Clip::compile(&duplicate).is_err());
+    assert!(Clip::compile(&duplicate).is_ok());
     let mut invalid = value;
     invalid["keyframes"][0]["number_poses"][0]["path"] = json!(["Root", "FaceControls", "JawDrop"]);
     assert!(Clip::compile(&invalid).is_err());

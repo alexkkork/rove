@@ -51,7 +51,7 @@ export function Monitor() {
       {running.length === 0 ? (
         <div className="card" style={{ padding: 50 }}>
           <Empty icon="activity" title="Nothing to measure yet" action={<button className="btn primary" onClick={() => go("play")}>launch a client</button>}>
-            Each Rove client is its own process, so its memory here is exactly what macOS reports for it.
+            Each Rove client is its own process, so its memory here is exactly what the operating system reports for it.
           </Empty>
         </div>
       ) : (

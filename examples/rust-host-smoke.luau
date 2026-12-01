@@ -254,6 +254,215 @@ check("physics, teleport and simradius",
     and tpToOtherPosOk and tpToOtherPivotOk and bringOtherPivotOk and bringOtherPosOk
     and simRadiusOk and teleportServiceOk and serverTimeOk)
 
+-- Check 20: Parallel Luau + Actors/CommChannel, saveinstance/GetObjects/FFlags,
+-- Terrain voxels + Raycast + physics landing, Camera wallcheck, Tool/Accessory/Resize/BreakJoints,
+-- SpringConstraint/RopeConstraint, MarketplaceService/Lighting, and UIPageLayout/UIAspectRatioConstraint
+local smokeActor = Instance.new("Actor")
+smokeActor.Name = "SmokeActor"
+smokeActor.Parent = workspace
+local chId, commCh = create_comm_channel()
+local commReply = nil
+commCh.Event:Connect(function(v)
+    commReply = v
+end)
+-- Roblox (checked): outside an Actor these raise "may only be called from a
+-- script that is a descendant of an Actor"; the script stays serial.
+local rootPar = not pcall(task.desynchronize) and isparallel() == false
+local rootSync = not pcall(task.synchronize) and isparallel() == false
+local actorListed = #getactors() >= 1
+run_on_actor(smokeActor, [[
+    local id = ...
+    task.desynchronize()
+    local p = isparallel()
+    task.synchronize()
+    get_comm_channel(id):Fire(p and not isparallel() and "actor-ok" or "bad")
+]], chId)
+task.wait()
+local actorOk = rootPar and rootSync and actorListed and commReply == "actor-ok"
+smokeActor:Destroy()
+
+local saveModel = Instance.new("Model")
+saveModel.Name = "SmokeSavedModel"
+local saveCore = Instance.new("Part")
+saveCore.Name = "Core"
+saveCore.Anchored = true
+saveCore.Size = Vector3.new(4, 2, 6)
+saveCore.CFrame = CFrame.new(5, 10, -15)
+saveCore.Parent = saveModel
+saveModel.PrimaryPart = saveCore
+local savedPath = saveinstance(saveModel, { FilePath = "smoke_model.rbxmx", Native = true })
+local loadedObjs = game:GetObjects(getcustomasset(savedPath))
+local loadedModel = loadedObjs and loadedObjs[1]
+local saveOk = savedPath == "smoke_model.rbxmx"
+    and loadedModel ~= nil
+    and loadedModel.Name == "SmokeSavedModel"
+    and loadedModel.PrimaryPart ~= nil
+    and (loadedModel.PrimaryPart.Position - Vector3.new(5, 10, -15)).Magnitude < 0.001
+if loadedModel then
+    loadedModel:Destroy()
+end
+saveModel:Destroy()
+if isfile("smoke_model.rbxmx") then
+    delfile("smoke_model.rbxmx")
+end
+setfflag("RoveWave10Smoke", "true")
+local fflagOk = tostring(getfflag("FFlagRoveWave10Smoke")) == "true"
+
+workspace.Terrain:FillBlock(CFrame.new(0, 42, 0), Vector3.new(16, 4, 16), Enum.Material.Grass)
+local mats, occs = workspace.Terrain:ReadVoxels(
+    Region3.new(Vector3.new(-4, 40, -4), Vector3.new(4, 44, 4)),
+    4
+)
+local terrainRayParams = RaycastParams.new()
+terrainRayParams.FilterType = Enum.RaycastFilterType.Exclude
+terrainRayParams.FilterDescendantsInstances = { myChar }
+local terrainRay = workspace:Raycast(Vector3.new(0, 52, 0), Vector3.new(0, -20, 0), terrainRayParams)
+local terrainDrop = Instance.new("Part")
+terrainDrop.Anchored = false
+terrainDrop.Size = Vector3.new(2, 2, 2)
+terrainDrop.CFrame = CFrame.new(0, 46, 0)
+terrainDrop.Parent = workspace
+workspace:StepPhysics(0.3, { terrainDrop })
+local terrainOk = mats.Size == Vector3.new(2, 1, 2)
+    and mats[1][1][1] == Enum.Material.Grass
+    and occs[1][1][1] > 0
+    and terrainRay ~= nil
+    and terrainRay.Instance == workspace.Terrain
+    and terrainRay.Material == Enum.Material.Grass
+    and math.abs(terrainDrop.Position.Y - 45.0) < 0.1
+terrainDrop:Destroy()
+workspace.Terrain:Clear()
+
+local cam = workspace.CurrentCamera
+local savedCamCf = cam.CFrame
+cam.CFrame = CFrame.new(0, 80, 0)
+local wallPart = Instance.new("Part")
+wallPart.Anchored = true
+wallPart.Size = Vector3.new(10, 10, 2)
+wallPart.CFrame = CFrame.new(0, 80, -10)
+wallPart.Parent = workspace
+local obscuring = cam:GetPartsObscuringTarget({ Vector3.new(0, 80, -20) }, {})
+local ignoredObscuring = cam:GetPartsObscuringTarget({ Vector3.new(0, 80, -20) }, { wallPart })
+local wallcheckOk = #obscuring == 1 and obscuring[1] == wallPart and #ignoredObscuring == 0
+wallPart:Destroy()
+cam.CFrame = savedCamCf
+
+local tool = Instance.new("Tool")
+local toolActivated = 0
+tool.Activated:Connect(function()
+    toolActivated += 1
+end)
+tool:Activate()
+task.wait()
+
+local rigChar = Instance.new("Model")
+local rigHum = Instance.new("Humanoid")
+rigHum.Parent = rigChar
+local rigHead = Instance.new("Part")
+rigHead.Name = "Head"
+rigHead.Anchored = true
+rigHead.Size = Vector3.new(2, 1, 1)
+rigHead.CFrame = CFrame.new(30, 10, 0)
+rigHead.Parent = rigChar
+rigChar.Parent = workspace
+local acc = Instance.new("Accessory")
+local handlePart = Instance.new("Part")
+handlePart.Name = "Handle"
+handlePart.Size = Vector3.new(1, 1, 1)
+handlePart.Parent = acc
+rigHum:AddAccessory(acc)
+local accOk = #rigHum:GetAccessories() == 1 and handlePart:FindFirstChild("AccessoryWeld") ~= nil
+local resizeOk = rigHead:Resize(Enum.NormalId.Top, 2) and math.abs(rigHead.Size.Y - 3) < 0.001
+rigChar:BreakJoints()
+local breakOk = handlePart:FindFirstChild("AccessoryWeld") == nil
+tool:Destroy()
+rigChar:Destroy()
+
+local anchorTop = Instance.new("Part")
+anchorTop.Anchored = true
+anchorTop.CanCollide = false
+anchorTop.CFrame = CFrame.new(-40, 30, 0)
+anchorTop.Parent = workspace
+local topAtt = Instance.new("Attachment", anchorTop)
+
+local springBob = Instance.new("Part")
+springBob.Anchored = false
+springBob.CanCollide = false
+springBob.Size = Vector3.new(2, 2, 2)
+springBob.CFrame = CFrame.new(-40, 20, 0)
+springBob.Parent = workspace
+local springAtt = Instance.new("Attachment", springBob)
+local spring = Instance.new("SpringConstraint")
+spring.Attachment0 = topAtt
+spring.Attachment1 = springAtt
+spring.FreeLength = 4
+spring.Stiffness = 2000
+spring.Damping = 20
+spring.MaxForce = 1e6
+spring.Parent = anchorTop
+
+local ropeBob = Instance.new("Part")
+ropeBob.Anchored = false
+ropeBob.CanCollide = false
+ropeBob.Size = Vector3.new(2, 2, 2)
+ropeBob.CFrame = CFrame.new(-40, 18, 0)
+ropeBob.Parent = workspace
+local ropeAtt = Instance.new("Attachment", ropeBob)
+local rope = Instance.new("RopeConstraint")
+rope.Attachment0 = topAtt
+rope.Attachment1 = ropeAtt
+rope.Length = 6
+rope.Parent = anchorTop
+
+workspace:StepPhysics(0.1, { springBob, ropeBob })
+local constraintsOk = springBob.Position.Y > 21.0
+    and (ropeBob.Position - anchorTop.Position).Magnitude <= 6.1
+anchorTop:Destroy()
+springBob:Destroy()
+ropeBob:Destroy()
+
+local mps = game:GetService("MarketplaceService")
+local prodInfo = mps:GetProductInfo(1818)
+local mpsOk = type(prodInfo) == "table" and prodInfo.AssetId == 1818
+
+local lighting = game:GetService("Lighting")
+lighting:SetMinutesAfterMidnight(720)
+local sunDir = lighting:GetSunDirection()
+local lightingOk = math.abs(lighting.ClockTime - 12) < 0.01
+    and math.abs(sunDir.Magnitude - 1) < 0.01
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Parent = game:GetService("CoreGui")
+local pageHost = Instance.new("Frame")
+pageHost.Size = UDim2.fromOffset(200, 100)
+pageHost.Parent = screenGui
+local aspect = Instance.new("UIAspectRatioConstraint")
+aspect.AspectRatio = 1.5
+aspect.Parent = pageHost
+local pageLayout = Instance.new("UIPageLayout")
+pageLayout.Parent = pageHost
+local page1 = Instance.new("Frame")
+page1.Name = "Page1"
+page1.Size = UDim2.fromScale(1, 1)
+page1.Parent = pageHost
+local page2 = Instance.new("Frame")
+page2.Name = "Page2"
+page2.Size = UDim2.fromScale(1, 1)
+page2.Parent = pageHost
+local initialPage = pageLayout.CurrentPage
+pageLayout:Next()
+local nextPage = pageLayout.CurrentPage
+local hostSize = pageHost.AbsoluteSize
+local uiOk = initialPage == page1
+    and nextPage == page2
+    and math.abs(hostSize.X / hostSize.Y - 1.5) < 0.02
+screenGui:Destroy()
+
+check("actors, saveinstance, terrain, camera, constraints and ui",
+    actorOk and saveOk and fflagOk and terrainOk and wallcheckOk
+    and toolActivated == 1 and accOk and resizeOk and breakOk
+    and constraintsOk and mpsOk and lightingOk and uiOk)
+
 part:Destroy()
 event:Destroy()
 return { passed = #passed, checks = passed }

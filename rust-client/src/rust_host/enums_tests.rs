@@ -26,6 +26,15 @@ fn enum_install_is_lazy_and_keeps_vm_heap_tiny() {
     }
 
     let lua = Lua::new();
+    // The shared userdata __index/__newindex wrappers are compiled once per VM
+    // by whichever userdata comes first; warm them so only Enum is measured.
+    struct Warm;
+    impl mlua::UserData for Warm {
+        fn add_methods<M: mlua::UserDataMethods<Self>>(m: &mut M) {
+            m.add_meta_method(mlua::MetaMethod::Index, |_, _, ()| Ok(()));
+        }
+    }
+    let _warm = lua.create_userdata(Warm).expect("warm userdata");
     lua.gc_collect().expect("initial gc");
     let before = lua.used_memory();
     install(&lua).expect("Enum install");
@@ -45,7 +54,9 @@ fn enum_install_is_lazy_and_keeps_vm_heap_tiny() {
     );
 
     assert!(
-        delta < 16 * 1024 && after < 512 * 1024,
+        // The total includes the warmed shared userdata wrappers (paid once
+        // per VM by any userdata), so only Enum's own delta is bounded.
+        delta < 16 * 1024,
         "expected Enum install heap delta < 16 KiB (total < 512 KiB over bare Lua::new()={before} B), got after={after} B (delta={delta} B)"
     );
     assert!(
@@ -62,11 +73,14 @@ fn enum_lookup_accepts_colon_and_bound_dot_calls() {
         local e=Enum.BulkMoveMode
         assert(e:FromName("FireAllEvents")==e.FireAllEvents)
         assert(e:FromValue(1)==e.FireCFrameChanged)
-        assert(e.FromName("FireAllEvents")==e.FireAllEvents)
-        assert(e.FromValue(1)==e.FireCFrameChanged)
+        -- Roblox: the Enum is self, so a bound dot call is an error and any
+        -- Enum passed as self is the one searched.
+        assert(not pcall(e.FromName,"FireAllEvents"))
+        assert(not pcall(e.FromValue,1))
         assert(e:FromName("missing")==nil and e:FromValue(-1)==nil)
-        assert(not pcall(e.FromName,Enum.Material,"FireAllEvents"))
-        assert(not pcall(e.FromValue,e,1,2))
+        assert(e.FromName(Enum.Material,"FireAllEvents")==nil)
+        assert(e.FromName(Enum.Material,"Plastic")==Enum.Material.Plastic)
+        assert(e.FromValue(e,1,2)==e.FireCFrameChanged)
     "#,
         )
         .exec()
@@ -98,7 +112,7 @@ fn enum_items_are_canonical_read_only_and_have_aliases() {
     let write_ok: bool = lua
         .load(
             r#"
-            return table.isfrozen(Enum)
+            return typeof(Enum) == "Enums"
                 and not pcall(function() Enum.KeyCode.None.Value = 7 end)
                 and not pcall(function() Enum.KeyCode.None = 7 end)
                 and not pcall(function() Enum.Other = 1 end)
@@ -199,11 +213,13 @@ fn enum_unknown_member_rejected_and_tag_round_trip_preserves_identity() {
     let unknown: bool = lua
         .load(
             r#"
-            return Enum.NoSuchEnum == nil
-                and Enum[123] == nil
-                and Enum[false] == nil
-                and type(Enum) == "table"
-                and typeof(Enum) == "table"
+            -- Like Roblox: Enum is userdata ("Enums") and unknown names error.
+            return not pcall(function() return Enum.NoSuchEnum end)
+                and not pcall(function() return Enum[123] end)
+                and type(Enum) == "userdata"
+                and typeof(Enum) == "Enums"
+                and tostring(Enum) == "Enums"
+                and getmetatable(Enum) == "The metatable is locked"
                 and typeof(Enum.KeyCode) == "Enum"
                 and typeof(Enum.KeyCode.A) == "EnumItem"
                 and not pcall(function() return Enum.KeyCode.NotARealKey end)

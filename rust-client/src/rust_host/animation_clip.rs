@@ -118,17 +118,11 @@ impl Clip {
                     return Err(err("animation channel limit exceeded"));
                 }
                 let position = array::<3>(&pose["position"])?;
-                let rotation = array::<9>(&pose["rotation"])?;
-                for i in 0..3 {
-                    for j in 0..3 {
-                        let dot = (0..3)
-                            .map(|k| rotation[k * 3 + i] * rotation[k * 3 + j])
-                            .sum::<f64>();
-                        if (dot - if i == j { 1. } else { 0. }).abs() > 2e-4 {
-                            return Err(err("pose rotation must be orthonormal"));
-                        }
-                    }
-                }
+                // Authored rotations drift from orthonormal (float storage,
+                // tools); Roblox plays them, so re-orthonormalize instead of
+                // rejecting the whole animation.
+                let rotation = orthonormalize(array::<9>(&pose["rotation"])?)
+                    .ok_or_else(|| err("pose rotation must be orthonormal"))?;
                 let r = rotation;
                 if r[0] * (r[4] * r[8] - r[5] * r[7]) - r[1] * (r[3] * r[8] - r[5] * r[6])
                     + r[2] * (r[3] * r[7] - r[4] * r[6])
@@ -136,10 +130,7 @@ impl Clip {
                 {
                     return Err(err("pose rotation must be right handed"));
                 }
-                let weight = number(&pose["weight"], 1.)?;
-                if !(0. ..=1.).contains(&weight) {
-                    return Err(err("pose weight must be in 0..1"));
-                }
+                let weight = number(&pose["weight"], 1.)?.clamp(0., 1.);
                 let key = Key {
                     frame_index,
                     time,
@@ -150,11 +141,12 @@ impl Clip {
                     direction: enumeration(&pose["easing_direction"], 0, 2)?,
                 };
                 let keys = channels.entry(path).or_default();
-                // Equal-time keys are ambiguous; fail the whole response before installing it.
-                if keys.last().is_some_and(|k| k.time >= time) {
-                    return Err(err("duplicate or unordered pose key"));
+                // Roblox keeps the later of two keys at the same time and
+                // orders keyframes by time.
+                match keys.binary_search_by(|k| k.time.partial_cmp(&time).unwrap_or(std::cmp::Ordering::Less)) {
+                    Ok(index) => keys[index] = key,
+                    Err(index) => keys.insert(index, key),
                 }
-                keys.push(key);
             }
             for number_pose in optional_array(frame, "number_poses")? {
                 count += 1;
@@ -194,10 +186,10 @@ impl Clip {
                     direction: enumeration(&number_pose["easing_direction"], 0, 2)?,
                 };
                 let keys = numbers.entry(path).or_default();
-                if keys.last().is_some_and(|k| k.time >= time) {
-                    return Err(err("duplicate or unordered number pose key"));
+                match keys.binary_search_by(|k| k.time.partial_cmp(&time).unwrap_or(std::cmp::Ordering::Less)) {
+                    Ok(index) => keys[index] = key,
+                    Err(index) => keys.insert(index, key),
                 }
-                keys.push(key);
             }
         }
         // Keep timeline metadata without first cloning every numeric pose.
@@ -328,3 +320,20 @@ fn pose_ease(style: i32, direction: i32, t: f64) -> f64 {
 #[cfg(test)]
 #[path = "animation_clip_tests.rs"]
 mod tests;
+
+/// Gram-Schmidt on the columns of a row-major 3x3 rotation; None when the
+/// matrix is degenerate (zero or parallel columns, NaN).
+fn orthonormalize(m: [f64; 9]) -> Option<[f64; 9]> {
+    let col = |c: usize| [m[c], m[3 + c], m[6 + c]];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let norm = |a: [f64; 3]| {
+        let l = dot(a, a).sqrt();
+        (l.is_finite() && l > 1e-6).then(|| [a[0] / l, a[1] / l, a[2] / l])
+    };
+    let x = norm(col(0))?;
+    let y0 = col(1);
+    let d = dot(x, y0);
+    let y = norm([y0[0] - d * x[0], y0[1] - d * x[1], y0[2] - d * x[2]])?;
+    let z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+    Some([x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]])
+}

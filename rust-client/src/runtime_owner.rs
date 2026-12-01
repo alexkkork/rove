@@ -267,7 +267,8 @@ impl Runtime {
                 }
             }
         }
-        Duration::from_millis(20)
+        // Roblox's default frame rate is 60.
+        Duration::from_micros(16_667)
     }
     pub(crate) fn poll_with_budget(&mut self, timeout_ms: u32) -> Result<Value, String> {
         if !(1..=2000).contains(&timeout_ms) {
@@ -532,10 +533,17 @@ impl Runtime {
         }
         if self.networked {
             if let Some(intents) = response.get("movement_intents").and_then(Value::as_array) {
-                if self.movement_intents.len() + intents.len() > crate::movement_queue::PENDING_LIMIT {
-                    return Err("Movement intent queue limit exceeded".into());
-                }
+                // Each intent supersedes the ones before it, so a full queue drops the oldest
+                // instead of ending the session (a long-running script can hold the network
+                // side off for a while).
                 self.movement_intents.extend(intents.iter().cloned());
+                let excess = self
+                    .movement_intents
+                    .len()
+                    .saturating_sub(crate::movement_queue::PENDING_LIMIT);
+                if excess > 0 {
+                    self.movement_intents.drain(..excess);
+                }
             }
         }
         for field in [
@@ -1010,18 +1018,14 @@ mod tests {
                 r#"
                 local d=DateTime.fromUnixTimestampMillis(1577934245006)
                 local localD=DateTime.fromLocalTime(2020,1,2,3,4,5,6)
-                local isoStart=DateTime.fromUniversalTime(2021,1,1)
-                local isoEnd=DateTime.fromUniversalTime(2019,12,30)
-                assert(not pcall(function()return d:FormatUniversalTime('%Q','en')end))
-                assert(not pcall(function()return d:FormatUniversalTime('%Y','zz')end))
-                assert(not pcall(function()return d:FormatUniversalTime(string.rep('x',4097),'en')end))
-                return d:FormatUniversalTime('%Y-%m-%d %H:%M:%S.%L'),
-                    d:FormatUniversalTime('%A %a %B %b %e %j %I %p %r','en-US'),
-                    localD:FormatLocalTime('%F %T'),
-                    d:FormatUniversalTime('literal %% %Y'),
-                    d:FormatUniversalTime('%c %s %Z','en'),
-                    isoStart:FormatUniversalTime('%G %g %V','en'),
-                    isoEnd:FormatUniversalTime('%G %g %V','en')
+                -- Roblox (checked): both arguments are required, '%' is
+                -- plain text and a locale without a config formats as en-us.
+                assert(not pcall(function()return d:FormatUniversalTime('YYYY')end))
+                return d:FormatUniversalTime('YYYY-MM-DD HH:mm:ss.SSS','en-us'),
+                    d:FormatUniversalTime('dddd ddd MMMM MMM D DDDD hh A LTS','en-us'),
+                    localD:FormatLocalTime('YYYY-MM-DD HH:mm:ss','en-us'),
+                    d:FormatUniversalTime('literal %% %Y [YYYY] YYYY','zz'),
+                    d:FormatUniversalTime('LLLL','en-gb')
                 "#.into(),
                 50,
             )
@@ -1030,12 +1034,10 @@ mod tests {
             result["values"],
             json!([
                 "2020-01-02 03:04:05.006",
-                "Thursday Thu January Jan  2 002 03 AM 03:04:05 AM",
+                "Thursday Thu January Jan 2 002 03 AM 3:04:05 AM",
                 "2020-01-02 03:04:05",
-                "literal % 2020",
-                "Thu Jan  2 03:04:05 2020 1577934245 UTC",
-                "2020 20 53",
-                "2020 20 01"
+                "1/2/2020iteram1/2/2020 %% %Y YYYY 2020",
+                "Thursday, 2 January 2020 03:04"
             ])
         );
     }

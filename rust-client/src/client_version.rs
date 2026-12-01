@@ -80,6 +80,18 @@ pub fn current_version() -> String {
     version
 }
 
+/// Best-known version without touching the network: the last fetched value,
+/// even a stale one, else the fallback. For callers that must not block, such
+/// as the script-facing `version()`.
+pub fn known_version() -> String {
+    cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|entry| entry.version.clone())
+        .unwrap_or_else(|| FALLBACK_VERSION.to_owned())
+}
+
 /// Drop the cached version so the next call refetches. Used when a join is
 /// rejected, in case the deployment moved.
 pub fn invalidate() {

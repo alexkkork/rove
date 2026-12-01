@@ -781,9 +781,13 @@ mod tests {
 
             pps.MaxPromptsVisible = 8
             assert(pps.MaxPromptsVisible == 8)
-            assert(not pcall(function() pps.Enabled = "yes" end))
+            -- Roblox (checked with oc-luau): bool properties take any value by truthiness,
+            -- and int properties truncate.
+            pps.Enabled = "yes"
+            assert(pps.Enabled == true)
             assert(not pcall(function() pps.MaxPromptsVisible = -1 end))
-            assert(not pcall(function() pps.MaxPromptsVisible = 1.5 end))
+            pps.MaxPromptsVisible = 8.9
+            assert(pps.MaxPromptsVisible == 8)
 
             player = game:GetService("Players").LocalPlayer
             instant_prompt = Instance.new("ProximityPrompt", workspace)

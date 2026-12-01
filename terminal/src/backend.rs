@@ -324,7 +324,10 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
     let mut peak = 0;
     let mut ram_budget = headless_luau::memory_budget::GrowingMemoryBudget::default();
     loop {
-        for event in control.drain_events() {
+        let clips = headless_luau::session_control::take_clipboard()
+            .into_iter()
+            .map(|text| json!({"kind":"clipboard","text":text}));
+        for event in control.drain_events().into_iter().chain(clips) {
             if send_stdout(&event).is_err() {
                 control.request_leave();
                 cancellation.cancel();
@@ -445,7 +448,7 @@ fn join(
                 "user_id":allocation.user_id,"user_name":allocation.user_name,"display_name":allocation.display_name,
                 "private":invite.is_some()}));
             control.update(json!({"phase":"connecting","place_id":allocation.place_id,"job_id":allocation.game_id}));
-            let config = RuntimeConfig::interactive(options.memory_mib, control.clone())?.with_animation_backend(Arc::new(headless_luau::animation_assets::AnimationAssetBackend::authenticated(headless_luau::engine_services::local_text::default_content_root(), account)));
+            let config = RuntimeConfig::interactive(options.memory_mib, control.clone())?.with_animation_backend(Arc::new(headless_luau::animation_assets::AnimationAssetBackend::authenticated(headless_luau::engine_services::local_text::default_content_root(), account.with_asset_place(allocation.place_id))));
             let report = headless_luau::live_session::run_with_options(&allocation, options.seconds, Some(config), options.physics)?;
             let mut public = json!({});
             for key in ["ok", "stage", "error", "transport_error", "stopped_by_user", "connected_seconds", "elapsed_seconds", "close_kind", "close_code", "application_close", "receive_failure", "player_spawned", "application_messages_received", "application_ping_requests_received", "application_ping_replies_sent", "peak_kernel_resident_bytes", "owned_part_physics", "physics_contact_packets_sent", "character_physics", "remote_client_replies_sent", "remote_server_calls_sent", "remote_server_results_received", "remote_server_errors_received", "remote_rpc_pending", "remote_rpc_pending_details", "remote_receive_error", "engine_error", "streaming_ready_sent", "instance_state_replication", "unknown_datagrams", "fragmented_datagrams", "unhandled_game_packets", "unreliable_packets_received", "quic_datagram_frames_received", "unreliable_channels_received", "unreliable_channel_mappings", "world_stage_timings", "attribute_receipts", "archivable_receipts", "time_sync", "remote_client_callback_successes", "remote_client_callback_errors", "last_client_callback_error"] {

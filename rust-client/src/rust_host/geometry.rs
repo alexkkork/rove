@@ -207,12 +207,33 @@ fn parse_frame_inner(inner: &Json) -> mlua::Result<([f64; 3], [f64; 9], bool)> {
     Ok((pos, rot, is_identity))
 }
 
+/// CFrames are float32 (like Roblox's), so a rotation is orthonormal only to
+/// ~1e-7. The convex solvers need it exact: re-orthonormalize in float64
+/// (Gram-Schmidt over the columns), which moves it by at most that much.
+pub(super) fn orthonormal_rotation(r: [f64; 9]) -> [f64; 9] {
+    // Float32 noise on an axis-aligned rotation (sin(pi) is -8.7e-8): snap it
+    // to zero so faces that are parallel stay exactly parallel for GJK.
+    let r = r.map(|v| if v.abs() < 1e-6 { 0. } else { v });
+    let col = |i: usize| [r[i], r[3 + i], r[6 + i]];
+    let norm = |v: [f64; 3]| {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        if l > 0. && l.is_finite() { Some([v[0] / l, v[1] / l, v[2] / l]) } else { None }
+    };
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let (Some(x), y0) = (norm(col(0)), col(1)) else { return r };
+    let d = dot(x, y0);
+    let Some(y) = norm([y0[0] - d * x[0], y0[1] - d * x[1], y0[2] - d * x[2]]) else { return r };
+    let z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+    // Keep a reflection a reflection (validate_rotation decides about it).
+    let z = if dot(z, col(2)) < 0. { [-z[0], -z[1], -z[2]] } else { z };
+    [x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]]
+}
 fn read_frame(v: &Json) -> mlua::Result<CFrameValue> {
     let inner = v
         .get("$cframe")
         .ok_or_else(|| err("ray query part CFrame is unavailable"))?;
     let (pos, rot, _) = parse_frame_inner(inner)?;
-    Ok(CFrameValue::new(pos, rot))
+    Ok(CFrameValue::new(pos, orthonormal_rotation(rot)))
 }
 fn mul_t(r: [f64; 9], v: [f64; 3]) -> [f64; 3] {
     [
@@ -1194,6 +1215,156 @@ enum FastCull {
     Fallback,
 }
 
+/// Raycasts used to read every part's size and frame out of its record on
+/// every ray (games cast hundreds a second: camera occlusion, ground checks).
+/// This keeps each live part's ray-independent broad-phase data and refreshes
+/// only the parts the node map reports as changed since the last ray.
+#[derive(Default)]
+pub(crate) struct RayCache {
+    ready: bool,
+    epoch: u64,
+    index: std::collections::HashMap<Box<str>, usize>,
+    parts: Vec<CachedPart>,
+}
+
+struct CachedPart {
+    id: Box<str>,
+    class_name: Box<str>,
+    part_class: PartClass,
+    prep: RayPrep,
+}
+
+#[derive(Clone, Copy)]
+enum RayPrep {
+    /// Needs the exact (slow) path: terrain, meshes with collision geometry,
+    /// or a pose that couldn't be read.
+    Fallback,
+    Pose {
+        pos: [f64; 3],
+        rot: [f64; 9],
+        is_identity: bool,
+        size: [f64; 3],
+        ext: [f64; 3],
+        shape: Option<i64>,
+        default_group: bool,
+    },
+}
+
+impl RayCache {
+    fn prep(world: &world::World, id: &str) -> Option<(Box<str>, PartClass, RayPrep)> {
+        if !world.nodes.is_live(id) {
+            return None;
+        }
+        let class_name = world.nodes.class_name(id)?;
+        let part_class = part_class_info(class_name);
+        let fallback = Some((class_name.into(), part_class, RayPrep::Fallback));
+        match part_class {
+            PartClass::NotPart => return None,
+            PartClass::Terrain => return fallback,
+            // Rays use the mesh's box unless it has real collision geometry.
+            PartClass::TriangleMesh if has_collision_geometry_fast(world, id) => return fallback,
+            _ => {}
+        }
+        let parsed = if !world.nodes.is_materialized(id) {
+            world.nodes.projected(id).and_then(|proj| {
+                let server_owned = world.nodes.server_owned(id).unwrap_or(true);
+                read_projected_size_and_frame(world, proj, class_name, server_owned)
+            })
+        } else if world.nodes.projected(id).is_none() {
+            world.nodes.peek(id).and_then(|node| read_node_size_and_frame(world, node, class_name))
+        } else {
+            world.nodes.with_node(id, |node| read_node_size_and_frame(world, node, class_name)).flatten()
+        };
+        let Some((size, pos, rot, is_identity)) = parsed else {
+            return fallback;
+        };
+        let half = [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5];
+        let ext = obb_world_extents(&rot, half, is_identity);
+        Some((
+            class_name.into(),
+            part_class,
+            RayPrep::Pose {
+                pos,
+                rot,
+                is_identity,
+                size,
+                ext,
+                shape: read_part_shape_fast(world, id, part_class, ShapeMode::Lenient),
+                default_group: part_has_default_group_fast(world, id),
+            },
+        ))
+    }
+
+    fn set(&mut self, world: &world::World, id: &str) {
+        match (Self::prep(world, id), self.index.get(id).copied()) {
+            (Some((class_name, part_class, prep)), Some(i)) => {
+                let part = &mut self.parts[i];
+                part.class_name = class_name;
+                part.part_class = part_class;
+                part.prep = prep;
+            }
+            (Some((class_name, part_class, prep)), None) => {
+                self.index.insert(id.into(), self.parts.len());
+                self.parts.push(CachedPart { id: id.into(), class_name, part_class, prep });
+            }
+            (None, Some(i)) => {
+                self.index.remove(id);
+                self.parts.swap_remove(i);
+                if let Some(moved) = self.parts.get(i) {
+                    self.index.insert(moved.id.clone(), i);
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    /// Bring the cache up to date with the world.
+    fn refresh(world: &world::World) {
+        let mut cache = world.ray_cache.borrow_mut();
+        let epoch = world.nodes.epoch();
+        if cache.ready && cache.epoch == epoch {
+            return;
+        }
+        match world.nodes.take_changes() {
+            Some(changed) if cache.ready => {
+                for id in changed {
+                    cache.set(world, &id);
+                }
+            }
+            _ => {
+                cache.index.clear();
+                cache.parts.clear();
+                for id in world.nodes.ids() {
+                    cache.set(world, id);
+                }
+                cache.parts.shrink_to_fit();
+            }
+        }
+        cache.ready = true;
+        cache.epoch = epoch;
+    }
+
+    /// The same answer `fast_cull_part` gives for a ray query, from cache.
+    #[inline]
+    fn cull(prep: &RayPrep, query_aabb: WorldAabb, check_default_group: bool) -> FastCull {
+        match *prep {
+            RayPrep::Fallback => FastCull::Fallback,
+            RayPrep::Pose { pos, rot, is_identity, size, ext, shape, default_group } => {
+                if check_default_group && !default_group {
+                    return FastCull::Fallback;
+                }
+                if !query_aabb.overlaps_center_extents(pos, ext) {
+                    return FastCull::Culled;
+                }
+                match shape {
+                    Some(shape) => FastCull::Candidate(PartPose { pos, rot, is_identity, size, ext, shape }),
+                    None => FastCull::Fallback,
+                }
+            }
+        }
+    }
+}
+
 #[inline]
 fn parse_size_ref(v: &Json) -> Option<[f64; 3]> {
     let a = v.get("$vector3")?.as_array()?;
@@ -2103,9 +2274,9 @@ fn filtered_in_world(
         (&owned_table, d.mask, q.id, q.mask)
     };
 
-    if !table.complete && (part_group.as_ref() != "Default" || cf.collision_group != "Default") {
-        return Err(err("collision group matrix is unavailable"));
-    }
+    // Without the server's collision group matrix, unknown groups behave
+    // like Default (everything collides) rather than failing the query: the
+    // camera's Popper raycasts against character parts in custom groups.
 
     let (part_id, part_mask) = if part_group.as_ref() == "Default" {
         (0u8, default_mask)
@@ -2179,33 +2350,20 @@ fn cast_ray_in_world(
         }
     };
 
-    for id in world.nodes.ids() {
-        if id == root || !world.nodes.is_live(id) {
+    RayCache::refresh(world);
+    let cache = world.ray_cache.borrow();
+    for part in &cache.parts {
+        let id: &str = &part.id;
+        if id == root {
             continue;
         }
-        let Some(class_name) = world.nodes.class_name(id) else {
-            continue;
-        };
-        let part_class = part_class_info(class_name);
-        if part_class == PartClass::NotPart {
-            continue;
-        }
+        let class_name: &str = &part.class_name;
+        let part_class = part.part_class;
 
         let cull = if force_fallback_for_group {
             FastCull::Fallback
         } else {
-            fast_cull_part(
-                world,
-                id,
-                class_name,
-                part_class,
-                ray_aabb,
-                ShapeMode::Lenient,
-                false,
-                true,
-                false,
-                check_default_group,
-            )
+            RayCache::cull(&part.prep, ray_aabb, check_default_group)
         };
 
         match cull {
@@ -2693,8 +2851,20 @@ fn legacy_ray(
         None => return Err(err("legacy ray requires a Ray")),
     };
     let length = direction[0].hypot(direction[1]).hypot(direction[2]);
+    // A miss returns nil, the ray's end, a zero normal and Air, as Roblox does: scripts
+    // use the end point whether or not something was hit.
+    let miss = |lua: &Lua, end: [f64; 3]| -> mlua::Result<MultiValue> {
+        let air = json!({"$enum": {"type": "Material", "value": 1792}});
+        Ok(MultiValue::from_vec(vec![
+            Value::Nil,
+            Value::Vector(Vector::new(end[0] as f32, end[1] as f32, end[2] as f32)),
+            Value::Vector(Vector::new(0.0, 0.0, 0.0)),
+            values::from_json(lua, &air)?,
+        ]))
+    };
+    let end = [origin[0] + direction[0], origin[1] + direction[1], origin[2] + direction[2]];
     if length == 0. || !length.is_finite() {
-        return Ok(single_return(Value::Nil));
+        return if end.iter().all(|v| v.is_finite()) { miss(lua, end) } else { Ok(single_return(Value::Nil)) };
     }
     if length > MAX_DISTANCE {
         return Err(err("legacy ray direction exceeds 15000 studs"));
@@ -2750,7 +2920,7 @@ fn legacy_ray(
         pick
     };
     let Some(found) = pick else {
-        return Ok(single_return(Value::Nil));
+        return miss(lua, end);
     };
     let position = [
         origin[0] + unit[0] * found.distance,
@@ -3088,6 +3258,7 @@ fn cast_distance<S: Fn([f64; 3]) -> CastVertex>(
         if closest.distance <= 1e-8 {
             return Ok(closest);
         }
+
         let normal = scale3(closest.delta, 1. / closest.distance);
         let next = support(scale3(normal, -1.));
         let gap = dot3(next.delta, normal);
@@ -3881,7 +4052,8 @@ fn closest_point(
 }
 
 fn get_mass(_lua: &Lua, ctx: &WorldRef, id: &str, _args: MultiValue) -> mlua::Result<MultiValue> {
-    Ok(MultiValue::from_vec(vec![Value::Number(part_mass_properties::read(ctx, id)?)]))
+    // Roblox (checked) reports masses as float32.
+    Ok(MultiValue::from_vec(vec![Value::Number(part_mass_properties::read(ctx, id)? as f32 as f64)]))
 }
 fn mass_center_report_current(ctx: &WorldRef, id: &str) -> bool {
     let received = {
@@ -4168,7 +4340,13 @@ fn mass_assembly_value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json
         return Err(err("assembly mass exceeds finite range"));
     }
     if !is_center {
-        return Ok(json!(total));
+        // Roblox (checked): a float32 sum of the float32 part masses.
+        let total32 = component
+            .iter()
+            .filter(|part| *part == &root || !world::get_property(ctx, part, "Massless").ok().and_then(|v| v.as_bool()).unwrap_or(false))
+            .map(|part| part_mass_properties::read(ctx, part).map(|m| m as f32))
+            .sum::<mlua::Result<f32>>()?;
+        return Ok(json!(total32 as f64));
     }
     for value in &mut weighted {
         *value /= total;
@@ -4196,7 +4374,7 @@ fn mass_getter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<O
         return Ok(Some(values::from_json(lua,&part_mass_properties::effective(ctx,id)?)?));
     }
     if key == "Mass" {
-        return Ok(Some(Value::Number(part_mass_properties::read(ctx, id)?)));
+        return Ok(Some(Value::Number(part_mass_properties::read(ctx, id)? as f32 as f64)));
     }
     Ok(None)
 }
@@ -4419,9 +4597,7 @@ fn can_collide_with(
     let g1 = group(id);
     let g2 = group(&other);
     let t = group_table(ctx, id)?;
-    if !t.complete && (g1 != "Default" || g2 != "Default") {
-        return Err(err("collision group matrix is unavailable"));
-    }
+    // An incomplete matrix treats unknown groups as Default (see above).
     let d = t.rows.iter().find(|r| r.id == 0).unwrap();
     let a = t.rows.iter().find(|r| r.name == g1).unwrap_or(d);
     let b = t.rows.iter().find(|r| r.name == g2).unwrap_or(d);
@@ -4446,8 +4622,11 @@ fn collision_group_id_getter(
         return Ok(Some(Value::Integer(0)));
     }
     let t = group_table(ctx, id)?;
+    // Without the place's group definitions a named group has no id, the same answer as
+    // for a name the definitions do not list. A property read never fails on one part
+    // and succeeds on the next.
     if !t.complete {
-        return Err(err("collision group definitions are unavailable"));
+        return Ok(Some(Value::Integer(-1)));
     }
     Ok(Some(Value::Integer(
         t.rows

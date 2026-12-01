@@ -7,7 +7,7 @@
 //! registry; the entry is removed as soon as the coroutine finishes.
 
 use super::scheduler;
-use mlua::{Function, Lua, Table, Thread, Value};
+use mlua::{Lua, Table, Thread, Value};
 use std::{cell::RefCell, collections::HashSet, ffi::c_void};
 
 #[derive(Default)]
@@ -188,17 +188,11 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // Standard coroutines run in a new VM thread, outside the task scheduler.
     // Keep the source Instance attached to that real coroutine so identity
     // queries inside coroutine.create/wrap descendants remain accurate.
-    let coroutine: Table = globals.get("coroutine")?;
-    let native_create: Function = coroutine.get("create")?;
-    let create = lua.create_function(move |lua, function: Function| {
+    let create_hook = lua.create_function(|lua, thread: Thread| {
         let parent = lua.current_thread();
-        let thread: Thread = native_create.call(function)?;
-        remember_coroutine_owner(lua, &thread, &parent)?;
-        Ok(thread)
+        remember_coroutine_owner(lua, &thread, &parent)
     })?;
-    coroutine.set("create", create)?;
-
-    let native_resume: Function = coroutine.get("resume")?;
+    super::closures::add_coroutine_hook(lua, super::closures::CoroutineHook::Create, create_hook)?;
     let mark_started = lua.create_function(move |lua, thread: Thread| {
         if let Some(owners) = lua.app_data_ref::<CoroutineOwners>() {
             if owners
@@ -211,35 +205,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         }
         Ok(())
     })?;
-    // Keep the scheduler's resume wrapper in a yieldable Lua frame. Calling
-    // it from a Rust callback would put VM preemption yields across a C
-    // boundary, which Luau correctly rejects.
-    let wrap_resume: Function = lua
-        .load(
-            "return function(native_resume, mark_started) return function(thread, ...) mark_started(thread); return native_resume(thread, ...) end end",
-        )
-        .eval()?;
-    coroutine.set(
-        "resume",
-        wrap_resume.call::<Function>((native_resume, mark_started))?,
-    )?;
-
-    let wrap: Function = lua
-        .load(
-            r#"return function(coroutine)
-            local create, resume, unpack_values = coroutine.create, coroutine.resume, table.unpack
-            return function(fn)
-                local thread = create(fn)
-                return function(...)
-                    local results = table.pack(resume(thread, ...))
-                    if not results[1] then error(results[2], 2) end
-                    return unpack_values(results, 2, results.n)
-                end
-            end
-        end"#,
-        )
-        .eval()?;
-    coroutine.set("wrap", wrap.call::<Function>(coroutine.clone())?)?;
+    super::closures::add_coroutine_hook(lua, super::closures::CoroutineHook::Resume, mark_started)?;
 
     globals.set(
         "getscriptfromthread",

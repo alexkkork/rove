@@ -6,13 +6,20 @@
 #include "lstate.h"
 #include "lfunc.h"
 #include "lgc.h"
+#include "lstring.h"
 #include "lmem.h"
 #include <Luau/Bytecode.h>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
 #include <utility>
 
 extern "C" void rove_vm_closures_mark(lua_State* L, int index);
+extern "C" void rove_vm_name_unnamed(lua_State* L, int index);
+extern "C" void rove_vm_name_aliases(lua_State* L, int index);
+extern "C" void rove_vm_wrap_builtin(lua_State* L, int index, const char* name);
+extern "C" void rove_vm_set_cname(lua_State* L, int index, const char* name);
+extern "C" void rove_vm_wrap_builtin_checked(lua_State* L, int index, int check, const char* name);
 
 namespace {
 char executor_prototype;
@@ -175,6 +182,22 @@ Proto* forwarding_prototype(lua_State* L, int replacement, Proto* original) {
     return p;
 }
 
+// Script environments are Luau "safe" environments, as on Roblox, so their
+// builtin calls take the fastcall path and never reach a hooked C closure.
+// Hooking a C function deoptimizes them, like getfenv does, so the hook runs.
+void deoptimize_safe_environments(lua_State* L) {
+    lua_getfield(L, LUA_REGISTRYINDEX, "Rove.SafeEnvironments");
+    if (lua_istable(L, -1)) {
+        lua_pushnil(L);
+        while (lua_next(L, -2)) {
+            lua_pop(L, 1);
+            if (lua_istable(L, -1))
+                lua_setsafeenv(L, -1, false);
+        }
+    }
+    lua_pop(L, 1);
+}
+
 int hookfunction(lua_State* L) {
     luaL_checktype(L, 1, LUA_TFUNCTION);
     luaL_checktype(L, 2, LUA_TFUNCTION);
@@ -209,6 +232,7 @@ int hookfunction(lua_State* L) {
         lua_pop(L, 2);
         target->c.f = hook_target;
         target->c.cont = continuation;
+        deoptimize_safe_environments(L);
     } else if (!replacement->isC && replacement->nupvalues <= target->nupvalues) {
         copy_body(L, target, replacement);
     } else {
@@ -403,6 +427,202 @@ void wrap_coroutine_entry(lua_State* L, int coroutine, const char* name) {
     lua_pop(L, 2);
 }
 
+// Rove's coroutine.create/resume/wrap: Luau's own resume logic as plain C
+// functions, plus host hooks. Roblox's versions are C functions, and a nested
+// coroutine.wrap costs one C-stack level, not three (obfuscators measure the
+// overflow depth and check iscclosure on the function wrap returns).
+// Hooks (registry arrays, called with the thread): create hooks give a new
+// coroutine its parent's scheduler identity and owning script; resume hooks
+// mark it started. A host preemption (the deadline interrupt yields the
+// coroutine with the registry marker) is passed up by yielding this thread
+// with the marker; when the scheduler resumes it, the coroutine continues.
+constexpr const char* kCoCreateHooks = "Rove.CoroutineCreateHooks";
+constexpr const char* kCoResumeHooks = "Rove.CoroutineResumeHooks";
+constexpr const char* kPreemptMarker = "__rove_host_deadline_interrupt";
+// task.wait's yield marker and the scheduler function that takes over a wait which was
+// yielded to a coroutine.resume instead of to the scheduler (see co_resume).
+constexpr const char* kTaskWaitMarker = "Rove.TaskWaitMarker";
+constexpr const char* kAdoptWait = "Rove.AdoptWait";
+const char* const kCoStatus[] = {"running", "suspended", "normal", "dead", "dead"};
+
+extern "C" void rove_mark_host_frame(lua_State* L); // vendor/luau ldo.cpp
+
+void run_co_hooks(lua_State* L, const char* key, int thread) {
+    thread = lua_absindex(L, thread);
+    lua_rawgetfield(L, LUA_REGISTRYINDEX, key);
+    if (!lua_istable(L, -1)) {
+        lua_pop(L, 1);
+        return;
+    }
+    const int hooks = lua_absindex(L, -1);
+    const int count = lua_objlen(L, hooks);
+    // The hooks are shallow host bookkeeping Roblox doesn't have: keep them
+    // out of the script's C-call depth, so a coroutine nested 199 deep still
+    // starts like in Roblox. (A protected call that catches an error from a
+    // hook restores its own saved depth.)
+    const unsigned short depth = L->nCcalls;
+    L->nCcalls = 0;
+    // Likewise out of its call-stack depth (see luaD_growCI in ldo.cpp).
+    rove_mark_host_frame(L);
+    for (int i = 1; i <= count; i++) {
+        lua_rawgeti(L, hooks, i);
+        lua_pushvalue(L, thread);
+        lua_call(L, 1, 0);
+    }
+    L->nCcalls = depth;
+    lua_pop(L, 1);
+}
+
+enum { CoError = -1, CoBreak = -2, CoPreempted = -3 };
+
+thread_local int rove_preempt_held = 0;
+
+// Resume co with narg values from L's top. Returns the number of results moved
+// to L, or CoError (message on L), CoBreak or CoPreempted.
+int co_resume(lua_State* L, lua_State* co, int narg) {
+    if (co->status != LUA_YIELD) {
+        const int status = lua_costatus(L, co);
+        if (status != LUA_COSUS) {
+            lua_pushfstring(L, "cannot resume %s coroutine", kCoStatus[status]);
+            return CoError;
+        }
+    }
+    if (narg) {
+        if (!lua_checkstack(co, narg)) luaL_error(L, "too many arguments to resume");
+        lua_xmove(L, co, narg);
+    } else if ((co->top - co->base) > LUAI_MAXCSTACK) {
+        luaL_error(L, "too many arguments to resume");
+    }
+    co->singlestep = L->singlestep;
+    // A host preemption inside co can only be passed up if this thread can
+    // yield; otherwise co runs on (the hard execution budget still applies).
+    const bool hold = !lua_isyieldable(L);
+    if (hold) rove_preempt_held++;
+    const int status = lua_resume(co, L, narg);
+    if (hold) rove_preempt_held--;
+    if (status == LUA_OK || status == LUA_YIELD) {
+        const int nres = int(co->top - co->base);
+        if (status == LUA_YIELD && nres == 1) {
+            lua_rawcheckstack(co, 1);
+            lua_rawgetfield(co, LUA_REGISTRYINDEX, kPreemptMarker);
+            const bool preempted = !lua_isnil(co, -1) && lua_rawequal(co, -1, -2);
+            lua_pop(co, preempted ? 2 : 1);
+            if (preempted) return CoPreempted;
+        }
+        // task.wait inside co yields (marker, seconds) meant for the scheduler. Script code
+        // resumed co, so the scheduler never sees it: hand the wait over, and report an
+        // ordinary yield with no values to the caller.
+        if (status == LUA_YIELD && nres == 2) {
+            lua_rawcheckstack(co, 1);
+            lua_rawgetfield(co, LUA_REGISTRYINDEX, kTaskWaitMarker);
+            const bool waiting = !lua_isnil(co, -1) && lua_rawequal(co, -1, -3);
+            lua_pop(co, 1);
+            if (waiting) {
+                lua_rawcheckstack(L, 4);
+                lua_xmove(co, L, 2);                        // L: marker, seconds
+                lua_rawgetfield(L, LUA_REGISTRYINDEX, kAdoptWait);
+                if (lua_isfunction(L, -1)) {
+                    lua_pushthread(co);
+                    lua_xmove(co, L, 1);                    // L: marker, seconds, adopt, co
+                    lua_pushvalue(L, -3);                   // seconds
+                    lua_call(L, 2, 0);
+                    lua_pop(L, 2);
+                    return 0;
+                }
+                lua_pop(L, 1);
+                lua_xmove(L, co, 2);                        // no scheduler: unchanged
+            }
+        }
+        if (nres + 1 > LUA_MINSTACK && !lua_checkstack(L, nres + 1))
+            luaL_error(L, "too many results to resume");
+        lua_xmove(co, L, nres);
+        return nres;
+    }
+    if (status == LUA_BREAK) return CoBreak;
+    lua_xmove(co, L, 1);
+    return CoError;
+}
+
+int co_preempt(lua_State* L) {
+    if (!lua_isyieldable(L)) luaL_error(L, "attempt to yield across metamethod/C-call boundary");
+    lua_rawgetfield(L, LUA_REGISTRYINDEX, kPreemptMarker);
+    return lua_yield(L, 1);
+}
+
+int co_resume_finish(lua_State* L, lua_State* co, int r) {
+    if (r == CoPreempted) return co_preempt(L);
+    if (r == CoBreak) return lua_break(L);
+    if (r == CoError) {
+        lua_pushboolean(L, 0);
+        lua_insert(L, -2);
+        return 2;
+    }
+    lua_pushboolean(L, 1);
+    lua_insert(L, -(r + 1));
+    return r + 1;
+}
+
+int co_wrap_finish(lua_State* L, int r) {
+    if (r == CoPreempted) return co_preempt(L);
+    if (r == CoBreak) return lua_break(L);
+    if (r == CoError) {
+        if (lua_isstring(L, -1)) {
+            luaL_where(L, 1);
+            lua_insert(L, -2);
+            lua_concat(L, 2);
+        }
+        lua_error(L);
+    }
+    return r;
+}
+
+int rove_cocreate(lua_State* L) {
+    luaL_checktype(L, 1, LUA_TFUNCTION);
+    lua_State* NL = lua_newthread(L);
+    lua_xpush(L, NL, 1);
+    run_co_hooks(L, kCoCreateHooks, -1);
+    return 1;
+}
+
+int rove_coresume(lua_State* L) {
+    lua_State* co = lua_tothread(L, 1);
+    luaL_argexpected(L, co, 1, "thread");
+    run_co_hooks(L, kCoResumeHooks, 1);
+    const int narg = lua_gettop(L) - 1;
+    return co_resume_finish(L, co, co_resume(L, co, narg));
+}
+
+// Runs when this thread continues after a debugger break or a preemption.
+int rove_coresume_cont(lua_State* L, int) {
+    lua_State* co = lua_tothread(L, 1);
+    luaL_argexpected(L, co, 1, "thread");
+    if (co->status == LUA_BREAK) return lua_break(L);
+    lua_settop(L, 1);
+    return co_resume_finish(L, co, co_resume(L, co, 0));
+}
+
+int rove_auxwrap(lua_State* L) {
+    lua_State* co = lua_tothread(L, lua_upvalueindex(1));
+    lua_pushvalue(L, lua_upvalueindex(1));
+    run_co_hooks(L, kCoResumeHooks, -1);
+    lua_pop(L, 1);
+    const int narg = lua_gettop(L);
+    return co_wrap_finish(L, co_resume(L, co, narg));
+}
+
+int rove_auxwrap_cont(lua_State* L, int) {
+    lua_State* co = lua_tothread(L, lua_upvalueindex(1));
+    if (co->status == LUA_BREAK) return lua_break(L);
+    lua_settop(L, 0);
+    return co_wrap_finish(L, co_resume(L, co, 0));
+}
+
+int rove_cowrap(lua_State* L) {
+    rove_cocreate(L);
+    lua_pushcclosurek(L, rove_auxwrap, nullptr, 1, rove_auxwrap_cont);
+    return 1;
+}
+
 void install_coroutine_c_wrappers(lua_State* L) {
     lua_getglobal(L, "coroutine");
     if (!lua_istable(L, -1)) {
@@ -412,8 +632,12 @@ void install_coroutine_c_wrappers(lua_State* L) {
     const int coroutine = lua_absindex(L, -1);
     const bool was_readonly = lua_getreadonly(L, coroutine) != 0;
     if (was_readonly) lua_setreadonly(L, coroutine, 0);
-    for (const char* name : {"create", "resume", "wrap"})
-        wrap_coroutine_entry(L, coroutine, name);
+    lua_pushcfunction(L, rove_cocreate, "create");
+    lua_setfield(L, coroutine, "create");
+    lua_pushcclosurek(L, rove_coresume, "resume", 0, rove_coresume_cont);
+    lua_setfield(L, coroutine, "resume");
+    lua_pushcfunction(L, rove_cowrap, "wrap");
+    lua_setfield(L, coroutine, "wrap");
     if (was_readonly) lua_setreadonly(L, coroutine, 1);
     lua_pop(L, 1);
 }
@@ -434,6 +658,24 @@ extern "C" void rove_vm_closures_mark(lua_State* L, int index) {
     lua_pop(L, 1);
 }
 
+extern "C" void rove_vm_deoptimize_safe_environments(lua_State* L) {
+    deoptimize_safe_environments(L);
+}
+
+// Sets whether the running thread's globals table is a safe environment and
+// returns the previous setting. Chunk loads clear it for the duration of the
+// load so Luau never resolves (and caches) imports against whichever thread
+// happens to be loading the chunk.
+extern "C" int rove_vm_set_thread_safeenv(lua_State* L, int enabled) {
+    const int previous = L->gt->safeenv ? 1 : 0;
+    L->gt->safeenv = enabled != 0;
+    return previous;
+}
+
+extern "C" int rove_vm_getmemcat(lua_State* L) {
+    return L->activememcat;
+}
+
 extern "C" void rove_vm_coroutines_wrap(lua_State* L) {
     install_coroutine_c_wrappers(L);
 }
@@ -452,4 +694,225 @@ extern "C" void rove_vm_closures_install(lua_State* L) {
         lua_setglobal(L, item.first);
     }
     install_coroutine_c_wrappers(L);
+}
+
+namespace {
+// Name every unnamed C function in a table (and one level of sub-tables such
+// as Vector3, debug or task) after its key, like Luau's own library
+// functions: debug.info(print, "n") is "print", Vector3.new is "new".
+bool roblox_library(const char* name) {
+    static const char* const kNames[] = {"Vector3", "Vector2", "CFrame", "Color3", "UDim", "UDim2", "Rect", "Random",
+        "BrickColor", "TweenInfo", "NumberRange", "NumberSequence", "NumberSequenceKeypoint", "ColorSequence",
+        "ColorSequenceKeypoint", "Ray", "Region3", "Region3int16", "Vector2int16", "Vector3int16", "PhysicalProperties",
+        "Faces", "Axes", "DateTime", "Font", "OverlapParams", "RaycastParams", "PathWaypoint", "Path2DControlPoint",
+        "Instance", "string", "table", "math", "bit32", "buffer", "utf8", "os", "coroutine", "task", "vector"};
+    for (const char* n : kNames)
+        if (std::strcmp(n, name) == 0) return true;
+    return false;
+}
+
+void name_unnamed(lua_State* L, int index, int depth, bool copy_aliases = false) {
+    index = lua_absindex(L, index);
+    lua_pushnil(L);
+    while (lua_next(L, index) != 0) {
+        if (lua_type(L, -2) == LUA_TSTRING) {
+            if (lua_iscfunction(L, -1)) {
+                Closure* cl = clvalue(luaA_toobject(L, -1));
+                const char* key = lua_tostring(L, -2);
+                if (cl->isC && cl->c.debugname == nullptr) {
+                    TString* name = luaS_new(L, key);
+                    cl->c.debugname = name;
+                    luaC_objbarrier(L, cl, name);
+                } else if (copy_aliases && cl->isC && cl->c.f != call_wrapped && std::strcmp(getstr(cl->c.debugname), key) != 0 &&
+                           std::strcmp(getstr(cl->c.debugname), "?") != 0 &&
+                           // Roblox's own internal name for PhysicalProperties.new.
+                           std::strcmp(getstr(cl->c.debugname), "newPhysicalPropertiesWithClampedMsgClosure") != 0) {
+                    // An alias (Vector3.FromAxis / fromAxis, Spawn / spawn):
+                    // Roblox registers each name as its own function, so give
+                    // this key a copy that reports its own name.
+                    const int nup = cl->nupvalues;
+                    for (int i = 1; i <= nup; i++) lua_getupvalue(L, -1 - (i - 1), i);
+                    lua_pushcclosurek(L, cl->c.f, key, nup, cl->c.cont);
+                    lua_pushvalue(L, -3);  // key
+                    lua_insert(L, -2);
+                    const bool readonly = lua_getreadonly(L, index) != 0;
+                    if (readonly) lua_setreadonly(L, index, 0);
+                    lua_rawset(L, index);
+                    if (readonly) lua_setreadonly(L, index, 1);
+                }
+            } else if (depth > 0 && lua_type(L, -1) == LUA_TTABLE) {
+                name_unnamed(L, -1, depth - 1, roblox_library(lua_tostring(L, -2)));
+            }
+        }
+        lua_pop(L, 1);
+    }
+}
+} // namespace
+
+// Give a C closure a debug name (debug.info(f, "n")) if it has none.
+extern "C" void rove_vm_set_cname(lua_State* L, int index, const char* name) {
+    if (!lua_iscfunction(L, index)) return;
+    Closure* cl = clvalue(luaA_toobject(L, index));
+    if (!cl->isC || cl->c.debugname != nullptr) return;
+    TString* s = luaS_new(L, name);
+    cl->c.debugname = s;
+    luaC_objbarrier(L, cl, s);
+}
+
+extern "C" void rove_vm_name_unnamed(lua_State* L, int index) {
+    name_unnamed(L, index, 1);
+}
+
+// Like rove_vm_name_unnamed, but a C function already named something else
+// (vector.lerp reused as Vector3.Lerp) is replaced in the table by a copy
+// named after its key, as Roblox registers each name as its own function.
+extern "C" void rove_vm_name_aliases(lua_State* L, int index) {
+    name_unnamed(L, index, 0, true);
+}
+
+namespace {
+// Forward to the Luau function in upvalue 1, keeping yields (task.wait).
+int call_builtin(lua_State* L) {
+    const int argc = lua_gettop(L);
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_insert(L, 1);
+    return lua_callyieldable(L, argc, LUA_MULTRET);
+}
+} // namespace
+
+// Wrap a Luau-written built-in (task.wait, require ...) in a plain named C
+// closure, pushed on the stack. Unlike newcclosure it is not registered as an
+// executor closure or a wrapped function: it should look like Roblox's own.
+extern "C" void rove_vm_wrap_builtin(lua_State* L, int index, const char* name) {
+    index = lua_absindex(L, index);
+    lua_pushvalue(L, index);
+    lua_pushcclosurek(L, call_builtin, name, 1, wrapped_continuation);
+    lua_getfenv(L, index);
+    lua_setfenv(L, -2);
+}
+
+namespace {
+// Like call_builtin, but first runs a validator (upvalue 2) on the arguments.
+// A validator error, or a string it returns, is raised from this native
+// frame, so an error handler sees the named built-in at level 2, as with
+// Roblox's own member functions.
+int call_builtin_checked(lua_State* L) {
+    const int argc = lua_gettop(L);
+    lua_pushvalue(L, lua_upvalueindex(2));
+    for (int i = 1; i <= argc; i++) lua_pushvalue(L, i);
+    if (lua_pcall(L, argc, 1, 0) != LUA_OK) lua_error(L);
+    if (!lua_isnil(L, -1)) lua_error(L);
+    lua_pop(L, 1);
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_insert(L, 1);
+    return lua_callyieldable(L, argc, LUA_MULTRET);
+}
+} // namespace
+
+extern "C" void rove_vm_wrap_builtin_checked(lua_State* L, int index, int check, const char* name) {
+    index = lua_absindex(L, index);
+    check = lua_absindex(L, check);
+    lua_pushvalue(L, index);
+    lua_pushvalue(L, check);
+    lua_pushcclosurek(L, call_builtin_checked, name, 2, wrapped_continuation);
+    lua_getfenv(L, index);
+    lua_setfenv(L, -2);
+}
+
+
+// Nonzero while a coroutine runs under a thread that cannot yield: the
+// deadline interrupt must not preempt it (see co_resume).
+extern "C" int rove_vm_preempt_held(void) {
+    return rove_preempt_held;
+}
+
+// Debug name of the running C function (for host error messages such as
+// "invalid argument #1 to 'cancel' (...)"), or null.
+extern "C" const char* rove_vm_current_cname(lua_State* L) {
+    if (L->ci == L->base_ci || !ttisfunction(L->ci->func)) return nullptr;
+    Closure* cl = clvalue(L->ci->func);
+    if (!cl->isC || !cl->c.debugname) return nullptr;
+    return getstr(cl->c.debugname);
+}
+
+// lua_CFunction: a new C closure with the same function, continuation, debug
+// name, upvalues and environment as the C function in argument 1 (any other
+// value is returned as it is). Roblox makes a fresh closure each time a
+// datatype method is indexed (Vector3.one.Dot ~= Vector3.one.Dot).
+extern "C" int rove_vm_clone_cfunction(lua_State* L) {
+    lua_settop(L, 1);
+    if (!lua_iscfunction(L, 1)) return 1;
+    Closure* cl = clvalue(luaA_toobject(L, 1));
+    const int nup = cl->nupvalues;
+    luaL_checkstack(L, nup + 2, "clone");
+    for (int i = 1; i <= nup; i++) lua_getupvalue(L, 1, i);
+    lua_pushcclosurek(L, cl->c.f, cl->c.debugname ? getstr(cl->c.debugname) : nullptr, nup, cl->c.cont);
+    lua_getfenv(L, 1);
+    lua_setfenv(L, -2);
+    return 1;
+}
+
+// Nonzero when the running C function was called as obj:Method(...) on a
+// userdata or vector. Roblox dispatches those through __namecall, so their
+// argument errors carry no function name ("invalid argument #2 (Vector3
+// expected, got number)"); string and table methods keep it ("invalid
+// argument #2 to 'rep' ..."). NAMECALL is always followed by its CALL.
+extern "C" int rove_vm_called_by_namecall(lua_State* L) {
+    if (L->ci == L->base_ci) return 0;
+    CallInfo* caller = L->ci - 1;
+    if (!ttisfunction(caller->func) || clvalue(caller->func)->isC || !caller->savedpc) return 0;
+    const Proto* p = clvalue(caller->func)->l.p;
+    const Instruction* pc = caller->savedpc;
+    if (pc - p->code < 3 || pc > p->code + p->sizecode) return 0;
+    const Instruction call = pc[-1];
+    const Instruction namecall = pc[-3];
+    const int op = LUAU_INSN_OP(namecall);
+    if (LUAU_INSN_OP(call) != LOP_CALL || (op != LOP_NAMECALL && op != LOP_NAMECALLUDATA)) return 0;
+    if (LUAU_INSN_A(call) != LUAU_INSN_A(namecall) || L->ci->func != caller->base + LUAU_INSN_A(call)) return 0;
+    const TValue* self = L->ci->func + 1;
+    return ttisuserdata(self) || ttisvector(self);
+}
+
+namespace {
+// task.wait([seconds]): yields (marker, seconds) to the host scheduler, which
+// resumes the thread with the elapsed time. A C function like Roblox's, so a
+// bad argument reads "invalid argument #1 to 'wait' (number expected, got
+// table)" with no script position.
+int rove_task_wait(lua_State* L) {
+    double seconds = 0;
+    const int type = lua_type(L, 1);
+    if (type != LUA_TNONE && type != LUA_TNIL) {
+        if (type != LUA_TNUMBER) luaL_typeerrorL(L, 1, "number");
+        seconds = lua_tonumber(L, 1);
+    }
+    if (!(seconds >= 0)) seconds = 0;  // negative or NaN: next resumption
+    if (seconds > 1e7) seconds = 1e7;  // about 115 days
+    lua_settop(L, 0);
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_pushnumber(L, seconds);
+    return lua_yield(L, 2);
+}
+} // namespace
+
+// Pushes task.wait, a C closure over the scheduler's yield marker (on top).
+extern "C" void rove_vm_make_task_wait(lua_State* L) {
+    lua_pushcclosurek(L, rove_task_wait, "wait", 1, nullptr);
+}
+
+// Roblox's task scheduler resumes a thread (task.spawn, waits, event handlers)
+// on a fresh C-call budget: the resumed thread does not inherit the nesting of
+// the code that resumed it. Nested scheduler resumptions are capped separately
+// and the innermost one fails with "C stack overflow" (task.spawn recursing
+// into itself runs 200 levels on Roblox).
+extern "C" int rove_resume_scheduled(lua_State* co, lua_State* from, int narg)
+{
+    static thread_local int depth = 0;
+    const int limit = 201;
+    const unsigned short saved = from->nCcalls;
+    from->nCcalls = depth >= limit ? LUAI_MAXCCALLS : 0;
+    depth++;
+    const int status = narg == -1 ? lua_resumeerror(co, from) : lua_resume(co, from, narg);
+    depth--;
+    from->nCcalls = saved;
+    return status;
 }

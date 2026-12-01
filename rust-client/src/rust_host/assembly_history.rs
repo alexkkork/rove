@@ -9,7 +9,13 @@ use std::{
     rc::Rc,
     sync::Arc,
 };
-const MAX_EDGES: usize = 4096;
+// Capture rebuilds the rigid joint graph twice per received topology change.
+// Its only reader asks whether a received assembly mass report is still
+// current, and "unknown" (overflow) just makes it compute locally. On welded
+// maps (Natural Disaster Survival: thousands of welds, parts streaming in
+// constantly) tracking cost over half the client's CPU, so larger worlds
+// record overflow instead.
+const MAX_EDGES: usize = 256;
 const MAX_PARTS: usize = 8192;
 const ID_BYTES: usize = 512 * 1024;
 #[derive(Default, Clone)]
@@ -48,7 +54,7 @@ fn remove_id_relevant(w: &World, id: &str) -> bool {
     if is_assembly_remove_class(class) || w.assembly_history.tracks_id(id) {
         return true;
     }
-    !w.nodes.child_ids(id).is_empty()
+    !w.children_of(id).is_empty()
 }
 pub(crate) struct Causes(HashMap<String, Cause>);
 impl Causes {
@@ -81,14 +87,11 @@ impl Causes {
                     }
                     if let Some(existing_class) = w.nodes.class_name(id) {
                         return is_assembly_remove_class(existing_class)
-                            || !w.nodes.child_ids(id).is_empty();
+                            || !w.children_of(id).is_empty();
                     }
                     let unresolved = orphan_parents.get_or_insert_with(|| {
                         w.nodes
-                            .orphan_ids()
-                            .into_iter()
-                            .filter_map(|child| w.nodes.parent(&child).flatten())
-                            .collect()
+                            .orphan_parents()
                     });
                     return unresolved.contains(id);
                 }
@@ -261,9 +264,12 @@ fn digest(ids: &[Arc<str>]) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 pub(crate) fn capture(w: &World, causes: &Causes) -> Snapshot {
-    let ids = w
-        .header_order()
-        .filter(|id| {
+    // The joint graph's candidate list holds the rigid joints in world order already.
+    let candidates = joint_graph::candidate_ids(w, Scope::Rigid);
+    let ids = candidates
+        .iter()
+        .map(AsRef::as_ref)
+        .filter(|id: &&str| {
             w.nodes.class_name(id).is_some_and(joint_graph::rigid_class)
                 && (w.nodes.is_live(id) || !w.assembly_history.received_removed(id))
         })

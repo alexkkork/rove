@@ -9,7 +9,7 @@ use crate::rust_host::{
     values::{self, Codec},
 };
 use mlua::{
-    AnyUserData, Lua, MetaMethod, Result, UserData, UserDataFields, UserDataMethods, Value, Vector,
+    AnyUserData, Lua, MetaMethod, MultiValue, Result, UserData, UserDataFields, UserDataMethods, Value, Vector,
 };
 use serde_json::{json, Value as Json};
 use std::{
@@ -29,12 +29,6 @@ fn f32v(n: f64, what: &str) -> Result<f32> {
 }
 fn push_v3(_lua: &Lua, v: [f32; 3]) -> Value {
     Value::Vector(Vector::new(v[0], v[1], v[2]))
-}
-fn vec3(v: Value) -> Result<[f32; 3]> {
-    match v {
-        Value::Vector(v) => Ok([v.x(), v.y(), v.z()]),
-        _ => Err(err("Vector3 expected")),
-    }
 }
 fn tag_body<'a>(j: &'a Json, tag: &str) -> Result<&'a Json> {
     if j.as_object().is_some_and(|m| m.len() == 1) {
@@ -73,32 +67,41 @@ impl UserData for Region3 {
             Ok(b.borrow::<Self>().map(|b| a == &*b).unwrap_or(false))
         });
         m.add_meta_method(MetaMethod::ToString, |_, v, ()| {
+            // Roblox prints the CFrame (centre, axis-aligned) then the size.
+            let c = |i: usize| super::cframe::roblox_float_text_caps(((v.min[i] + v.max[i]) * 0.5) as f64);
+            let s = |i: usize| super::cframe::roblox_float_text_caps((v.max[i] - v.min[i]) as f64);
             Ok(format!(
-                "{{{:.6}, {:.6}, {:.6}}}, {{{:.6}, {:.6}, {:.6}}}",
-                v.min[0], v.min[1], v.min[2], v.max[0], v.max[1], v.max[2]
+                "{}, {}, {}, 1, 0, 0, 0, 1, 0, 0, 0, 1; {}, {}, {}",
+                c(0), c(1), c(2), s(0), s(1), s(2)
             ))
         });
-        m.add_method("ExpandToGrid", |lua, v, res: f64| {
-            let r = f32v(res, "resolution")?;
-            if r <= 0.0 {
-                return Err(err("positive resolution expected"));
-            }
-            let mut lo = [0.; 3];
-            let mut hi = [0.; 3];
-            for i in 0..3 {
-                if v.min[i] > v.max[i] {
-                    return Err(err(
-                        "ExpandToGrid requires nonnegative Region3 size components",
-                    ));
+        // Reflection-bound on Roblox ("Unable to cast double to Region3",
+        // "Unable to cast string to float"). Roblox stores a Region3 as a
+        // centre and a size, so the corners are re-derived from those
+        // before snapping; float32 throughout. Checked on a live server.
+        m.add_function("ExpandToGrid", |lua, args: MultiValue| {
+            let v = match args.get(0) {
+                None | Some(Value::Nil) => return Err(err("Argument 1 missing or nil")),
+                Some(Value::UserData(u)) if u.borrow::<Region3>().is_ok() => *u.borrow::<Region3>()?,
+                Some(other) => {
+                    return Err(err(format!(
+                        "Unable to cast {} to Region3",
+                        super::arg_cast::cast_source_name(lua, other)
+                    )))
                 }
-                lo[i] = f32v(
-                    (v.min[i] as f64 / r as f64).floor() * r as f64,
-                    "expanded minimum",
-                )?;
-                hi[i] = f32v(
-                    (v.max[i] as f64 / r as f64).ceil() * r as f64,
-                    "expanded maximum",
-                )?
+            };
+            let r = super::arg_cast::reflect_float(lua, &args, 1)?;
+            if !(r > 0.0) || r.abs() > f32::MAX {
+                return Err(err("Resolution has to be a positive number"));
+            }
+            let inv = 1.0 / r;
+            let mut lo = [0f32; 3];
+            let mut hi = [0f32; 3];
+            for i in 0..3 {
+                let center = (v.min[i] + v.max[i]) * 0.5;
+                let size = v.max[i] - v.min[i];
+                lo[i] = ((center + size * -0.5) * inv).floor() * r;
+                hi[i] = ((size * 0.5 + center) * inv).ceil() * r;
             }
             lua.create_userdata(Self { min: lo, max: hi })
         });
@@ -165,21 +168,18 @@ impl UserData for Ray {
         f.add_meta_field("__type", "Ray");
         f.add_field_method_get("Origin", |_, v| Ok(push_v3_dummy(v.origin)));
         f.add_field_method_get("Direction", |_, v| Ok(push_v3_dummy(v.direction)));
-        f.add_field_method_get("Unit", |lua, v| {
-            let n = v
-                .direction
-                .iter()
-                .map(|x| (*x as f64).powi(2))
-                .sum::<f64>()
-                .sqrt();
-            if n == 0.0 {
-                return Err(err("cannot normalize a zero Ray direction"));
-            }
-            lua.create_userdata(Self {
-                origin: v.origin,
-                direction: v.direction.map(|x| (x as f64 / n) as f32),
-            })
-        });
+        // Roblox: direction * (1 / |direction|) in float32, so a zero
+        // direction gives NaN rather than an error.
+        for name in ["Unit", "unit"] {
+            f.add_field_method_get(name, |lua, v| {
+                let [x, y, z] = v.direction;
+                let inv = 1.0 / ((x * x + y * y) + z * z).sqrt();
+                lua.create_userdata(Self {
+                    origin: v.origin,
+                    direction: [x * inv, y * inv, z * inv],
+                })
+            });
+        }
     }
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         m.add_meta_method(MetaMethod::NewIndex, |_, _, _: (Value, Value)| {
@@ -189,37 +189,57 @@ impl UserData for Ray {
             Ok(b.borrow::<Self>().map(|b| a == &*b).unwrap_or(false))
         });
         m.add_meta_method(MetaMethod::ToString, |_, v, ()| {
+            // Roblox: "{0, 0, 0}, {0, 0, 1}" (Vector3 formatting).
+            let f = |x: f32| super::cframe::roblox_float_text_caps(x as f64);
             Ok(format!(
-                "{{{:.6}, {:.6}, {:.6}}}, {{{:.6}, {:.6}, {:.6}}}",
-                v.origin[0],
-                v.origin[1],
-                v.origin[2],
-                v.direction[0],
-                v.direction[1],
-                v.direction[2]
+                "{{{}, {}, {}}}, {{{}, {}, {}}}",
+                f(v.origin[0]),
+                f(v.origin[1]),
+                f(v.origin[2]),
+                f(v.direction[0]),
+                f(v.direction[1]),
+                f(v.direction[2])
             ))
         });
-        m.add_method("ClosestPoint", |lua, v, p: Value| {
-            let p = vec3(p)?;
-            let d = v.direction.map(|x| x as f64);
-            let delta = std::array::from_fn::<_, 3, _>(|i| p[i] as f64 - v.origin[i] as f64);
-            let t = (0..3).map(|i| delta[i] * d[i]).sum::<f64>().max(0.0);
-            Ok(push_v3(
-                lua,
-                std::array::from_fn(|i| (v.origin[i] as f64 + t * d[i]) as f32),
-            ))
+        m.add_function("ClosestPoint", |lua, args: MultiValue| {
+            let (ray, p) = ray_point_args(lua, &args, "ClosestPoint")?;
+            Ok(push_v3(lua, ray.closest_point(p).map(|x| x as f32)))
         });
-        m.add_method("Distance", |_, v, p: Value| {
-            let p = vec3(p)?;
-            let d = v.direction.map(|x| x as f64);
-            let delta = std::array::from_fn::<_, 3, _>(|i| p[i] as f64 - v.origin[i] as f64);
-            let t = (0..3).map(|i| delta[i] * d[i]).sum::<f64>().max(0.0);
-            Ok((0..3)
-                .map(|i| (p[i] as f64 - v.origin[i] as f64 - t * d[i]).powi(2))
-                .sum::<f64>()
-                .sqrt())
+        m.add_function("Distance", |lua, args: MultiValue| {
+            let (ray, p) = ray_point_args(lua, &args, "Distance")?;
+            let c = ray.closest_point(p);
+            let d: [f64; 3] = std::array::from_fn(|i| c[i] - p[i] as f64);
+            Ok((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt())
         });
     }
+}
+impl Ray {
+    /// Roblox's Ray closest point, in double precision: the origin when the
+    /// direction's squared length is zero or within 1e-5 * (len^2 + 1) of
+    /// it, else origin + max((p - o).d, 0) / |d|^2 * d. Checked on a live
+    /// server (NaN directions give NaN).
+    fn closest_point(&self, p: [f32; 3]) -> [f64; 3] {
+        let o = self.origin.map(f64::from);
+        let d = self.direction.map(f64::from);
+        let dd = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        let a = dd.abs();
+        let tolerance = if a + 1.0 == f64::INFINITY { 0.00001 } else { (a + 1.0) * 0.00001 };
+        if dd == 0.0 || a <= tolerance {
+            return o;
+        }
+        let along = (p[0] as f64 - o[0]) * d[0] + (p[1] as f64 - o[1]) * d[1] + (p[2] as f64 - o[2]) * d[2];
+        let t = along.max(0.0) / dd;
+        std::array::from_fn(|i| t * d[i] + o[i])
+    }
+}
+/// A Ray self and a Vector3 argument, both checked like luaL_checkudata.
+fn ray_point_args(lua: &Lua, args: &MultiValue, function: &str) -> Result<(Ray, [f32; 3])> {
+    let ray = match args.get(0) {
+        Some(Value::UserData(u)) if u.borrow::<Ray>().is_ok() => *u.borrow::<Ray>()?,
+        _ => return Err(super::arg_cast::type_error(lua, args, 0, function, "Ray")),
+    };
+    let p = super::arg_cast::check_vector3(lua, args, 1, function)?;
+    Ok((ray, p))
 }
 fn dec_ray(lua: &Lua, j: &Json) -> Result<Value> {
     let b = tag_body(j, "$ray")?;
@@ -299,24 +319,35 @@ impl UserData for Font {
         });
     }
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
-        m.add_meta_method(MetaMethod::Index, |_, _, _: Value| -> Result<Value> {
-            Err(err("unknown Font member"))
+        m.add_meta_method(MetaMethod::Index, |_, _, key: Value| -> Result<Value> {
+            let key = match &key {
+                Value::String(s) => s.to_string_lossy().to_string(),
+                other => format!("{other:?}"),
+            };
+            Err(err(format!("'{key}' is not a valid member of Font")))
         });
         m.add_meta_method(MetaMethod::Eq, |_, a, b: AnyUserData| {
             Ok(b.borrow::<Self>().map(|b| a == &*b).unwrap_or(false))
         });
         m.add_meta_method(MetaMethod::ToString, |_, v, ()| {
+            let weight = match v.weight {
+                100 => "Thin".to_owned(), 200 => "ExtraLight".to_owned(), 300 => "Light".to_owned(),
+                400 => "Regular".to_owned(), 500 => "Medium".to_owned(), 600 => "SemiBold".to_owned(),
+                700 => "Bold".to_owned(), 800 => "ExtraBold".to_owned(), 900 => "Heavy".to_owned(),
+                other => other.to_string(),
+            };
+            let style = if v.style == 1 { "Italic" } else { "Normal" };
             Ok(format!(
                 "Font {{ Family = {}, Weight = {}, Style = {} }}",
-                v.family, v.weight, v.style
+                v.family, weight, style
             ))
         });
     }
 }
-const LEGACY_FONTS: &[(&str, i32, i32)] = &[
+pub(crate) const LEGACY_FONTS: &[(&str, i32, i32)] = &[
     ("LegacyArial", 400, 0),
-    ("Arimo", 400, 0),
-    ("Arimo", 700, 0),
+    ("Arial", 400, 0),
+    ("Arial", 700, 0),
     ("SourceSansPro", 400, 0),
     ("SourceSansPro", 700, 0),
     ("SourceSansPro", 300, 0),
@@ -331,10 +362,10 @@ const LEGACY_FONTS: &[(&str, i32, i32)] = &[
     ("Balthazar", 400, 0),
     ("RomanAntique", 400, 0),
     ("SourceSansPro", 600, 0),
-    ("Montserrat", 400, 0),
-    ("Montserrat", 500, 0),
-    ("Montserrat", 700, 0),
-    ("Montserrat", 900, 0),
+    ("GothamSSm", 400, 0),
+    ("GothamSSm", 500, 0),
+    ("GothamSSm", 700, 0),
+    ("GothamSSm", 900, 0),
     ("AmaticSC", 400, 0),
     ("Bangers", 400, 0),
     ("Creepster", 400, 0),
@@ -1731,98 +1762,66 @@ fn enc_dock(u: &AnyUserData) -> Result<Option<Json>> {
     ))
 }
 
+/// Optional FontWeight/FontStyle arguments of the Font constructors: a slot
+/// that is passed (nil included) must hold an item of that enum.
+fn font_weight_style(args: &[Value], first: usize) -> Result<(i32, i32)> {
+    use super::ctor_args::enum_value;
+    let weight = if args.len() > first { enum_value(args.get(first), "FontWeight")?.1 } else { 400 };
+    let style = if args.len() > first + 1 { enum_value(args.get(first + 1), "FontStyle")?.1 } else { 0 };
+    Ok((weight, style))
+}
+/// Font constructors with Roblox's argument rules (checked on a server).
 fn install_font(lua: &Lua) -> Result<()> {
+    use super::ctor_args::{c_str, check_number, check_string, trunc_i64};
     let t = lua.create_table()?;
     t.set(
         "new",
-        lua.create_function(
-            |lua, (family, weight, style): (String, Option<Value>, Option<Value>)| {
-                if family.len() > 4096 || family.as_bytes().contains(&0) {
-                    return Err(err("invalid Font family"));
-                }
-                let w = if let Some(x) = weight {
-                    read_enum(lua, x, "FontWeight")?
-                } else {
-                    400
-                };
-                let s = if let Some(x) = style {
-                    read_enum(lua, x, "FontStyle")?
-                } else {
-                    0
-                };
-                if !(100..=900).contains(&w) || w % 100 != 0 || !(0..=1).contains(&s) {
-                    return Err(err("invalid Font components"));
-                }
-                lua.create_userdata(Font {
-                    family,
-                    weight: w,
-                    style: s,
-                })
-            },
-        )?,
+        lua.create_function(|lua, args: mlua::MultiValue| {
+            let args = args.into_vec();
+            let family = String::from_utf8_lossy(c_str(&check_string(lua, &args, 0, "new")?.as_bytes())).into_owned();
+            let (weight, style) = font_weight_style(&args, 1)?;
+            lua.create_userdata(Font { family, weight, style })
+        })?,
     )?;
     t.set(
         "fromName",
-        lua.create_function(
-            |lua, (name, weight, style): (String, Option<Value>, Option<Value>)| {
-                if name.is_empty()
-                    || name.len() > 4000
-                    || !name
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-                {
-                    return Err(err("invalid font name"));
-                }
-                let w = if let Some(x) = weight {
-                    read_enum(lua, x, "FontWeight")?
-                } else {
-                    400
-                };
-                let s = if let Some(x) = style {
-                    read_enum(lua, x, "FontStyle")?
-                } else {
-                    0
-                };
-                lua.create_userdata(Font {
-                    family: format!("rbxasset://fonts/families/{name}.json"),
-                    weight: w,
-                    style: s,
-                })
-            },
-        )?,
+        lua.create_function(|lua, args: mlua::MultiValue| {
+            let args = args.into_vec();
+            let text = check_string(lua, &args, 0, "fromName")?;
+            let name = c_str(&text.as_bytes()).to_vec();
+            let (weight, style) = font_weight_style(&args, 1)?;
+            if name.is_empty() || !name.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'-') {
+                return Err(err(
+                    "Name passed to Font.fromName must only contain alphanumeric characters, underscores, and hyphens.",
+                ));
+            }
+            lua.create_userdata(Font {
+                family: format!("rbxasset://fonts/families/{}.json", String::from_utf8_lossy(&name)),
+                weight,
+                style,
+            })
+        })?,
     )?;
     t.set(
         "fromId",
-        lua.create_function(
-            |lua, (id, weight, style): (f64, Option<Value>, Option<Value>)| {
-                if !id.is_finite() || id < 0. || id.fract() != 0. {
-                    return Err(err("font asset ID must be a nonnegative integer"));
-                }
-                let w = if let Some(x) = weight {
-                    read_enum(lua, x, "FontWeight")?
-                } else {
-                    400
-                };
-                let s = if let Some(x) = style {
-                    read_enum(lua, x, "FontStyle")?
-                } else {
-                    0
-                };
-                lua.create_userdata(Font {
-                    family: format!("rbxassetid://{id:.0}"),
-                    weight: w,
-                    style: s,
-                })
-            },
-        )?,
+        lua.create_function(|lua, args: mlua::MultiValue| {
+            let args = args.into_vec();
+            let id = trunc_i64(check_number(lua, &args, 0, "fromId")?);
+            let (weight, style) = font_weight_style(&args, 1)?;
+            if id <= 0 {
+                return Err(err("ID passed to Font.fromId must be greater than zero."));
+            }
+            lua.create_userdata(Font { family: format!("rbxassetid://{id}"), weight, style })
+        })?,
     )?;
     t.set(
         "fromEnum",
-        lua.create_function(|lua, item: Value| {
-            let n = read_enum(lua, item, "Font")?;
+        lua.create_function(|lua, args: mlua::MultiValue| {
+            let (item, n) = super::ctor_args::enum_value(args.front(), "Font")?;
             let (name, weight, style) = *LEGACY_FONTS
                 .get(n as usize)
-                .ok_or_else(|| err("Enum.Font.Unknown cannot construct a Font"))?;
+                .filter(|_| super::enums::enum_item_name(&item).ok().as_deref() != Some("Unknown"))
+                .ok_or_else(|| err("Enum.Font.Unknown can't be passed to Font.fromEnum"))?;
             lua.create_userdata(Font {
                 family: format!("rbxasset://fonts/families/{name}.json"),
                 weight,
@@ -1832,32 +1831,26 @@ fn install_font(lua: &Lua) -> Result<()> {
     )?;
     lua.globals().set("Font", t)
 }
+/// Axes.new / Faces.new (checked on a Roblox server): arguments that are not
+/// EnumItems are ignored; an EnumItem of another enum is an error. Axes take
+/// Axis or NormalId items (a NormalId selects its axis); Faces take NormalId.
 fn install_directions(lua: &Lua) -> Result<()> {
     for (name, is_axes) in [("Axes", true), ("Faces", false)] {
         let ctor = lua.create_table()?;
         ctor.set(
             "new",
-            lua.create_function(move |lua, args: mlua::Variadic<Value>| {
-                if is_axes && args.len() > 6 {
-                    return Err(err("Axes.new accepts up to six Axis or NormalId items"));
-                }
+            lua.create_function(move |lua, args: mlua::MultiValue| {
                 let mut bits = 0u8;
-                for value in args {
-                    let j = values::to_json(lua, &value)?;
-                    let Some(e) = j.get("$enum") else {
-                        if is_axes {
-                            return Err(err("Enum.Axis or Enum.NormalId expected"));
-                        }
-                        continue;
-                    };
-                    let ty = e.get("type").and_then(Json::as_str).unwrap_or("");
-                    let n = e.get("value").and_then(Json::as_i64).unwrap_or(-1);
-                    if ty == "Axis" && is_axes && (0..3).contains(&n) {
-                        bits |= 1 << n
-                    } else if ty == "NormalId" && (0..6).contains(&n) {
-                        bits |= 1 << (if is_axes { (n % 3) as u8 } else { n as u8 })
-                    } else if is_axes {
-                        return Err(err("Enum.Axis or Enum.NormalId expected"));
+                for value in args.iter() {
+                    let Value::UserData(item) = value else { continue };
+                    let Some(kind) = super::enums::enum_item_type(item) else { continue };
+                    let n = super::enums::enum_item_value(item)?;
+                    match (kind, is_axes) {
+                        ("Axis", true) if (0..3).contains(&n) => bits |= 1 << n,
+                        ("NormalId", true) if (0..6).contains(&n) => bits |= 1 << (n % 3),
+                        ("NormalId", false) if (0..6).contains(&n) => bits |= 1 << n,
+                        (_, true) => return Err(err("Axes.new expects Enum.Axis or Enum.NormalId inputs")),
+                        (_, false) => return Err(err("Faces.new expects Enum.NormalId inputs")),
                     }
                 }
                 if is_axes {
@@ -2177,7 +2170,75 @@ fn enc_physical_fallback(ud: &AnyUserData) -> Result<Option<Json>> {
     };
     Ok(Some(json!({"$physical_properties": p.components()})))
 }
-fn install_physical_properties(lua: &Lua) -> Result<()> {
+/// PhysicalProperties.new with Roblox's argument rules (checked on a server).
+/// Clamp warnings go to the world's output when one is given.
+pub(crate) fn physical_properties_new(lua: &Lua, args: &[Value], world: Option<&WorldRef>) -> Result<AnyUserData> {
+    use crate::engine_physical_properties::PhysicalPropertiesValue;
+    // Roblox (checked on a server) dispatches on the argument count.
+    // One argument: an Enum.Material gives that material's defaults,
+    // another EnumItem is an error and anything else is the empty
+    // "default" value (all zero).
+    if args.len() == 1 {
+        let Value::UserData(ud) = &args[0] else {
+            return lua.create_userdata(PhysicalPropertiesValue::default());
+        };
+        return match super::enums::enum_item_type(ud) {
+            Some("Material") => {
+                let material = super::enums::enum_item_value(ud)? as i64;
+                let p = PhysicalPropertiesValue::from_material(material)
+                    .ok_or_else(|| err("physical defaults for this material are unavailable"))?;
+                lua.create_userdata(p)
+            }
+            Some(_) => Err(err("PhysicalProperties.new with 1 argument expects Enum.Material inputs")),
+            None => lua.create_userdata(PhysicalPropertiesValue::default()),
+        };
+    }
+    if !matches!(args.len(), 3 | 5 | 6) {
+        return Err(err(format!(
+            "Invalid number of arguments: {}. Four ways to call PhysicalProperties.new:\n\
+             \t\t\t\t\t1. new(material: Material)  -- returns default properties for the given material\n\
+             \t\t\t\t\t2. new(density: number, friction: number, elasticity: number)\n\
+             \t\t\t\t\t3. new(density: number, friction: number, elasticity: number, frictionWeight: number, elasticityWeight: number)\n\
+             \t\t\t\t\t4. new(density: number, friction: number, elasticity: number, frictionWeight: number, elasticityWeight: number, acousticAbsorption: number)\n",
+            args.len()
+        )));
+    }
+    // Numbers via lua_tonumber (anything else is 0); omitted weights
+    // and absorption are 1. Out-of-range values are clamped with one
+    // warning listing every clamped component; NaN is kept.
+    const NAMES: [&str; 6] =
+        ["Density", "Friction", "Elasticity", "FrictionWeight", "ElasticityWeight", "AcousticAbsorption"];
+    const RANGE: [(f32, f32); 6] = [(0.0001, 100.), (0., 2.), (0., 1.), (0., 100.), (0., 100.), (0., 1.)];
+    let mut values = [1.0f32; 6];
+    let mut warnings = Vec::new();
+    for (i, value) in values.iter_mut().enumerate().take(args.len()) {
+        let raw = super::ctor_args::number_or_zero(lua, &args, i) as f32;
+        let (lo, hi) = RANGE[i];
+        let clamped = if raw < lo { lo } else if raw > hi { hi } else { raw };
+        if clamped != raw && !raw.is_nan() {
+            let g = |v: f32| super::ctor_args::fmt_g(v as f64);
+            warnings.push(format!(
+                "Clamped specified {} value of {} to {}. Acceptable range is {} to {}",
+                NAMES[i], g(raw), g(clamped), g(lo), g(hi)
+            ));
+        }
+        *value = clamped;
+    }
+    if !warnings.is_empty() {
+        if let Some(world) = world {
+            super::source_helpers::engine_warning(lua, world, &warnings.join("\n"))?;
+        }
+    }
+    lua.create_userdata(PhysicalPropertiesValue {
+        density: values[0],
+        friction: values[1],
+        elasticity: values[2],
+        friction_weight: values[3],
+        elasticity_weight: values[4],
+        acoustic_absorption: values[5],
+    })
+}
+fn install_physical_properties(lua: &Lua, ctx: &WorldRef) -> Result<()> {
     if matches!(lua.globals().get::<Value>("PhysicalProperties")?, Value::Nil) {
         values::register_codec(
             lua,
@@ -2190,51 +2251,21 @@ fn install_physical_properties(lua: &Lua) -> Result<()> {
         )?;
     }
     let pp = lua.create_table()?;
+    let world = Rc::downgrade(ctx);
     pp.set(
         "new",
-        lua.create_function(|lua, args: mlua::Variadic<Value>| {
-            if args.len() == 1 {
-                let Value::UserData(ud) = &args[0] else {
-                    return Err(err("PhysicalProperties.new expects an Enum.Material"));
-                };
-                if !super::enums::enum_item_matches(ud, "Material")? {
-                    return Err(err("PhysicalProperties.new expects an Enum.Material"));
-                }
-                let material = super::enums::enum_item_value(ud)? as i64;
-                let p = crate::engine_physical_properties::PhysicalPropertiesValue::from_material(
-                    material,
-                )
-                .ok_or_else(|| err("physical defaults for this material are unavailable"))?;
-                return lua.create_userdata(p);
-            }
-            let effective_slice = if args.len() == 5
-                && matches!(args.get(3), Some(Value::Nil))
-                && matches!(args.get(4), Some(Value::Nil))
-            {
-                &args.as_slice()[..3]
-            } else {
-                args.as_slice()
-            };
-            let nums = effective_slice
-                .iter()
-                .map(|v| match v {
-                    Value::Number(n) => Ok(*n),
-                    Value::Integer(n) => Ok(*n as f64),
-                    _ => Err(err("number expected")),
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let p =
-                crate::engine_physical_properties::PhysicalPropertiesValue::from_arguments(&nums)
-                    .map_err(|i| {
-                        if i == 0 {
-                            err("PhysicalProperties.new expects 3, 5, or 6 numbers")
-                        } else {
-                            err(format!("PhysicalProperties argument {i} must be finite"))
-                        }
-                    })?;
-            lua.create_userdata(p)
+        lua.create_function(move |lua, args: mlua::Variadic<Value>| {
+            physical_properties_new(lua, &args, world.upgrade().as_ref())
         })?,
     )?;
+    // Roblox's PhysicalProperties.new reports an internal closure name.
+    if let Ok(Value::Function(f)) = pp.raw_get::<Value>("new") {
+        let name = "newPhysicalPropertiesWithClampedMsgClosure";
+        let one = lua.create_table()?;
+        one.raw_set(name, f)?;
+        super::closures::name_aliases(lua, one.clone())?;
+        pp.raw_set("new", one.raw_get::<Value>(name)?)?;
+    }
     pp.set_readonly(true);
     lua.globals().set("PhysicalProperties", pp)
 }
@@ -2246,9 +2277,12 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
     let reg = lua.create_table()?;
     reg.set(
         "new",
-        lua.create_function(|lua, (a, b): (Value, Value)| {
-            let a = vec3(a)?;
-            let b = vec3(b)?;
+        // Roblox: a Vector3 that is not passed is zero (Region3.new() works),
+        // an explicit nil or other value is a type error.
+        lua.create_function(|lua, args: MultiValue| {
+            use super::arg_cast::opt_vector3;
+            let a = opt_vector3(lua, &args, 0, "new", [0.0; 3])?;
+            let b = opt_vector3(lua, &args, 1, "new", [0.0; 3])?;
             Ok(lua.create_userdata(Region3 { min: a, max: b })?)
         })?,
     )?;
@@ -2257,10 +2291,11 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
     let ray = lua.create_table()?;
     ray.set(
         "new",
-        lua.create_function(|lua, (o, d): (Value, Value)| {
+        lua.create_function(|lua, args: MultiValue| {
+            use super::arg_cast::opt_vector3;
             Ok(lua.create_userdata(Ray {
-                origin: vec3(o)?,
-                direction: vec3(d)?,
+                origin: opt_vector3(lua, &args, 0, "new", [0.0; 3])?,
+                direction: opt_vector3(lua, &args, 1, "new", [0.0; 3])?,
             })?)
         })?,
     )?;
@@ -2313,7 +2348,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
     install_catalog(lua)?;
     install_query_params(lua, ctx)?;
     install_path_waypoint(lua)?;
-    install_physical_properties(lua)?;
+    install_physical_properties(lua, ctx)?;
     Ok(())
 }
 #[cfg(test)]

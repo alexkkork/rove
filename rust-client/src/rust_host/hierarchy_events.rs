@@ -165,7 +165,41 @@ impl<'a> Graph<'a> {
         result
     }
     fn under(&self, id: &str, root: &str) -> bool {
-        id == root || self.ancestors(self.parent(id)).iter().any(|id| id == root)
+        self.under_memo(id, root, &mut HashMap::new())
+    }
+    /// `under`, sharing walks between calls: `memo` holds, for instances already passed,
+    /// whether `root` is on their ancestor chain (themselves included). The stop rules are
+    /// `ancestors`'s: an instance that does not exist, or a cycle, ends the chain.
+    fn under_memo(&self, id: &str, root: &str, memo: &mut HashMap<String, bool>) -> bool {
+        if id == root {
+            return true;
+        }
+        let mut path: Vec<String> = Vec::new();
+        let mut current = self.parent(id);
+        let mut answer = false;
+        while let Some(node) = current {
+            if !self.created.contains(&node) && self.world.nodes.class_name(&node).is_none() {
+                break;
+            }
+            if node == root {
+                answer = true;
+                break;
+            }
+            if let Some(&known) = memo.get(&node) {
+                answer = known;
+                break;
+            }
+            // A cycle that never reaches `root` ends here (`ancestors` stops on a repeat).
+            if path.len() > 4096 && path.contains(&node) {
+                break;
+            }
+            current = self.parent(&node);
+            path.push(node);
+        }
+        for node in path {
+            memo.insert(node, answer);
+        }
+        answer
     }
     fn subtree(&mut self, root: &str) -> mlua::Result<Vec<String>> {
         let mut pending = vec![root.to_owned()];
@@ -235,11 +269,12 @@ impl<'a> Graph<'a> {
         } else {
             self.subtree(id)?
         };
+        let mut memo = HashMap::new();
         let mut ancestry = observed
             .get("AncestryChanged")
             .into_iter()
             .flatten()
-            .filter(|candidate| self.live(candidate) && self.under(candidate, id))
+            .filter(|candidate| self.live(candidate) && self.under_memo(candidate, id, &mut memo))
             .cloned()
             .collect::<Vec<_>>();
         ancestry.sort();

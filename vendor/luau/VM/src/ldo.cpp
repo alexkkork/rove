@@ -226,6 +226,71 @@ void luaD_growstack(lua_State* L, int n)
     luaD_reallocstack(L, getgrownstacksize(L, n), 0);
 }
 
+// Rove: Roblox's built-ins cost a script exactly one CallInfo, so a script can
+// call one at the very edge of LUAI_MAXCALLS (obfuscators such as Luraph
+// recurse to that edge on purpose). Rove's host functions make nested calls
+// (mlua's lua_pcall'd API helpers, its Luau __index/__newindex helpers, Rust
+// callbacks calling the Lua API). Those nested calls may use the slack above
+// LUAI_MAXCALLS (as xpcall handlers do) instead of raising "stack overflow";
+// size_ci is shrunk back as soon as the stack is below the limit again.
+#define ROVE_CALLINFO_HOST (1u << 7)
+static thread_local int rove_host_call_depth = 0;
+static thread_local bool rove_ci_slack_used = false;
+
+// Frames that may use the slack: host C code inside an mlua protected helper,
+// and mlua's own Luau helpers (=__mlua_index / =__mlua_newindex), which stand
+// in for what Roblox does inside a single native __index/__newindex frame.
+static bool rove_ci_slack_allowed(lua_State* L)
+{
+    const TValue* f = L->ci->func;
+    if (!ttisfunction(f))
+        return false;
+    Closure* cl = clvalue(f);
+    if (cl->isC)
+        return rove_host_call_depth > 0 || (L->ci->flags & ROVE_CALLINFO_HOST);
+    TString* src = cl->l.p->source;
+    return src && strncmp(getstr(src), "=__mlua_", 8) == 0;
+}
+
+static void rove_ci_slack_restore(lua_State* L)
+{
+    if (L->size_ci > LUAI_MAXCALLS && cast_int(L->ci - L->base_ci) < LUAI_MAXCALLS)
+    {
+        luaD_reallocCI(L, LUAI_MAXCALLS);
+        rove_ci_slack_used = false;
+    }
+}
+
+// Called after a metamethod returns on the Luau fast path (lvmutils callTMluau).
+void rove_ci_slack_check(lua_State* L)
+{
+    if (rove_ci_slack_used)
+        rove_ci_slack_restore(L);
+}
+
+// Marks the running C frame as a host (Rust) callback: calls it makes on the
+// script's behalf don't cost the script extra call-stack depth.
+extern "C" void rove_mark_host_frame(lua_State* L)
+{
+    // Only near the call-stack limit does the mark matter; leaving ordinary
+    // frames untouched keeps everyday execution exactly as before.
+    if (L->ci != L->base_ci && cast_int(L->ci - L->base_ci) > LUAI_MAXCALLS - 64)
+        L->ci->flags |= ROVE_CALLINFO_HOST;
+}
+
+extern "C" void rove_host_call_enter(lua_State* L)
+{
+    (void)L;
+    rove_host_call_depth++;
+}
+
+extern "C" void rove_host_call_leave(lua_State* L)
+{
+    rove_host_call_depth--;
+    if (rove_ci_slack_used)
+        rove_ci_slack_restore(L);
+}
+
 CallInfo* luaD_growCI(lua_State* L)
 {
     // allow extra stack space to handle stack overflow in xpcall
@@ -237,8 +302,12 @@ CallInfo* luaD_growCI(lua_State* L)
     int request = L->size_ci * 2;
     luaD_reallocCI(L, L->size_ci >= LUAI_MAXCALLS ? hardlimit : request < LUAI_MAXCALLS ? request : LUAI_MAXCALLS);
 
-    if (L->size_ci > LUAI_MAXCALLS)
+    if (L->size_ci > LUAI_MAXCALLS && rove_ci_slack_allowed(L))
+        rove_ci_slack_used = true;
+    else if (L->size_ci > LUAI_MAXCALLS)
+    {
         luaG_runerror(L, "stack overflow");
+    }
 
     return ++L->ci;
 }
@@ -378,6 +447,8 @@ void luaD_callint(lua_State* L, StkId func, int nresults, bool preparereentry)
         L->top = restorestack(L, funcoffset) + nresults;
 
     L->nCcalls--;
+    if (LUAU_UNLIKELY(rove_ci_slack_used))
+        rove_ci_slack_restore(L);
     luaC_checkGC(L);
 }
 

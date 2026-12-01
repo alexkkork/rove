@@ -689,6 +689,19 @@ WindowState|Normal=0,Minimized=1,Maximized=2
 WrapLayerAutoSkin|Disabled=0,EnabledPreserve=1,EnabledOverride=2
 WrapLayerDebugMode|None=0,BoundCage=1,LayerCage=2,BoundCageAndLinks=3,Reference=4,Rbf=5,OuterCage=6,ReferenceMeshAfterMorph=7,HSROuterDetail=8,HSROuter=9,HSRInner=10,HSRInnerReverse=11,LayerCageFittedToBase=12,LayerCageFittedToPrev=13,PreWrapDeformerOuterCage=14,SkinningTransfer=15
 WrapTargetDebugMode|None=0,TargetCageOriginal=1,TargetCageCompressed=2,TargetCageInterface=3,TargetLayerCageOriginal=4,TargetLayerCageCompressed=5,TargetLayerInterface=6,Rbf=7,OuterCageDetail=8,PreWrapDeformerCage=9
+AvatarEffectType|None=0,Spawn=1
+AvatarSettingsTouchAndQueryDetectionMode|UseParts=0,UseCollider=1,UseHitbox=2
+CameraRotateCursorLock|Never=0,FpsOnly=1,BothModes=2
+ExperienceRatingResult|Completed=1,Dismissed=2,NotAllowed=3,Failed=4
+FeatureMatchingSource|Input=0,Continuity=1,Ignore=2
+FeatureSelectionMode|Nearest=0,WeightedRandom=1
+FollowTwistBoneAxisMode|Local=0,Follower=1,StartToEndBone=2
+GameDownloadPhase|FetchingManifest=0,CheckingGuards=1,Downloading=2
+GameDownloadResult|Success=0,ManifestUnavailable=1,NotEnoughSpace=2,NotOnWiFi=3,NetworkMetered=4,LowPowerMode=5,Moderated=6,NetworkError=7,Cancelled=8
+GameDownloadStartResult|Started=0,AlreadyDownloading=1,GameDownloadInProgress=2,NotOnWiFi=3,NetworkMetered=4,LowPowerMode=5
+GuiNavigationDirection|None=0,Up=1,Down=2,Left=3,Right=4,Forward=5,Backward=6
+LightAttenuationMode|Legacy=0,Realistic=1
+SerializationFormat|Binary=0,Json=1,Luau=2
 "#;
 
 /// `(name, value)` pairs for one enum, if the catalog knows it.
@@ -715,13 +728,143 @@ impl EnumNameRef {
 
 /// Canonical enum name for a class property from the pinned API dump.
 pub(crate) fn property_enum_name(class: &str, key: &str) -> Option<String> {
+    property_enum_ref(class, key).map(str::to_owned)
+}
+
+/// Whether the API dump declares any member (property, function, event,
+/// callback) named `key` directly on `class`.
+pub(crate) fn api_declares(class: &str, key: &str) -> bool {
+    static MEMBERS: OnceLock<std::collections::HashMap<String, std::collections::HashSet<String>>> = OnceLock::new();
+    MEMBERS
+        .get_or_init(|| {
+            let mut map: std::collections::HashMap<String, std::collections::HashSet<String>> = Default::default();
+            let Ok(text) = std::fs::read_to_string(
+                crate::runtime_sources::data_root().join("vendor/roblox-player-scripts-745/API-Dump.json"),
+            ) else {
+                return map;
+            };
+            let Ok(dump) = serde_json::from_str::<Json>(&text) else {
+                return map;
+            };
+            for class in dump["Classes"].as_array().into_iter().flatten() {
+                let Some(name) = class["Name"].as_str() else { continue };
+                let set = map.entry(name.to_owned()).or_default();
+                for member in class["Members"].as_array().into_iter().flatten() {
+                    if let Some(member) = member["Name"].as_str() {
+                        set.insert(member.to_owned());
+                    }
+                }
+            }
+            map
+        })
+        .get(class)
+        .is_some_and(|set| set.contains(key))
+}
+
+/// The API dump's declared ValueType (category, name) of `class.key`.
+pub(crate) fn api_property_type(class: &str, key: &str) -> Option<(&'static str, &'static str)> {
+    type Types = std::collections::HashMap<String, std::collections::HashMap<String, (&'static str, &'static str)>>;
+    static TYPES: OnceLock<Types> = OnceLock::new();
+    TYPES
+        .get_or_init(|| {
+            let mut map: Types = Default::default();
+            let Ok(text) = std::fs::read_to_string(
+                crate::runtime_sources::data_root().join("vendor/roblox-player-scripts-745/API-Dump.json"),
+            ) else {
+                return map;
+            };
+            let Ok(dump) = serde_json::from_str::<Json>(&text) else { return map };
+            for class in dump["Classes"].as_array().into_iter().flatten() {
+                let Some(cname) = class["Name"].as_str() else { continue };
+                let props = map.entry(cname.to_owned()).or_default();
+                for member in class["Members"].as_array().into_iter().flatten() {
+                    if member["MemberType"] != "Property" {
+                        continue;
+                    }
+                    let (Some(name), Some(cat), Some(ty)) = (
+                        member["Name"].as_str(),
+                        member.pointer("/ValueType/Category").and_then(Json::as_str),
+                        member.pointer("/ValueType/Name").and_then(Json::as_str),
+                    ) else {
+                        continue;
+                    };
+                    let cat: &'static str = Box::leak(cat.to_owned().into_boxed_str());
+                    let ty: &'static str = Box::leak(ty.to_owned().into_boxed_str());
+                    props.insert(name.to_owned(), (cat, ty));
+                }
+            }
+            map
+        })
+        .get(class)
+        .and_then(|props| props.get(key))
+        .copied()
+}
+
+/// Whether the API dump has been loaded (checks above are meaningful).
+pub(crate) fn api_known() -> bool {
+    api_declares("Instance", "Name")
+}
+
+/// Whether the API dump lists `class` with the Service tag.
+/// Whether the pinned API dump names `class` at all.
+pub(crate) fn api_class_exists(class: &str) -> bool {
+    static CLASSES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    CLASSES
+        .get_or_init(|| {
+            let Ok(text) = std::fs::read_to_string(
+                crate::runtime_sources::data_root().join("vendor/roblox-player-scripts-745/API-Dump.json"),
+            ) else {
+                return Default::default();
+            };
+            let Ok(dump) = serde_json::from_str::<Json>(&text) else { return Default::default() };
+            dump["Classes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|class| class["Name"].as_str().map(ToOwned::to_owned))
+                .collect()
+        })
+        .contains(class)
+}
+
+pub(crate) fn api_class_is_service(class: &str) -> bool {
+    static SERVICES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    SERVICES
+        .get_or_init(|| {
+            let mut set = std::collections::HashSet::new();
+            let Ok(text) = std::fs::read_to_string(
+                crate::runtime_sources::data_root().join("vendor/roblox-player-scripts-745/API-Dump.json"),
+            ) else {
+                return set;
+            };
+            let Ok(dump) = serde_json::from_str::<Json>(&text) else { return set };
+            for class in dump["Classes"].as_array().into_iter().flatten() {
+                let tagged = class["Tags"]
+                    .as_array()
+                    .is_some_and(|tags| tags.iter().any(|t| t.as_str() == Some("Service")));
+                if tagged {
+                    if let Some(name) = class["Name"].as_str() {
+                        set.insert(name.to_owned());
+                    }
+                }
+            }
+            set
+        })
+        .contains(class)
+}
+
+/// Whether the API dump declares `class.key` an Enum property.
+pub(crate) fn property_is_enum(class: &str, key: &str) -> bool {
+    property_enum_ref(class, key).is_some()
+}
+
+fn property_enum_ref(class: &str, key: &str) -> Option<&'static str> {
     static NAMES: OnceLock<BTreeMap<Box<str>, BTreeMap<Box<str>, EnumNameRef>>> = OnceLock::new();
     NAMES
         .get_or_init(|| {
-            let Ok(text) = std::fs::read_to_string(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../vendor/roblox-player-scripts-745/API-Dump.json"
-            )) else {
+            let Ok(text) = std::fs::read_to_string(
+                crate::runtime_sources::data_root().join("vendor/roblox-player-scripts-745/API-Dump.json"),
+            ) else {
                 return Default::default();
             };
             let Ok(dump) = serde_json::from_str::<Json>(&text) else {
@@ -759,7 +902,7 @@ pub(crate) fn property_enum_name(class: &str, key: &str) -> Option<String> {
         })
         .get(class)
         .and_then(|props| props.get(key))
-        .map(|name| name.as_str().to_owned())
+        .map(|name| name.as_str())
 }
 
 fn catalog() -> &'static BTreeMap<&'static str, Vec<Item>> {
@@ -884,25 +1027,84 @@ fn all_enum_types(lua: &Lua) -> Result<Table> {
     Ok(list)
 }
 
-// Accept both the engine's colon form and the host's existing bound dot form.
-fn lookup_argument(name: &str, mut args: MultiValue) -> Result<Value> {
-    if args.len() == 2 {
-        let valid = match args.pop_front() {
-            Some(Value::UserData(value)) => {
-                value.borrow::<EnumType>().is_ok_and(|e| e.name == name)
+// Roblox's Enum methods run on whichever Enum is passed as self, with
+// strict argument types and the engine's own messages.
+fn enum_self(lua: &Lua, method: &str, args: &MultiValue) -> Result<&'static str> {
+    match args.front() {
+        None => Err(mlua::Error::RuntimeError(format!(
+            "missing argument #1 to '{method}' (Enum expected)"
+        ))),
+        Some(Value::UserData(ud)) if ud.borrow::<EnumType>().is_ok() => {
+            Ok(ud.borrow::<EnumType>()?.name)
+        }
+        Some(other) => Err(mlua::Error::RuntimeError(format!(
+            "invalid argument #1 to '{method}' (Enum expected, got {})",
+            super::world::luau_typeof(lua, other)
+        ))),
+    }
+}
+
+fn enum_arg2<'a>(lua: &Lua, method: &str, args: &'a MultiValue, expected: &str) -> Result<&'a Value> {
+    match args.get(1) {
+        None => Err(mlua::Error::RuntimeError(format!(
+            "missing argument #2 to '{method}' ({expected} expected)"
+        ))),
+        Some(v) => {
+            let ok = match expected {
+                "string" => matches!(v, Value::String(_)),
+                _ => matches!(v, Value::Number(_) | Value::Integer(_)),
+            };
+            if ok {
+                Ok(v)
+            } else {
+                Err(mlua::Error::RuntimeError(format!(
+                    "invalid argument #2 to '{method}' ({expected} expected, got {})",
+                    super::world::luau_typeof(lua, v)
+                )))
             }
-            _ => false,
-        };
-        if !valid {
-            return Err(mlua::Error::RuntimeError("incorrect Enum receiver".into()));
         }
     }
-    if args.len() != 1 {
-        return Err(mlua::Error::RuntimeError(
-            "Enum lookup expects one argument".into(),
-        ));
+}
+
+/// Builds Enum's GetEnumItems / FromName / FromValue.
+fn enum_method(lua: &Lua, _name: &'static str, key_str: &str) -> Result<Value> {
+    if key_str == "GetEnumItems" {
+        return Ok(Value::Function(lua.create_function(move |lua, args: MultiValue| {
+            let name = enum_self(lua, "GetEnumItems", &args)?;
+            enum_items(lua, name)
+        })?));
     }
-    Ok(args.pop_front().unwrap())
+    if key_str == "FromName" {
+        return Ok(Value::Function(lua.create_function(move |lua, args: MultiValue| {
+            let name = enum_self(lua, "FromName", &args)?;
+            let Value::String(value) = enum_arg2(lua, "FromName", &args, "string")? else {
+                unreachable!()
+            };
+            let value_str = value.to_str()?;
+            match cached_enum_item_opt(lua, name, &value_str)? {
+                Some(v) => Ok(Value::UserData(v)),
+                None => Ok(Value::Nil),
+            }
+        })?));
+    }
+    if key_str == "FromValue" {
+        return Ok(Value::Function(lua.create_function(move |lua, args: MultiValue| {
+            let name = enum_self(lua, "FromValue", &args)?;
+            let value = match enum_arg2(lua, "FromValue", &args, "number")? {
+                Value::Integer(i) => *i as f64,
+                Value::Number(n) => n.trunc(),
+                _ => unreachable!(),
+            };
+            let Some(&item) = catalog()
+                .get(name)
+                .and_then(|items| items.iter().find(|it| it.value as f64 == value))
+            else {
+                return Ok(Value::Nil);
+            };
+            Ok(Value::UserData(get_or_create_enum_item(lua, name, item)?))
+        })?));
+    }
+    Ok(Value::Nil)
 }
 
 impl UserData for EnumType {
@@ -918,36 +1120,31 @@ impl UserData for EnumType {
                 let key_ref = key.to_str()?;
                 let key_str: &str = &key_ref;
                 let name = this.name;
-                if key_str == "GetEnumItems" {
-                    return Ok(Value::Function(
-                        lua.create_function(move |lua, _: MultiValue| enum_items(lua, name))?,
-                    ));
-                }
-                if key_str == "FromName" {
-                    return Ok(Value::Function(lua.create_function(
-                        move |lua, args: MultiValue| {
-                            let value = LuaString::from_lua(lookup_argument(name, args)?, lua)?;
-                            let value_str = value.to_str()?;
-                            match cached_enum_item_opt(lua, name, &value_str)? {
-                                Some(v) => Ok(Value::UserData(v)),
-                                None => Ok(Value::Nil),
-                            }
-                        },
-                    )?));
-                }
-                if key_str == "FromValue" {
-                    return Ok(Value::Function(lua.create_function(
-                        move |lua, args: MultiValue| {
-                            let value = f64::from_lua(lookup_argument(name, args)?, lua)?;
-                            let Some(&item) = catalog()
-                                .get(name)
-                                .and_then(|items| items.iter().find(|it| it.value as f64 == value))
-                            else {
-                                return Ok(Value::Nil);
-                            };
-                            Ok(Value::UserData(get_or_create_enum_item(lua, name, item)?))
-                        },
-                    )?));
+                // One named function per enum and method, like Roblox:
+                // debug.info(Enum.Material.FromName, "n") is "FromName" and
+                // the same function comes back on every access.
+                if matches!(key_str, "GetEnumItems" | "FromName" | "FromValue") {
+                    let cache_key = format!("{name}.{key_str}");
+                    let cache: mlua::Table = match lua.named_registry_value::<Option<mlua::Table>>("Rove.EnumMethods")? {
+                        Some(t) => t,
+                        None => {
+                            let t = lua.create_table()?;
+                            lua.set_named_registry_value("Rove.EnumMethods", &t)?;
+                            t
+                        }
+                    };
+                    if let Some(f) = cache.raw_get::<Option<mlua::Function>>(cache_key.as_str())? {
+                        return Ok(Value::Function(f));
+                    }
+                    let f = match enum_method(lua, name, key_str)? {
+                        Value::Function(f) => f,
+                        other => return Ok(other),
+                    };
+                    let named = lua.create_table()?;
+                    named.raw_set(key_str, &f)?;
+                    super::closures::name_unnamed(lua, named)?;
+                    cache.raw_set(cache_key.as_str(), &f)?;
+                    return Ok(Value::Function(f));
                 }
                 let lookup = enum_alias(name, key_str);
                 let Some(&item) = catalog()
@@ -955,7 +1152,7 @@ impl UserData for EnumType {
                     .and_then(|items| items.iter().find(|it| it.name == lookup))
                 else {
                     return Err(mlua::Error::RuntimeError(format!(
-                        "unknown Enum.{name} member '{key_str}'"
+                        "{key_str} is not a valid member of \"Enum.{name}\""
                     )));
                 };
                 Ok(Value::UserData(get_or_create_enum_item(lua, name, item)?))
@@ -1023,6 +1220,41 @@ impl UserData for EnumItem {
                 )))
             },
         );
+        // EnumItem:IsA(enumName), and Roblox's message for other members.
+        methods.add_meta_method(MetaMethod::Index, |lua, this, key: String| {
+            if key == "IsA" {
+                let f = lua.create_function(|lua, args: MultiValue| {
+                    let first = args.front().cloned().unwrap_or(Value::Nil);
+                    let item = match &first {
+                        Value::UserData(ud) => ud.borrow::<EnumItem>().ok().map(|e| e.enum_name),
+                        _ => None,
+                    };
+                    let Some(enum_name) = item else {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "invalid argument #1 to 'IsA' (EnumItem expected, got {})",
+                            super::world::luau_typeof(lua, &first)
+                        )));
+                    };
+                    let name = match args.get(1) {
+                        Some(Value::String(s)) => s.to_string_lossy().to_string(),
+                        Some(Value::Number(n)) => n.to_string(),
+                        Some(Value::Integer(n)) => n.to_string(),
+                        _ => {
+                            return Err(mlua::Error::RuntimeError(
+                                "missing argument #2 to 'IsA' (string expected)".into(),
+                            ))
+                        }
+                    };
+                    Ok(name == enum_name)
+                })?;
+                super::closures::set_cname(lua, &f, "IsA")?;
+                return Ok(Value::Function(f));
+            }
+            Err(mlua::Error::RuntimeError(format!(
+                "{key} is not a valid member of \"Enum.{}.{}\"",
+                this.enum_name, this.name
+            )))
+        });
     }
 }
 
@@ -1063,6 +1295,132 @@ pub fn enum_item(lua: &Lua, enum_name: &str, item_name: &str) -> Result<AnyUserD
         .ok_or_else(|| mlua::Error::RuntimeError(format!("unknown Enum.{enum_name}.{item_name}")))
 }
 
+/// Roblox's argument cast to an enum: an item of that enum, its number
+/// value, or its name; nil is "Argument N missing or nil".
+pub fn cast_enum_arg(lua: &Lua, enum_name: &str, value: Option<&Value>, position: usize) -> Result<i32> {
+    let fail = |from: String| mlua::Error::RuntimeError(format!("Unable to cast {from} to {enum_name}"));
+    let items = catalog().get(enum_name);
+    match value {
+        None | Some(Value::Nil) => Err(mlua::Error::RuntimeError(format!(
+            "Argument {position} missing or nil"
+        ))),
+        Some(Value::UserData(ud)) => match ud.borrow::<EnumItem>() {
+            Ok(item) if item.enum_name == enum_name => Ok(item.value),
+            _ => Err(fail(super::arg_cast::cast_source_name(lua, &Value::UserData(ud.clone())))),
+        },
+        Some(Value::Integer(i)) => {
+            let v = *i as f64;
+            items
+                .and_then(|list| list.iter().find(|it| it.value as f64 == v))
+                .map(|it| it.value)
+                .ok_or_else(|| fail("double".into()))
+        }
+        Some(Value::Number(n)) => {
+            let v = n.trunc();
+            items
+                .and_then(|list| list.iter().find(|it| it.value as f64 == v))
+                .map(|it| it.value)
+                .ok_or_else(|| fail("double".into()))
+        }
+        Some(Value::String(text)) => {
+            let text = text.to_string_lossy();
+            items
+                .and_then(|list| list.iter().find(|it| it.name == text.as_str()))
+                .map(|it| it.value)
+                .or_else(|| legacy_enum_name(enum_name, text.as_str()))
+                .ok_or_else(|| fail("string".into()))
+        }
+        Some(other) => Err(fail(super::arg_cast::cast_source_name(lua, other))),
+    }
+}
+
+/// Older names a string still casts to (checked on Roblox): Axis takes the
+/// face names ("Top" is Y), NormalId takes its names in lower case.
+fn legacy_enum_name(enum_name: &str, text: &str) -> Option<i32> {
+    match (enum_name, text) {
+        ("Axis", "Left" | "Right") => Some(0),
+        ("Axis", "Top" | "Bottom") => Some(1),
+        ("Axis", "Front" | "Back") => Some(2),
+        ("NormalId", "right") => Some(0),
+        ("NormalId", "top") => Some(1),
+        ("NormalId", "back") => Some(2),
+        ("NormalId", "left") => Some(3),
+        ("NormalId", "bottom") => Some(4),
+        ("NormalId", "front") => Some(5),
+        _ => None,
+    }
+}
+
+/// The enum an EnumItem belongs to ("NormalId" for Enum.NormalId.Top).
+pub(crate) fn enum_item_type_name(item: &AnyUserData) -> Option<&'static str> {
+    item.borrow::<EnumItem>().ok().map(|item| item.enum_name)
+}
+
+/// Roblox's conversion for `instance.Prop = value` on an enum property, checked on a
+/// Roblox server: an item of that enum; a number (or numeric string), truncated to an
+/// int32 with out-of-range and NaN values becoming -2147483648; or an item name (case
+/// sensitive). `None` when the catalog lacks the enum, leaving the value untouched.
+pub(crate) fn assign_enum_property(
+    lua: &Lua,
+    enum_name: &str,
+    key: &str,
+    value: &Value,
+) -> Result<Option<AnyUserData>> {
+    let Some((&canonical, items)) = catalog().get_key_value(enum_name) else {
+        return Ok(None);
+    };
+    let fail = |detail: String| {
+        mlua::Error::RuntimeError(format!("Unable to assign property {key}. {detail}"))
+    };
+    let by_number = |number: f64| -> Result<Option<AnyUserData>> {
+        let value = roblox_int32(number);
+        match items.iter().find(|it| it.value == value) {
+            Some(&item) => get_or_create_enum_item(lua, canonical, item).map(Some),
+            None => Err(fail(format!("Invalid value {value} for enum {canonical}"))),
+        }
+    };
+    match value {
+        Value::UserData(ud) => match ud.borrow::<EnumItem>() {
+            Ok(item) if item.enum_name == canonical => Ok(Some(ud.clone())),
+            Ok(item) => Err(fail(format!(
+                "EnumItem of type {canonical} expected, got an EnumItem of type {}",
+                item.enum_name
+            ))),
+            Err(_) => Err(fail(format!(
+                "EnumItem, number, or string expected, got {}",
+                super::world::luau_typeof(lua, value)
+            ))),
+        },
+        Value::Integer(i) => by_number(*i as f64),
+        Value::Number(n) => by_number(*n),
+        Value::String(text) => {
+            if let Some(number) = lua.coerce_number(Value::String(text.clone()))? {
+                return by_number(number);
+            }
+            let text = text.to_string_lossy();
+            match cached_enum_item_opt(lua, canonical, &text)? {
+                Some(item) => Ok(Some(item)),
+                None => Err(fail(format!("Invalid value \"{text}\" for enum {canonical}"))),
+            }
+        }
+        other => Err(fail(format!(
+            "EnumItem, number, or string expected, got {}",
+            super::world::luau_typeof(lua, other)
+        ))),
+    }
+}
+
+/// The engine's double to int32 cast: truncation, with NaN and values outside the
+/// range becoming -2147483648 (Roblox stores `ZIndex = 1e15` that way).
+pub(crate) fn roblox_int32(number: f64) -> i32 {
+    let truncated = number.trunc();
+    if truncated >= i32::MIN as f64 && truncated <= i32::MAX as f64 {
+        truncated as i32
+    } else {
+        i32::MIN
+    }
+}
+
 pub fn enum_item_value(item: &AnyUserData) -> Result<i32> {
     Ok(item.borrow::<EnumItem>()?.value)
 }
@@ -1073,6 +1431,12 @@ pub fn enum_item_matches(item: &AnyUserData, enum_type: &str) -> Result<bool> {
 
 pub fn enum_item_name(item: &AnyUserData) -> Result<String> {
     Ok(item.borrow::<EnumItem>()?.name.to_owned())
+}
+
+/// The enum an EnumItem belongs to ("Font" for Enum.Font.Arial), or None for
+/// any other userdata.
+pub fn enum_item_type(item: &AnyUserData) -> Option<&'static str> {
+    item.borrow::<EnumItem>().ok().map(|item| item.enum_name)
 }
 
 fn encode(userdata: &AnyUserData) -> Result<Option<Json>> {
@@ -1113,6 +1477,44 @@ fn decode(lua: &Lua, value: &Json) -> Result<Value> {
     Ok(Value::UserData(item))
 }
 
+const ENUMS_TABLE_KEY: &str = "Rove.EnumsTable";
+
+/// The `Enum` global.
+struct EnumsRoot;
+
+/// The table behind the `Enum` global (enum types by name).
+pub(crate) fn enums_table(lua: &Lua) -> Result<mlua::Table> {
+    lua.named_registry_value(ENUMS_TABLE_KEY)
+}
+
+impl mlua::UserData for EnumsRoot {
+    fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
+        fields.add_meta_field("__type", "Enums");
+    }
+    fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(mlua::MetaMethod::ToString, |_, _, ()| Ok("Enums"));
+        methods.add_meta_method(mlua::MetaMethod::Index, |lua, _, key: Value| {
+            let enums: mlua::Table = lua.named_registry_value(ENUMS_TABLE_KEY)?;
+            let value: Value = enums.get(key.clone())?;
+            if value.is_nil() {
+                let name = match &key {
+                    Value::String(s) => s.to_string_lossy().to_string(),
+                    other => other.type_name().to_owned(),
+                };
+                return Err(mlua::Error::RuntimeError(format!("{name} is not a valid member of \"Enum\"")));
+            }
+            Ok(value)
+        });
+        methods.add_meta_method(mlua::MetaMethod::NewIndex, |_, _, (key, _): (Value, Value)| -> Result<()> {
+            let name = match &key {
+                Value::String(s) => s.to_string_lossy().to_string(),
+                other => other.type_name().to_owned(),
+            };
+            Err(mlua::Error::RuntimeError(format!("{name} cannot be assigned to")))
+        });
+    }
+}
+
 pub fn install(lua: &Lua) -> Result<()> {
     lua.set_named_registry_value(ENUM_TYPES_REGISTRY_KEY, lua.create_table()?)?;
     lua.set_named_registry_value(ENUM_ITEMS_REGISTRY_KEY, lua.create_table()?)?;
@@ -1142,7 +1544,10 @@ pub fn install(lua: &Lua) -> Result<()> {
     mt.set_readonly(true);
     enums.set_metatable(Some(mt))?;
     enums.set_readonly(true);
-    lua.globals().set("Enum", enums)?;
+    // Roblox's Enum global is userdata: typeof(Enum) and tostring(Enum) are
+    // "Enums" and its metatable is locked. Lookups go to the table above.
+    lua.set_named_registry_value(ENUMS_TABLE_KEY, enums.clone())?;
+    lua.globals().set("Enum", lua.create_userdata(EnumsRoot)?)?;
     super::values::register_codec(
         lua,
         super::values::Codec {

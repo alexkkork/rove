@@ -95,7 +95,8 @@ fn invoke_getter(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<Option<Value>> {
             end\n\
         end"
     ).eval()?;
-    Ok(Some(Value::Function(factory.call::<Function>(begin)?)))
+    let invoke = factory.call::<Function>(begin)?;
+    Ok(Some(Value::Function(super::closures::wrap_builtin(lua, invoke, "Invoke")?)))
 }
 
 fn on_invoke_getter(_lua: &Lua, ctx: &WorldRef, id: &str) -> Result<Option<Value>> {

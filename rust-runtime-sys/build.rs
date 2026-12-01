@@ -18,6 +18,7 @@ fn main() {
         manifest.join("vendor/luau-Require").display()
     );
     println!("cargo:rerun-if-changed={}", luau.display());
+    println!("cargo:rerun-if-env-changed=CXX");
 
     let mut config = cmake::Config::new(&manifest);
     config.define("ROVE_LUAU_SOURCE", &luau);
@@ -41,6 +42,17 @@ fn main() {
         // cmake-rs otherwise replaces MSVC's Release flags with its CRT flags.
         // Keep the VM optimized even inside an unoptimized Cargo test build.
         config.define("CMAKE_CXX_FLAGS_RELEASE", "/O2 /DNDEBUG /EHsc");
+    }
+    // Roblox builds Luau with clang. GCC resolves undefined float-to-integer
+    // casts and argument evaluation order differently (for example
+    // string.format("%x", 2^64) is "0" with GCC, "8000000000000000" on Roblox),
+    // so prefer clang on Linux unless the caller picked a compiler.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+        && env::var_os("CXX").is_none()
+        && std::process::Command::new("clang++").arg("--version").output().is_ok()
+    {
+        config.define("CMAKE_CXX_COMPILER", "clang++");
+        config.define("CMAKE_C_COMPILER", "clang");
     }
     let dst = config.build();
     println!(

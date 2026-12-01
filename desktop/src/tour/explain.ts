@@ -38,7 +38,7 @@ const RULES: Rule[] = [
   [/keychain|vault/i, () => ({
     voice: "err.vault",
     title: "The vault is locked",
-    fix: "Rove keeps the vault's key in your macOS Keychain. When macOS asks, choose Allow (or Always Allow), then try again.",
+    fix: "Rove keeps the vault's key in your system keychain (the macOS Keychain, Windows Credential Manager, or GNOME Keyring / KWallet on Linux). If it asks for access, allow it, then try again.",
   })],
   [/worker is missing|client worker/i, () => ({
     voice: "err.worker",

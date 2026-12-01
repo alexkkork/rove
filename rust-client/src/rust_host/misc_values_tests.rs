@@ -413,10 +413,12 @@ fn physical_properties_and_path_waypoint_constructors_match_studio_defaults() {
         local ice = PhysicalProperties.new(Enum.Material.Ice)
         assert(math.abs(ice.Density - 0.919) < 1e-6 and math.abs(ice.Friction - 0.02) < 1e-6 and ice.FrictionWeight == 3)
 
+        -- Roblox: the 3-value form has AcousticAbsorption 1, Plastic has 0.3.
         local p3 = PhysicalProperties.new(0.7, 0.3, 0.5)
-        assert(p3 == plastic)
+        assert(p3 ~= plastic and p3.Density == plastic.Density and p3.AcousticAbsorption == 1)
+        -- Roblox (checked on a server): explicit nil weights read as 0, not as omitted.
         local p3_nil = PhysicalProperties.new(0.7, 0.3, 0.5, nil, nil)
-        assert(p3_nil == plastic)
+        assert(p3_nil.FrictionWeight == 0 and p3_nil.ElasticityWeight == 0 and p3_nil.AcousticAbsorption == 1)
 
         local p5 = PhysicalProperties.new(1.5, 0.8, 0.25, 4, 5)
         assert(p5.Density == 1.5 and math.abs(p5.Friction - 0.8) < 1e-6 and p5.Elasticity == 0.25 and p5.FrictionWeight == 4 and p5.ElasticityWeight == 5)
@@ -428,7 +430,10 @@ fn physical_properties_and_path_waypoint_constructors_match_studio_defaults() {
         assert(not pcall(function() PhysicalProperties.new(1, 2) end))
         assert(not pcall(function() PhysicalProperties.new(1, 2, 0.5, 4) end))
         assert(not pcall(function() PhysicalProperties.new(Enum.PartType.Block) end))
-        assert(not pcall(function() PhysicalProperties.new(0/0, 0.3, 0.5) end))
+        -- Roblox keeps NaN components and returns the empty "default" value for
+        -- one non-Material argument (both checked on a server).
+        assert(tostring(PhysicalProperties.new(0/0, 0.3, 0.5)):sub(1, 4) == "NAN,")
+        assert(tostring(PhysicalProperties.new("x")) == "default" and PhysicalProperties.new(nil).Density == 0)
 
         waypoint_fixture = w3
         phys_fixture = p5

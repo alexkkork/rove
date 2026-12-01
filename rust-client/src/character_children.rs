@@ -19,17 +19,16 @@ impl CharacterChildren {
     pub fn observe(&mut self, sequence: u64, actions: Option<&[Value]>) {
         if sequence <= self.observed { return; }
         self.observed = sequence;
-        self.dirty |= actions.is_none_or(|rows| rows.iter().any(|row| {
-            matches!(row["kind"].as_str(), Some("create" | "remove"))
-                || (row["kind"] == "set" && (row["fields"].get("Parent").is_some()
-                    || row["fields"].get("Name").is_some()))
-        }));
+        let character = self.character.as_deref();
+        self.dirty |= actions.is_none_or(|rows| rows.iter().any(|row| touches_character(row, character)));
     }
 
     pub fn get<'a>(&'a mut self, view: &WorldView, character: &str) -> Option<&'a [String]> {
         // A caller that skips receipt observation gets the conservative scan.
         let unobserved = view.sequence() != self.sequence && view.sequence() > self.observed;
-        if self.character.as_deref() != Some(character) || self.dirty || unobserved {
+        // A child that was removed or moved away (directly or with an ancestor) shows here.
+        let stale = || !self.ids.iter().all(|id| view.parent(id) == Some(character));
+        if self.character.as_deref() != Some(character) || self.dirty || unobserved || stale() {
             self.ids.clear();
             self.bounded = true;
             view.for_each_node(|node| {
@@ -47,6 +46,35 @@ impl CharacterChildren {
     }
 
     pub fn scans(&self) -> u64 { self.scans }
+}
+
+/// Whether a received action can add a child to `character` or replace it: a create under
+/// it, or a Parent set into it. Children that leave (removed, or moved away directly or
+/// with an ancestor) are found by `get` checking the cached list against the current world.
+fn touches_character(row: &Value, character: Option<&str>) -> bool {
+    let Some(character) = character else {
+        return matches!(row["kind"].as_str(), Some("create" | "remove"))
+            || (row["kind"] == "set" && (row["fields"].get("Parent").is_some()
+                || row["fields"].get("Name").is_some()));
+    };
+    let names = |value: &Value| {
+        value.as_str() == Some(character) || value.get("$ref").and_then(Value::as_str) == Some(character)
+    };
+    match row["kind"].as_str() {
+        Some("create") => {
+            let node = &row["node"];
+            node["id"].as_str() == Some(character) || names(&node["parent"])
+        }
+        Some("remove" | "destroy" | "delete_pure_object") => row["id"].as_str() == Some(character),
+        Some("set" | "set_property") => {
+            let parent = row["fields"].get("Parent").or_else(|| {
+                (row["property"].as_str().or_else(|| row["key"].as_str()) == Some("Parent")).then(|| &row["value"])
+            });
+            parent.is_some_and(|parent| names(parent) || row["id"].as_str() == Some(character))
+        }
+        // Events, attributes, tags, markers and the like never add a child.
+        Some(_) | None => false,
+    }
 }
 
 #[cfg(test)]
@@ -74,6 +102,37 @@ mod tests {
         assert_eq!(cache.get(&view,"char").unwrap(), &["leg"]);
         assert_eq!(view.get_property("leg","Size"),Some(json!([1,4,1])));
         assert_eq!(cache.scans(),1);
+    }
+
+    #[test]
+    fn changes_elsewhere_keep_the_list_and_changes_here_refresh_it() {
+        let mut world=world(); let mut cache=CharacterChildren::default();
+        cache.get(&world.view(),"char");
+        // Busy-game churn somewhere else: create, reparent and remove other instances.
+        let actions=json!([
+            {"sequence":2,"kind":"create","node":{"id":"spark","class_name":"Part","parent":null,"properties":{}}},
+            {"sequence":3,"kind":"set","id":"spark","fields":{"Parent":{"$ref":"outside"}}},
+            {"sequence":4,"kind":"set","id":"outside","fields":{"Name":"Renamed"}}
+        ]);
+        world.apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":actions})).unwrap();
+        cache.observe(4,actions.as_array().map(Vec::as_slice));
+        assert_eq!(cache.get(&world.view(),"char").unwrap(), &["leg"]);
+        assert_eq!(cache.scans(),1, "unrelated changes reuse the list");
+        // A new child of the character is picked up.
+        let actions=json!([{"sequence":5,"kind":"create","node":{"id":"arm","class_name":"Part","parent":"char","properties":{}}}]);
+        world.apply_delta(&json!({"version":1,"delta":true,"sequence":5,"actions":actions})).unwrap();
+        cache.observe(5,actions.as_array().map(Vec::as_slice));
+        assert_eq!(cache.get(&world.view(),"char").unwrap(), &["leg","arm"]);
+        // A child moved away is seen by the check, even from an unrelated-looking batch.
+        let actions=json!([{"sequence":6,"kind":"set","id":"arm","fields":{"Parent":{"$ref":"outside"}}}]);
+        world.apply_delta(&json!({"version":1,"delta":true,"sequence":6,"actions":actions})).unwrap();
+        cache.observe(6,actions.as_array().map(Vec::as_slice));
+        assert_eq!(cache.get(&world.view(),"char").unwrap(), &["leg"]);
+        // A removed child too.
+        let actions=json!([{"sequence":7,"kind":"remove","id":"leg"}]);
+        world.apply_delta(&json!({"version":1,"delta":true,"sequence":7,"actions":actions})).unwrap();
+        cache.observe(7,actions.as_array().map(Vec::as_slice));
+        assert!(cache.get(&world.view(),"char").unwrap().is_empty());
     }
 
     #[test]

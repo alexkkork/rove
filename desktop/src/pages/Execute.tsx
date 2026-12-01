@@ -5,9 +5,10 @@ import { Check, Segmented, StatusDot } from "../components/Controls";
 import { Icon } from "../components/Icon";
 import { Window } from "../components/Window";
 import { clock, mb, tagColor } from "../lib/format";
-import { call, errorText, inApp } from "../lib/ipc";
+import { call, errorText, inApp, inWeb } from "../lib/ipc";
 import { live, useStore } from "../lib/store";
 import type { LogLine, ScriptMeta } from "../lib/types";
+import { modKey } from "../lib/platform";
 
 type Level = "all" | "output" | "errors";
 
@@ -83,6 +84,19 @@ export function Execute() {
   });
 
   const openFile = async () => {
+    if (inWeb) {
+      const input = document.createElement("input");
+      input.type = "file";
+      input.accept = ".luau,.lua,.txt";
+      input.onchange = async () => {
+        const file = input.files?.[0];
+        if (!file) return;
+        if (file.size > 1024 * 1024) return toast("error", "Could not open that file", "Scripts are limited to 1 MiB");
+        await newScript(file.name.replace(/\.(luau|lua|txt)$/, ""), await file.text());
+      };
+      input.click();
+      return;
+    }
     if (!inApp) return toast("info", "Opening files works in the app");
     const { open } = await import("@tauri-apps/plugin-dialog");
     const path = await open({ multiple: false, filters: [{ name: "Luau", extensions: ["luau", "lua", "txt"] }] });
@@ -107,8 +121,8 @@ export function Execute() {
   };
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if (e.metaKey && e.key === "Enter" && !(e.target as Element)?.closest?.(".monaco-editor")) { e.preventDefault(); runActive(); }
-      if (e.metaKey && e.key.toLowerCase() === "n") { e.preventDefault(); void newScript(); }
+      if (modKey(e) && e.key === "Enter" && !(e.target as Element)?.closest?.(".monaco-editor")) { e.preventDefault(); runActive(); }
+      if (modKey(e) && e.key.toLowerCase() === "n") { e.preventDefault(); void newScript(); }
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);

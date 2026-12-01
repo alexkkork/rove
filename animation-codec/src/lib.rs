@@ -282,6 +282,9 @@ fn decode_dom(dom: &WeakDom) -> Result<Value, &'static str> {
     let clip = dom
         .get_by_ref(dom.root().children()[0])
         .ok_or("missing_clip")?;
+    if clip.class.as_str() == "CurveAnimation" {
+        return curves::decode(dom, clip);
+    }
     if clip.class.as_str() != "KeyframeSequence" {
         return Err("unsupported_animation_clip");
     }
@@ -343,6 +346,290 @@ fn decode_dom(dom: &WeakDom) -> Result<Value, &'static str> {
         "authored_hip_height":number(clip,"AuthoredHipHeight",1.35)?,
         "priority":enumeration(clip,"Priority")?,"length":length,"keyframes":frames,"rig_data":rigs}),
     )
+}
+
+mod curves {
+    //! CurveAnimation: per-joint Folder hierarchy with Vector3Curve
+    //! "Position" and EulerRotationCurve "Rotation" (FloatCurve X/Y/Z), plus
+    //! FaceControls FloatCurves. Curves are sampled into the same keyframe
+    //! clip a KeyframeSequence produces.
+    use super::*;
+
+    /// FloatCurve key: interpolation (0 Constant, 1 Linear, 2 Cubic), value,
+    /// left/right tangent (value per second), time in seconds.
+    #[derive(Clone, Copy)]
+    struct Key {
+        mode: u8,
+        value: f64,
+        left: f64,
+        right: f64,
+        time: f64,
+    }
+
+    const TICKS_PER_SECOND: f64 = 2400.0;
+    const SAMPLE_RATE: f64 = 30.0;
+
+    fn f32_at(b: &[u8], at: usize) -> Option<f64> {
+        Some(f32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as f64)
+    }
+    fn u32_at(b: &[u8], at: usize) -> Option<usize> {
+        Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize)
+    }
+
+    /// FloatCurve.ValuesAndTimes: u32 version (2), u32 n, n keys of 14 bytes
+    /// (u8 mode, u8 tangent flags, f32 value, f32 left, f32 right), then u32
+    /// version (1), u32 n, n u32 times in 1/2400 s ticks.
+    fn float_keys(node: &Instance) -> Option<Vec<Key>> {
+        let bytes: &[u8] = match node.properties.get(&"ValuesAndTimes".into())? {
+            Variant::BinaryString(v) => v.as_ref(),
+            _ => return None,
+        };
+        if u32_at(bytes, 0)? != 2 {
+            return None;
+        }
+        let n = u32_at(bytes, 4)?;
+        if n > 100_000 {
+            return None;
+        }
+        let times_at = 8 + n * 14;
+        if u32_at(bytes, times_at)? != 1 || u32_at(bytes, times_at + 4)? != n {
+            return None;
+        }
+        let mut keys = Vec::with_capacity(n);
+        for i in 0..n {
+            let at = 8 + i * 14;
+            let key = Key {
+                mode: *bytes.get(at)?,
+                value: f32_at(bytes, at + 2)?,
+                left: f32_at(bytes, at + 6)?,
+                right: f32_at(bytes, at + 10)?,
+                time: u32_at(bytes, times_at + 8 + i * 4)? as f64 / TICKS_PER_SECOND,
+            };
+            if !(key.value.is_finite() && key.left.is_finite() && key.right.is_finite()) {
+                return None;
+            }
+            keys.push(key);
+        }
+        keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+        Some(keys)
+    }
+
+    fn sample(keys: &[Key], t: f64) -> f64 {
+        let Some(first) = keys.first() else { return 0.0 };
+        if t <= first.time {
+            return first.value;
+        }
+        let last = keys[keys.len() - 1];
+        if t >= last.time {
+            return last.value;
+        }
+        let i = keys.partition_point(|k| k.time <= t) - 1;
+        let (a, b) = (keys[i], keys[i + 1]);
+        let dt = b.time - a.time;
+        if dt <= 0.0 {
+            return b.value;
+        }
+        let u = (t - a.time) / dt;
+        match a.mode {
+            0 => a.value,
+            1 => a.value + (b.value - a.value) * u,
+            _ => {
+                let (u2, u3) = (u * u, u * u * u);
+                (2.0 * u3 - 3.0 * u2 + 1.0) * a.value
+                    + (u3 - 2.0 * u2 + u) * dt * a.right
+                    + (-2.0 * u3 + 3.0 * u2) * b.value
+                    + (u3 - u2) * dt * b.left
+            }
+        }
+    }
+
+    struct Channel {
+        path: Vec<String>,
+        position: [Vec<Key>; 3],
+        rotation: [Vec<Key>; 3],
+        order: u32,
+    }
+    struct NumberChannel {
+        path: Vec<String>,
+        keys: Vec<Key>,
+    }
+
+    fn component(dom: &WeakDom, curve: &Instance, axis: &str) -> Vec<Key> {
+        curve
+            .children()
+            .iter()
+            .filter_map(|r| dom.get_by_ref(*r))
+            .find(|c| c.class.as_str() == "FloatCurve" && c.name == axis)
+            .and_then(float_keys)
+            .unwrap_or_default()
+    }
+
+    fn walk(
+        dom: &WeakDom,
+        folder: &Instance,
+        path: &mut Vec<String>,
+        depth: usize,
+        channels: &mut Vec<Channel>,
+        numbers: &mut Vec<NumberChannel>,
+    ) -> Result<(), &'static str> {
+        if depth > 64 || channels.len() + numbers.len() > 4096 {
+            return Err("pose_limit");
+        }
+        let mut channel = Channel {
+            path: path.clone(),
+            position: Default::default(),
+            rotation: Default::default(),
+            order: 0,
+        };
+        let mut has = false;
+        for r in folder.children() {
+            let Some(child) = dom.get_by_ref(*r) else { continue };
+            match (child.class.as_str(), child.name.as_str()) {
+                ("Vector3Curve", "Position") => {
+                    channel.position = ["X", "Y", "Z"].map(|a| component(dom, child, a));
+                    has = true;
+                }
+                ("EulerRotationCurve", "Rotation") => {
+                    channel.rotation = ["X", "Y", "Z"].map(|a| component(dom, child, a));
+                    channel.order = match child.properties.get(&"RotationOrder".into()) {
+                        Some(Variant::Enum(v)) => v.to_u32(),
+                        _ => 0,
+                    };
+                    has = true;
+                }
+                ("Folder", "FaceControls") => {
+                    for r in child.children() {
+                        let Some(curve) = dom.get_by_ref(*r) else { continue };
+                        if curve.class.as_str() == "FloatCurve" {
+                            if let Some(keys) = float_keys(curve) {
+                                let mut p = path.clone();
+                                p.push("FaceControls".into());
+                                p.push(curve.name.clone());
+                                numbers.push(NumberChannel { path: p, keys });
+                            }
+                        }
+                    }
+                }
+                ("Folder", name) => {
+                    path.push(name.to_owned());
+                    walk(dom, child, path, depth + 1, channels, numbers)?;
+                    path.pop();
+                }
+                _ => {} // RotationCurve, MarkerCurve ...: not sampled.
+            }
+        }
+        if has && !channel.path.is_empty() {
+            channels.push(channel);
+        }
+        Ok(())
+    }
+
+    fn axis(which: u8, a: f64) -> [[f64; 3]; 3] {
+        let (s, c) = a.sin_cos();
+        match which {
+            b'X' => [[1., 0., 0.], [0., c, -s], [0., s, c]],
+            b'Y' => [[c, 0., s], [0., 1., 0.], [-s, 0., c]],
+            _ => [[c, -s, 0.], [s, c, 0.], [0., 0., 1.]],
+        }
+    }
+    fn mul(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+        let mut out = [[0.; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                out[i][j] = (0..3).map(|k| a[i][k] * b[k][j]).sum();
+            }
+        }
+        out
+    }
+    /// Euler angles in Enum.RotationOrder (XYZ, XZY, YZX, YXZ, ZXY, ZYX):
+    /// CFrame.fromEulerAngles composes them left to right, so XYZ is
+    /// CFrame.Angles(x, y, z).
+    fn euler(order: u32, x: f64, y: f64, z: f64) -> [f64; 9] {
+        let names: &[u8; 3] = match order {
+            1 => b"XZY",
+            2 => b"YZX",
+            3 => b"YXZ",
+            4 => b"ZXY",
+            5 => b"ZYX",
+            _ => b"XYZ",
+        };
+        let angle = |c: u8| match c {
+            b'X' => x,
+            b'Y' => y,
+            _ => z,
+        };
+        let m = mul(mul(axis(names[0], angle(names[0])), axis(names[1], angle(names[1]))), axis(names[2], angle(names[2])));
+        [m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2], m[2][0], m[2][1], m[2][2]]
+    }
+
+    pub(super) fn decode(dom: &WeakDom, clip: &Instance) -> Result<Value, &'static str> {
+        let looped = match clip.properties.get(&"Loop".into()) {
+            Some(Variant::Bool(v)) => *v,
+            _ => true,
+        };
+        let mut channels = Vec::new();
+        let mut numbers = Vec::new();
+        for r in clip.children() {
+            let Some(root) = dom.get_by_ref(*r) else { continue };
+            if root.class.as_str() == "Folder" {
+                let mut path = vec![root.name.clone()];
+                walk(dom, root, &mut path, 0, &mut channels, &mut numbers)?;
+            }
+        }
+        if channels.is_empty() && numbers.is_empty() {
+            return Err("empty_curve_animation");
+        }
+        let mut times: Vec<f64> = channels
+            .iter()
+            .flat_map(|c| c.position.iter().chain(c.rotation.iter()))
+            .chain(numbers.iter().map(|n| &n.keys))
+            .flat_map(|keys| keys.iter().map(|k| k.time))
+            .collect();
+        let length = times.iter().cloned().fold(0.0f64, f64::max);
+        if !(0.0..=86400.0).contains(&length) {
+            return Err("keyframe_time_limit");
+        }
+        // Resample cubic curves on a grid as well as at every key, within the
+        // engine's sample budget.
+        let per_frame = (channels.len() + numbers.len()).max(1);
+        let budget = (60_000 / per_frame).max(2);
+        let steps = ((length * SAMPLE_RATE).ceil() as usize).min(budget);
+        for i in 0..=steps {
+            times.push(if steps == 0 { 0.0 } else { length * i as f64 / steps as f64 });
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        times.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+        if times.len() > budget {
+            let stride = times.len().div_ceil(budget);
+            let last = *times.last().unwrap();
+            times = times.into_iter().step_by(stride).collect();
+            if *times.last().unwrap() != last {
+                times.push(last);
+            }
+        }
+        let frames: Vec<Value> = times
+            .iter()
+            .map(|&t| {
+                let poses: Vec<Value> = channels
+                    .iter()
+                    .map(|c| {
+                        let position = [0, 1, 2].map(|i| sample(&c.position[i], t));
+                        let r = [0, 1, 2].map(|i| sample(&c.rotation[i], t));
+                        json!({"path":c.path,"position":position,"rotation":euler(c.order, r[0], r[1], r[2])})
+                    })
+                    .collect();
+                let number_poses: Vec<Value> = numbers
+                    .iter()
+                    .map(|n| json!({"path":n.path,"value":sample(&n.keys, t),"weight":1.0,
+                        "easing_style":Value::Null,"easing_direction":Value::Null}))
+                    .collect();
+                json!({"time":t,"name":"Keyframe","poses":poses,"number_poses":number_poses,"markers":[]})
+            })
+            .collect();
+        Ok(json!({"version":1,"kind":"KeyframeSequence","name":clip.name,"looped":looped,
+            "authored_hip_height":1.35,
+            "priority":enumeration(clip,"Priority")?,"length":length,"keyframes":frames,"rig_data":[]}))
+    }
 }
 
 #[cfg(test)]

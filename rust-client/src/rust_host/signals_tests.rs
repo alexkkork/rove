@@ -166,7 +166,7 @@ fn wait_parks_and_resumes_a_local_coroutine_with_all_event_values() {
     lua.load(
         r##"
         waited = nil
-        task.spawn(function()
+        task.defer(function()
             local a, b, c = event:Wait()
             waited = {a, b, c, n=select("#", a, b, c)}
         end)
@@ -482,7 +482,7 @@ fn connection_fire_resumes_now_while_defer_and_nested_tasks_stay_queued() {
             after_yield = true
         end)
         deferred_connection = event:Connect(function() deferred += 1 end)
-        task.spawn(function() background = true end)
+        task.defer(function() background = true end)
         connection:Fire(17)
         assert(immediate == 17)
         assert(not background)
@@ -503,13 +503,13 @@ fn connection_fire_inherits_creator_identity_without_running_unrelated_ready_wor
     let signal = signals::signal(&lua, &world, "fire-context", "Event").unwrap();
     lua.globals().set("event", signal).unwrap();
     lua.load(r#"
-        task.spawn(function()
+        task.defer(function()
             setthreadidentity(6)
             connection = event:Connect(function() callback_identity = getthreadidentity() end)
         end)
     "#).exec().unwrap();
     assert!(tick(&lua, &sched).errors.is_empty());
-    lua.load("task.spawn(function() background_ran = true end); connection:Fire(); assert(callback_identity == 6); assert(background_ran == nil)")
+    lua.load("task.defer(function() background_ran = true end); connection:Fire(); assert(callback_identity == 6); assert(background_ran == nil)")
         .exec().unwrap();
     assert!(tick(&lua, &sched).errors.is_empty());
     assert_eq!(lua.globals().get::<bool>("background_ran").unwrap(), true);
@@ -793,4 +793,59 @@ fn signal_and_replication_globals_are_executor_closures_and_excluded_from_getren
     )
     .exec()
     .unwrap();
+}
+
+#[test]
+fn task_spawn_runs_now_and_resumes_threads_like_roblox() {
+    let (lua, _world, sched) = fixture();
+    let job = lua
+        .load(r#"
+            order = {}
+            task.spawn(function() table.insert(order, "spawn") end)
+            task.defer(function() table.insert(order, "defer") end)
+            table.insert(order, "after")
+            -- GoodSignal: one reusable runner coroutine, resumed with
+            -- different handlers by task.spawn.
+            local runner
+            local function loop()
+                while true do
+                    local fn, value = coroutine.yield()
+                    fn(value)
+                end
+            end
+            runner = coroutine.create(loop)
+            coroutine.resume(runner)
+            got = {}
+            task.spawn(runner, function(v) table.insert(got, v) end, "a")
+            task.spawn(runner, function(v) table.insert(got, v) end, "b")
+            later = false
+            task.delay(0, coroutine.create(function() later = true end))
+        "#)
+        .into_function()
+        .unwrap();
+    scheduler::enqueue(&lua, job, mlua::MultiValue::new()).unwrap();
+    for _ in 0..3 {
+        let report = tick(&lua, &sched);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    }
+    let order: String = lua.load("return table.concat(order, ',')").eval().unwrap();
+    assert_eq!(order, "spawn,after,defer");
+    let got: String = lua.load("return table.concat(got, ',')").eval().unwrap();
+    assert_eq!(got, "a,b");
+    assert!(lua.globals().get::<bool>("later").unwrap());
+}
+
+/// The per-frame report reuses a full pass for a second, then runs a new one.
+#[test]
+fn periodic_diagnostics_reuse_a_pass_for_a_second() {
+    let (lua, world, _sched) = fixture();
+    let start = std::time::Instant::now();
+    let first = signals::periodic_diagnostics(&lua, start).unwrap();
+    assert_eq!(first.destroyed_instances, 0);
+    signals::cleanup_instance(&lua, &world, "gone").unwrap();
+    let reused = signals::periodic_diagnostics(&lua, start + std::time::Duration::from_millis(500)).unwrap();
+    assert_eq!(reused, first);
+    let fresh = signals::periodic_diagnostics(&lua, start + std::time::Duration::from_millis(1000)).unwrap();
+    assert_eq!(fresh.destroyed_instances, 1);
+    assert_eq!(fresh, signals::diagnostics(&lua).unwrap());
 }

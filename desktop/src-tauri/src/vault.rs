@@ -95,7 +95,7 @@ pub struct Vault {
 
 impl Vault {
     pub fn open(dir: &Path) -> Result<Self, String> {
-        let key = keychain_key()?;
+        let key = vault_key(dir)?;
         let path = dir.join("vault.bin");
         let accounts = if path.exists() {
             let blob = fs::read(&path).map_err(|e| format!("Could not read the vault: {e}"))?;
@@ -109,7 +109,17 @@ impl Vault {
         Ok(Self { path, key, accounts })
     }
 
+    /// A vault that lives only in memory (the web server: one per visitor,
+    /// dropped with the session). Nothing is ever written to disk.
+    #[allow(dead_code)]
+    pub fn memory() -> Self {
+        Self { path: PathBuf::new(), key: [0; 32], accounts: Vec::new() }
+    }
+
     pub fn save(&self) -> Result<(), String> {
+        if self.path.as_os_str().is_empty() {
+            return Ok(());
+        }
         let plain = serde_json::to_vec(&json!({"version": 1, "accounts": self.accounts}))
             .map_err(|e| e.to_string())?;
         util::write_private_atomic(&self.path, &encrypt(&self.key, &plain)?)
@@ -134,6 +144,29 @@ impl Vault {
     }
 }
 
+/// The vault key: in the system keychain (macOS Keychain, Windows
+/// Credential Manager, the Secret Service on Linux). Linux desktops without
+/// a Secret Service (a bare window manager, no gnome-keyring or KWallet)
+/// keep it in an owner-only file beside the vault instead.
+fn vault_key(dir: &Path) -> Result<[u8; 32], String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = dir;
+        keychain_key()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let file = dir.join("vault.key");
+        if file.exists() {
+            return file_key(&file);
+        }
+        match keychain_key() {
+            Ok(key) => Ok(key),
+            Err(_) => file_key(&file),
+        }
+    }
+}
+
 fn keychain_key() -> Result<[u8; 32], String> {
     let entry = keyring::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
         .map_err(|e| format!("Keychain is unavailable: {e}"))?;
@@ -152,10 +185,32 @@ fn keychain_key() -> Result<[u8; 32], String> {
             entry
                 .set_password(&B64.encode(key))
                 .map_err(|e| format!("Could not store the vault key in the Keychain: {e}"))?;
-            Ok(key)
+            // Read it back: some keyrings accept a write they don't keep.
+            match entry.get_password() {
+                Ok(stored) if stored.trim() == B64.encode(key) => Ok(key),
+                _ => Err("The keychain did not keep the vault key".into()),
+            }
         }
         Err(e) => Err(format!("Keychain access was refused: {e}")),
     }
+}
+
+/// A key kept in an owner-only file (created on first use).
+#[cfg(not(target_os = "macos"))]
+fn file_key(path: &Path) -> Result<[u8; 32], String> {
+    if let Ok(text) = fs::read_to_string(path) {
+        let bytes = B64
+            .decode(text.trim())
+            .map_err(|_| "The vault key file is damaged".to_owned())?;
+        return bytes
+            .try_into()
+            .map_err(|_| "The vault key file is damaged".to_owned());
+    }
+    let mut key = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut key);
+    util::write_private_atomic(path, B64.encode(key).as_bytes())
+        .map_err(|e| format!("Could not save the vault key: {e}"))?;
+    Ok(key)
 }
 
 fn encrypt(key: &[u8; 32], plain: &[u8]) -> Result<Vec<u8>, String> {

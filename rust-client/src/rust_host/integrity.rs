@@ -185,10 +185,16 @@ pub fn load_source_bytes(lua: &Lua, name: &str, source: &[u8]) -> mlua::Result<F
         .compile(source)?;
     let payload = ProtectedSource::new(state, source, &bytecode)?;
     let load_payload = payload.checked_clone()?;
-    lua.load(&*load_payload.bytecode)
-        .set_name(name)
-        .set_mode(ChunkMode::Binary)
-        .into_function()
+    load_binary(lua, name, &load_payload.bytecode)
+}
+
+fn load_binary(lua: &Lua, name: &str, bytecode: &[u8]) -> mlua::Result<Function> {
+    super::closures::raw_vm_debug::without_load_time_imports(lua, || {
+        lua.load(bytecode)
+            .set_name(name)
+            .set_mode(ChunkMode::Binary)
+            .into_function()
+    })
 }
 
 /// Load verified, host-provided bytecode through the same local owner-thread
@@ -203,10 +209,7 @@ pub fn load_bytecode(
     state.borrow_mut().check_thread(thread::current().id())?;
     let payload = ProtectedSource::new(state, source, bytecode)?;
     let load_payload = payload.checked_clone()?;
-    lua.load(&*load_payload.bytecode)
-        .set_name(name)
-        .set_mode(ChunkMode::Binary)
-        .into_function()
+    load_binary(lua, name, &load_payload.bytecode)
 }
 
 /// Snapshot actual local checks and storage operations. No synthetic values

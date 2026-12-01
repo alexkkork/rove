@@ -178,7 +178,7 @@ fn missing_asset_stops_waiting_playback_without_aborting_the_session() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(failure["error"], "animation_local_asset_unavailable");
-    let reply=execute(&mut runtime,"assert(not failedTrack.IsPlaying); local ok=pcall(function() failedTrack:Play() end); assert(not ok); return 42");
+    let reply=execute(&mut runtime,"assert(not failedTrack.IsPlaying); local ok=pcall(function() failedTrack:Play() end); assert(ok and not failedTrack.IsPlaying); return 42");
     assert_eq!(reply["values"][0].as_f64(), Some(42.));
 }
 

@@ -30,3 +30,7 @@ private-server-link*.txt
 /inputs/*
 !/inputs/bytecode-signature-v1-public.bin
 !/inputs/bytecode-signature-v1-public.json
+desktop/dist-web/
+*.orig
+/0
+/SESSION_SUMMARY.md

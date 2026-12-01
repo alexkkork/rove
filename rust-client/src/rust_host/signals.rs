@@ -100,6 +100,8 @@ pub struct SignalHub {
     closed_order: VecDeque<ClosedKey>,
     closed_sweep_at: usize,
     next_id: u64,
+    /// The last full diagnostics pass, reused by `periodic_diagnostics`.
+    last_report: Option<(std::time::Instant, SignalDiagnostics)>,
 }
 
 impl Default for SignalHub {
@@ -110,6 +112,7 @@ impl Default for SignalHub {
             closed_order: VecDeque::new(),
             closed_sweep_at: INITIAL_CLOSED_SWEEP,
             next_id: 0,
+            last_report: None,
         }
     }
 }
@@ -255,11 +258,13 @@ impl SignalHub {
         let closed_map = &self.closed_instances;
         self.closed_order.retain(|key| closed_map.contains_key(key));
         self.maybe_shrink_closed();
+        // Not clamped to the cap: at the cap the oldest entries are evicted instead, and a
+        // threshold pinned there swept the whole table on every further destroy.
         self.closed_sweep_at = self
             .closed_instances
             .len()
             .saturating_mul(2)
-            .clamp(INITIAL_CLOSED_SWEEP, MAX_CLOSED_INSTANCES);
+            .max(INITIAL_CLOSED_SWEEP);
     }
 
     fn maybe_shrink_closed(&mut self) {
@@ -402,6 +407,24 @@ pub fn diagnostics(lua: &Lua) -> Result<SignalDiagnostics> {
         }
     }
     Ok(result)
+}
+
+/// How long `periodic_diagnostics` reuses a full pass.
+const DIAGNOSTICS_REUSE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// `diagnostics` for a report sent every frame: a full pass re-checks every listener and
+/// every destroyed instance (up to 4,096) against the world, so it runs at most once a
+/// second and the counts in between are that pass's.
+pub fn periodic_diagnostics(lua: &Lua, now: std::time::Instant) -> Result<SignalDiagnostics> {
+    let hub = app_hub(lua)?;
+    if let Some((at, report)) = hub.borrow().last_report {
+        if now.saturating_duration_since(at) < DIAGNOSTICS_REUSE {
+            return Ok(report);
+        }
+    }
+    let report = diagnostics(lua)?;
+    hub.borrow_mut().last_report = Some((now, report));
+    Ok(report)
 }
 
 fn normalize_lua_errors(lua: &Lua, function: Function) -> Result<Function> {
@@ -753,10 +776,28 @@ pub fn fire(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, args: MultiValue) ->
             state.maybe_shrink_signals();
         }
     }
+    // Roblox drops event handlers past 80 nested deliveries (a handler that
+    // fires the event that started it, again and again) and warns once.
+    let depth = scheduler::event_depth(lua, &lua.current_thread()) + 1;
+    let mut warned = false;
     for delivery in deliveries {
         match delivery {
             Delivery::Callback(callback, creator_thread) => {
-                scheduler::enqueue_from(lua, callback, args.clone(), creator_thread.as_ref())?;
+                if depth > MAX_EVENT_REENTRY {
+                    if !warned {
+                        warned = true;
+                        let warn: Option<mlua::Function> = lua.globals().get("warn").ok();
+                        if let Some(warn) = warn {
+                            let _ = warn.call::<()>(format!(
+                                "Maximum event re-entrancy depth exceeded for {key}"
+                            ));
+                        }
+                    }
+                    continue;
+                }
+                let thread =
+                    scheduler::enqueue_from(lua, callback, args.clone(), creator_thread.as_ref())?;
+                scheduler::set_event_depth(lua, &thread, depth);
             }
             Delivery::Waiter(thread) => {
                 if scheduler::is_waiting(lua, &thread) {
@@ -767,6 +808,8 @@ pub fn fire(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, args: MultiValue) ->
     }
     Ok(())
 }
+
+const MAX_EVENT_REENTRY: u32 = 80;
 
 fn signal_from_value(lua: &Lua, value: Value) -> Result<(SignalHandle, SignalHubRef)> {
     let Value::UserData(data) = value else {
@@ -978,24 +1021,40 @@ impl UserData for SignalHandle {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_meta_method(MetaMethod::Index, |lua, this, key: String| {
             match key.as_str() {
-                "Connect" | "connect" | "Once" => {
+                "Connect" | "connect" | "Once" | "ConnectParallel" => {
                     let once = key == "Once";
-                    let signal_key = this.key.clone();
-                    let weak = this.hub.clone();
-                    let world = this.world.clone();
-                    let core = lua.create_function(move |lua, args: MultiValue| {
-                        let callback = args
-                            .iter()
-                            .rev()
-                            .find_map(|v| match v {
-                                Value::Function(f) => Some(f.clone()),
-                                _ => None,
-                            })
-                            .ok_or_else(|| {
-                                mlua::Error::RuntimeError(
-                                    "Connect expects a callback function".into(),
-                                )
-                            })?;
+                    let name = key.clone();
+                    // Like Roblox, the method checks its first argument is a
+                    // signal and connects to that one; without a function it
+                    // still returns a connection.
+                    let f = lua.create_function(move |lua, args: MultiValue| {
+                        // Roblox (checked): ConnectParallel outside an Actor
+                        // fails before any argument check, and a call with no
+                        // arguments at all is a "missing argument" error.
+                        if name == "ConnectParallel" && super::actors::actor_id(lua).is_none() {
+                            return Err(mlua::Error::RuntimeError(
+                                "Function Event.ConnectParallel can only be used inside scripts".into(),
+                            ));
+                        }
+                        let Some(first) = args.front().cloned() else {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "missing argument #1 to '{name}' (RBXScriptSignal expected)"
+                            )));
+                        };
+                        let signal = match &first {
+                            Value::UserData(ud) => ud.borrow::<SignalHandle>().ok().map(|h| (h.key.clone(), h.hub.clone(), h.world.clone())),
+                            _ => None,
+                        };
+                        let Some((signal_key, weak, world)) = signal else {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "invalid argument #1 to '{name}' (RBXScriptSignal expected, got {})",
+                                world::luau_typeof(lua, &first)
+                            )));
+                        };
+                        let callback = match args.get(1) {
+                            Some(Value::Function(f)) => Some(f.clone()),
+                            _ => None,
+                        };
                         let hub = weak.upgrade().ok_or_else(|| {
                             mlua::Error::RuntimeError("local signal hub has been released".into())
                         })?;
@@ -1004,13 +1063,31 @@ impl UserData for SignalHandle {
                         }
                         lua.create_userdata(connect_to(lua, &hub, &signal_key, callback, once)?)
                     })?;
-                    Ok(Value::Function(normalize_lua_errors(lua, core)?))
+                    Ok(Value::Function(named_native(lua, f, &key)?))
                 }
                 "Wait" | "wait" => {
+                    let method = key.clone();
                     let weak = this.hub.clone();
                     let key = this.key.clone();
                     let world = this.world.clone();
-                    let register = lua.create_function(move |lua, ()| {
+                    let _ = (&weak, &world);
+                    let wname = method.clone();
+                    let register = lua.create_function(move |lua, args: MultiValue| {
+                        let Some(first) = args.front().cloned() else {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "missing argument #1 to '{wname}' (RBXScriptSignal expected)"
+                            )));
+                        };
+                        let signal = match &first {
+                            Value::UserData(ud) => ud.borrow::<SignalHandle>().ok().map(|h| (h.key.clone(), h.hub.clone(), h.world.clone())),
+                            _ => None,
+                        };
+                        let Some((key, weak, world)) = signal else {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "invalid argument #1 to '{wname}' (RBXScriptSignal expected, got {})",
+                                world::luau_typeof(lua, &first)
+                            )));
+                        };
                         if let Some(world) = world.upgrade() {
                             world::watch_property_signal(lua, &world, &key.1, &key.2)?;
                         }
@@ -1019,13 +1096,14 @@ impl UserData for SignalHandle {
                     let factory: Function = lua
                         .load(
                             "return function(register) return function(...)\n\
-                        local ok, err = pcall(register)\n\
+                        local ok, err = pcall(register, ...)\n\
                         if not ok then error(tostring(err), 2) end\n\
                         return coroutine.yield()\n\
                     end end",
                         )
                         .eval()?;
-                    Ok(Value::Function(factory.call::<Function>(register)?))
+                    let f = factory.call::<Function>(register)?;
+                    Ok(Value::Function(super::closures::wrap_builtin(lua, f, &method)?))
                 }
                 "GetConnections" => {
                     let weak = this.hub.clone();
@@ -1059,17 +1137,47 @@ impl UserData for SignalHandle {
                     })?;
                     Ok(Value::Function(normalize_lua_errors(lua, core)?))
                 }
-                _ => Ok(Value::Nil),
+                _ => Err(mlua::Error::RuntimeError(format!(
+                    "{key} is not a valid member of RBXScriptSignal"
+                ))),
             }
         });
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            let name: &str = &this.key.2;
+            Ok(match name.strip_prefix("property:") {
+                Some(property) => format!("Signal {property}Changed"),
+                None => format!("Signal {name}"),
+            })
+        });
+        // A new signal object comes back on every access, but two of them are
+        // equal when they are the same event of the same instance (Roblox:
+        // game.Changed == game.Changed, rawequal is false).
+        methods.add_meta_method(MetaMethod::Eq, |_, this, other: mlua::Value| {
+            Ok(match other {
+                mlua::Value::UserData(ud) => ud
+                    .borrow::<SignalHandle>()
+                    .map(|o| o.key == this.key)
+                    .unwrap_or(false),
+                _ => false,
+            })
+        });
     }
+}
+
+/// A Rust function given the debug name `name` in place (a native function
+/// named like Roblox's own method), without a wrapper frame.
+fn named_native(lua: &Lua, f: Function, name: &str) -> Result<Function> {
+    let one = lua.create_table()?;
+    one.raw_set(name, f.clone())?;
+    super::closures::name_unnamed(lua, one)?;
+    Ok(f)
 }
 
 fn connect_to(
     lua: &Lua,
     hub: &SignalHubRef,
     key: &SignalKey,
-    callback: Function,
+    callback: Option<Function>,
     once: bool,
 ) -> Result<ConnectionHandle> {
     let mut state = hub.borrow_mut();
@@ -1087,7 +1195,7 @@ fn connect_to(
     let id = state.next_id;
     state.records_mut(key).push(ConnectionRecord {
         id,
-        callback: Some(callback),
+        callback,
         waiter: None,
         creator_thread: Some(lua.current_thread()),
         connected: true,
@@ -1111,15 +1219,30 @@ impl UserData for ConnectionHandle {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_meta_method(MetaMethod::Index, |lua, this, key: String| {
             if matches!(key.as_str(), "Disconnect" | "disconnect") {
+                let method = key.clone();
                 let key = this.key.clone();
                 let id = this.id;
                 let weak = this.hub.clone();
                 let foreign = this.foreign.clone();
-                return Ok(Value::Function(lua.create_function(
-                    move |lua, _: MultiValue| {
-                        disconnect(lua, &ConnectionHandle { key: key.clone(), id, hub: weak.clone(), foreign: foreign.clone() })
-                    },
-                )?));
+                let _ = (&key, id, &weak, &foreign);
+                let name = method.clone();
+                let f = lua.create_function(move |lua, args: MultiValue| {
+                    let first = args.front().cloned().unwrap_or(Value::Nil);
+                    let conn = match &first {
+                        Value::UserData(ud) => ud.borrow::<ConnectionHandle>().ok().map(|c| ConnectionHandle {
+                            key: c.key.clone(), id: c.id, hub: c.hub.clone(), foreign: c.foreign.clone(),
+                        }),
+                        _ => None,
+                    };
+                    let Some(conn) = conn else {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "invalid argument #1 to '{name}' (RBXScriptConnection expected, got {})",
+                            world::luau_typeof(lua, &first)
+                        )));
+                    };
+                    disconnect(lua, &conn)
+                })?;
+                return Ok(Value::Function(named_native(lua, f, &method)?));
             }
             let hub = this.hub.upgrade().ok_or_else(|| {
                 mlua::Error::RuntimeError("local signal hub has been released".into())
@@ -1145,24 +1268,48 @@ impl UserData for ConnectionHandle {
                     .and_then(|r| r.callback.clone()).map(Value::Function).unwrap_or(Value::Nil) }),
                 "Thread" => Ok(if this.foreign.is_some() { Value::Nil } else { record
                     .and_then(|r| r.creator_thread.clone()).map(Value::Thread).unwrap_or(Value::Nil) }),
-                _ => Ok(Value::Nil),
+                _ => Err(mlua::Error::RuntimeError(format!(
+                    "{key} is not a valid member of RBXScriptConnection"
+                ))),
             }
         });
+        methods.add_meta_method(MetaMethod::ToString, |_, _, ()| Ok("Connection"));
         methods.add_meta_method_mut(
             MetaMethod::NewIndex,
-            |lua, this, (key, value): (String, bool)| {
+            |lua, this, (key, value): (Value, Value)| {
+                let key = match &key {
+                    Value::String(s) => s.to_string_lossy().to_string(),
+                    Value::Number(_) | Value::Integer(_) => {
+                        lua.coerce_string(key.clone())?.map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
+                    }
+                    other => {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "invalid argument #2 (string expected, got {})",
+                            super::world::luau_typeof(lua, other)
+                        )))
+                    }
+                };
                 if key != "Enabled" {
                     return Err(mlua::Error::RuntimeError(format!(
-                        "unknown connection property {key}"
+                        "{key} is not a valid member of RBXScriptConnection"
                     )));
                 }
+                let value = match value {
+                    Value::Boolean(b) => b,
+                    other => {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "invalid argument #3 (boolean expected, got {})",
+                            super::world::luau_typeof(lua, &other)
+                        )))
+                    }
+                };
                 if let Some(foreign) = &this.foreign { return set_foreign_enabled(lua, foreign, value); }
                 let Some(hub) = this.hub.upgrade() else { return Ok(()) };
                 if let Some(record) = hub.borrow_mut().signals.get_mut(&this.key).into_iter().flatten().find(|r| r.id == this.id) { record.enabled = value; }
                 Ok(())
             },
         );
-        methods.add_method("Disconnect", |lua, this, ()| disconnect(lua, this));
+        // Disconnect is resolved by __index (a named native that checks its argument).
         methods.add_method("disconnect", |lua, this, ()| disconnect(lua, this));
         methods.add_method("Enable", |lua, this, ()| set_enabled(lua, this, true));
         methods.add_method("Disable", |lua, this, ()| set_enabled(lua, this, false));

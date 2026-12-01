@@ -712,7 +712,7 @@ fn registered_methods_strip_only_the_receiver() {
         .load("return part.Echo('payload')")
         .eval::<Value>()
         .unwrap_err();
-    assert!(error.to_string().contains("receiver"));
+    assert!(error.to_string().contains("Expected ':' not '.' calling member function Echo"));
 }
 
 #[test]
@@ -857,6 +857,16 @@ fn thread_identity_capabilities_gate_data_cost_player_creation_and_player_writes
         setthreadidentity(0)
         local ok, message = pcall(function() return game.DataCost end)
         assert(not ok and string.find(tostring(message), 'lacking capability LocalUser', 1, true))
+
+        -- Roblox (checked): a secured method can be indexed (always the same
+        -- function) but calling it without the capability fails, whatever self is.
+        setthreadidentity(2)
+        local getDebugId = game.GetDebugId
+        assert(type(getDebugId) == 'function' and game.GetDebugId == getDebugId)
+        ok, message = pcall(getDebugId, game)
+        assert(not ok and tostring(message) == "The current thread cannot call 'GetDebugId' (lacking capability Plugin)")
+        ok, message = pcall(game.getDebugId)
+        assert(not ok and tostring(message) == "The current thread cannot call 'GetDebugId' (lacking capability Plugin)")
 
         setthreadidentity(6)
         ok, message = pcall(Instance.new, 'Player')
@@ -2462,3 +2472,27 @@ fn web_backed_methods_answer_from_roblox_and_cache() {
     assert_eq!(roles, 1, "the user's groups are fetched once and reused: {urls:?}");
 }
 
+
+#[test]
+fn lower_case_reads_find_upper_case_members_like_roblox() {
+    // Roblox (checked): reads fall back to an upper-case first letter for
+    // members, not for writes or children; aliases are distinct functions.
+    let snapshot = json!({"version":1,"sequence":0,"nodes":[
+        {"id":"game","class_name":"DataModel","name":"game","properties":{}}
+    ]});
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    super::world::install(&lua, &world).unwrap();
+    lua.load(r#"
+        local tb = Instance.new("TextBox")
+        tb.Text = "hi"
+        assert(tb.text == "hi" and tb.textSize == tb.TextSize)
+        assert(not pcall(function() tb.text = "x" end) and tb.Text == "hi")
+        assert(not pcall(function() return tb.tEXT end))
+        local f = Instance.new("Folder") f.Name = "Thing" f.Parent = tb
+        assert(not pcall(function() return tb.thing end))
+        local g = Instance.new("Folder") g.Name = "text" g.Parent = tb
+        assert(tb.text == g)
+        assert(tb.clone ~= tb.Clone and tb.clone == tb.clone)
+    "#).exec().unwrap();
+}

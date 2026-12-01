@@ -547,6 +547,110 @@ pub fn json_encode_value(lua: &Lua, value: &Value) -> mlua::Result<Json> {
     encode_inner(lua, registry, value, 0, &mut budget)
 }
 
+/// `HttpService:JSONEncode` for values the strict rules reject. Roblox never
+/// fails an encode over a value JSON has no form for: a function, a thread or
+/// an unencodable object becomes `null`, and a table that is neither a clean
+/// array nor a string-keyed map is still written (its array part when it has
+/// one, else its string and number keys). Everything the strict encoder
+/// accepts keeps its exact output, because that is tried first.
+pub fn json_encode_lenient(lua: &Lua, value: &Value) -> mlua::Result<Json> {
+    if let Ok(json) = json_encode_value(lua, value) {
+        return Ok(json);
+    }
+    let registry = lua.app_data_ref::<CodecRegistry>();
+    let registry = registry.as_deref();
+    let mut budget = EncodeBudget {
+        items: 0,
+        bytes: 0,
+        max_bytes: MAX_JSON_BYTES,
+        ancestors: Vec::new(),
+    };
+    lenient_inner(lua, registry, value, 0, &mut budget)
+}
+
+fn lenient_inner(
+    lua: &Lua,
+    registry: Option<&CodecRegistry>,
+    value: &Value,
+    depth: usize,
+    budget: &mut EncodeBudget,
+) -> mlua::Result<Json> {
+    let Value::Table(table) = value else {
+        return match value {
+            Value::Function(_) | Value::Thread(_) | Value::LightUserData(_) => Ok(Json::Null),
+            // An object with no JSON form is `null`, as in Roblox.
+            Value::UserData(userdata) => Ok(encode_userdata(registry, userdata).unwrap_or(Json::Null)),
+            scalar => encode_inner(lua, registry, scalar, depth, budget)
+                .or_else(|error| if budget_error(&error) { Err(error) } else { Ok(Json::Null) }),
+        };
+    };
+    if depth > MAX_DEPTH {
+        return Err(error("JSON nesting limit exceeded"));
+    }
+    budget.items += 1;
+    if budget.items > MAX_JSON_ITEMS {
+        return Err(error("JSON item limit exceeded"));
+    }
+    let ptr = table.to_pointer();
+    if budget.ancestors.contains(&ptr) {
+        return Err(error("JSON cannot encode cyclic tables"));
+    }
+    budget.ancestors.push(ptr);
+    let result = lenient_table(lua, registry, table, depth, budget);
+    budget.ancestors.pop();
+    result
+}
+
+fn budget_error(error: &mlua::Error) -> bool {
+    let text = error.to_string();
+    text.contains("limit") || text.contains("cyclic")
+}
+
+fn lenient_table(
+    lua: &Lua,
+    registry: Option<&CodecRegistry>,
+    table: &Table,
+    depth: usize,
+    budget: &mut EncodeBudget,
+) -> mlua::Result<Json> {
+    // A table with an array part is an array; its other keys are left out.
+    let length = table.raw_len();
+    if length > 0 {
+        if length > MAX_JSON_ITEMS {
+            return Err(error("table item limit exceeded"));
+        }
+        let mut items = Vec::with_capacity(length.min(MAX_ITEMS));
+        for index in 1..=length {
+            let item: Value = table.raw_get(index)?;
+            items.push(lenient_inner(lua, registry, &item, depth + 1, budget)?);
+        }
+        return Ok(Json::Array(items));
+    }
+    let mut object = Map::new();
+    for pair in table.pairs::<Value, Value>() {
+        let (key, item) = pair?;
+        let name = match &key {
+            Value::String(text) => String::from_utf8_lossy(&text.as_bytes()).into_owned(),
+            Value::Integer(number) => number.to_string(),
+            Value::Number(number) if number.is_finite() && number.fract() == 0.0 => {
+                format!("{}", *number as i64)
+            }
+            Value::Number(number) => number.to_string(),
+            // Keys with no text form (objects, booleans) cannot be JSON names.
+            _ => continue,
+        };
+        budget.bytes = budget.bytes.saturating_add(name.len());
+        if budget.bytes > budget.max_bytes {
+            return Err(error("encoded value exceeds its byte limit"));
+        }
+        object.insert(name, lenient_inner(lua, registry, &item, depth + 1, budget)?);
+    }
+    if object.is_empty() {
+        return Ok(Json::Array(Vec::new()));
+    }
+    Ok(Json::Object(object))
+}
+
 /// Matches the legacy world mutation converter: Lua tables become JSON
 /// objects, with string keys preserved and numeric keys formatted using the
 /// six-decimal spelling used by `std::to_string(double)`.

@@ -1,6 +1,7 @@
 // This file is part of the Luau programming language and is licensed under MIT License; see LICENSE.txt for details
 // This code is based on Lua 5.x implementation licensed under MIT License; see lua_LICENSE.txt for details
 #include "lualib.h"
+#include <stdio.h>
 
 #include "lobject.h"
 #include "lstate.h"
@@ -648,6 +649,8 @@ const char* luaL_tolstring(lua_State* L, int idx, size_t* len)
                 *e++ = ',';
                 *e++ = ' ';
             }
+            // Rove: Roblox's servers print vector components with Luau's own
+            // number format (0.1f -> "0.10000000149011612", NaN -> "nan").
             e = luai_num2str(e, v[i]);
         }
         lua_pushlstring(L, s, e - s);

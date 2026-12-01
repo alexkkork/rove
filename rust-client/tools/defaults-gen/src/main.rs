@@ -52,11 +52,10 @@ fn main() {
     eprintln!("database version {:?}", db.version);
     let mut out: BTreeMap<(String, String), String> = BTreeMap::new();
     for (class_name, class) in &db.classes {
-        // Creatable classes, plus services: Rove creates some services on the
-        // client, and those start from Roblox's defaults too.
-        if class.tags.contains(&ClassTag::NotCreatable) && !class.tags.contains(&ClassTag::Service) {
-            continue;
-        }
+        // Every class with recorded defaults. Servers leave out properties
+        // that still hold their default when they create an object, for
+        // non-creatable classes too (ChatWindowConfiguration, StarterPlayer).
+        let _ = ClassTag::NotCreatable;
         // canonical name and data type for every property in the chain
         let mut canon: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
         let mut cur = Some(*class_name);

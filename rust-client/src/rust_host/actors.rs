@@ -249,6 +249,10 @@ pub struct ActorRuntime {
     memory_limit: Option<usize>,
     next_actor_generation: u64,
     actor_topology_cache: Option<ActorTopologyCache>,
+    /// Actor ids in world order, extended over entries appended since (world uid,
+    /// order epoch, entries scanned, ids): the order only grows between replacements,
+    /// and listing every instance for Actors after each received batch was a full scan.
+    actor_order_scan: Option<(u64, u64, usize, Vec<String>)>,
     runnable_source_cache: Option<RunnableSourceCache>,
     #[cfg(test)]
     topology_scan_count: usize,
@@ -1047,16 +1051,20 @@ fn cached_actor_ids_in_order<'a>(
         {
             Vec::new()
         } else {
-            let raw = world.nodes.class_ids("Actor");
-            if raw.len() <= 1 {
-                raw
-            } else {
-                world
-                    .header_order()
-                    .filter(|id| world.nodes.class_name(id) == Some("Actor"))
-                    .map(str::to_owned)
-                    .collect()
+            let scan = runtime.actor_order_scan.get_or_insert_with(|| (world.uid, world.order_epoch, 0, Vec::new()));
+            if scan.0 != world.uid || scan.1 != world.order_epoch || scan.2 > world.order_len() {
+                *scan = (world.uid, world.order_epoch, 0, Vec::new());
             }
+            for id in world.header_order_from(scan.2) {
+                if world.nodes.class_name(id) == Some("Actor") {
+                    scan.3.push(id.to_owned());
+                }
+            }
+            scan.2 = world.order_len();
+            // Same as filtering the whole order by class (entries no longer in the map
+            // have no class).
+            scan.3.retain(|id| world.nodes.class_name(id) == Some("Actor"));
+            scan.3.clone()
         };
         runtime.actor_topology_cache = Some(ActorTopologyCache {
             world: Rc::downgrade(root_world),
@@ -1079,7 +1087,9 @@ fn cached_runnable_actor_ids<'a>(
     root_world: &WorldRef,
     world: &world::World,
 ) -> &'a HashSet<String> {
-    let node_count = world.nodes.len();
+    // Scripts and Actors only: other instances come and go constantly in a live game, and
+    // the revision covers placing them (see `received_action_changes_runnable`).
+    let node_count = world.nodes.class_count(&["LocalScript", "Script", "Actor"]);
     let cache_matches = runtime.runnable_source_cache.as_ref().is_some_and(|cache| {
         cache.revision == world.actor_runnable_revision
             && cache.node_count == node_count
@@ -1116,7 +1126,9 @@ fn runnable_actor_ids_in(world: &world::World) -> HashSet<String> {
     }
     let catalog = Some(&world.script_catalog);
     let mut runnable = HashSet::new();
-    let script_ids = world.nodes.class_ids_any(&["LocalScript", "Script"]);
+    // The result is a set, so the scripts are taken in any order from the per-class
+    // index instead of a full scan whenever the member list was dropped.
+    let script_ids = world.nodes.class_ids_unordered(&["LocalScript", "Script"]);
     for script_id in script_ids {
         let parent_cursor = world.nodes.with_node(&script_id, |node| {
             if node.destroyed
@@ -2486,6 +2498,40 @@ mod fast_path_tests {
             assert_eq!(guard.topology_scan_count, 2);
             assert_eq!(guard.runnable_source_scan_count, 1);
         }
+
+        // Batches that only add or move leaves, or toggle an effect, keep the script list;
+        // a new script refreshes it.
+        let apply = |sequence: u64, actions: Json| {
+            world::apply_delta_with_lua(
+                &root,
+                &world,
+                &json!({"version": 1, "delta": true, "sequence": sequence, "actions": actions}),
+                None,
+            )
+            .unwrap();
+            for _ in 0..4 {
+                let _ = has_planned_vm(&root, &world);
+                step(&root, &world, &pool, Duration::from_millis(10)).unwrap();
+            }
+            runtime_ref(&root).unwrap().borrow().runnable_source_scan_count
+        };
+        assert_eq!(apply(5, json!([
+            {"kind":"create","sequence":4,"node":{"id":"spark","class_name":"ParticleEmitter","name":"Spark","parent":"p1","attributes_known":true,"attributes":{},"properties":{}}},
+            {"kind":"set","sequence":5,"id":"p2","fields":{"Parent":{"$ref":"worker"}}}
+        ])), 1);
+        assert_eq!(apply(6, json!([
+            {"kind":"set","sequence":6,"id":"spark","fields":{"Enabled":false}}
+        ])), 1);
+        assert_eq!(apply(7, json!([
+            {"kind":"create","sequence":7,"node":{"id":"more_ls","class_name":"LocalScript","name":"More","parent":"worker","attributes_known":true,"attributes":{},"properties":{"Disabled":true,"Source":"return 2"}}}
+        ])), 2);
+        // Moving an instance that has children (p1 holds the emitter) refreshes it too.
+        assert_eq!(apply(8, json!([
+            {"kind":"set","sequence":8,"id":"p1","fields":{"Parent":{"$ref":"worker"}}}
+        ])), 3);
+        // Removing a childless leaf keeps it; removing a script refreshes it.
+        assert_eq!(apply(9, json!([{"kind":"remove","sequence":9,"id":"spark"}])), 3);
+        assert_eq!(apply(10, json!([{"kind":"remove","sequence":10,"id":"more_ls"}])), 4);
 
         // Enabling the Actor's script bumps actor_runnable_revision and boots the Actor VM.
         world::set_property(&root, &world, "worker_ls", "Disabled", json!(false)).unwrap();

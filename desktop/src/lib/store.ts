@@ -1,6 +1,8 @@
+import { noteError, useReport } from "./report";
+import { keepHwid } from "./hwid";
 import { create } from "zustand";
 import { tourEmit } from "../tour/bus";
-import { call, errorText, on } from "./ipc";
+import { call, errorText, inApp, inWeb, on } from "./ipc";
 import { playSfx, setEffectsEnabled } from "./sound";
 import type {
   Account, AppInfo, Batch, GameDetails, GameRef, Instance, LaunchRequest, LogLine, Page, Presence, ScriptMeta, Settings,
@@ -11,6 +13,28 @@ export interface Toast {
   kind: "ok" | "error" | "info";
   title: string;
   body?: string;
+  /** A button on the toast; clicking it runs `run` and closes the toast. */
+  action?: { label: string; run: () => void };
+}
+
+/** Something a script copied with setclipboard. */
+export interface Clip {
+  at: number;
+  client: number;
+  text: string;
+}
+const CLIPS_KEY = "rove:clipboard-history";
+const MAX_CLIPS = 100;
+function loadClips(): Clip[] {
+  try {
+    const saved = JSON.parse(localStorage.getItem(CLIPS_KEY) ?? "[]");
+    return Array.isArray(saved) ? saved.slice(0, MAX_CLIPS) : [];
+  } catch {
+    return [];
+  }
+}
+function saveClips(clips: Clip[]) {
+  try { localStorage.setItem(CLIPS_KEY, JSON.stringify(clips)); } catch { /* storage full or blocked */ }
 }
 
 interface State {
@@ -33,7 +57,10 @@ interface State {
   consoleFilter: number | null;
   setConsoleFilter: (id: number | null) => void;
   go: (page: Page) => void;
-  toast: (kind: Toast["kind"], title: string, body?: string) => void;
+  toast: (kind: Toast["kind"], title: string, body?: string, action?: Toast["action"]) => void;
+  /** What scripts copied, newest first; kept in this browser. */
+  clips: Clip[];
+  clearClips: () => void;
   dismiss: (id: number) => void;
   init: () => Promise<void>;
   saveSettings: (patch: Partial<{ [K in keyof Settings]: Partial<Settings[K]> }>) => Promise<void>;
@@ -90,10 +117,21 @@ export const useStore = create<State>((set, get) => ({
 
   go: (page) => set({ page, palette: false }),
 
-  toast: (kind, title, body) => {
+  clips: loadClips(),
+  clearClips: () => {
+    saveClips([]);
+    set({ clips: [] });
+  },
+
+  toast: (kind, title, body, action) => {
     const id = toastId++;
-    set((s) => ({ toasts: [...s.toasts.slice(-3), { id, kind, title, body }] }));
-    setTimeout(() => get().dismiss(id), kind === "error" ? 7000 : 4200);
+    if (kind === "error") {
+      noteError("toast", body ? `${title}: ${body}` : title);
+      // On the web every error offers to report it.
+      if (!action && (inWeb || inApp)) action = { label: "report", run: () => useReport.getState().show(body ? `${title}: ${body}` : title) };
+    }
+    set((s) => ({ toasts: [...s.toasts.slice(-3), { id, kind, title, body, action }] }));
+    setTimeout(() => get().dismiss(id), action ? 20000 : kind === "error" ? 7000 : 4200);
   },
   dismiss: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
 
@@ -111,7 +149,32 @@ export const useStore = create<State>((set, get) => ({
         return { instances: list, totals: [...s.totals.slice(-299), total], targets };
       });
     });
+    // A script's setclipboard (Rove on the web: clients run on the server,
+    // so this browser does the copying).
+    await on<{ id: number; text: string }>("rove://clipboard", ({ id, text }) => {
+      const clips = [{ at: Date.now(), client: id, text }, ...get().clips].slice(0, MAX_CLIPS);
+      saveClips(clips);
+      set({ clips });
+      const preview = text.length > 90 ? `${text.slice(0, 90)}…` : text;
+      const client = `client ${id}`;
+      // The desktop app's clients copy to the system clipboard themselves.
+      if (inApp) return;
+      navigator.clipboard.writeText(text).then(
+        () => get().toast("ok", "Copied to your clipboard", `${client}: ${preview}`),
+        // Browsers only allow copying right after a click: ask for one.
+        () => get().toast("info", "A script copied text", `${client}: ${preview}`, {
+          label: "copy",
+          run: () => {
+            navigator.clipboard.writeText(text).then(
+              () => get().toast("ok", "Copied to your clipboard"),
+              () => get().toast("error", "Your browser blocked the copy"),
+            );
+          },
+        }),
+      );
+    });
     await on<LogLine[]>("rove://logs", (lines) => {
+      for (const line of lines) if (line.level === "error") noteError("client", `client ${line.instance}: ${line.text}`);
       set((s) => {
         const logs = s.logs.length + lines.length > 4000 ? [...s.logs.slice(-3000), ...lines] : [...s.logs, ...lines];
         return { logs };
@@ -135,6 +198,7 @@ export const useStore = create<State>((set, get) => ({
     set({ info, settings, instances, logs, targets: instances.filter((i) => !i.ended_at).map((i) => i.id) });
     soundsReady = true;
     applyAppearance(settings);
+    keepHwid(settings.identity?.hwid);
     void get().refreshAccounts();
     void get().refreshSaved();
     void get().refreshScripts();
@@ -146,6 +210,7 @@ export const useStore = create<State>((set, get) => ({
       const settings = await call<Settings>("settings_set", { patch });
       set({ settings });
       applyAppearance(settings);
+    keepHwid(settings.identity?.hwid);
     } catch (e) {
       get().toast("error", "Settings were not saved", errorText(e));
     }
@@ -263,3 +328,6 @@ export function accountLabel(a: Account | undefined | null): string {
 }
 
 export const live = (i: Instance) => !i.ended_at;
+
+// For report context (lib/report.ts can't import the store: it's imported by it).
+if (typeof window !== "undefined") (window as unknown as { __roveStore: () => unknown }).__roveStore = () => useStore.getState();

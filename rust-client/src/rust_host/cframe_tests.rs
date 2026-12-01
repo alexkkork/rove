@@ -8,13 +8,14 @@ fn transform_inverse_and_native_vector_shape() {
     );
     let inv = inverse(&c).unwrap();
     let product = compose(&c, &inv);
-    assert!(product.position.iter().all(|x| x.abs() < 1e-10));
+    // Float32 CFrame math, like Roblox.
+    assert!(product.position.iter().all(|x| x.abs() < 1e-5));
     for (got, want) in product
         .rotation
         .iter()
         .zip([1., 0., 0., 0., 1., 0., 0., 0., 1.])
     {
-        assert!((got - want).abs() < 1e-10);
+        assert!((got - want).abs() < 1e-5);
     }
     let p = [2., 3., -1.];
     let world = rotate(c.rotation, p);
@@ -30,7 +31,7 @@ fn transform_inverse_and_native_vector_shape() {
         back_rotated[2] + inv.position[2],
     ];
     for (got, want) in back.into_iter().zip(p) {
-        assert!((got - want).abs() < 1e-10);
+        assert!((got - want).abs() < 1e-5);
     }
 }
 
@@ -40,7 +41,7 @@ fn euler_quaternion_and_slerp_round_trip() {
     let q = matrix_quat(a.rotation).unwrap();
     let r = quat_matrix(q);
     for (x, y) in a.rotation.iter().zip(r) {
-        assert!((x - y).abs() < 1e-12);
+        assert!((x - y).abs() < 1e-5);
     }
     let halfway = slerp(
         [1., 0., 0., 0., 1., 0., 0., 0., 1.],
@@ -48,13 +49,13 @@ fn euler_quaternion_and_slerp_round_trip() {
         0.5,
     )
     .unwrap();
-    assert!((halfway[0]).abs() < 1e-12 && (halfway[8]).abs() < 1e-12);
-    assert!((euler_angles(a.rotation, false).unwrap().0 - 0.4).abs() < 1e-12);
+    assert!((halfway[0]).abs() < 1e-5 && (halfway[8]).abs() < 1e-5);
+    assert!((euler_angles(a.rotation, false).unwrap().0 - 0.4).abs() < 1e-5);
     for order in 0..6 {
         let f = ordered_euler(0.15, -0.25, 0.35, order).unwrap();
         let (x, y, z) = ordered_euler_result(f.rotation, order).unwrap();
         assert!(
-            (x - 0.15).abs() < 1e-12 && (y + 0.25).abs() < 1e-12 && (z - 0.35).abs() < 1e-12,
+            (x - 0.15).abs() < 1e-5 && (y + 0.25).abs() < 1e-5 && (z - 0.35).abs() < 1e-5,
             "order {order}: {x}, {y}, {z}"
         );
     }
@@ -62,13 +63,13 @@ fn euler_quaternion_and_slerp_round_trip() {
 
 #[test]
 fn look_fallback_and_unknown_rotation_codec_preserve_source() {
-    let c = look([1., 2., 3.], [0., 1., 0.], [0., 1., 0.]).unwrap();
+    // Looking along the up vector falls back to look x X (checked on Roblox).
+    let c = look_frame([1., 2., 3.], [0., 1., 0.], [0., 1., 0.]);
     let q = matrix_quat(c.rotation).unwrap();
     assert!(q.iter().all(|v| v.is_finite()));
-    assert!(unit([0., 0., 0.], "test")
-        .unwrap_err()
-        .to_string()
-        .contains("test must be nonzero"));
+    assert_eq!([c.rotation[0], c.rotation[3], c.rotation[6]], [0., 0., -1.]);
+    // A zero direction is NaN on Roblox, not an error.
+    assert!(look_frame([0.; 3], [0.; 3], [0., 1., 0.]).rotation.iter().all(|v| v.is_nan()));
     let raw = json!({"position":[1,2,3],"rotation_id":7});
     let mut value = CFrameValue::new([1., 2., 3.], [1., 0., 0., 0., 1., 0., 0., 0., 1.]);
     value.rotation_known = false;
@@ -85,7 +86,7 @@ fn look_fallback_and_unknown_rotation_codec_preserve_source() {
 
 #[test]
 fn constructors_keep_roblox_basis_convention() {
-    let c = look([10., 0., 0.], [0., 0., -1.], [0., 1., 0.]).unwrap();
+    let c = look_frame([10., 0., 0.], [0., 0., -1.], [0., 1., 0.]);
     assert_eq!(c.position, [10., 0., 0.]);
     assert_eq!(c.rotation, [1., 0., 0., 0., 1., 0., 0., 0., 1.]);
     let x = rotate(c.rotation, [1., 0., 0.]);
@@ -133,9 +134,12 @@ fn cframe_constructors_constants_and_rotation_between_vectors_parity() {
         assert(CFrame.identity.LookVector == -Vector3.zAxis)
 
         -- lookAlong & lookAt (with nil, default, custom up, and collinear up fallback)
-        local along = CFrame.lookAlong(Vector3.new(1, 2, 3), Vector3.new(0, 0, -5), nil)
+        -- Roblox (checked): an explicit nil up is a type error, only an omitted one defaults.
+        assert(not pcall(CFrame.lookAlong, Vector3.new(1, 2, 3), Vector3.new(0, 0, -5), nil))
+        assert(not pcall(CFrame.lookAt, Vector3.new(1, 2, 3), Vector3.new(1, 2, -2), nil))
+        local along = CFrame.lookAlong(Vector3.new(1, 2, 3), Vector3.new(0, 0, -5))
         assert(along:FuzzyEq(CFrame.new(1, 2, 3)))
-        local at = CFrame.lookAt(Vector3.new(1, 2, 3), Vector3.new(1, 2, -2), nil)
+        local at = CFrame.lookAt(Vector3.new(1, 2, 3), Vector3.new(1, 2, -2))
         assert(at:FuzzyEq(along))
         local upAlong = CFrame.lookAlong(Vector3.new(4, 5, 6), Vector3.new(0, 2, 0))
         assert(upAlong.Position == Vector3.new(4, 5, 6))
@@ -164,16 +168,19 @@ fn cframe_constructors_constants_and_rotation_between_vectors_parity() {
         local rot = CFrame.fromRotationBetweenVectors(u * 3, w * 7)
         assert((rot * u):FuzzyEq(w, 1e-5))
         assert(rot.Position == Vector3.zero)
-        assert(not pcall(function() CFrame.fromRotationBetweenVectors(Vector3.zero, Vector3.xAxis) end))
+        -- Roblox (checked): a zero vector gives NaN components, not an error.
+        local zeroRot = CFrame.fromRotationBetweenVectors(Vector3.zero, Vector3.xAxis)
+        assert(zeroRot.XVector.X ~= zeroRot.XVector.X)
 
         -- fromMatrix (3-arg, explicit nil 4th arg, and 4-arg)
         local m3 = CFrame.fromMatrix(Vector3.new(7, 8, 9), Vector3.xAxis, Vector3.yAxis)
         assert(m3 == CFrame.new(7, 8, 9))
-        local mNil = CFrame.fromMatrix(Vector3.new(7, 8, 9), Vector3.xAxis, Vector3.yAxis, nil)
-        assert(mNil == m3)
+        -- Roblox (checked): an explicit nil z axis is a type error.
+        assert(not pcall(CFrame.fromMatrix, Vector3.new(7, 8, 9), Vector3.xAxis, Vector3.yAxis, nil))
         local m4 = CFrame.fromMatrix(Vector3.new(1, 2, 3), Vector3.yAxis, -Vector3.xAxis, Vector3.zAxis)
         assert(m4.XVector == Vector3.yAxis and m4.YVector == -Vector3.xAxis and m4.ZVector == Vector3.zAxis)
-        assert(not pcall(function() CFrame.fromMatrix(Vector3.zero, Vector3.xAxis, Vector3.xAxis) end))
+        -- Roblox (checked): parallel axes leave a zero z axis.
+        assert(CFrame.fromMatrix(Vector3.zero, Vector3.xAxis, Vector3.xAxis).ZVector == Vector3.zero)
     "#,
     )
     .exec()
@@ -191,14 +198,15 @@ fn cframe_euler_orders_axis_angle_orthonormalize_fuzzy_and_camelcase_aliases() {
         -- All 6 Enum.RotationOrder values + default nil
         local rx, ry, rz = 0.25, -0.35, 0.45
         assert(CFrame.fromEulerAngles(rx, ry, rz):FuzzyEq(CFrame.fromEulerAnglesXYZ(rx, ry, rz)))
-        assert(CFrame.fromEulerAngles(rx, ry, rz, nil):FuzzyEq(CFrame.Angles(rx, ry, rz)))
+        -- Roblox (checked): an explicit nil order is "Invalid value for enum 'RotationOrder'".
+        assert(not pcall(CFrame.fromEulerAngles, rx, ry, rz, nil))
         assert(CFrame.fromEulerAngles(rx, ry, rz, Enum.RotationOrder.YXZ):FuzzyEq(CFrame.fromEulerAnglesYXZ(rx, ry, rz)))
         assert(CFrame.fromOrientation(rx, ry, rz):FuzzyEq(CFrame.fromEulerAnglesYXZ(rx, ry, rz)))
 
         for _, order in Enum.RotationOrder:GetEnumItems() do
             local cf = CFrame.fromEulerAngles(rx, ry, rz, order)
             local ox, oy, oz = cf:ToEulerAngles(order)
-            assert(math.abs(ox - rx) < 1e-10 and math.abs(oy - ry) < 1e-10 and math.abs(oz - rz) < 1e-10)
+            assert(math.abs(ox - rx) < 1e-6 and math.abs(oy - ry) < 1e-6 and math.abs(oz - rz) < 1e-6)
             local lx, ly, lz = cf:toEulerAngles(order)
             assert(ox == lx and oy == ly and oz == lz)
             assert(CFrame.fromEulerAngles(ox, oy, oz, order):FuzzyEq(cf))
@@ -211,7 +219,7 @@ fn cframe_euler_orders_axis_angle_orthonormalize_fuzzy_and_camelcase_aliases() {
         local ox2, oy2, oz2 = orientCf:toOrientation()
         local ox3, oy3, oz3 = orientCf:ToEulerAnglesYXZ()
         local ox4, oy4, oz4 = orientCf:toEulerAnglesYXZ()
-        assert(math.abs(ox1 - 0.3) < 1e-10 and math.abs(oy1 + 0.5) < 1e-10 and math.abs(oz1 - 0.7) < 1e-10)
+        assert(math.abs(ox1 - 0.3) < 1e-6 and math.abs(oy1 + 0.5) < 1e-6 and math.abs(oz1 - 0.7) < 1e-6)
         assert(ox1 == ox2 and oy1 == oy2 and oz1 == oz2)
         assert(ox1 == ox3 and oy1 == oy3 and oz1 == oz3)
         assert(ox1 == ox4 and oy1 == oy4 and oz1 == oz4)
@@ -225,8 +233,13 @@ fn cframe_euler_orders_axis_angle_orthonormalize_fuzzy_and_camelcase_aliases() {
             local axis, outAngle = cf:ToAxisAngle()
             local axis2, outAngle2 = cf:toAxisAngle()
             assert(axis == axis2 and outAngle == outAngle2)
-            assert(outAngle >= 0 and outAngle <= math.pi + 1e-12)
-            assert(CFrame.fromAxisAngle(axis, outAngle):FuzzyEq(cf, 1e-5))
+            -- Float32 angle: Roblox can return float pi (3.14159274) at the top.
+            assert(outAngle >= 0 and outAngle <= math.pi + 1e-6)
+            -- At exactly pi Roblox's G3D float method loses the axis (verified on
+            -- a live server: the round trip is off by ~0.49), so only check below pi.
+            if angle ~= math.pi then
+                assert(CFrame.fromAxisAngle(axis, outAngle):FuzzyEq(cf, 1e-5))
+            end
         end
 
         -- Rotation property strips translation while preserving rotation
@@ -246,14 +259,16 @@ fn cframe_euler_orders_axis_angle_orthonormalize_fuzzy_and_camelcase_aliases() {
         assert(math.abs(ortho.ZVector.Magnitude - 1) < 1e-6)
         assert(math.abs(ortho.XVector:Dot(ortho.YVector)) < 1e-6)
         assert(ortho.XVector:Cross(ortho.YVector):FuzzyEq(ortho.ZVector, 1e-5))
-        assert(ortho == skewed:orthonormalize())
+        -- Roblox has no lowercase orthonormalize/getComponents (checked on a server).
+        assert(not pcall(function() return skewed.orthonormalize end))
 
         -- FuzzyEq default and custom epsilon + bounds check
         assert(posed:FuzzyEq(CFrame.new(12 + 1e-6, -34, 56) * CFrame.Angles(0.4, -0.6, 0.8)))
         assert(not posed:FuzzyEq(CFrame.new(12.01, -34, 56) * CFrame.Angles(0.4, -0.6, 0.8)))
         assert(posed:FuzzyEq(CFrame.new(12.01, -34, 56) * CFrame.Angles(0.4, -0.6, 0.8), 0.05))
         assert(not pcall(function() posed:FuzzyEq(posed, 0.2) end))
-        assert(not pcall(function() posed:FuzzyEq(posed, 0/0) end))
+        -- A NaN eps passes the bounds check and compares false (Roblox checked).
+        assert(posed:FuzzyEq(posed, 0/0) == false)
 
         -- Lowercase camelCase aliases
         assert(posed:inverse() == posed:Inverse())
@@ -273,11 +288,11 @@ fn cframe_euler_orders_axis_angle_orthonormalize_fuzzy_and_camelcase_aliases() {
         assert(vo1:FuzzyEq(v1) and vo2:FuzzyEq(v2))
 
         local c1 = { posed:GetComponents() }
-        local c2 = { posed:getComponents() }
         local c3 = { posed:components() }
-        assert(#c1 == 12 and #c2 == 12 and #c3 == 12)
+        assert(#c1 == 12 and #c3 == 12)
+        assert(not pcall(function() return posed.getComponents end))
         for i = 1, 12 do
-            assert(c1[i] == c2[i] and c1[i] == c3[i])
+            assert(c1[i] == c3[i])
         end
     "#,
     )
@@ -291,7 +306,8 @@ fn partial_cframe_rejects_all_rotation_queries_including_euler_helpers() {
     super::super::enums::install(&lua).unwrap();
     super::super::numeric::install(&lua).unwrap();
     install(&lua).unwrap();
-    let partial = json!({"$cframe":{"position":[4,5,6],"rotation_id":9}});
+    // An id outside Roblox's rotation table stays a position-only CFrame.
+    let partial = json!({"$cframe":{"position":[4,5,6],"rotation_id":99}});
     let val = decode(&lua, &partial).unwrap();
     lua.globals().set("partial_cf", val).unwrap();
     lua.load(
@@ -307,7 +323,6 @@ fn partial_cframe_rejects_all_rotation_queries_including_euler_helpers() {
             function() return partial_cf:ToEulerAngles() end,
             function() return partial_cf:ToAxisAngle() end,
             function() return partial_cf:GetComponents() end,
-            function() return partial_cf:getComponents() end,
             function() return partial_cf:components() end,
         } do
             assert(not pcall(fn))
@@ -337,9 +352,18 @@ fn codec_decodes_without_calling_replaceable_constructor_and_round_trips() {
     let Value::UserData(partial_ud) = decode(&lua, &partial).unwrap() else {
         panic!()
     };
+    // A compact rotation id is a known rotation (Roblox's table, matched by
+    // physics) and encodes back in its received form.
     let c = partial_ud.borrow::<CFrameValue>().unwrap();
-    assert!(!c.rotation_known);
+    assert!(c.rotation_known);
+    drop(c);
     assert_eq!(encode(&partial_ud).unwrap().unwrap(), partial);
+    let unknown = json!({"$cframe":{"position":[1,2,3],"rotation_id":99}});
+    let Value::UserData(unknown_ud) = decode(&lua, &unknown).unwrap() else {
+        panic!()
+    };
+    assert!(!unknown_ud.borrow::<CFrameValue>().unwrap().rotation_known);
+    assert_eq!(encode(&unknown_ud).unwrap().unwrap(), unknown);
 }
 
 fn assert_json_close(left: &serde_json::Value, right: &serde_json::Value) {

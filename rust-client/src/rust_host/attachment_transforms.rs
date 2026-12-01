@@ -42,6 +42,18 @@ fn require_attachment(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
     }
     Ok(())
 }
+/// Reads answer for an attachment a script still holds after the game destroyed it, with
+/// its last values, as Roblox does; only writes and queries need a live one. A save script
+/// reading attachments of a model the game removes mid-save otherwise fails.
+fn readable_attachment(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
+    if !ctx.borrow().nodes.contains_key(id) {
+        return Err(err("attachment is unavailable"));
+    }
+    if !attachment(ctx, id) {
+        return Err(err("attachment operation requires an Attachment"));
+    }
+    Ok(())
+}
 fn vector_json(value: &Json) -> mlua::Result<[f64; 3]> {
     let data = value
         .get("$vector3")
@@ -219,6 +231,10 @@ fn received_frame(node: &world::Node) -> mlua::Result<Json> {
     if raw.pointer("/$cframe/position").is_none() {
         if let Some(v) = received_property(node, "Position") {
             raw["$cframe"]["position"] = json!(vector_json(&v)?);
+        } else if original.is_none() && node.received_creation_complete {
+            // A server leaves CFrame out when it is the default: at the parent's origin,
+            // not rotated.
+            raw = json!({"$cframe":{"position":[0.0,0.0,0.0],"rotation":[1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0]}});
         }
     }
     let base = received_revision(node, "CFrame");
@@ -403,7 +419,10 @@ fn parent_frame(ctx: &WorldRef, id: &str, animated: bool) -> mlua::Result<Frame>
                 "attachment ancestry contains a cycle or exceeds its limit",
             ));
         }
-        live(ctx, &id)?;
+        // An ancestor the game destroyed still holds its last frame.
+        if !ctx.borrow().nodes.contains_key(&id) {
+            return Err(err("attachment ancestor is unavailable"));
+        }
         if world::is_a(ctx, &id, "WorldRoot") {
             return Ok(result);
         }
@@ -426,7 +445,7 @@ fn parent_frame(ctx: &WorldRef, id: &str, animated: bool) -> mlua::Result<Frame>
     Ok(result)
 }
 fn value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
-    require_attachment(ctx, id)?;
+    readable_attachment(ctx, id)?;
     if key == "Transform" && world::is_a(ctx, id, "Bone") {
         return world::get_property(ctx, id, key);
     }
@@ -456,7 +475,7 @@ fn value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
     )
 }
 fn fingerprint(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<String> {
-    require_attachment(ctx, id)?;
+    readable_attachment(ctx, id)?;
     let parent = if WORLD.contains(&key) {
         Some(parent_frame(ctx, id, false)?.json())
     } else {

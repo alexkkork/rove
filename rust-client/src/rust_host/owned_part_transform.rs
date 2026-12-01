@@ -56,8 +56,7 @@ pub(crate) fn discard_invalid(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
                 // Local mover changes need their own simulation command. Stop
                 // an older received controller rather than silently using it.
                 if world
-                    .nodes
-                    .child_ids(id)
+                    .children_of(id)
                     .iter()
                     .filter_map(|id| world.nodes.get(id))
                     .any(|n| {

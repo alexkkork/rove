@@ -67,6 +67,9 @@ struct CompiledScriptClosure {
     environment: RegistryKey,
 }
 
+/// The classes `reconcile` starts and stops.
+const RECONCILED_CLASSES: &[&str] = &["Script", "LocalScript"];
+
 #[derive(PartialEq, Eq)]
 struct ReconcileStamp {
     world_ptr: usize,
@@ -74,6 +77,7 @@ struct ReconcileStamp {
     actor_runnable_revision: u64,
     joint_topology_revision: u64,
     node_count: usize,
+    script_count: usize,
     catalog_gen_ptr: usize,
     lifecycle_revision: u64,
     initial_ready: bool,
@@ -407,7 +411,13 @@ fn script_environment(lua: &Lua, instance: Value) -> Result<Table> {
     let metatable = lua.create_table()?;
     let engine: Table = lua.globals().get::<Function>("getrenv")?.call(())?;
     metatable.set("__index", engine)?;
+    // Roblox: getmetatable(getfenv()) is "The metatable is locked" and
+    // setmetatable on it fails ("cannot change a protected metatable").
+    metatable.set("__metatable", "The metatable is locked")?;
     env.set_metatable(Some(metatable))?;
+    // Roblox scripts start in a safe environment (builtins are fastcalls)
+    // until getfenv/setfenv deoptimizes it.
+    super::closures::raw_vm_debug::mark_environment_safe(lua, env.clone())?;
     Ok(env)
 }
 
@@ -421,11 +431,16 @@ fn is_engine_global(name: &str) -> bool {
         | "utf8" | "vector" | "Axes" | "BrickColor" | "CFrame" | "Color3" | "ColorSequence"
         | "ColorSequenceKeypoint" | "DateTime" | "Enum" | "Faces" | "FloatCurveKey" | "Font" | "Instance"
         | "NumberRange" | "NumberSequence" | "NumberSequenceKeypoint" | "OverlapParams"
-        | "PathWaypoint" | "PhysicalProperties" | "Random" | "Ray" | "RaycastParams" | "Rect"
+        | "PathWaypoint" | "Path2DControlPoint" | "PhysicalProperties" | "Random" | "Ray" | "RaycastParams" | "Rect"
         | "Region3" | "Region3int16" | "RotationCurveKey" | "SharedTable" | "TweenInfo" | "UDim" | "UDim2"
         | "Vector2" | "Vector2int16" | "Vector3" | "Vector3int16"
         | "game" | "workspace" | "settings" | "UserSettings" | "shared"
-        | "require" | "task" | "time" | "tick" | "elapsedTime" | "wait" | "spawn" | "delay")
+        | "require" | "task" | "time" | "tick" | "elapsedTime" | "wait" | "spawn" | "delay"
+        // Roblox's script globals also include these; libraries like Janitor
+        // call newproxy(true) + getmetatable at load time.
+        | "getmetatable" | "newproxy" | "version" | "stats" | "ypcall"
+        | "CatalogSearchParams" | "Content" | "ValueCurveKey" | "SecurityCapabilities" | "DockWidgetPluginGuiInfo"
+        | "Game" | "Workspace" | "Wait" | "Spawn" | "Delay" | "Version" | "ElapsedTime")
 }
 
 fn engine_debug_table(lua: &Lua, source: Table) -> Result<Table> {
@@ -437,7 +452,11 @@ fn engine_debug_table(lua: &Lua, source: Table) -> Result<Table> {
         };
         // Scripts see the regular Luau debug surface. Host inspection tools,
         // stack mutation and function internals stay in the executor VM.
-        if matches!(name.as_ref(), "info" | "traceback" | "profilebegin" | "profileend" | "resetmemorycategory" | "setmemorycategory") {
+        if matches!(
+            name.as_ref(),
+            "info" | "traceback" | "profilebegin" | "profileend" | "resetmemorycategory" | "setmemorycategory"
+                | "getmemorycategory" | "dumpheap" | "dumprefs" | "tracerefs" | "loadmodule" | "dumpcodesize"
+        ) {
             out.raw_set(key.clone(), value.clone())?;
         }
     }
@@ -871,29 +890,57 @@ fn enum_number(value: Option<Json>) -> Option<i64> {
     })
 }
 
-fn has_ancestor_class(world: &world::World, id: &str, class: &str) -> bool {
-    let mut cursor = world.nodes.parent(id).flatten();
-    let limit = world.nodes.len();
-    let mut steps = 0usize;
-    while let Some(current) = cursor {
-        let Some(node_class) = world.nodes.class_name(&current) else {
-            break;
-        };
-        if node_class == class {
-            return true;
-        }
-        steps += 1;
-        if steps > limit {
-            break;
-        }
-        cursor = world.nodes.parent(&current).flatten();
-    }
-    false
+/// Whether a node or one of its ancestors is a DataModel / an Actor, remembered for one
+/// reconcile pass. Valid only while the node epoch is unchanged.
+#[derive(Default)]
+struct AncestorMemo {
+    epoch: Option<u64>,
+    data_model: HashMap<String, bool>,
+    actor: HashMap<String, bool>,
 }
 
-fn in_game(world: &world::World, id: &str) -> bool {
-    has_ancestor_class(world, id, "DataModel")
-        || world.nodes.class_name(id) == Some("DataModel")
+impl AncestorMemo {
+    fn sync(&mut self, world: &world::World) {
+        let epoch = world.nodes.epoch();
+        if self.epoch != Some(epoch) {
+            self.epoch = Some(epoch);
+            self.data_model.clear();
+            self.actor.clear();
+        }
+    }
+
+    /// `has_ancestor_class(world, id, class)` for "DataModel" or "Actor".
+    fn has_ancestor_class(&mut self, world: &world::World, id: &str, class: &str) -> bool {
+        self.sync(world);
+        let known = if class == "Actor" { &mut self.actor } else { &mut self.data_model };
+        let mut cursor = world.nodes.parent(id).flatten();
+        let limit = world.nodes.len();
+        let mut path: Vec<String> = Vec::new();
+        let answer = loop {
+            let Some(current) = cursor else { break false };
+            if let Some(&hit) = known.get(&current) {
+                break hit;
+            }
+            let Some(node_class) = world.nodes.class_name(&current) else {
+                path.push(current);
+                break false;
+            };
+            if node_class == class {
+                path.push(current);
+                break true;
+            }
+            if path.len() > limit {
+                // A cycle: answer as the plain walk does, remember nothing.
+                return false;
+            }
+            cursor = world.nodes.parent(&current).flatten();
+            path.push(current);
+        };
+        for node in path {
+            known.insert(node, answer);
+        }
+        answer
+    }
 }
 
 fn current_local_player_str(world: &world::World) -> Option<&str> {
@@ -925,6 +972,7 @@ fn eligible_in(
     id: &str,
     player: Option<&str>,
     character: Option<&str>,
+    memo: &mut AncestorMemo,
 ) -> (bool, &'static str) {
     let Some((destroyed, disabled, class_kind, run_context_client, first_parent)) =
         world.nodes.with_node(id, |node| {
@@ -951,7 +999,9 @@ fn eligible_in(
     if destroyed {
         return (false, "destroyed");
     }
-    if !in_game(world, id) {
+    if !(memo.has_ancestor_class(world, id, "DataModel")
+        || world.nodes.class_name(id) == Some("DataModel"))
+    {
         return (false, "outside_game");
     }
     if disabled {
@@ -983,7 +1033,7 @@ fn eligible_in(
         }
         return (false, "no_actor_ancestor");
     }
-    if has_ancestor_class(world, id, "Actor") {
+    if memo.has_ancestor_class(world, id, "Actor") {
         return (false, "actor_owned");
     }
     if class_kind == 2 {
@@ -1036,7 +1086,7 @@ fn eligible(
     character: Option<&str>,
 ) -> (bool, &'static str) {
     let world = ctx.borrow();
-    eligible_in(&world, actor_id, id, player, character)
+    eligible_in(&world, actor_id, id, player, character, &mut AncestorMemo::default())
 }
 
 fn cancel_thread(lua: &Lua, thread: &Thread) -> Result<()> {
@@ -1155,6 +1205,21 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
     let weak_world = Rc::downgrade(ctx);
     let require_state = state.clone();
     let begin_require = lua.create_function(move |lua, module: Value| {
+            // Roblox's messages (checked on a Roblox server) for what is no module: nil, a
+            // table or another class, and a string path without a valid prefix.
+            const INVALID: &str = "Attempted to call require with invalid argument(s).";
+            match &module {
+                Value::Nil | Value::Table(_) => return Err(err(INVALID)),
+                Value::String(path) => {
+                    let path = path.to_string_lossy();
+                    if !["./", "../", "@"].iter().any(|prefix| path.starts_with(prefix)) {
+                        return Err(err(format!(
+                            "error requiring \"{path}\": require path must start with a valid prefix: ./, ../, or @"
+                        )));
+                    }
+                }
+                _ => {}
+            }
             if !world::instance_belongs_to(
                 &module,
                 &weak_world
@@ -1174,7 +1239,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
                 .get(&id)
                 .is_none_or(|n| n.class_name != "ModuleScript")
             {
-                return Err(err("require expects a ModuleScript Instance"));
+                return Err(err(INVALID));
             }
             let caller = lua.current_thread();
             let caller_key = caller.to_pointer() as usize;
@@ -1828,10 +1893,12 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
             && !guard.has_deferred_starts
             && guard.reconcile_stamp.as_ref().is_some_and(|stamp| {
                 stamp.world_ptr == Rc::as_ptr(ctx) as usize
-                    && stamp.sequence == world.sequence
+                    && (guard.actor_id.is_none()
+                        || (stamp.sequence == world.sequence
+                            && stamp.joint_topology_revision == world.joint_topology_revision
+                            && stamp.node_count == world.nodes.len()))
                     && stamp.actor_runnable_revision == world.actor_runnable_revision
-                    && stamp.joint_topology_revision == world.joint_topology_revision
-                    && stamp.node_count == world.nodes.len()
+                    && stamp.script_count == world.nodes.class_count(RECONCILED_CLASSES)
                     && stamp.catalog_gen_ptr
                         == Arc::as_ptr(&world.script_catalog_generation) as usize
                     && stamp.lifecycle_revision == guard.lifecycle_revision
@@ -1886,8 +1953,12 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
     let mut deferred_starts = false;
     if has_any_scripts {
         // Same table-ordered IDs as a matching_class scan, cached between pumps.
-        let script_ids: Vec<String> = ctx.borrow().nodes.class_ids_any(&["Script", "LocalScript"]);
+        // The node map keeps each class's ids current, so no world scan per pump (the
+        // ordered list was rebuilt whenever a script was created). Sorted for a stable order.
+        let mut script_ids: Vec<String> = ctx.borrow().nodes.class_ids_unordered(&["Script", "LocalScript"]);
+        script_ids.sort_unstable();
         let mut starts = 0usize;
+        let mut ancestors = AncestorMemo::default();
         for id in script_ids {
             let (should_run, reason, disabled) = {
                 let world = ctx.borrow();
@@ -1898,6 +1969,7 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
                     &id,
                     player.as_deref(),
                     character.as_deref(),
+                    &mut ancestors,
                 );
                 let disabled = world
                     .nodes
@@ -1961,6 +2033,15 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
                             MultiValue::new(),
                             Arc::from(format!("script:{id}")),
                         )?;
+                        // On Roblox the script's thread uses the script
+                        // environment as its globals: getfenv(0) and
+                        // getfenv(print) return it (and deoptimize it), and
+                        // coroutines it creates inherit it.
+                        super::source_helpers::set_thread_environment(
+                            lua,
+                            &thread,
+                            environment.clone(),
+                        )?;
                         let key = lua.create_registry_value(environment)?;
                         let mut guard = state.borrow_mut();
                         guard.scripts.insert(
@@ -2018,6 +2099,7 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
             actor_runnable_revision: world.actor_runnable_revision,
             joint_topology_revision: world.joint_topology_revision,
             node_count: world.nodes.len(),
+            script_count: world.nodes.class_count(RECONCILED_CLASSES),
             catalog_gen_ptr: Arc::as_ptr(&world.script_catalog_generation) as usize,
             lifecycle_revision: guard.lifecycle_revision,
             initial_ready: guard.initial_ready,
@@ -2139,6 +2221,32 @@ mod reconcile_fast_path_tests {
             reconcile(&lua, &world).unwrap();
         }
         assert_eq!(lifecycle.borrow().reconcile_scan_count, 2);
+
+        // Received batches of unrelated instances keep the fast path; scripts and what
+        // holds them still reconcile.
+        let mut sequence = world.borrow().sequence;
+        let mut receive = |actions: Json| {
+            let mut actions = actions;
+            for action in actions.as_array_mut().unwrap() {
+                sequence += 1;
+                action["sequence"] = json!(sequence);
+            }
+            world
+                .borrow_mut()
+                .apply_delta(&json!({"version":1,"delta":true,"sequence":sequence,"actions":actions}), None)
+                .unwrap();
+            reconcile(&lua, &world).unwrap();
+            lifecycle.borrow().reconcile_scan_count
+        };
+        assert_eq!(receive(json!([{"kind":"create","node":{"id":"p_new","class_name":"Part","name":"Part","parent":"ws"}}])), 2);
+        assert_eq!(receive(json!([{"kind":"remove","id":"p0"}])), 2);
+        assert_eq!(receive(json!([{"kind":"set","id":"p1","fields":{"Parent":{"$ref":"rf"}}}])), 2);
+        assert_eq!(receive(json!([{"kind":"create","node":{"id":"holder","class_name":"Folder","name":"Holder","parent":"ws"}}])), 2);
+        // The script moves out of ReplicatedFirst, then what now holds it moves back.
+        assert_eq!(receive(json!([{"kind":"set","id":"extra","fields":{"Parent":{"$ref":"holder"}}}])), 3);
+        assert_eq!(receive(json!([{"kind":"set","id":"holder","fields":{"Parent":{"$ref":"rf"}}}])), 4);
+        // Removing what holds a script reconciles too.
+        assert_eq!(receive(json!([{"kind":"remove","id":"holder"}])), 5);
     }
 }
 

@@ -103,7 +103,8 @@ fn graph_alignment_and_reference_attachment_modes_register_correctly() {
             local f=Instance.new(class,workspace);f.Attachment0=a
             f.RelativeTo=Enum.ActuatorRelativeTo.World
             assert(not pcall(function()f.RelativeTo=Enum.Material.Plastic end))
-            assert(not pcall(function()f.RelativeTo=2 end))
+            -- Roblox (checked) casts an enum property's number by value: 2 is World.
+            assert(pcall(function()f.RelativeTo=2 end) and f.RelativeTo==Enum.ActuatorRelativeTo.World)
             assert(f.Active and table.find(p:GetJoints(),f) and not table.find(q:GetJoints(),f))
             f.RelativeTo=Enum.ActuatorRelativeTo.Attachment1;assert(not f.Active)
             f.Attachment1=b;assert(f.Active and table.find(q:GetJoints(),f))

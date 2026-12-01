@@ -75,13 +75,9 @@ pub struct NumberSequenceKeypoint {
 }
 impl fmt::Display for NumberSequenceKeypoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}, {}, {}",
-            g17(self.time),
-            g17(self.value),
-            g17(self.envelope)
-        )
+        // Roblox: "time value envelope " ("%g" of the float values, trailing space).
+        let g = |v: f64| super::ctor_args::fmt_g(v as f32 as f64);
+        write!(f, "{} {} {} ", g(self.time), g(self.value), g(self.envelope))
     }
 }
 impl UserData for NumberSequenceKeypoint {
@@ -124,7 +120,7 @@ impl UserData for NumberSequence {
     }
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         m.add_meta_method(MetaMethod::ToString, |_, v, ()| {
-            Ok(format!("NumberSequence ({} keypoints)", v.keypoints.len()))
+            Ok(v.keypoints.iter().map(|k| k.to_string()).collect::<String>())
         });
         m.add_meta_method(MetaMethod::Eq, |_, a, b: AnyUserData| {
             Ok(b.borrow::<Self>().map(|b| a == &*b).unwrap_or(false))
@@ -147,14 +143,9 @@ pub struct ColorSequenceKeypoint {
 }
 impl fmt::Display for ColorSequenceKeypoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}, Color3({}, {}, {})",
-            g17(self.time),
-            g17(self.value.r),
-            g17(self.value.g),
-            g17(self.value.b)
-        )
+        // Roblox: "time r g b 0 " ("%g" of the float values, trailing space).
+        let g = |v: f64| super::ctor_args::fmt_g(v as f32 as f64);
+        write!(f, "{} {} {} {} 0 ", g(self.time), g(self.value.r), g(self.value.g), g(self.value.b))
     }
 }
 impl UserData for ColorSequenceKeypoint {
@@ -196,7 +187,7 @@ impl UserData for ColorSequence {
     }
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         m.add_meta_method(MetaMethod::ToString, |_, v, ()| {
-            Ok(format!("ColorSequence ({} keypoints)", v.keypoints.len()))
+            Ok(v.keypoints.iter().map(|k| k.to_string()).collect::<String>())
         });
         m.add_meta_method(MetaMethod::Eq, |_, a, b: AnyUserData| {
             Ok(b.borrow::<Self>().map(|b| a == &*b).unwrap_or(false))
@@ -246,29 +237,6 @@ fn valid_color_point(p: ColorSequenceKeypoint) -> Result<()> {
     }
     Ok(())
 }
-fn dense_table(t: &Table) -> Result<Vec<Value>> {
-    let len = t.raw_len();
-    if len > MAX_POINTS {
-        return Err(err("sequence keypoint array exceeds 1024 entries"));
-    }
-    let mut n = 0usize;
-    for pair in t.clone().pairs::<Value, Value>() {
-        let (k, _) = pair?;
-        match k {
-            Value::Integer(i) if i >= 1 && i as usize <= len => n += 1,
-            Value::Number(x)
-                if x.is_finite() && x.fract() == 0.0 && x >= 1.0 && x <= len as f64 =>
-            {
-                n += 1
-            }
-            _ => return Err(err("sequence keypoints must be a dense array")),
-        }
-    }
-    if n != len {
-        return Err(err("sequence keypoints must be a dense array"));
-    }
-    (1..=len).map(|i| t.raw_get(i)).collect()
-}
 fn number_point(value: Value) -> Result<NumberSequenceKeypoint> {
     let Value::UserData(u) = value else {
         return Err(err("NumberSequenceKeypoint expected"));
@@ -285,43 +253,36 @@ fn color_point(value: Value) -> Result<ColorSequenceKeypoint> {
     valid_color_point(p)?;
     Ok(p)
 }
-fn build_number(points: Vec<NumberSequenceKeypoint>) -> Result<NumberSequence> {
-    if points.len() < 2 {
-        return Err(err("NumberSequence requires at least two keypoints"));
+/// Keypoint list checks shared by NumberSequence.new and ColorSequence.new, in
+/// Roblox's order and wording (checked on a server).
+fn check_times(kind: &str, times: &[f64]) -> Result<()> {
+    if times.len() < 2 {
+        return Err(err(format!("{kind}: requires at least 2 keypoints")));
     }
-    let mut last = -1.0;
-    for p in &points {
-        valid_number_point(*p)?;
-        if p.time < last {
-            return Err(err("keypoint times must be in nondecreasing order"));
-        }
-        last = p.time
+    if times.windows(2).any(|w| w[1] < w[0]) {
+        return Err(err(format!("{kind}: all keypoints must be ordered by time")));
     }
-    if points[0].time != 0.0 || points.last().unwrap().time != 1.0 {
-        return Err(err(
-            "NumberSequence first and last keypoints must be at times 0 and 1",
-        ));
+    if times[0] != 0.0 {
+        return Err(err(format!("{kind} must start at time=0.0")));
     }
-    Ok(NumberSequence { keypoints: points })
+    if times[times.len() - 1] != 1.0 {
+        return Err(err(format!("{kind} must end at time=1.0")));
+    }
+    Ok(())
 }
-fn build_color(points: Vec<ColorSequenceKeypoint>) -> Result<ColorSequence> {
-    if points.len() < 2 {
-        return Err(err("ColorSequence requires at least two keypoints"));
+/// The keypoints of a table argument: raw length (metamethods ignored), at
+/// most 20 entries, each one a `T`.
+fn keypoint_table<T: Copy + 'static>(kind: &str, t: &Table, period: &str) -> Result<Vec<T>> {
+    let len = t.raw_len();
+    if len > 20 {
+        return Err(err(format!("{kind}.new(): table is too long.")));
     }
-    let mut last = -1.0;
-    for p in &points {
-        valid_color_point(*p)?;
-        if p.time < last {
-            return Err(err("keypoint times must be in nondecreasing order"));
-        }
-        last = p.time
-    }
-    if points[0].time != 0.0 || points.last().unwrap().time != 1.0 {
-        return Err(err(
-            "ColorSequence first and last keypoints must be at times 0 and 1",
-        ));
-    }
-    Ok(ColorSequence { keypoints: points })
+    (1..=len)
+        .map(|i| match t.raw_get::<Value>(i)? {
+            Value::UserData(u) if u.borrow::<T>().is_ok() => Ok(*u.borrow::<T>()?),
+            _ => Err(err(format!("{kind}.new(): expected '{kind}Keypoint' at index {i}{period}"))),
+        })
+        .collect()
 }
 
 fn color_from_value(v: Value) -> Result<Color3> {
@@ -330,77 +291,61 @@ fn color_from_value(v: Value) -> Result<Color3> {
         _ => Err(err("Color3 expected")),
     }
 }
-fn number_sequence(lua: &Lua, args: mlua::Variadic<Value>) -> Result<AnyUserData> {
-    let points = if args.len() == 1 {
-        if let Value::Table(t) = args[0].clone() {
-            dense_table(&t)?
-                .into_iter()
-                .map(number_point)
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            let n = finite(value_number(args[0].clone())?, "first value")?;
-            vec![
-                NumberSequenceKeypoint {
-                    time: 0.,
-                    value: n,
-                    envelope: 0.,
-                },
-                NumberSequenceKeypoint {
-                    time: 1.,
-                    value: n,
-                    envelope: 0.,
-                },
-            ]
-        }
-    } else if args.len() == 2 {
-        let a = finite(value_number(args[0].clone())?, "first value")?;
-        let b = finite(value_number(args[1].clone())?, "last value")?;
-        vec![
-            NumberSequenceKeypoint {
-                time: 0.,
-                value: a,
-                envelope: 0.,
-            },
-            NumberSequenceKeypoint {
-                time: 1.,
-                value: b,
-                envelope: 0.,
-            },
-        ]
-    } else {
-        return Err(err(
-            "NumberSequence.new expects a value, value and envelope, or keypoint array",
-        ));
-    };
-    lua.create_userdata(build_number(points)?)
+fn build_number(points: Vec<NumberSequenceKeypoint>) -> Result<NumberSequence> {
+    check_times("NumberSequence", &points.iter().map(|p| p.time).collect::<Vec<_>>())?;
+    Ok(NumberSequence { keypoints: points })
 }
+fn build_color(points: Vec<ColorSequenceKeypoint>) -> Result<ColorSequence> {
+    check_times("ColorSequence", &points.iter().map(|p| p.time).collect::<Vec<_>>())?;
+    Ok(ColorSequence { keypoints: points })
+}
+/// NumberSequence.new(value [, last]) or NumberSequence.new(keypoints).
+/// Roblox: the first value may be a numeric string, a second argument must be
+/// a number (nil means "same as the first"), and both are clamped to +-1e22.
+fn number_sequence(lua: &Lua, args: mlua::Variadic<Value>) -> Result<AnyUserData> {
+    let first = args.first().cloned().unwrap_or(Value::Nil);
+    let keypoints = if let Some(a) = super::ctor_args::to_number(lua, &first) {
+        let b = match args.get(1) {
+            None | Some(Value::Nil) => a,
+            Some(v) => super::ctor_args::plain_number(v)
+                .ok_or_else(|| err("NumberSequence.new() arg #2: Number expected."))?,
+        };
+        let value = |v: f64| v.clamp(-1e22, 1e22) as f32 as f64;
+        vec![
+            NumberSequenceKeypoint { time: 0., value: value(a), envelope: 0. },
+            NumberSequenceKeypoint { time: 1., value: value(b), envelope: 0. },
+        ]
+    } else if let Value::Table(t) = &first {
+        let points = keypoint_table::<NumberSequenceKeypoint>("NumberSequence", t, "")?;
+        check_times("NumberSequence", &points.iter().map(|p| p.time).collect::<Vec<_>>())?;
+        points
+    } else {
+        return Err(err("NumberSequence.new(): table of NumberSequenceKeypoints expected."));
+    };
+    lua.create_userdata(NumberSequence { keypoints })
+}
+/// ColorSequence.new(color [, last]) or ColorSequence.new(keypoints). A second
+/// argument that is not a Color3 is ignored (Roblox checked).
 fn color_sequence(lua: &Lua, args: mlua::Variadic<Value>) -> Result<AnyUserData> {
-    let points = if args.len() == 1 {
-        if let Value::Table(t) = args[0].clone() {
-            dense_table(&t)?
-                .into_iter()
-                .map(color_point)
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            let c = color_from_value(args[0].clone())?;
-            vec![
-                ColorSequenceKeypoint { time: 0., value: c },
-                ColorSequenceKeypoint { time: 1., value: c },
-            ]
-        }
-    } else if args.len() == 2 {
-        let a = color_from_value(args[0].clone())?;
-        let b = color_from_value(args[1].clone())?;
+    let first = args.first().cloned().unwrap_or(Value::Nil);
+    let as_color = |v: Option<&Value>| match v {
+        Some(Value::UserData(u)) => u.borrow::<Color3>().ok().map(|c| *c),
+        _ => None,
+    };
+    let keypoints = if let Some(a) = as_color(Some(&first)) {
+        let b = as_color(args.get(1)).unwrap_or(a);
         vec![
             ColorSequenceKeypoint { time: 0., value: a },
             ColorSequenceKeypoint { time: 1., value: b },
         ]
+    } else if let Value::Table(t) = &first {
+        let points = keypoint_table::<ColorSequenceKeypoint>("ColorSequence", t, ".")?;
+        check_times("ColorSequence", &points.iter().map(|p| p.time).collect::<Vec<_>>())?;
+        points
     } else {
-        return Err(err(
-            "ColorSequence.new expects one color, two endpoint colors, or a keypoint array",
-        ));
+        return Err(err("ColorSequence.new(): table expected."));
     };
-    lua.create_userdata(build_color(points)?)
+    lua.create_userdata(ColorSequence { keypoints })
 }
 fn value_number(v: Value) -> Result<f64> {
     match v {
@@ -452,7 +397,7 @@ impl UserData for TweenInfo {
         f.add_field_method_get("DelayTime", |_, v| Ok(v.delay));
     }
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
-        m.add_meta_method(MetaMethod::ToString, |_, _, ()| Ok("TweenInfo"));
+        m.add_meta_method(MetaMethod::ToString, |_, v, ()| Ok(tween_info_text(v)));
         m.add_meta_method(MetaMethod::Eq, |_, a, b: AnyUserData| {
             Ok(b.borrow::<Self>().map(|b| a == &*b).unwrap_or(false))
         });
@@ -462,23 +407,71 @@ impl UserData for TweenInfo {
         );
     }
 }
-fn style_id(v: &Value) -> Result<i32> {
-    enum_num(
-        v,
-        "EasingStyle",
-        &[
-            ("Linear", 0),
-            ("Sine", 1),
-            ("Back", 2),
-            ("Quad", 3),
-            ("Quart", 4),
-            ("Quint", 5),
-            ("Bounce", 6),
-            ("Elastic", 7),
-            ("Exponential", 8),
-            ("Circular", 9),
-            ("Cubic", 10),
-        ],
+/// An EasingStyle/EasingDirection argument: an item of that enum, or a
+/// number whose truncation is one of its values.
+fn tween_enum(value: &Value, kind: &str) -> Option<i32> {
+    match value {
+        Value::UserData(u) if super::enums::enum_item_type(u) == Some(kind) => {
+            super::enums::enum_item_value(u).ok()
+        }
+        Value::Number(_) | Value::Integer(_) => {
+            super::ctor_args::plain_number(value).map(super::ctor_args::trunc_i32)
+        }
+        _ => None,
+    }
+}
+/// TweenInfo.new argument rules (checked on a Roblox server): each argument
+/// that is passed, nil included, must have its exact type (no string
+/// coercion); numbers are not range-checked (NaN, negative and huge times are
+/// kept as floats, RepeatCount is a C int cast); extra arguments are ignored.
+pub(crate) fn parse_tween_info(args: &[Value]) -> Result<TweenInfo> {
+    use super::ctor_args::{plain_number, trunc_i32};
+    let mut info = TweenInfo { time: 1., style: 3, direction: 1, repeats: 0, reverses: false, delay: 0. };
+    if let Some(v) = args.first() {
+        info.time = plain_number(v).ok_or_else(|| err("TweenInfo.new first argument expects a number for time."))? as f32 as f64;
+    }
+    if let Some(v) = args.get(1) {
+        info.style = match tween_enum(v, "EasingStyle") {
+            Some(n @ 0..=10) => n,
+            // Enum.EasingStyle.Bezier = 11, Spring = 12.
+            Some(11 | 12) => {
+                return Err(err("TweenInfo.new does not support Enum.EasingStyle.Spring or Enum.EasingStyle.Bezier"))
+            }
+            _ => return Err(err("TweenInfo.new second argument expects Enum.EasingStyle input")),
+        };
+    }
+    if let Some(v) = args.get(2) {
+        info.direction = match tween_enum(v, "EasingDirection") {
+            Some(n @ 0..=2) => n,
+            _ => return Err(err("TweenInfo.new third argument expects Enum.EasingDirection input")),
+        };
+    }
+    if let Some(v) = args.get(3) {
+        let n = plain_number(v).ok_or_else(|| err("TweenInfo.new fourth arg should be a number for RepeatCount."))?;
+        info.repeats = trunc_i32(n);
+    }
+    if let Some(v) = args.get(4) {
+        let Value::Boolean(b) = v else {
+            return Err(err("TweenInfo.new fifth arg should be a boolean for Reverses."));
+        };
+        info.reverses = *b;
+    }
+    if let Some(v) = args.get(5) {
+        info.delay = plain_number(v).ok_or_else(|| err("TweenInfo.new sixth arg should be a number for DelayTime."))? as f32 as f64;
+    }
+    Ok(info)
+}
+/// Roblox's TweenInfo tostring ("%g" numbers).
+pub(crate) fn tween_info_text(info: &TweenInfo) -> String {
+    let style = match info.style {
+        0 => "Linear", 1 => "Sine", 2 => "Back", 3 => "Quad", 4 => "Quart", 5 => "Quint",
+        6 => "Bounce", 7 => "Elastic", 8 => "Exponential", 9 => "Circular", _ => "Cubic",
+    };
+    let direction = match info.direction { 0 => "In", 1 => "Out", _ => "InOut" };
+    let g = super::ctor_args::fmt_g;
+    format!(
+        "Time:{} DelayTime:{} RepeatCount:{} Reverses:{} EasingDirection:{direction} EasingStyle:{style}",
+        g(info.time), g(info.delay), info.repeats, if info.reverses { "True" } else { "False" }
     )
 }
 fn enum_num(v: &Value, kind: &str, items: &[(&str, i32)]) -> Result<i32> {
@@ -496,59 +489,7 @@ fn enum_num(v: &Value, kind: &str, items: &[(&str, i32)]) -> Result<i32> {
     }
 }
 fn tween_new(lua: &Lua, args: mlua::Variadic<Value>) -> Result<AnyUserData> {
-    if args.len() > 6 {
-        return Err(err("TweenInfo.new accepts at most 6 arguments"));
-    }
-    let opt = |i: usize, default: f64| -> Result<f64> {
-        if args.get(i).is_none_or(|v| matches!(v, Value::Nil)) {
-            Ok(default)
-        } else {
-            value_number(args[i].clone())
-        }
-    };
-    let time = opt(0, 1.)?;
-    let delay = opt(5, 0.)?;
-    if !time.is_finite() || time < 0. || !delay.is_finite() || delay < 0. {
-        return Err(err(
-            "TweenInfo time and delay must be finite and nonnegative",
-        ));
-    }
-    let style = if args.get(1).is_none_or(|v| matches!(v, Value::Nil)) {
-        3
-    } else {
-        style_id(&args[1])?
-    };
-    let direction = if args.get(2).is_none_or(|v| matches!(v, Value::Nil)) {
-        1
-    } else {
-        enum_num(
-            &args[2],
-            "EasingDirection",
-            &[("In", 0), ("Out", 1), ("InOut", 2)],
-        )?
-    };
-    let repeats = if args.get(3).is_none_or(|v| matches!(v, Value::Nil)) {
-        0
-    } else {
-        let n = value_number(args[3].clone())?;
-        if !n.is_finite() || n.fract() != 0. || n < i32::MIN as f64 || n > i32::MAX as f64 {
-            return Err(err("TweenInfo.RepeatCount must be a 32-bit integer"));
-        }
-        n as i32
-    };
-    let reverses = match args.get(4) {
-        None | Some(Value::Nil) => false,
-        Some(Value::Boolean(v)) => *v,
-        _ => return Err(err("TweenInfo.Reverses must be a boolean")),
-    };
-    lua.create_userdata(TweenInfo {
-        time,
-        style,
-        direction,
-        repeats,
-        reverses,
-        delay,
-    })
+    lua.create_userdata(parse_tween_info(&args)?)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -613,28 +554,12 @@ impl UserData for BrickColor {
                 .map(|e| e.name)
                 .unwrap_or("Medium stone grey"))
         });
-        f.add_field_method_get("r", |_, v| {
-            Ok(brick_entry(v.number)
-                .map(|e| e.r as f64 / 255.)
-                .unwrap_or(163. / 255.))
-        });
-        f.add_field_method_get("g", |_, v| {
-            Ok(brick_entry(v.number)
-                .map(|e| e.g as f64 / 255.)
-                .unwrap_or(162. / 255.))
-        });
-        f.add_field_method_get("b", |_, v| {
-            Ok(brick_entry(v.number)
-                .map(|e| e.b as f64 / 255.)
-                .unwrap_or(165. / 255.))
-        });
+        f.add_field_method_get("r", |_, v| Ok(brick_channels(v.number)[0]));
+        f.add_field_method_get("g", |_, v| Ok(brick_channels(v.number)[1]));
+        f.add_field_method_get("b", |_, v| Ok(brick_channels(v.number)[2]));
         f.add_field_method_get("Color", |lua, v| {
-            let e = brick_entry(v.number).ok_or_else(|| err("invalid BrickColor value"))?;
-            lua.create_userdata(Color3 {
-                r: e.r as f64 / 255.,
-                g: e.g as f64 / 255.,
-                b: e.b as f64 / 255.,
-            })
+            let [r, g, b] = brick_channels(v.number);
+            lua.create_userdata(Color3 { r, g, b })
         });
     }
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
@@ -655,58 +580,51 @@ impl UserData for BrickColor {
             },
         );
         m.add_method("Color3", |lua, v, ()| {
-            let e = brick_entry(v.number).ok_or_else(|| err("invalid BrickColor value"))?;
-            lua.create_userdata(Color3 {
-                r: e.r as f64 / 255.,
-                g: e.g as f64 / 255.,
-                b: e.b as f64 / 255.,
-            })
+            let [r, g, b] = brick_channels(v.number);
+            lua.create_userdata(Color3 { r, g, b })
         });
     }
 }
-fn brick_new(lua: &Lua, args: mlua::Variadic<Value>) -> Result<AnyUserData> {
-    let n = match args.as_slice() {
-        [Value::Integer(n)] => {
-            if *n >= 0 && *n <= 65535 && brick_entry(*n as i32).is_some() {
-                *n as i32
-            } else {
-                194
+/// Palette channels the way the engine stores them: byte * (1.0f / 255).
+fn brick_channels(number: i32) -> [f64; 3] {
+    let (r, g, b) = brick_entry(number).map(|e| (e.r, e.g, e.b)).unwrap_or((163, 162, 165));
+    [r, g, b].map(|c| (c as f32 * (1.0f32 / 255.0)) as f64)
+}
+/// BrickColor.new / BrickColor.New (checked on a Roblox server):
+/// - no arguments: the colour closest to black (Really black);
+/// - two or more: r, g, b read with lua_tonumber (anything else is 0);
+/// - one number or numeric string: a palette number, truncated, with
+///   Medium stone grey (194) for an unknown number;
+/// - one string: an exact colour name, else Medium stone grey;
+/// - one Color3: the closest colour; anything else is a type error.
+fn brick_new(lua: &Lua, args: &[Value], function: &str) -> Result<AnyUserData> {
+    let by_number = |n: f64| {
+        let n = super::ctor_args::trunc_i32(n);
+        if brick_entry(n).is_some() { n } else { 194 }
+    };
+    let n = match args {
+        [] => brick_close(Color3 { r: 0., g: 0., b: 0. }),
+        [one] => match one {
+            Value::Number(_) | Value::Integer(_) | Value::String(_) => {
+                if let Some(n) = super::ctor_args::to_number(lua, one) {
+                    by_number(n)
+                } else {
+                    let Value::String(s) = one else { unreachable!() };
+                    let bytes = s.as_bytes();
+                    let name = super::ctor_args::c_str(&bytes);
+                    brick_entries()
+                        .iter()
+                        .find(|e| e.name.as_bytes() == name)
+                        .map(|e| e.number)
+                        .unwrap_or(194)
+                }
             }
-        }
-        [Value::Number(n)] => {
-            if !n.is_finite() || n.fract() != 0. {
-                return Err(err("BrickColor.new number must be an integer palette id"));
-            }
-            if *n >= 0. && *n <= 65535. && brick_entry(*n as i32).is_some() {
-                *n as i32
-            } else {
-                194
-            }
-        }
-        [Value::String(s)] => {
-            let name = s.to_str()?;
-            brick_entries()
-                .iter()
-                .find(|e| name == e.name)
-                .map(|e| e.number)
-                .unwrap_or(194)
-        }
-        [Value::UserData(u)] => brick_close(*u.borrow::<Color3>()?),
-        [r, g, b] => {
-            let c = [value_number(r.clone())?, value_number(g.clone())?, value_number(b.clone())?];
-            if c.iter().any(|x| !x.is_finite() || *x < 0. || *x > 1.) {
-                return Err(err("BrickColor channels must be normalized finite values"));
-            }
-            brick_close(Color3 {
-                r: c[0],
-                g: c[1],
-                b: c[2],
-            })
-        }
+            Value::UserData(u) if u.borrow::<Color3>().is_ok() => brick_close(*u.borrow::<Color3>()?),
+            _ => return Err(super::ctor_args::arg_error(lua, args, 0, function, "Color3")),
+        },
         _ => {
-            return Err(err(
-                "BrickColor.new expects a palette id, name, Color3, or three RGB numbers",
-            ))
+            let c = |i| super::ctor_args::number_or_zero(lua, args, i) as f32 as f64;
+            brick_close(Color3 { r: c(0), g: c(1), b: c(2) })
         }
     };
     lua.create_userdata(BrickColor { number: n })
@@ -715,33 +633,31 @@ fn brick_new(lua: &Lua, args: mlua::Variadic<Value>) -> Result<AnyUserData> {
 fn brick_palette_new(lua: &Lua, index: i32) -> Result<AnyUserData> {
     let n = *brick_palette()
         .get(index as usize)
-        .ok_or_else(|| err("BrickColor.palette index must be an integer from 0 through 127"))?;
+        .ok_or_else(|| err(format!("palette index out of bounds ({index})")))?;
     lua.create_userdata(BrickColor { number: n })
 }
 fn install_brickcolor(lua: &Lua) -> Result<()> {
     let t = lua.create_table()?;
-    t.set("new", lua.create_function(brick_new)?)?;
+    // BrickColor.New and BrickColor.Random are their own functions in Roblox
+    // (BrickColor.New ~= BrickColor.new); errors name the function called.
+    for name in ["new", "New"] {
+        t.set(name, lua.create_function(move |lua, args: mlua::Variadic<Value>| brick_new(lua, &args, name))?)?;
+    }
     t.set(
         "palette",
         lua.create_function(|lua, args: mlua::Variadic<Value>| {
-            if args.len() != 1 {
-                return Err(err("BrickColor.palette expects one palette index"));
+            // A reflection int argument: rounded, "Argument 1 missing or nil",
+            // "Unable to cast <type> to int".
+            let index = super::ctor_args::cast_int(lua, &args, 0)?;
+            if !(0..brick_palette().len() as i32).contains(&index) {
+                return Err(err(format!("palette index out of bounds ({index})")));
             }
-            let n = value_number(args[0].clone())?;
-            if !n.is_finite() || n.fract() != 0.0 || !(0.0..128.0).contains(&n) {
-                return Err(err(
-                    "BrickColor.palette index must be an integer from 0 through 127",
-                ));
-            }
-            brick_palette_new(lua, n as i32)
+            brick_palette_new(lua, index)
         })?,
     )?;
     t.set(
         "random",
-        lua.create_function(|lua, args: mlua::Variadic<Value>| {
-            if !args.is_empty() {
-                return Err(err("BrickColor.random expects no arguments"));
-            }
+        lua.create_function(|lua, _args: mlua::Variadic<Value>| {
             let mut bytes = [0u8; 4];
             let index = if rove_client_core::entropy::fill(&mut bytes).is_ok() {
                 (u32::from_le_bytes(bytes) as usize) & 127
@@ -767,19 +683,14 @@ fn install_brickcolor(lua: &Lua) -> Result<()> {
         ("Yellow", 24),
         ("Green", 28),
         ("Blue", 23),
-        ("MediumStoneGrey", 194),
-        ("InstitutionalWhite", 1001),
-        ("ReallyRed", 1004),
-        ("ReallyBlack", 1003),
-        ("ReallyBlue", 1010),
-        ("LimeGreen", 1020),
-        ("NewYeller", 1009),
     ] {
         t.set(
             name,
-            lua.create_function(move |lua, ()| lua.create_userdata(BrickColor { number: id }))?,
+            lua.create_function(move |lua, _: mlua::MultiValue| lua.create_userdata(BrickColor { number: id }))?,
         )?;
     }
+    let random_fn: mlua::Function = t.get("random")?;
+    t.set("Random", lua.create_function(move |_, args: mlua::MultiValue| random_fn.call::<mlua::MultiValue>(args))?)?;
     t.set_readonly(true);
     lua.globals().set("BrickColor", t)?;
     Ok(())
@@ -882,7 +793,7 @@ impl UserData for RotationCurveKey {
             v.time = n;
             Ok(())
         });
-        f.add_field_method_get("Value", |lua, v| lua.create_userdata(v.frame.clone()));
+        f.add_field_method_get("Value", |lua, v| lua.create_userdata(v.frame.clone().to_f32()));
         f.add_field_method_set("Value", |_, v, n: AnyUserData| {
             v.frame = n.borrow::<super::cframe::CFrameValue>()?.clone();
             Ok(())
@@ -1341,10 +1252,11 @@ pub fn install(lua: &Lua) -> Result<()> {
                 None | Some(Value::Nil) => 0.,
                 Some(v) => value_number(v.clone())?,
             };
+            // Roblox stores keypoint components as floats.
             let p = NumberSequenceKeypoint {
-                time: value_number(args[0].clone())?,
-                value: value_number(args[1].clone())?,
-                envelope,
+                time: value_number(args[0].clone())? as f32 as f64,
+                value: value_number(args[1].clone())? as f32 as f64,
+                envelope: envelope as f32 as f64,
             };
             valid_number_point(p)?;
             lua.create_userdata(p)
@@ -1366,7 +1278,7 @@ pub fn install(lua: &Lua) -> Result<()> {
                 ));
             }
             let p = ColorSequenceKeypoint {
-                time: value_number(args[0].clone())?,
+                time: value_number(args[0].clone())? as f32 as f64,
                 value: color_from_value(args[1].clone())?,
             };
             valid_color_point(p)?;

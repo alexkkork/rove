@@ -1,0 +1,1439 @@
+//! Rove on the web.
+//!
+//! The desktop app's engine (accounts, games, launching, clients, execution,
+//! scripts) behind an HTTP + WebSocket API, so the same interface runs in a
+//! browser. Every visitor gets a private session: their own accounts,
+//! clients, scripts and settings.
+//!
+//! Privacy: Roblox cookies live only in this process's memory (and, for a
+//! moment, in a RAM-backed handoff file the worker deletes after reading).
+//! When a visitor has been gone for `IDLE_MINUTES`, their clients are stopped
+//! and the whole session, cookies included, is erased. The browser keeps its
+//! own copy and re-sends it when the visitor comes back.
+
+#[path = "../../src-tauri/src/files.rs"]
+mod files;
+mod reports;
+#[path = "../../src-tauri/src/instances.rs"]
+mod instances;
+#[path = "../../src-tauri/src/library.rs"]
+mod library;
+#[path = "../../src-tauri/src/roblox.rs"]
+mod roblox;
+#[path = "../../src-tauri/src/util.rs"]
+mod util;
+#[path = "../../src-tauri/src/vault.rs"]
+mod vault;
+
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        ConnectInfo, Path as UrlPath, Query, State as AxState,
+    },
+    http::{HeaderMap, HeaderValue, Method, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use instances::{InstanceView, LaunchOptions, LaunchSpec, Manager};
+use library::{GameRef, Library};
+use roblox::Rbx;
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use std::{
+    collections::{HashMap, HashSet},
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::broadcast;
+use tower_http::{cors::CorsLayer, limit::RequestBodyLimitLayer};
+use vault::{Account, Vault};
+
+type Res<T> = Result<T, String>;
+
+// ---------- configuration ----------
+
+struct Config {
+    worker: PathBuf,
+    data_root: PathBuf,
+    profile_root: PathBuf,
+    idle: Duration,
+    max_clients: usize,
+    max_clients_per_session: usize,
+    max_sessions: usize,
+    max_sessions_per_ip: usize,
+    max_accounts_per_session: usize,
+    origins: Vec<String>,
+    /// The older rove-webs still running (rolling deploys): a session this
+    /// one doesn't have is looked up in each, in order, so their clients keep
+    /// running while every new visitor gets this version.
+    /// ROVE_PEER, comma-separated, e.g. http://127.0.0.1:8798,http://127.0.0.1:8790.
+    peers: Vec<String>,
+}
+
+fn env_num(name: &str, default: usize) -> usize {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+impl Config {
+    fn from_env() -> Self {
+        Self {
+            worker: std::env::var_os("ROVE_WORKER_BIN")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| "/home/rove/rove/bin/rove-session-worker".into()),
+            // RAM-backed (systemd RuntimeDirectory under /run): cookie handoff
+            // files never reach the disk.
+            data_root: std::env::var_os("ROVE_WEB_DATA").map(PathBuf::from).unwrap_or_else(|| "/run/rove-web".into()),
+            // Saved profiles: settings, scripts, games and account labels.
+            // Never Roblox cookies.
+            profile_root: std::env::var_os("ROVE_WEB_PROFILES")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| "/home/rove/rove-web/profiles".into()),
+            idle: Duration::from_secs(env_num("ROVE_IDLE_MINUTES", 10) as u64 * 60),
+            max_clients: env_num("ROVE_MAX_CLIENTS", 20),
+            max_clients_per_session: env_num("ROVE_MAX_CLIENTS_PER_SESSION", 3),
+            max_sessions: env_num("ROVE_MAX_SESSIONS", 300),
+            max_sessions_per_ip: env_num("ROVE_MAX_SESSIONS_PER_IP", 4),
+            max_accounts_per_session: env_num("ROVE_MAX_ACCOUNTS_PER_SESSION", 20),
+            origins: std::env::var("ROVE_ORIGINS")
+                .unwrap_or_else(|_| "https://rovesource.vercel.app".into())
+                .split(',')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            peers: std::env::var("ROVE_PEER")
+                .unwrap_or_default()
+                .split(',')
+                .map(|p| p.trim().trim_end_matches('/').to_owned())
+                .filter(|p| p.starts_with("http://127.0.0.1:"))
+                .collect(),
+        }
+    }
+}
+
+// ---------- sessions ----------
+
+struct Session {
+    id: String,
+    ip: IpAddr,
+    dir: PathBuf,
+    profile: PathBuf,
+    vault: Mutex<Vault>,
+    library: Mutex<Library>,
+    /// Rove-User-Identifier for this visitor's clients.
+    user_identifier: String,
+    manager: Arc<Manager>,
+    batches: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    events: broadcast::Sender<(String, Value)>,
+    last_seen: Mutex<Instant>,
+    sockets: Mutex<usize>,
+    bucket: Mutex<(f64, Instant)>,
+    /// The profile's workspace (writefile/readfile), shared by its clients.
+    workspace: files::Workspace,
+    seen_saved: Mutex<Instant>,
+}
+
+impl Session {
+    fn touch(&self) {
+        *self.last_seen.lock().unwrap() = Instant::now();
+        // The profile (and its workspace) is kept while it is used: note the
+        // visit, at most every ten minutes.
+        let mut saved = self.seen_saved.lock().unwrap();
+        if saved.elapsed() > Duration::from_secs(600) {
+            *saved = Instant::now();
+            let _ = std::fs::write(self.profile.join(".seen"), util::now_ms().to_string());
+        }
+    }
+
+    fn emit(&self, event: &str, payload: Value) {
+        let _ = self.events.send((event.to_owned(), payload));
+    }
+
+    fn sync_autoexec(&self) {
+        let library = self.library.lock().unwrap();
+        let enabled = library.setting_bool("execution", "autoexec");
+        self.manager.set_autoexec(library.autoexec_sources(), enabled);
+    }
+
+    /// Clients started from now on send this visitor's identity headers.
+    fn sync_identity(&self) {
+        let hwid = self.library.lock().unwrap().hwid();
+        self.manager.set_identity(Some(self.user_identifier.clone()), hwid);
+    }
+
+    /// 30 requests per second sustained, bursts of 60.
+    fn allow_request(&self) -> bool {
+        let mut b = self.bucket.lock().unwrap();
+        let now = Instant::now();
+        b.0 = (b.0 + now.duration_since(b.1).as_secs_f64() * 30.0).min(60.0);
+        b.1 = now;
+        if b.0 >= 1.0 {
+            b.0 -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn active_clients(&self) -> usize {
+        active(&self.manager.views())
+    }
+
+    fn end(&self) {
+        self.manager.kill_all();
+        for flag in self.batches.lock().unwrap().values() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        // Erase cookies from memory and the session's RAM files. The saved
+        // profile (no cookies in it) stays for the visitor's next visit.
+        let mut vault = self.vault.lock().unwrap();
+        for account in vault.accounts.iter_mut() {
+            account.cookie.clear();
+        }
+        vault.accounts.clear();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Upper-case hex SHA-256 of `domain:key` (same form as the client's own).
+fn identity_hash(domain: &str, key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(format!("{domain}:{key}").as_bytes()).iter().map(|b| format!("{b:02X}")).collect()
+}
+
+fn profile_hash(key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("rove-web-profile:{key}").as_bytes());
+    digest.iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Account labels the visitor set (alias, note, group, colour, favourite,
+/// order), saved in their profile by Roblox user id. Never the cookie.
+fn save_labels(s: &Session) {
+    let vault = s.vault.lock().unwrap();
+    let labels: Map<String, Value> = vault
+        .accounts
+        .iter()
+        .map(|a| {
+            (
+                a.user_id.to_string(),
+                json!({"alias": a.alias, "note": a.note, "group": a.group, "color": a.color,
+                    "favorite": a.favorite, "order": a.order}),
+            )
+        })
+        .collect();
+    drop(vault);
+    let _ = util::write_json(&s.profile.join("accounts.json"), &Value::Object(labels));
+}
+
+fn apply_labels(s: &Session, account: &mut Account) {
+    let Some(labels) = util::read_json(&s.profile.join("accounts.json")) else { return };
+    let Some(l) = labels.get(account.user_id.to_string()) else { return };
+    let text = |k: &str| l.get(k).and_then(Value::as_str).map(str::to_owned);
+    if let Some(v) = text("alias") { account.alias = v; }
+    if let Some(v) = text("note") { account.note = v; }
+    if let Some(v) = text("group") { if !v.is_empty() { account.group = v; } }
+    if let Some(v) = text("color") { account.color = v; }
+    if let Some(v) = l.get("favorite").and_then(Value::as_bool) { account.favorite = v; }
+    if let Some(v) = l.get("order").and_then(Value::as_i64) { account.order = v; }
+}
+
+fn active(views: &[InstanceView]) -> usize {
+    views.iter().filter(|v| v.status != "ended" && v.status != "error").count()
+}
+
+struct App {
+    cfg: Config,
+    rbx: Arc<Rbx>,
+    /// Public Roblox lookups shared by every visitor: (when, ttl, answer).
+    cache: Mutex<HashMap<String, (Instant, Duration, Value)>>,
+    /// Identical lookups already on their way to Roblox; later callers wait
+    /// for the first one instead of asking again.
+    pending: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Res<Value>>>>>,
+    sessions: Mutex<HashMap<String, Arc<Session>>>,
+    created: Mutex<HashMap<IpAddr, Vec<Instant>>>,
+    reports: reports::Reports,
+}
+
+impl App {
+    fn session(&self, headers: &HeaderMap) -> Res<Arc<Session>> {
+        let id = headers
+            .get("x-rove-session")
+            .and_then(|v| v.to_str().ok())
+            .ok_or("no session")?;
+        self.sessions.lock().unwrap().get(id).cloned().ok_or_else(|| "session-expired".into())
+    }
+
+    fn total_clients(&self) -> usize {
+        self.sessions.lock().unwrap().values().map(|s| s.active_clients()).sum()
+    }
+
+    /// `hwid_hint`: a HWID this visitor's browser kept, used only when the
+    /// profile has none yet (a new profile key, but the same browser).
+    fn create_session(self: &Arc<Self>, ip: IpAddr, key: Option<String>, hwid_hint: Option<String>) -> Res<(Arc<Session>, String)> {
+        {
+            let sessions = self.sessions.lock().unwrap();
+            if sessions.len() >= self.cfg.max_sessions {
+                return Err("Rove is full right now. Try again in a few minutes.".into());
+            }
+            if sessions.values().filter(|s| s.ip == ip).count() >= self.cfg.max_sessions_per_ip {
+                return Err("Too many open Rove tabs from your network. Close one and try again.".into());
+            }
+        }
+        {
+            // At most 10 new sessions per address per 10 minutes.
+            let mut created = self.created.lock().unwrap();
+            let list = created.entry(ip).or_default();
+            list.retain(|t| t.elapsed() < Duration::from_secs(600));
+            if list.len() >= 10 {
+                return Err("Slow down: too many new sessions from your network.".into());
+            }
+            list.push(Instant::now());
+        }
+        let id = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+        let dir = self.cfg.data_root.join(&id[..16]);
+        let dir = util::private_dir(&dir)?;
+        // The visitor's saved profile: keyed by a hash of their secret key, so
+        // the key itself is never stored here.
+        let key = key
+            .filter(|k| k.len() == 64 && k.chars().all(|c| c.is_ascii_hexdigit()))
+            .map(|k| k.to_ascii_lowercase())
+            .unwrap_or_else(|| format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple()));
+        let profile = util::private_dir(&self.cfg.profile_root.join(profile_hash(&key)))?;
+        let _ = std::fs::write(profile.join(".seen"), util::now_ms().to_string());
+        let library = Library::open(profile.clone())?;
+        let (tx, _) = broadcast::channel(512);
+        let events = tx.clone();
+        let emit: instances::Emit = Arc::new(move |event, payload| {
+            let _ = events.send((event.to_owned(), payload));
+        });
+        let manager = Manager::new(emit, self.cfg.worker.clone(), dir.join("handoff"));
+        let workspace = files::Workspace::open(profile.join("workspace"))?;
+        manager.set_workspace(Some(workspace.root().to_path_buf()));
+        // Clients run here; the visitor's browser copies what scripts copy.
+        manager.set_clipboard_to_app(true);
+        // UNC request headers. Every visitor shares this machine's hardware,
+        // so the user identifier comes from the profile key (same visitor,
+        // same value on any computer, key not revealed) and the HWID is the
+        // profile's saved one: picked once (from the browser's kept copy if
+        // the profile is new) and changed only by the visitor in Settings.
+        let user_identifier = identity_hash("rove-user-identifier", &key);
+        let mut library = library;
+        library.ensure_hwid(hwid_hint.as_deref(), || identity_hash("rove-fingerprint", &key))?;
+        let session = Arc::new(Session {
+            id: id.clone(),
+            ip,
+            dir,
+            profile,
+            vault: Mutex::new(Vault::memory()),
+            library: Mutex::new(library),
+            user_identifier,
+            manager,
+            batches: Mutex::new(HashMap::new()),
+            events: tx,
+            last_seen: Mutex::new(Instant::now()),
+            sockets: Mutex::new(0),
+            bucket: Mutex::new((60.0, Instant::now())),
+            workspace,
+            seen_saved: Mutex::new(Instant::now()),
+        });
+        // "Stay until I leave" still ends with the session: when the visitor
+        // has been gone for the idle window, their clients are stopped.
+        session.sync_autoexec();
+        session.sync_identity();
+        self.sessions.lock().unwrap().insert(id, session.clone());
+        Ok((session, key))
+    }
+
+    /// Profiles nobody has opened for 60 days are deleted, and their
+    /// workspace files after 7 days. Profiles in use are never touched.
+    fn prune_profiles(&self) {
+        let Ok(entries) = std::fs::read_dir(&self.cfg.profile_root) else { return };
+        let now = util::now_ms();
+        let live: HashSet<PathBuf> = self.sessions.lock().unwrap().values().map(|s| s.profile.clone()).collect();
+        for e in entries.flatten() {
+            if live.contains(&e.path()) {
+                continue;
+            }
+            let seen = std::fs::read_to_string(e.path().join(".seen")).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(now);
+            let away = now.saturating_sub(seen);
+            if away > 60 * 86_400_000 {
+                let _ = std::fs::remove_dir_all(e.path());
+            } else if away > files::WORKSPACE_KEEP_DAYS * 86_400_000 {
+                let _ = std::fs::remove_dir_all(e.path().join("workspace"));
+            }
+        }
+    }
+
+    fn reap(&self) {
+        let expired: Vec<Arc<Session>> = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let ids: Vec<String> = sessions
+                .values()
+                .filter(|s| *s.sockets.lock().unwrap() == 0 && s.last_seen.lock().unwrap().elapsed() > self.cfg.idle)
+                .map(|s| s.id.clone())
+                .collect();
+            ids.iter().filter_map(|id| sessions.remove(id)).collect()
+        };
+        for session in expired {
+            session.end();
+        }
+    }
+}
+
+// ---------- http ----------
+
+fn ok(value: Value) -> Response {
+    Json(json!({"ok": true, "data": value})).into_response()
+}
+
+fn fail(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, Json(json!({"ok": false, "error": message.into()}))).into_response()
+}
+
+fn client_ip(headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
+    // Behind Caddy on this machine: trust its X-Forwarded-For.
+    if peer.ip().is_loopback() {
+        if let Some(ip) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .and_then(|v| v.trim().parse().ok())
+        {
+            return ip;
+        }
+    }
+    peer.ip()
+}
+
+async fn new_session(
+    AxState(app): AxState<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Response {
+    let body = body.map(|b| b.0).unwrap_or(Value::Null);
+    let key = body.get("profile").and_then(Value::as_str).map(str::to_owned);
+    let hwid_hint = body.get("hwid").and_then(Value::as_str).map(str::to_owned);
+    match app.create_session(client_ip(&headers, peer), key, hwid_hint) {
+        Ok((s, key)) => {
+            let hwid = s.library.lock().unwrap().hwid();
+            ok(json!({"session": s.id, "profile": key, "hwid": hwid, "idle_minutes": app.cfg.idle.as_secs() / 60,
+                "max_clients": app.cfg.max_clients_per_session}))
+        }
+        Err(e) => fail(StatusCode::TOO_MANY_REQUESTS, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct FileQuery {
+    path: String,
+}
+
+/// Raw file bytes for the browser to save.
+async fn file_download(AxState(app): AxState<Arc<App>>, headers: HeaderMap, Query(q): Query<FileQuery>) -> Response {
+    let session = match app.session(&headers) {
+        Ok(s) => s,
+        Err(e) => return fail(StatusCode::UNAUTHORIZED, e),
+    };
+    if !session.allow_request() {
+        return fail(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
+    }
+    session.touch();
+    match session.workspace.bytes(&q.path) {
+        Ok((path, bytes)) => {
+            let name = path.rsplit('/').next().unwrap_or("file").replace(['"', '\\', '\r', '\n'], "_");
+            (
+                [
+                    (axum::http::header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+                    (axum::http::header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\"")),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(e) => fail(StatusCode::NOT_FOUND, e),
+    }
+}
+
+/// Raw file bytes from the browser (uploads up to the 100 MB file limit).
+async fn file_upload(AxState(app): AxState<Arc<App>>, headers: HeaderMap, Query(q): Query<FileQuery>, body: axum::body::Bytes) -> Response {
+    let session = match app.session(&headers) {
+        Ok(s) => s,
+        Err(e) => return fail(StatusCode::UNAUTHORIZED, e),
+    };
+    if !session.allow_request() {
+        return fail(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
+    }
+    session.touch();
+    match session.workspace.write(&q.path, &body) {
+        Ok(v) => ok(v),
+        Err(e) => fail(StatusCode::OK, e),
+    }
+}
+
+/// POST /api/report: a problem report from anyone (low priority).
+async fn report_send(AxState(app): AxState<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    match app.reports.submit(client_ip(&headers, peer), false, &body) {
+        Ok(v) => ok(v),
+        Err(e) => fail(StatusCode::TOO_MANY_REQUESTS, e),
+    }
+}
+
+/// POST /api/reports/login {password} -> {token}
+async fn reports_login(AxState(app): AxState<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    match app.reports.login(client_ip(&headers, peer), body["password"].as_str().unwrap_or("")) {
+        Ok(v) => ok(v),
+        Err(e) => fail(StatusCode::UNAUTHORIZED, e),
+    }
+}
+
+fn reports_token(headers: &HeaderMap) -> &str {
+    headers.get("x-rove-reports").and_then(|v| v.to_str().ok()).unwrap_or("")
+}
+
+/// POST /api/reports/send: a high-priority report (signed in).
+async fn reports_send(AxState(app): AxState<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !app.reports.token_ok(reports_token(&headers)) {
+        return fail(StatusCode::UNAUTHORIZED, "signed-out");
+    }
+    match app.reports.submit(client_ip(&headers, peer), true, &body) {
+        Ok(v) => ok(v),
+        Err(e) => fail(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+/// GET /api/reports/list: every report and its status (signed in).
+async fn reports_list(AxState(app): AxState<Arc<App>>, headers: HeaderMap) -> Response {
+    if !app.reports.token_ok(reports_token(&headers)) {
+        return fail(StatusCode::UNAUTHORIZED, "signed-out");
+    }
+    ok(app.reports.list())
+}
+
+async fn status(AxState(app): AxState<Arc<App>>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let sessions = app.sessions.lock().unwrap().len();
+    let (mut clients, mut sessions) = (app.total_clients(), sessions);
+    // During a rolling deploy, count the older versions' visitors too
+    // (only theirs: `own` keeps them from adding their own peers again).
+    for peer in app.cfg.peers.iter().filter(|_| !q.contains_key("own")) {
+        if let Ok(r) = reqwest::Client::new().get(format!("{peer}/api/status?own=1")).timeout(Duration::from_secs(2)).send().await {
+            if let Ok(v) = r.json::<Value>().await {
+                clients += v["data"]["clients"].as_u64().unwrap_or(0) as usize;
+                sessions += v["data"]["sessions"].as_u64().unwrap_or(0) as usize;
+            }
+        }
+    }
+    ok(json!({"clients": clients, "max_clients": app.cfg.max_clients, "sessions": sessions}))
+}
+
+const MAX_HOPS: u32 = 2;
+
+fn hop_count(headers: &HeaderMap) -> u32 {
+    headers.get("x-rove-forwarded").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+/// Rolling deploys: a request for a session this rove-web doesn't have goes
+/// to the previous one, which may still hold it (and its running clients).
+async fn forward_to_peer(
+    AxState(app): AxState<Arc<App>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if app.cfg.peers.is_empty() {
+        return next.run(request).await;
+    }
+    let path = request.uri().path().to_owned();
+    let sid = request.headers().get("x-rove-session").and_then(|v| v.to_str().ok()).map(str::to_owned);
+    // The hop count stops a reused slot bouncing a request between slots
+    // (A -> B -> A ...); older builds forwarded down a chain (C -> B -> A).
+    let hops = hop_count(request.headers());
+    let forward = hops < MAX_HOPS && !app.cfg.peers.is_empty()
+        && (path.starts_with("/api/rpc/") || path.starts_with("/api/files/"))
+        && sid.is_some_and(|id| !app.sessions.lock().unwrap().contains_key(&id));
+    if !forward {
+        return next.run(request).await;
+    }
+    let (parts, body) = request.into_parts();
+    let Ok(body) = axum::body::to_bytes(body, files::MAX_FILE as usize + 1024).await else {
+        return fail(StatusCode::PAYLOAD_TOO_LARGE, "Request too large");
+    };
+    let path_query = parts.uri.path_and_query().map(|p| p.as_str().to_owned()).unwrap_or(path.clone());
+    // The first older rove-web that has this session answers; the others
+    // say it expired.
+    for peer in &app.cfg.peers {
+        let mut out = reqwest::Client::new()
+            .request(parts.method.clone(), format!("{peer}{path_query}"))
+            .body(body.to_vec())
+            .header("x-rove-forwarded", (hops + 1).to_string());
+        for (name, value) in parts.headers.iter() {
+            if !matches!(name.as_str(), "host" | "content-length" | "connection" | "transfer-encoding" | "x-rove-forwarded") {
+                out = out.header(name, value);
+            }
+        }
+        let Ok(reply) = out.send().await else { continue };
+        if reply.status() == StatusCode::UNAUTHORIZED {
+            continue;
+        }
+        let mut builder = Response::builder().status(reply.status());
+        for (name, value) in reply.headers().iter() {
+            if !matches!(name.as_str(), "content-length" | "connection" | "transfer-encoding") {
+                builder = builder.header(name, value);
+            }
+        }
+        return match reply.bytes().await {
+            Ok(bytes) => builder.body(axum::body::Body::from(bytes)).unwrap_or_else(|_| fail(StatusCode::UNAUTHORIZED, "session-expired")),
+            Err(_) => fail(StatusCode::UNAUTHORIZED, "session-expired"),
+        };
+    }
+    // No older version has it: the session ended.
+    fail(StatusCode::UNAUTHORIZED, "session-expired")
+}
+
+async fn rpc(
+    AxState(app): AxState<Arc<App>>,
+    UrlPath(cmd): UrlPath<String>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Response {
+    let session = match app.session(&headers) {
+        Ok(s) => s,
+        Err(e) => return fail(StatusCode::UNAUTHORIZED, e),
+    };
+    if !session.allow_request() {
+        return fail(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
+    }
+    session.touch();
+    let _ = util::private_dir(&session.dir);
+    let args = snake_keys(body.map(|b| b.0).unwrap_or(Value::Null));
+    let result = dispatch(&app, &session, &cmd, args).await;
+    if result.is_ok() && matches!(cmd.as_str(), "accounts_add" | "accounts_update" | "accounts_reorder" | "accounts_remove") {
+        save_labels(&session);
+    }
+    match result {
+        Ok(v) => ok(v),
+        Err(e) => fail(StatusCode::OK, e),
+    }
+}
+
+/// Tauri hands commands camelCase top-level argument names; match that.
+fn snake_keys(v: Value) -> Value {
+    match v {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| {
+                    let mut out = String::with_capacity(k.len() + 4);
+                    for c in k.chars() {
+                        if c.is_ascii_uppercase() {
+                            out.push('_');
+                            out.push(c.to_ascii_lowercase());
+                        } else {
+                            out.push(c);
+                        }
+                    }
+                    (out, v)
+                })
+                .collect::<Map<_, _>>(),
+        ),
+        _ => Value::Object(Map::new()),
+    }
+}
+
+fn arg<T: serde::de::DeserializeOwned>(args: &Value, key: &str) -> Res<T> {
+    serde_json::from_value(args.get(key).cloned().unwrap_or(Value::Null)).map_err(|e| format!("bad argument {key}: {e}"))
+}
+
+fn to_value<T: serde::Serialize>(v: T) -> Res<Value> {
+    serde_json::to_value(v).map_err(|e| e.to_string())
+}
+
+/// How long a public lookup stays fresh in the shared cache.
+fn cache_ttl(cmd: &str) -> Option<Duration> {
+    match cmd {
+        "games_search" | "game_details" => Some(Duration::from_secs(24 * 3600)),
+        "user_lookup" => Some(Duration::from_secs(3600)),
+        "servers_list" => Some(Duration::from_secs(20)),
+        _ => None,
+    }
+}
+
+async fn dispatch(app: &Arc<App>, s: &Arc<Session>, cmd: &str, args: Value) -> Res<Value> {
+    let Some(ttl) = cache_ttl(cmd) else { return run(app, s, cmd, args).await };
+    let mut norm = args.clone();
+    if let Some(q) = norm.get_mut("query") {
+        if let Some(text) = q.as_str() {
+            *q = Value::String(text.trim().to_lowercase());
+        }
+    }
+    let key = format!("{cmd}:{norm}");
+    if let Some((at, ttl, value)) = app.cache.lock().unwrap().get(&key).cloned() {
+        if at.elapsed() < ttl {
+            return Ok(value);
+        }
+    }
+    let cell = app.pending.lock().await.entry(key.clone()).or_default().clone();
+    let result = cell.get_or_init(|| run(app, s, cmd, args)).await.clone();
+    app.pending.lock().await.remove(&key);
+    if let Ok(value) = &result {
+        let mut cache = app.cache.lock().unwrap();
+        if cache.len() >= 20_000 {
+            cache.retain(|_, (at, ttl, _)| at.elapsed() < *ttl);
+            if cache.len() >= 20_000 {
+                cache.clear();
+            }
+        }
+        cache.insert(key, (Instant::now(), ttl, value.clone()));
+    }
+    result
+}
+
+async fn run(app: &Arc<App>, s: &Arc<Session>, cmd: &str, args: Value) -> Res<Value> {
+    match cmd {
+        "app_info" => Ok(json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "worker": "Rove cloud",
+            "worker_found": s.manager.worker_path().is_file(),
+            "data_dir": "",
+            "vault_error": null,
+            "platform": "web",
+            "arch": std::env::consts::ARCH,
+            "web": {"idle_minutes": app.cfg.idle.as_secs() / 60, "max_clients": app.cfg.max_clients_per_session},
+        })),
+        "open_data_dir" | "read_text_file" => Err("That isn't available in Rove on the web".into()),
+        "vault_retry" => Ok(Value::Null),
+        "selftest_enabled" => Ok(json!(false)),
+        "demo_mode" => Ok(json!("off")),
+        "demo_report" | "demo_record" | "selftest_report" => Err("Not available on the web".into()),
+
+        "settings_get" => Ok(s.library.lock().unwrap().settings.clone()),
+        "settings_set" => {
+            let patch: Value = arg(&args, "patch")?;
+            library::check_settings_patch(&patch)?;
+            let settings = {
+                let mut library = s.library.lock().unwrap();
+                util::merge(&mut library.settings, &patch);
+                library.save_settings()?;
+                library.settings.clone()
+            };
+            s.sync_autoexec();
+            s.sync_identity();
+            Ok(settings)
+        }
+
+        // ----- accounts -----
+        "accounts_list" => to_value(s.vault.lock().unwrap().views()),
+        "accounts_add" => accounts_add(app, s, arg(&args, "cookies")?, arg(&args, "group")?).await,
+        "accounts_update" => {
+            let ids: Vec<String> = arg(&args, "ids")?;
+            let patch: AccountPatch = arg(&args, "patch")?;
+            let mut vault = s.vault.lock().unwrap();
+            for id in &ids {
+                let a = vault.get_mut(id).ok_or("That account is gone")?;
+                if let Some(v) = &patch.alias {
+                    a.alias = v.chars().take(40).collect();
+                }
+                if let Some(v) = &patch.note {
+                    a.note = v.chars().take(500).collect();
+                }
+                if let Some(v) = &patch.group {
+                    a.group = v.trim().chars().take(32).collect();
+                }
+                if let Some(v) = &patch.color {
+                    a.color = v.chars().take(16).collect();
+                }
+                if let Some(v) = patch.favorite {
+                    a.favorite = v;
+                }
+            }
+            to_value(vault.views())
+        }
+        "accounts_reorder" => {
+            let ids: Vec<String> = arg(&args, "ids")?;
+            let mut vault = s.vault.lock().unwrap();
+            for (order, id) in ids.iter().enumerate() {
+                if let Some(a) = vault.get_mut(id) {
+                    a.order = order as i64;
+                }
+            }
+            to_value(vault.views())
+        }
+        "accounts_remove" => {
+            let ids: Vec<String> = arg(&args, "ids")?;
+            let mut vault = s.vault.lock().unwrap();
+            vault.accounts.retain(|a| !ids.contains(&a.id));
+            to_value(vault.views())
+        }
+        "accounts_check" => accounts_check(app, s, arg(&args, "ids")?).await,
+        "accounts_info" => accounts_info(app, s).await,
+
+        // ----- games -----
+        "games_search" => to_value(app.rbx.search(&arg::<String>(&args, "query")?).await?),
+        "game_details" => to_value(app.rbx.game_details(arg(&args, "place_id")?).await?),
+        "servers_list" => {
+            let cursor: Option<String> = arg(&args, "cursor")?;
+            let (servers, next) = app.rbx.servers(arg(&args, "place_id")?, cursor.as_deref()).await?;
+            Ok(json!({"servers": servers, "next": next}))
+        }
+        "user_lookup" => {
+            let (id, name, display) = app.rbx.user_by_name(&arg::<String>(&args, "name")?).await?;
+            let avatar = app.rbx.headshots(&[id]).await.remove(&id);
+            Ok(json!({"user_id": id, "name": name, "display_name": display, "avatar": avatar}))
+        }
+        "user_follow" => {
+            let (id, name, display) = app.rbx.user_by_name(&arg::<String>(&args, "name")?).await?;
+            let cookie = s.vault.lock().unwrap().accounts.iter().find(|a| a.status != "expired").map(|a| a.cookie.clone());
+            let presence = match cookie {
+                Some(cookie) => app.rbx.presence(&cookie, &[id]).await.into_iter().next(),
+                None => None,
+            };
+            let avatar = app.rbx.headshots(&[id]).await.remove(&id);
+            Ok(json!({"user_id": id, "name": name, "display_name": display, "avatar": avatar, "presence": presence}))
+        }
+        "games_saved" => {
+            let library = s.library.lock().unwrap();
+            Ok(json!({"favorites": library.favorites, "recents": library.recents}))
+        }
+        "game_favorite" => to_value(s.library.lock().unwrap().toggle_favorite(arg::<GameRef>(&args, "game")?)?),
+
+        // ----- launching & clients -----
+        "launch" => launch(app, s, arg(&args, "request")?),
+        "batch_cancel" => {
+            let id: String = arg(&args, "id")?;
+            if let Some(flag) = s.batches.lock().unwrap().get(&id) {
+                flag.store(true, Ordering::Relaxed);
+            }
+            Ok(Value::Null)
+        }
+        "instances_list" => to_value(s.manager.views()),
+        "instances_stop" => {
+            s.manager.stop(&arg::<Vec<u32>>(&args, "ids")?);
+            Ok(Value::Null)
+        }
+        "instances_stop_all" => {
+            s.manager.stop_all();
+            Ok(Value::Null)
+        }
+        "instances_clear" => {
+            s.manager.clear(&arg::<Vec<u32>>(&args, "ids")?);
+            Ok(Value::Null)
+        }
+        "instance_history" => to_value(s.manager.history(arg(&args, "id")?)),
+        "logs_get" => {
+            let instance: Option<u32> = arg(&args, "instance")?;
+            let limit: Option<usize> = arg(&args, "limit")?;
+            to_value(s.manager.logs(instance, limit.unwrap_or(1500).min(5000)))
+        }
+        "execute" => {
+            let ids: Vec<u32> = arg(&args, "ids")?;
+            let source: String = arg(&args, "source")?;
+            if source.trim().is_empty() {
+                return Err("The script is empty".into());
+            }
+            if source.len() > 1024 * 1024 {
+                return Err("Scripts are limited to 1 MiB".into());
+            }
+            if ids.is_empty() {
+                return Err("Pick at least one client".into());
+            }
+            to_value(s.manager.execute(&ids, &source))
+        }
+
+        // ----- scripts -----
+        "scripts_list" => to_value(s.library.lock().unwrap().scripts.clone()),
+        "script_read" => to_value(s.library.lock().unwrap().read(&arg::<String>(&args, "id")?)?),
+        "script_create" => {
+            let name: String = arg(&args, "name")?;
+            let source: Option<String> = arg(&args, "source")?;
+            let mut library = s.library.lock().unwrap();
+            if library.scripts.len() >= 200 {
+                return Err("You have too many scripts here; delete some first".into());
+            }
+            if source.as_deref().map_or(0, str::len) > 1024 * 1024 {
+                return Err("Scripts are limited to 1 MiB".into());
+            }
+            to_value(library.new_script(&name, source.as_deref().unwrap_or(""))?)
+        }
+        "script_save" => {
+            let source: String = arg(&args, "source")?;
+            if source.len() > 1024 * 1024 {
+                return Err("Scripts are limited to 1 MiB".into());
+            }
+            s.library.lock().unwrap().save(&arg::<String>(&args, "id")?, &source)?;
+            s.sync_autoexec();
+            Ok(Value::Null)
+        }
+        "script_rename" => {
+            s.library.lock().unwrap().rename(&arg::<String>(&args, "id")?, &arg::<String>(&args, "name")?)?;
+            s.sync_autoexec();
+            Ok(Value::Null)
+        }
+        "script_autoexec" => {
+            s.library.lock().unwrap().set_autoexec(&arg::<String>(&args, "id")?, arg(&args, "on")?)?;
+            s.sync_autoexec();
+            Ok(Value::Null)
+        }
+        "script_delete" => {
+            s.library.lock().unwrap().delete(&arg::<String>(&args, "id")?)?;
+            s.sync_autoexec();
+            Ok(Value::Null)
+        }
+        // ----- workspace files -----
+        "files_list" => Ok(s.workspace.list()),
+        "file_read" => s.workspace.read(&arg::<String>(&args, "path")?),
+        "file_write" => {
+            let path: String = arg(&args, "path")?;
+            let bytes = match (args.get("text").and_then(Value::as_str), args.get("base64").and_then(Value::as_str)) {
+                (Some(text), _) => text.as_bytes().to_vec(),
+                (None, Some(b64)) => {
+                    use base64::Engine as _;
+                    base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| "That file data is damaged")?
+                }
+                (None, None) => Vec::new(),
+            };
+            s.workspace.write(&path, &bytes)
+        }
+        "folder_make" => s.workspace.mkdir(&arg::<String>(&args, "path")?),
+        "file_rename" => s.workspace.rename(&arg::<String>(&args, "from")?, &arg::<String>(&args, "to")?),
+        "file_delete" => s.workspace.delete(&arg::<String>(&args, "path")?),
+        _ => Err(format!("Unknown command {cmd}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct AccountPatch {
+    alias: Option<String>,
+    note: Option<String>,
+    group: Option<String>,
+    color: Option<String>,
+    favorite: Option<bool>,
+}
+
+async fn accounts_add(app: &Arc<App>, s: &Arc<Session>, cookies: Vec<String>, group: Option<String>) -> Res<Value> {
+    let mut results = Vec::new();
+    let mut seen = HashSet::new();
+    for (index, raw) in cookies.iter().enumerate().take(app.cfg.max_accounts_per_session) {
+        let Some(cookie) = vault::clean_cookie(raw) else {
+            results.push(json!({"index": index, "ok": false, "error": "That doesn't look like a .ROBLOSECURITY cookie"}));
+            continue;
+        };
+        if !seen.insert(cookie.clone()) {
+            continue;
+        }
+        match app.rbx.authenticated(&cookie).await {
+            Ok((user_id, name, display_name)) => {
+                let robux = app.rbx.robux(&cookie, user_id).await;
+                let mut vault = s.vault.lock().unwrap();
+                let now = util::now_ms();
+                let existed = if let Some(a) = vault.accounts.iter_mut().find(|a| a.user_id == user_id) {
+                    a.cookie = cookie.clone();
+                    a.name = name.clone();
+                    a.display_name = display_name.clone();
+                    a.status = "valid".into();
+                    a.checked_at = now;
+                    a.robux = robux;
+                    true
+                } else {
+                    if vault.accounts.len() >= app.cfg.max_accounts_per_session {
+                        results.push(json!({"index": index, "ok": false,
+                            "error": format!("Rove on the web holds up to {} accounts", app.cfg.max_accounts_per_session)}));
+                        continue;
+                    }
+                    let order = vault.next_order();
+                    let mut account = Account {
+                        id: uuid::Uuid::new_v4().simple().to_string(),
+                        user_id,
+                        name: name.clone(),
+                        display_name: display_name.clone(),
+                        group: group.clone().unwrap_or_default(),
+                        order,
+                        added_at: now,
+                        checked_at: now,
+                        status: "valid".into(),
+                        robux,
+                        cookie: cookie.clone(),
+                        ..Default::default()
+                    };
+                    apply_labels(s, &mut account);
+                    vault.accounts.push(account);
+                    false
+                };
+                results.push(json!({"index": index, "ok": true, "user_id": user_id, "name": name,
+                    "display_name": display_name, "updated": existed}));
+            }
+            Err(e) if e == "signed-out" => {
+                results.push(json!({"index": index, "ok": false, "error": "Roblox says this sign-in has expired"}))
+            }
+            Err(e) => results.push(json!({"index": index, "ok": false, "error": e})),
+        }
+    }
+    Ok(Value::Array(results))
+}
+
+async fn accounts_check(app: &Arc<App>, s: &Arc<Session>, ids: Vec<String>) -> Res<Value> {
+    let targets: Vec<(String, String)> = s
+        .vault
+        .lock()
+        .unwrap()
+        .accounts
+        .iter()
+        .filter(|a| ids.is_empty() || ids.contains(&a.id))
+        .map(|a| (a.id.clone(), a.cookie.clone()))
+        .collect();
+    let rbx = app.rbx.clone();
+    let checks = futures::future::join_all(targets.into_iter().map(|(id, cookie)| {
+        let rbx = rbx.clone();
+        async move {
+            let auth = rbx.authenticated(&cookie).await;
+            let robux = match &auth {
+                Ok((user_id, _, _)) => rbx.robux(&cookie, *user_id).await,
+                Err(_) => None,
+            };
+            (id, auth, robux)
+        }
+    }))
+    .await;
+    let mut vault = s.vault.lock().unwrap();
+    let now = util::now_ms();
+    for (id, auth, robux) in checks {
+        if let Some(a) = vault.get_mut(&id) {
+            match auth {
+                Ok((_, name, display)) => {
+                    a.status = "valid".into();
+                    a.name = name;
+                    a.display_name = display;
+                    a.robux = robux.or(a.robux);
+                    a.checked_at = now;
+                }
+                Err(e) if e == "signed-out" => {
+                    a.status = "expired".into();
+                    a.checked_at = now;
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    to_value(vault.views())
+}
+
+async fn accounts_info(app: &Arc<App>, s: &Arc<Session>) -> Res<Value> {
+    let targets: Vec<(u64, String)> = s
+        .vault
+        .lock()
+        .unwrap()
+        .accounts
+        .iter()
+        .filter(|a| a.status != "expired")
+        .map(|a| (a.user_id, a.cookie.clone()))
+        .collect();
+    let ids: Vec<u64> = targets.iter().map(|(id, _)| *id).collect();
+    let rbx = app.rbx.clone();
+    let (avatars, presences) = tokio::join!(
+        rbx.headshots(&ids),
+        futures::future::join_all(targets.iter().map(|(id, cookie)| {
+            let rbx = rbx.clone();
+            let cookie = cookie.clone();
+            let id = *id;
+            async move { rbx.presence(&cookie, &[id]).await }
+        }))
+    );
+    let presence: HashMap<String, Value> =
+        presences.into_iter().flatten().map(|p| (p.user_id.to_string(), json!(p))).collect();
+    let avatars: HashMap<String, String> = avatars.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    Ok(json!({"avatars": avatars, "presence": presence}))
+}
+
+#[derive(Deserialize, Clone)]
+struct LaunchTarget {
+    place_id: Option<u64>,
+    universe_id: Option<u64>,
+    job_id: Option<String>,
+    private_link: Option<String>,
+    game_name: Option<String>,
+    creator: Option<String>,
+    icon: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LaunchRequest {
+    accounts: Vec<String>,
+    sandbox: u32,
+    target: LaunchTarget,
+    server_mode: String,
+    options: LaunchOptions,
+    stagger_seconds: u64,
+}
+
+fn valid_job(job: &str) -> bool {
+    job.len() == 36
+        && job.chars().enumerate().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { c == '-' } else { c.is_ascii_hexdigit() })
+}
+
+fn launch(app: &Arc<App>, s: &Arc<Session>, request: LaunchRequest) -> Res<Value> {
+    let target = request.target.clone();
+    if let Some(job) = &target.job_id {
+        if !valid_job(job) {
+            return Err("A server ID looks like 8-4-4-4-12 hexadecimal digits".into());
+        }
+    }
+    // Capacity: per visitor and for the whole server.
+    let wanted = if request.sandbox > 0 { request.sandbox as usize } else { request.accounts.len() };
+    let mine = s.active_clients();
+    if mine + wanted > app.cfg.max_clients_per_session {
+        return Err(format!(
+            "Rove on the web runs up to {} clients per visitor; you have {mine} running",
+            app.cfg.max_clients_per_session
+        ));
+    }
+    let total = app.total_clients();
+    if total + wanted > app.cfg.max_clients {
+        let free = app.cfg.max_clients.saturating_sub(total);
+        return Err(if free == 0 {
+            "Every Rove server slot is busy right now. Try again in a few minutes.".into()
+        } else {
+            format!("Only {free} server slot(s) are free right now")
+        });
+    }
+    let mut specs: Vec<(LaunchSpec, Option<String>)> = Vec::new();
+    if request.sandbox > 0 {
+        for n in 0..request.sandbox.min(app.cfg.max_clients_per_session as u32) {
+            specs.push((
+                LaunchSpec {
+                    account_id: None,
+                    label: if request.sandbox > 1 { format!("sandbox {}", n + 1) } else { "sandbox".into() },
+                    sandbox: true,
+                    place_id: None,
+                    job_id: None,
+                    private_link: None,
+                    game_name: Some("Local sandbox".into()),
+                    options: request.options.clone(),
+                },
+                None,
+            ));
+        }
+    } else {
+        if target.place_id.is_none() && target.private_link.is_none() {
+            return Err("Pick a game first".into());
+        }
+        if request.accounts.is_empty() {
+            return Err("Pick at least one account".into());
+        }
+        let vault = s.vault.lock().unwrap();
+        for id in &request.accounts {
+            let a = vault.get(id).ok_or("An account in this launch was removed")?;
+            if a.status == "expired" {
+                return Err(format!("{}'s sign-in has expired; add it again", a.display_name));
+            }
+            specs.push((
+                LaunchSpec {
+                    account_id: Some(a.id.clone()),
+                    label: if a.alias.is_empty() { a.display_name.clone() } else { a.alias.clone() },
+                    sandbox: false,
+                    place_id: target.place_id,
+                    job_id: target.job_id.clone(),
+                    private_link: target.private_link.clone(),
+                    game_name: target.game_name.clone(),
+                    options: request.options.clone(),
+                },
+                Some(a.cookie.clone()),
+            ));
+        }
+        drop(vault);
+        if let Some(place_id) = target.place_id {
+            let _ = s.library.lock().unwrap().played(GameRef {
+                place_id,
+                universe_id: target.universe_id,
+                name: target.game_name.clone().unwrap_or_else(|| format!("Place {place_id}")),
+                creator: target.creator.clone().unwrap_or_default(),
+                icon: target.icon.clone(),
+                last_played: 0,
+            });
+        }
+    }
+    let batch = uuid::Uuid::new_v4().simple().to_string()[..10].to_owned();
+    let cancel = Arc::new(AtomicBool::new(false));
+    s.batches.lock().unwrap().insert(batch.clone(), cancel.clone());
+    let session = s.clone();
+    let manager = s.manager.clone();
+    let rbx = app.rbx.clone();
+    let runtime = tokio::runtime::Handle::current();
+    let mode = request.server_mode.clone();
+    let stagger = Duration::from_millis(request.stagger_seconds.min(120) * 1000);
+    let batch_id = batch.clone();
+    std::thread::spawn(move || {
+        let total = specs.len();
+        let emit = |launched: usize, failed: usize, done: bool, current: &str, note: &str| {
+            session.emit(
+                "rove://batch",
+                json!({"id": batch_id, "total": total, "launched": launched, "failed": failed,
+                    "done": done, "cancelled": cancel.load(Ordering::Relaxed), "current": current, "note": note}),
+            );
+        };
+        let mut jobs: Vec<Option<String>> = specs.iter().map(|(s, _)| s.job_id.clone()).collect();
+        let mut follow_first = false;
+        let place = specs.first().and_then(|(s, _)| s.place_id);
+        if let (Some(place), false) = (place, specs.iter().any(|(s, _)| s.sandbox || s.private_link.is_some())) {
+            if mode == "same" && total > 1 && jobs.iter().all(Option::is_none) {
+                emit(0, 0, false, "", "Finding a server with room for everyone…");
+                let picked = runtime.block_on(rbx.servers(place, None)).ok().and_then(|(servers, _)| {
+                    servers
+                        .into_iter()
+                        .filter(|s| s.max_players.saturating_sub(s.playing) as usize >= total)
+                        .max_by_key(|s| s.playing)
+                });
+                match picked {
+                    Some(server) => jobs.iter_mut().for_each(|j| *j = Some(server.id.clone())),
+                    None => follow_first = true,
+                }
+            } else if mode == "spread" && jobs.iter().all(Option::is_none) {
+                emit(0, 0, false, "", "Picking a different server for each account…");
+                if let Ok((mut servers, _)) = runtime.block_on(rbx.servers(place, None)) {
+                    servers.retain(|s| s.playing < s.max_players);
+                    servers.sort_by_key(|s| s.playing);
+                    for (slot, server) in jobs.iter_mut().zip(servers.into_iter()) {
+                        *slot = Some(server.id);
+                    }
+                }
+            }
+        }
+        let mut launched = 0;
+        let mut failed = 0;
+        let mut first_id: Option<u32> = None;
+        for (index, (mut spec, cookie)) in specs.into_iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if follow_first && index > 0 && jobs[index].is_none() {
+                if let Some(first) = first_id {
+                    emit(launched, failed, false, &spec.label, "Waiting for the first account to land…");
+                    for _ in 0..450 {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        match manager.job_of(first) {
+                            Some((job, _)) if !job.is_empty() => {
+                                jobs.iter_mut().skip(index).for_each(|j| *j = Some(job.clone()));
+                                break;
+                            }
+                            Some((_, true)) | None => break,
+                            _ => std::thread::sleep(Duration::from_millis(100)),
+                        }
+                    }
+                }
+            }
+            spec.job_id = jobs[index].clone();
+            let label = spec.label.clone();
+            emit(launched, failed, false, &label, "");
+            match manager.spawn(spec, cookie) {
+                Ok(id) => {
+                    launched += 1;
+                    first_id.get_or_insert(id);
+                }
+                Err(_) => failed += 1,
+            }
+            emit(launched, failed, false, &label, "");
+            if index + 1 < total {
+                let mut waited = Duration::ZERO;
+                while waited < stagger && !cancel.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(100));
+                    waited += Duration::from_millis(100);
+                }
+            }
+        }
+        emit(launched, failed, true, "", "");
+    });
+    Ok(json!(batch))
+}
+
+// ---------- events (WebSocket) ----------
+
+/// Relays a browser's event socket to the previous rove-web. False when that
+/// rove-web is gone, so the caller reports the session as expired.
+async fn relay_to_peer(peer: &str, first: &str, socket: &mut WebSocket, hops: u32) -> bool {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as Up};
+    let url = format!("{}/api/events", peer.replacen("http://", "ws://", 1));
+    let Ok(mut request) = url.into_client_request() else { return false };
+    // The previous rove-web checks the Origin like any browser socket.
+    request.headers_mut().insert("origin", "https://play.rove.wtf".parse().unwrap());
+    request.headers_mut().insert("x-rove-forwarded", hops.to_string().parse().unwrap());
+    let Ok((upstream, _)) = tokio_tungstenite::connect_async(request).await else { return false };
+    let (mut up_tx, mut up_rx) = upstream.split();
+    if up_tx.send(Up::Text(first.to_owned())).await.is_err() {
+        return false;
+    }
+    loop {
+        tokio::select! {
+            from_peer = up_rx.next() => match from_peer {
+                Some(Ok(Up::Text(text))) => if socket.send(Message::Text(text)).await.is_err() { break },
+                Some(Ok(Up::Ping(_) | Up::Pong(_) | Up::Binary(_) | Up::Frame(_))) => {}
+                // The older rove-web closed the socket or stopped: close this
+                // one too and let the page reconnect. If the session really
+                // ended, that rove-web already sent rove://session-expired;
+                // otherwise the reconnect finds it through another slot.
+                _ => break,
+            },
+            from_browser = socket.recv() => match from_browser {
+                Some(Ok(Message::Text(text))) => if up_tx.send(Up::Text(text)).await.is_err() { break },
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                Some(Ok(_)) => {}
+            },
+        }
+    }
+    let _ = up_tx.close().await;
+    true
+}
+
+async fn events(AxState(app): AxState<Arc<App>>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
+    let hops = hop_count(&headers);
+    ws.max_message_size(64 * 1024).on_upgrade(move |socket| event_stream(app, socket, hops))
+}
+
+/// First message: {"session": id}. Then server -> browser: {"event", "payload"}.
+/// While a tab holds this socket open, its session never expires.
+async fn event_stream(app: Arc<App>, mut socket: WebSocket, hops: u32) {
+    let first = tokio::time::timeout(Duration::from_secs(10), socket.recv()).await;
+    let session = match first {
+        Ok(Some(Ok(Message::Text(ref text)))) => serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| v.get("session").and_then(Value::as_str).map(str::to_owned))
+            .and_then(|id| app.sessions.lock().unwrap().get(&id).cloned()),
+        _ => None,
+    };
+    let Some(session) = session else {
+        // Rolling deploys: the previous rove-web may still hold this session.
+        if let (true, Ok(Some(Ok(Message::Text(text))))) = (hops < MAX_HOPS, first) {
+            let sid = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["session"].as_str().map(str::to_owned)).unwrap_or_default();
+            // Find which older rove-web holds this session (a cheap call),
+            // then relay the socket to it.
+            for peer in &app.cfg.peers {
+                let owns = reqwest::Client::new()
+                    .post(format!("{peer}/api/rpc/selftest_enabled"))
+                    .header("x-rove-session", &sid)
+                    .header("x-rove-forwarded", (hops + 1).to_string())
+                    .header("content-type", "application/json")
+                    .body("{}")
+                    .timeout(Duration::from_secs(3))
+                    .send()
+                    .await
+                    .is_ok_and(|r| r.status().is_success());
+                if owns && relay_to_peer(peer, &text, &mut socket, hops + 1).await {
+                    return;
+                }
+            }
+        }
+        let _ = socket.send(Message::Text(json!({"event": "rove://session-expired"}).to_string())).await;
+        return;
+    };
+    *session.sockets.lock().unwrap() += 1;
+    session.touch();
+    let mut rx = session.events.subscribe();
+    let mut ping = tokio::time::interval(Duration::from_secs(20));
+    loop {
+        tokio::select! {
+            event = rx.recv() => match event {
+                Ok((name, payload)) => {
+                    let text = json!({"event": name, "payload": payload}).to_string();
+                    if socket.send(Message::Text(text)).await.is_err() { break; }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            },
+            incoming = socket.recv() => match incoming {
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                Some(Ok(_)) => session.touch(),
+            },
+            _ = ping.tick() => {
+                if socket.send(Message::Ping(Vec::new())).await.is_err() { break; }
+                session.touch();
+            }
+        }
+    }
+    *session.sockets.lock().unwrap() -= 1;
+    session.touch();
+}
+
+// ---------- main ----------
+
+#[tokio::main]
+async fn main() {
+    let cfg = Config::from_env();
+    let _ = std::fs::remove_dir_all(&cfg.data_root);
+    util::private_dir(&cfg.data_root).expect("data directory");
+    util::private_dir(&cfg.profile_root).expect("profile directory");
+    let port: u16 = std::env::var("PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(8790);
+    let origins: Vec<HeaderValue> = cfg.origins.iter().filter_map(|o| o.parse().ok()).collect();
+    println!(
+        "rove-web on 127.0.0.1:{port}; worker {}; up to {} clients ({} per visitor); sessions end after {} idle minutes",
+        cfg.worker.display(),
+        cfg.max_clients,
+        cfg.max_clients_per_session,
+        cfg.idle.as_secs() / 60
+    );
+    let app = Arc::new(App {
+        cfg,
+        rbx: Arc::new(Rbx::new()),
+        sessions: Mutex::new(HashMap::new()),
+        created: Mutex::new(HashMap::new()),
+        reports: reports::Reports::from_env(),
+        cache: Mutex::new(HashMap::new()),
+        pending: tokio::sync::Mutex::new(HashMap::new()),
+    });
+
+    let reaper = app.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        let mut n = 0u64;
+        loop {
+            tick.tick().await;
+            reaper.reap();
+            n += 1;
+            if n % 120 == 1 {
+                reaper.prune_profiles();
+            }
+        }
+    });
+
+    let cors = CorsLayer::new()
+        .allow_origin(origins)
+        .allow_methods([Method::GET, Method::POST])
+        .allow_headers([axum::http::header::CONTENT_TYPE, "x-rove-session".parse().unwrap(), "x-rove-reports".parse().unwrap()])
+        .max_age(Duration::from_secs(600));
+    let router = Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route("/api/status", get(status))
+        .route("/api/session", post(new_session))
+        .route("/api/rpc/:cmd", post(rpc))
+        .route("/api/events", get(events))
+        .route("/api/files/download", get(file_download))
+        .route("/api/report", post(report_send))
+        .route("/api/reports/login", post(reports_login))
+        .route("/api/reports/send", post(reports_send))
+        .route("/api/reports/list", get(reports_list))
+        .layer(RequestBodyLimitLayer::new(2 * 1024 * 1024))
+        .merge(
+            Router::new()
+                .route("/api/files/upload", post(file_upload))
+                .layer(axum::extract::DefaultBodyLimit::max(files::MAX_FILE as usize + 1024))
+                .layer(RequestBodyLimitLayer::new(files::MAX_FILE as usize + 1024)),
+        )
+        .layer(axum::middleware::from_fn_with_state(app.clone(), forward_to_peer))
+        .layer(cors)
+        .with_state(app.clone());
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.expect("bind");
+    let shutdown = app.clone();
+    axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            for s in shutdown.sessions.lock().unwrap().values() {
+                s.end();
+            }
+        })
+        .await
+        .expect("server");
+}

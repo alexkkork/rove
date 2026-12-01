@@ -8,11 +8,15 @@
 //! exactly like the previously copied map: same keys, values and sorted order.
 use serde_json::{Map, Value};
 
+use super::small_map::SmallMap;
+
 type JsonMap = Map<String, Value>;
 
 #[derive(Clone, Default, Debug)]
 pub struct PropertyMap {
-    own: JsonMap,
+    /// Own values, exactly sized: most nodes own one or two values, and a
+    /// `Map` (B-tree) spends a ~640-byte leaf on even one entry.
+    own: SmallMap,
     /// Constructor catalog records (`{key: {"value": ..}}`). A record without
     /// a `value` was never copied, so it is not part of the map.
     defaults: Option<&'static JsonMap>,
@@ -28,7 +32,7 @@ impl PropertyMap {
 
     /// A map whose initial contents are the `value` of each catalog record.
     pub fn with_defaults(defaults: &'static JsonMap) -> Self {
-        Self { own: JsonMap::new(), defaults: Some(defaults), hidden: Box::default() }
+        Self { own: SmallMap::new(), defaults: Some(defaults), hidden: Box::default() }
     }
 
     /// The shared constructor records, if this map uses any.
@@ -83,7 +87,7 @@ impl PropertyMap {
     }
 
     /// Values set on this node, without the shared defaults.
-    pub fn own(&self) -> &JsonMap {
+    pub fn own(&self) -> &SmallMap {
         &self.own
     }
 
@@ -173,7 +177,7 @@ impl PropertyMap {
     /// Release spare storage when nothing of the node's own remains.
     pub fn shrink(&mut self) {
         if self.own.is_empty() {
-            self.own = JsonMap::new();
+            self.own = SmallMap::new();
         }
         if self.hidden.is_empty() {
             self.hidden = Box::default();
@@ -191,7 +195,7 @@ impl std::ops::Index<&str> for PropertyMap {
 
 impl From<JsonMap> for PropertyMap {
     fn from(own: JsonMap) -> Self {
-        Self { own, defaults: None, hidden: Box::default() }
+        Self { own: own.into(), defaults: None, hidden: Box::default() }
     }
 }
 

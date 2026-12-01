@@ -5,7 +5,14 @@ import "./styles/app.css";
 import "./styles/pages.css";
 import "./styles/tour.css";
 
-import { call, inApp } from "./lib/ipc";
+import { call, inApp, inWeb } from "./lib/ipc";
+import { localizeShortcutLabels } from "./lib/platform";
+
+// The window chrome differs by OS: on macOS the traffic lights sit over the
+// top bar; elsewhere the system draws its own title bar above the app.
+const ua = navigator.userAgent;
+document.documentElement.dataset.os = /Mac/.test(ua) ? "mac" : /Windows/.test(ua) ? "windows" : "linux";
+localizeShortcutLabels();
 
 if (inApp) {
   void call<string>("demo_mode").then(async (mode) => {
@@ -16,8 +23,12 @@ if (inApp) {
   });
 }
 
+// play.rove.wtf/reports: the owner's reports page instead of the app.
+const reportsPage = inWeb && location.pathname.replace(/\/+$/, "") === "/reports";
+const Root = reportsPage ? (await import("./pages/Reports")).Reports : App;
+
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <App />
+    <Root />
   </StrictMode>,
 );

@@ -1282,8 +1282,14 @@ fn engine_variant(
             b.extend(n.to_le_bytes());
             Ok(b)
         }
-        "$datetime" => {
-            let n = exact_integer(data, -17_987_443_200_000, 253_402_300_799_999)? as i64;
+        "$datetime" | "$datetime_us" => {
+            // The wire holds milliseconds; a microsecond DateTime sends its
+            // UnixTimestampMillis (truncated toward zero).
+            let n = if tag == "$datetime" {
+                exact_integer(data, -17_987_443_200_000, 253_402_300_799_999)?
+            } else {
+                exact_integer(data, -17_987_443_200_000_000, 253_402_300_799_999_999)? / 1000
+            };
             let mut b = vec![48];
             b.extend(n.to_le_bytes());
             Ok(b)

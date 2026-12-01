@@ -51,9 +51,19 @@ pub(crate) use pivots::attachments::{
     transform_property as attachment_transform_property, watch_signal as watch_attachment_signal,
 };
 pub(crate) fn joint_pose_changed(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<()> {
+    // 2D GUI and UI components never hold joints, parts or movers; games
+    // rebuild menus by reparenting thousands of them.
+    if world::is_a(ctx, id, "GuiBase2d") || world::is_a(ctx, id, "UIComponent") {
+        return Ok(());
+    }
     pivots::joint_poses::changed(lua, ctx, id, key)?;
     if key == "Parent" {
-        character_velocity::sync_movers(lua, ctx, false)?;
+        // A reparent can add or remove a body mover in the local character. Resolving the
+        // character costs a world lookup, so only reparents that touch it resync here;
+        // everything else is caught by the per-frame refresh.
+        if character_velocity::touches_local_character(ctx, id) {
+            character_velocity::sync_movers(lua, ctx, false)?;
+        }
         sync_tool_equip_parent(lua, ctx, id)?;
     }
     Ok(())
@@ -891,7 +901,18 @@ fn set_humanoid_pose_bool(
     let Value::Boolean(value) = value else {
         return Err(err(format!("{key} must be a boolean")));
     };
+    let was = world::get_property(ctx, id, key).ok().and_then(|v| v.as_bool()).unwrap_or(false);
     world::set_property(lua, ctx, id, key, json!(value))?;
+    // Sitting is a Humanoid state change: Seated, StateChanged and the
+    // Animate script's sit pose follow at once, as in Roblox.
+    if key == "Sit" && was != value {
+        let old = super::humanoid_state::observed(ctx, id)?.or(Some(8));
+        let next = if value { 13 } else { 8 };
+        if old != Some(next) {
+            world::set_engine_property(ctx, id, "__HumanoidStateFeedback", json!(next), None)?;
+            super::humanoid_state::emit(lua, ctx, id, old, next)?;
+        }
+    }
     Ok(true)
 }
 fn get_humanoid_pose_bool(
@@ -916,7 +937,7 @@ fn get_humanoid_state_signal(
     id: &str,
     key: &str,
 ) -> mlua::Result<Option<Value>> {
-    if class(ctx, id)? != "Humanoid" || !matches!(key, "StateChanged" | "Jumping" | "FreeFalling" | "Running" | "FallingDown" | "GettingUp" | "Ragdoll" | "PlatformStanding" | "Strafing" | "StateEnabledChanged" | "MoveToFinished") {
+    if class(ctx, id)? != "Humanoid" || !matches!(key, "StateChanged" | "Jumping" | "FreeFalling" | "Running" | "FallingDown" | "GettingUp" | "Ragdoll" | "PlatformStanding" | "Strafing" | "StateEnabledChanged" | "MoveToFinished" | "Seated" | "Climbing" | "Swimming" | "Died") {
         return Ok(None);
     }
     Ok(Some(super::signals::signal(lua, ctx, id, key)?))
@@ -1426,7 +1447,7 @@ fn get_tool_property(
         if !raw.is_null() {
             if key == "Grip" {
                 let cf = cframe_from_json_lenient(&raw)?;
-                return Ok(Some(Value::UserData(lua.create_userdata(cf)?)));
+                return Ok(Some(Value::UserData(lua.create_userdata(cf.to_f32())?)));
             }
             return world::value_from_json(lua, ctx, &raw).map(Some);
         }
@@ -1434,7 +1455,7 @@ fn get_tool_property(
     match key {
         "Grip" => {
             let cf = read_tool_grip(ctx, id);
-            Ok(Some(Value::UserData(lua.create_userdata(cf)?)))
+            Ok(Some(Value::UserData(lua.create_userdata(cf.to_f32())?)))
         }
         "GripPos" => {
             let cf = read_tool_grip(ctx, id);
@@ -1977,15 +1998,17 @@ pub fn apply_engine_poses(ctx: &WorldRef, batch: &Json) -> Result<Json, String> 
         .ok()
         .and_then(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned));
     let char_root = character_velocity::character_root_of_model(ctx, character);
-    if root_node.as_ref().is_none_or(|n| {
-        n.destroyed
-            || (!matches!(n.name.as_str(), "HumanoidRootPart" | "Torso" | "UpperTorso")
-                && primary.as_deref() != Some(root)
-                && char_root.as_deref() != Some(root))
-            || !is_basepart(ctx, root)
-            || !is_descendant_by_parent(ctx, root, character)
-    }) {
+    // The physics root is the character's assembly root: usually
+    // HumanoidRootPart, but games with custom colliders (Crossroads'
+    // cylinder colliders) root the assembly in another part of the model.
+    let _ = (&primary, &char_root);
+    if root_node.as_ref().is_none_or(|n| n.destroyed || !is_basepart(ctx, root)) {
         return Err("engine pose root is not HumanoidRootPart or Model.PrimaryPart".into());
+    }
+    // A root outside the character model (custom collider rigs weld one in
+    // from elsewhere) is not ours to pose: skip the frame without an error.
+    if !is_descendant_by_parent(ctx, root, character) {
+        return Ok(json!({"status":"foreign_root","frames_applied":0}));
     }
     let mut seen = std::collections::HashSet::new();
     let mut writes = Vec::new();

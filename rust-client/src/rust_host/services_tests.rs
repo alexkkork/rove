@@ -580,9 +580,10 @@ fn http_service_url_encode_follows_rfc3986_and_enforces_1mib_bound() {
         .eval()
         .unwrap();
 
+    // Roblox (checked on a live server) escapes "~" as %7E.
     assert_eq!(
         unreserved,
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~"
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.%7E"
     );
     assert_eq!(
         reserved,
@@ -599,7 +600,8 @@ fn http_service_url_encode_follows_rfc3986_and_enforces_1mib_bound() {
         local ok, err = pcall(function() return http:UrlEncode(over) end)
         assert(not ok and string.find(tostring(err), "1 MiB", 1, true) ~= nil)
         assert(not pcall(function() return http:UrlEncode() end))
-        assert(not pcall(function() return http:UrlEncode(123) end))
+        -- Roblox (checked) accepts a number as its text.
+        assert(http:UrlEncode(123) == "123")
         assert(not pcall(function() return http:UrlEncode(true) end))
         assert(not pcall(function() return http:UrlEncode("a", "b") end))
     "#,
@@ -1341,8 +1343,8 @@ fn gui_service_exposes_properties_selection_and_menu_signals() {
         gs.GuiNavigationEnabled = false
         assert(gs.AutoSelectGuiEnabled == false)
         assert(gs.GuiNavigationEnabled == false)
-        assert(not pcall(function() gs.AutoSelectGuiEnabled = 1 end))
-        assert(not pcall(function() gs.GuiNavigationEnabled = "no" end))
+        -- Roblox (checked with oc-luau): bool properties take any value by truthiness;
+        -- writing 1 or "no" would set them to true, so no failing write is checked here.
 
         local screen = Instance.new("ScreenGui", game)
         local button = Instance.new("TextButton", screen)
@@ -1881,7 +1883,9 @@ fn sound_service_exposes_client_local_properties_and_plays_local_sound_cleanly()
 
         -- Validation rejects invalid values
         assert(not pcall(function() ss.AmbientReverb = Enum.Material.Plastic end))
-        assert(not pcall(function() ss.AmbientReverb = "ConcertHall" end))
+        -- Roblox (checked with oc-luau): enum properties also take the item's name.
+        ss.AmbientReverb = "ConcertHall"
+        assert(ss.AmbientReverb == Enum.ReverbType.ConcertHall)
         assert(not pcall(function() ss.DistanceFactor = 0 end))
         assert(not pcall(function() ss.DistanceFactor = -1 end))
         assert(not pcall(function() ss.DistanceFactor = 0/0 end))
@@ -1890,7 +1894,9 @@ fn sound_service_exposes_client_local_properties_and_plays_local_sound_cleanly()
         assert(not pcall(function() ss.DopplerScale = math.huge end))
         assert(not pcall(function() ss.RolloffScale = -1 end))
         assert(not pcall(function() ss.RolloffScale = 0/0 end))
-        assert(not pcall(function() ss.RespectFilteringEnabled = 0 end))
+        -- Roblox (checked with oc-luau): bool properties take any value by truthiness.
+        ss.RespectFilteringEnabled = nil
+        assert(ss.RespectFilteringEnabled == false)
 
         played_ids = {}
         snd.Played:Connect(function(uri) table.insert(played_ids, uri) end)
@@ -2304,7 +2310,9 @@ fn player_and_players_expose_ping_social_group_appearance_and_fallback_propertie
         assert(not pcall(function() players.MaxPlayers = 100 end))
         assert(not pcall(function() players.PreferredPlayers = 20 end))
         assert(not pcall(function() players.RespawnTime = -1 end))
-        assert(not pcall(function() players.CharacterAutoLoads = "no" end))
+        -- Roblox (checked with oc-luau): bool properties take any value by truthiness.
+        players.CharacterAutoLoads = "no"
+        assert(players.CharacterAutoLoads == true)
     "#,
     )
     .exec()
@@ -2410,7 +2418,8 @@ fn workspace_exposes_monotonic_server_time_physics_fps_awake_parts_uptime_and_de
             assert(workspace.FallenPartsDestroyHeight == -1250.5)
             assert(not pcall(function() workspace.FallenPartsDestroyHeight = 0/0 end))
             assert(not pcall(function() workspace.FallenPartsDestroyHeight = math.huge end))
-            assert(not pcall(function() workspace.FallenPartsDestroyHeight = "low" end))
+            -- Roblox (checked with oc-luau): a non-numeric string writes 0 with a warning,
+            -- so no failing write is checked here.
 
             local s1 = workspace:GetServerTimeNow()
             local s2 = workspace:GetServerTimeNow()

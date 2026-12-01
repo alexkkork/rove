@@ -163,6 +163,9 @@ pub struct RobloxSession {
     cookie: Secret,
     csrf: HashMap<String, Secret>,
     transport: Box<dyn HttpTransport>,
+    /// The place this session plays: asset delivery checks a game's private
+    /// assets (its own animations ...) against the place, like Roblox's client.
+    asset_place_id: Option<u64>,
 }
 impl fmt::Debug for RobloxSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -196,7 +199,13 @@ impl RobloxSession {
             cookie: Secret(cookie.to_owned()),
             csrf: HashMap::new(),
             transport,
+            asset_place_id: None,
         })
+    }
+    /// Send `Roblox-Place-Id` with asset delivery requests.
+    pub fn with_asset_place(mut self, place_id: u64) -> Self {
+        self.asset_place_id = Some(place_id).filter(|id| *id > 0);
+        self
     }
 
     pub fn request(
@@ -241,6 +250,9 @@ impl RobloxSession {
             ];
             if body.is_some() {
                 headers.push(("Content-Type".into(), "application/json".into()));
+            }
+            if let Some(place) = self.asset_place_id.filter(|_| host == "assetdelivery.roblox.com") {
+                headers.push(("Roblox-Place-Id".into(), place.to_string()));
             }
             if let Some(token) = self.csrf.get(host) {
                 headers.push(("X-CSRF-TOKEN".into(), token.expose().to_owned()));

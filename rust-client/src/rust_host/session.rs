@@ -16,6 +16,25 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// How long an executed script may run between two yields. Tools written for executors
+/// pace themselves against a 30-second watchdog (a place saver yields every ten seconds),
+/// so a shorter limit here cuts them off in the middle of their work. The script still
+/// runs in 5 ms slices, so the client keeps going underneath it; this only bounds a
+/// script that never yields at all.
+const AUTHORED_RUN_LIMIT: Duration = Duration::from_secs(30);
+/// How long a resumable executed script runs in one frame before the engine takes the frame
+/// back. Roblox runs a script until it yields; a slice much shorter than a busy frame kept a
+/// place-saving script (which yields only every few seconds) at a few percent of the engine
+/// thread, so saving a large live game took many minutes. Scripts that yield sooner (most,
+/// and every per-frame loop) are unaffected. `ROVE_SCRIPT_SLICE_MS` (1-200) overrides it.
+const AUTHORED_SLICE_MS: u64 = 50;
+fn authored_slice_ms() -> u64 {
+    std::env::var("ROVE_SCRIPT_SLICE_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| (1..=200).contains(value))
+        .unwrap_or(AUTHORED_SLICE_MS)
+}
 const MAX_SOURCE: usize = 100 * 1024 * 1024;
 const MAX_SNAPSHOT: usize = 8 * 1024 * 1024;
 const MAX_REQUEST: usize = 608 * 1024 * 1024;
@@ -259,9 +278,11 @@ impl Drop for Vm {
                 .unwrap_or_default();
             eprintln!("MEMORY_DIAG_SNAPSHOT {}", Json::Object(snapshot_keys));
             // Which classes are fully materialized, and how big the records are.
-            let mut by_class: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+            let mut by_class: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
             for node in w.nodes.materialized_values() {
-                *by_class.entry(node.class_name.as_str()).or_default() += 1;
+                // local = created here (Instance.new, Clone); received = expanded server record.
+                let origin = if node.projected.is_some() { "received" } else if node.server_owned { "server" } else { "local" };
+                *by_class.entry(format!("{}/{origin}", node.class_name)).or_default() += 1;
             }
             let mut top: Vec<_> = by_class.into_iter().collect();
             top.sort_by(|a, b| b.1.cmp(&a.1));
@@ -382,13 +403,16 @@ impl Vm {
     ) -> Result<u64, String> {
         // The current request bounds the first resume. Later polls may grant
         // a full 5 ms slice even if execute originally requested only 1 ms.
-        let slice = if resumable { 5 } else { budget };
-        let policy = scheduler::TaskPolicy::new(
+        let slice = if resumable { authored_slice_ms() } else { budget };
+        let mut policy = scheduler::TaskPolicy::new(
             Duration::from_millis(slice),
-            Duration::from_millis(if resumable { 2000 } else { budget }),
+            if resumable { AUTHORED_RUN_LIMIT } else { Duration::from_millis(budget) },
             resumable,
         )
         .map_err(|e| e.to_string())?;
+        if resumable {
+            policy.non_yielding_limit = AUTHORED_RUN_LIMIT;
+        }
         let policy = super::authored_budget::from_environment(policy)?;
         let environment = function.environment();
         let thread = scheduler::enqueue_with_policy(&self.lua, function, args, policy)
@@ -694,8 +718,9 @@ impl Vm {
         if std::env::var_os("ROVE_NO_PRUNE").is_some() {
             return;
         }
+        // Each pass scans every record; 1 s still releases up to PER_CALL parts a second.
         let now = Instant::now();
-        if now.duration_since(self.last_prune) < Duration::from_millis(250) {
+        if now.duration_since(self.last_prune) < Duration::from_millis(1000) {
             return;
         }
         self.last_prune = now;
@@ -925,7 +950,7 @@ impl Vm {
         response["actor_message_drops"] =
             json!(super::actors::dropped_messages(&self.lua).map_err(|e| e.to_string())?);
         response["signal_diagnostics"] =
-            json!(signals::diagnostics(&self.lua).map_err(|e| e.to_string())?);
+            json!(signals::periodic_diagnostics(&self.lua, Instant::now()).map_err(|e| e.to_string())?);
         response["idle_control"] = super::idle::report(&self.lua, Instant::now());
         response["script_runtime"] = script_status;
         response["runtime_thread_integrity"] = thread_integrity;

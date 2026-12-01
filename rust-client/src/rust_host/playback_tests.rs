@@ -337,6 +337,7 @@ fn animation_response_drives_keyframe_and_marker_signals() {
     complete_animation_requests(&lua, &json!([{"reference":reference,"clip":clip}])).unwrap();
     let track = Rc::new(RefCell::new(TrackState {
         id: "track-test".into(),
+        name: "Animation".into(),
         world: ctx.clone(),
         animator: "humanoid".into(),
         animation: "animation".into(),

@@ -21,7 +21,13 @@ browser frontend use the same bounded host request/response protocol.
 `GetPartBoundsInRadius`, `GetPartsInPart` and `ArePartsTouchingOthers` use
 occupied primitive and decoded mesh geometry, with current-world updates,
 `RaycastParams` / `OverlapParams` (`:AddToFilter` and separated per-type
-fields), hypothetical poses and shape growth.
+fields), hypothetical poses and shape growth. Sparse `4x4x4`-stud `Terrain`
+voxels (`WorldToCell`, `WorldToCellPreferSolid`, `WorldToCellPreferEmpty`,
+`CellToWorld`, `CellCenterToWorld`, `FillBlock`, `FillBall`, `FillCylinder`,
+`FillWedge`, `FillRegion`, `ReplaceMaterial`, `ReadVoxels`, `WriteVoxels`,
+`Clear` and `CountCells`, `0 B` idle RAM when unused) participate directly in
+3D DDA raycasts (honoring `IgnoreWater`), shape sweeps, spatial overlap
+queries and local physics collisions.
 See [part collision queries](spatial-queries.md) for supported geometry and limits.
 
 `PathfindingService` (`CreatePath`, `FindPathAsync`, `ComputeRawPathAsync`,
@@ -45,16 +51,29 @@ paired with `fireproximityprompt`, `fireclickdetector`, `firetouchinterest` and
 `TeleportToPlaceInstance`, `TeleportToPrivateServer`, `TeleportAsync`,
 `TeleportPartyAsync`, `GetLocalPlayerTeleportData`, `SetTeleportSetting`,
 `GetTeleportSetting`, `SetTeleportGui`, `GetTeleportGui`, `TeleportOptions` and
-bounded `teleport_requests` effects), `PolicyService`
+bounded `teleport_requests` effects), `MarketplaceService`
+(`UserOwnsGamePassAsync`, `PlayerOwnsAsset`, `PlayerOwnsBundle`,
+`GetProductInfo`, `GetDeveloperProductsAsync` and purchase prompt signals),
+`BadgeService` (`UserHasBadgeAsync`, `GetBadgeInfoAsync`), `GroupService`
+(`GetGroupsAsync`, `GetGroupInfoAsync`), `Lighting` (`GetMinutesAfterMidnight`,
+`SetMinutesAfterMidnight`, bidirectional `ClockTime` / `TimeOfDay` sync,
+`GetSunDirection`, `GetMoonDirection`, `GetMoonPhase`), `Chat`
+(`FilterStringAsync`, `FilterStringForBroadcast`, `CanUserChatAsync`,
+`CanUsersChatAsync`, `Chat`), `SocialService` (`CanSendGameInviteAsync`,
+`PromptGameInvite`), `AvatarEditorService` (`SearchCatalog`), `PhysicsService`
+(collision-group registration and collidability), `PolicyService`
 (`GetPolicyInfoForPlayerAsync`), `UserService` (`GetUserInfosByUserIdsAsync`
 over live `Players`), `Players` / `Player` (`GetNetworkPing`, `IsFriendsWith`,
 `IsInGroup`, `GetRankInGroup`, `GetRoleInGroup`, `HasAppearanceLoaded`,
-`ClearCharacterAppearance`, `OnTeleport`), `Workspace` (`GetServerTimeNow`,
+`ClearCharacterAppearance`, `OnTeleport`), `DataModel` (`BindToClose`,
+`GetJobsInfo`, `GetObjects`, `HttpGet`/`HttpGetAsync`, `HttpPost`/`HttpPostAsync`),
+`Workspace` (`GetServerTimeNow`,
 `GetRealPhysicsFPS`, `GetNumAwakeParts`, `DistributedGameTime`,
 `FallenPartsDestroyHeight`, `StepPhysics`), `LogService` (`MessageOut`,
 bounded `GetLogHistory`, `ClearOutput`), `Debris` (`AddItem` tick queue),
 `StarterGui` (`SetCoreGuiEnabled`, `GetCoreGuiEnabled`, `CoreGuiChangedSignal`,
-`SetCore`, `GetCore`), `GuiService`, `CollectionService` (non-materializing
+`SetCore`, `GetCore`), `GuiService` (`GetScreenResolution`, `SelectedObject`,
+`AutoSelectGuiEnabled`, insets/mutators), `CollectionService` (non-materializing
 tag queries) and `HttpService` (`JSONEncode`, `JSONDecode`, RFC 4122 v4
 `GenerateGUID`, RFC 3986 `UrlEncode`).
 
@@ -63,14 +82,22 @@ Bounded in-VM physics simulation (`local_physics.rs`) exposes
 `setphysicsenabled` and `isphysicsenabled`) alongside an `O(1)` zero-allocation
 idle fast exit during per-frame stepping. When active, it steps unanchored
 rigid welded assemblies, legacy `BodyMover`s (`BodyVelocity`, `BodyPosition`,
-`BodyGyro`, `BodyForce`, `BodyThrust`, `BodyAngularVelocity`), modern
-constraints (`LinearVelocity`, `VectorForce`, `AlignPosition`,
-`AlignOrientation`, `AngularVelocity`, `Torque`), standalone `Humanoid`
+`BodyGyro`, `BodyForce`, `BodyThrust`, `BodyAngularVelocity`), modern mover and
+mechanical constraints (`LinearVelocity`, `VectorForce`, `AlignPosition`,
+`AlignOrientation`, `AngularVelocity`, `Torque`, `SpringConstraint`,
+`RopeConstraint`, `RodConstraint`, `HingeConstraint`, `PrismaticConstraint`,
+`NoCollisionConstraint`), standalone `Humanoid`
 controllers (`Move`, `MoveTo` with `MoveToFinished`, `Jump`, zero-gravity
-`Flying`), AABB ground/wall collisions and `Touched`/`TouchEnded` signals.
-`BasePart` also supports `ApplyImpulse`, `ApplyAngularImpulse` and
-`ApplyImpulseAtPosition`, while `Humanoid` adds `TakeDamage` (honoring
-`ForceField`), `EquipTool`, `UnequipTools` and `FloorMaterial`. Character and
+`Flying`), `CustomPhysicalProperties` restitution bounce and Coulomb friction,
+static/dynamic AABB and sparse `Terrain` voxel collisions,
+`Workspace.FallenPartsDestroyHeight` void cleanup, and `Touched`/`TouchEnded`
+signals. `BasePart` and `Model` also support `ApplyImpulse`,
+`ApplyAngularImpulse`, `ApplyImpulseAtPosition`, `GetJoints`, `BreakJoints`,
+`CanCollideWith` and `Resize`, while `Tool` (`Activate`, `Deactivate`,
+`Equipped`/`Unequipped`, bidirectional `Grip` basis sync) and `Humanoid`
+(`TakeDamage` honoring `ForceField`, `EquipTool`, `UnequipTools`,
+`GetAccessories`, `AddAccessory`, `RemoveAccessories` and `FloorMaterial`)
+cover character equipment and accessories. Character and
 model transforms decode all 24 wire `rotation_id` shorthands and 6-byte packed
 quaternions, Gram-Schmidt orthonormalize `f32`-drifted rotations, support R6
 `Torso`/`UpperTorso` root fallbacks, forward `BodyVelocity`/`LinearVelocity`
@@ -99,13 +126,20 @@ Actor VMs.
 
 [Camera projection](camera-projection.md) uses the host display, device/core
 insets and each camera's current pose and lens. Perspective projection and
-screen rays, active/inactive viewport state, FOV modes and atomic lens edits
-run in Rust and propagate to Actor VMs. `PlayerGui` and `CoreGui` also expose
-`BasePlayerGui:GetGuiObjectsAtPosition`, honoring visibility, rotation and
-`ClipsDescendants`.
+screen rays, `GetPartsObscuringTarget` wallchecks, `GetLargestCutoffDistance`
+Poppercam occlusion, `GetRenderCFrame`, `PanUnits`/`TiltUnits`/`Zoom`,
+`Interpolate`, active/inactive viewport state, FOV modes and atomic lens edits
+run in Rust without materializing untouched `ProjectedNode` stubs and propagate
+to Actor VMs. `PlayerGui` and `CoreGui` expose
+`BasePlayerGui:GetGuiObjectsAtPosition`, honoring visibility, rotation,
+`ClipsDescendants`, `UIScale`, `UISizeConstraint`, `UIAspectRatioConstraint`,
+`UIListLayout`, `UIGridLayout`, `UIPageLayout` and `UITableLayout`.
 
 Actors keep separate Luau states and share the configured aggregate VM
-memory budget. Their remote request IDs are routed back to the issuing VM;
+memory budget, with Parallel Luau thread state (`task.desynchronize`,
+`task.synchronize`, `isparallel`), `getactors`, `run_on_actor`, and cross-VM
+`create_comm_channel` / `get_comm_channel` `BindableEvent` bridges. Their
+remote request IDs are routed back to the issuing VM;
 unknown or mismatched responses do not complete a waiter. World metadata
 changes emit the same service and loaded-state signals as the old host.
 
@@ -178,7 +212,11 @@ In particular:
   `isnetworkowner`, `getproperties`, `gethiddenproperties`,
   `gethiddenproperty` / `sethiddenproperty`, `firetouchinterest` /
   `firetouchtransmitter`, immediate `fireproximityprompt` skip, `stepphysics`,
-  `setphysicsenabled` / `isphysicsenabled`),
+  `setphysicsenabled` / `isphysicsenabled`, `isparallel`, `getactors`,
+  `run_on_actor`, `create_comm_channel` / `get_comm_channel`, `saveinstance` /
+  `saveplace` `.rbxlx`/`.rbxmx` serialization paired with `DataModel:GetObjects` /
+  `GetObjects`, `HttpPost` / `HttpPostAsync` / `httppost`, `getfflag` /
+  `setfflag`, `messagebox`),
   LZ4 raw-block compression (`lz4compress` / `lz4decompress`), local
   cryptography (`crypt.hex`, streaming RFC 2104 `crypt.hmac`, RFC 2898
   `crypt.pbkdf2` / `crypt.derive`, SHA-2/SHA-3/Keccak/BLAKE2/BLAKE3 `crypt.hash`,
@@ -204,11 +242,14 @@ local CoreGui root, so UI children use the existing instance and rendering paths
 threads, including inherited task/coroutine context; changing the thread identity
 number does not change its origin. `debug.getinfo().is_vararg` uses numeric 0/1.
 
-Long authored workloads can explicitly set `ROVE_SCRIPT_CPU_MS` (1..300000)
-and optionally `ROVE_SCRIPT_NONYIELDING_MS` (1..30000, capped at the total).
-The second setting requires the first. These host settings opt authored source
-jobs into 5 ms resumable slices with a bounded cumulative execution budget;
-child tasks inherit their owner's policy. Ordinary limits remain unchanged.
+An executed script that resumes across frames may run for 30 seconds between
+two yields, the watchdog that tools written for executors pace themselves
+against (a place saver yields every ten seconds). It still runs in
+5 ms slices, so the client keeps going underneath it; only a script that never
+yields is stopped. Long authored workloads can set `ROVE_SCRIPT_CPU_MS`
+(1..300000) and optionally `ROVE_SCRIPT_NONYIELDING_MS` (1..30000, capped at
+the total) for other limits. The second setting requires the first. Child
+tasks inherit their owner's policy.
 Non-yieldable callbacks still have a hard deadline, and a callback that reaches
 it is terminated instead of being replayed. Waiting time is excluded from the
 execution budget. These limits are separate from the CLI's wall-clock timeout.
@@ -217,25 +258,31 @@ Live CLI reports include the runtime's bounded event history alongside the
 final script status. Output dropped by that history remains explicitly marked;
 neither process completion nor a partial log establishes a passing test score.
 
-Verified locally on 2026-11-27 on macOS arm64 (1,905 default / 1,909
+Verified locally on 2026-11-28 on macOS arm64 (1,948 default / 1,952
 `embedded-worker` tests across `client-core` (259), `rust-runtime-sys` (8),
 `animation-codec` (7), `terminal` (46 default / 50 `embedded-worker`) and
-`rust-client` (1,585) with zero failures and zero compiler warnings, including
+`rust-client` (1,628) with zero failures and zero compiler warnings, including
 the `allocator_ownership` check). The default release build runs `hello.luau`
-(`0.011 s`, `13.6 MiB` peak memory footprint, `24.4 MiB` max RSS) and all 19
-checks in `rust-host-smoke.luau` (`0.041 s` `elapsed_seconds`, `14.2 MiB` peak
-memory footprint, `26.4 MiB` max RSS). On
+(`0.006 s`, `13.9 MiB` peak memory footprint, `25.1 MiB` max RSS) and all 20
+checks in `rust-host-smoke.luau` (`0.065 s` `elapsed_seconds`, `16.0 MiB` peak
+memory footprint, `28.9 MiB` max RSS, including temporary child `ActorVm`
+execution). On
 `memory_bench`, 50,000 received parts run at `33.3 MiB` peak footprint idle
 (`35.4 MiB` / `0.056 s` folder-batched `Position.X` walk, `52.4 MiB` / `0.066 s`
-full `GetDescendants` walk) and 100,000 received parts run at `52.2 MiB` peak
-footprint idle (`55.6 MiB` / `0.123 s` folder-batched walk, `91.3 MiB` /
-`0.159 s` full `GetDescendants` walk; see [startup memory](startup-memory.md)).
+full `GetDescendants` walk) and 100,000 received parts run at `52.1 MiB` peak
+footprint idle (`62.6 MiB` RSS, `483 B/node`, zero startup bloat; `55.6 MiB` /
+`0.123 s` folder-batched walk, `95.7 MiB` / `0.62 s` full `GetDescendants`
+walk; see [startup memory](startup-memory.md)).
 The smoke covers local construction/mass, property resets, canonical Instance
 identity, handles, engine type names, settings, signal tuples, 3D obstacle
 pathfinding, `CFrame` and datatype helpers, `SharedTable` iteration, local
 engine services, `UDim2` tween and `Sound` state, executor/crypto/`Drawing`
-helpers, and local physics/impulses, player/character teleports,
-`setsimulationradius`, `TeleportService` and `Workspace:GetServerTimeNow()`.
+helpers, local physics/impulses, player/character teleports,
+`setsimulationradius`, `TeleportService`, `Workspace:GetServerTimeNow()`,
+Parallel Luau + `Actor` / `CommChannel` bridges, `saveinstance` + `GetObjects`
+XML round-trips, `Terrain` voxels + `Raycast`, `Camera:GetPartsObscuringTarget`,
+`Tool`/`Accessory`/`Resize`/`BreakJoints`, `SpringConstraint`/`RopeConstraint`,
+`MarketplaceService`/`Lighting`, and `UIPageLayout`/`UIAspectRatioConstraint`.
 
 ```sh
 ./bin/cargo test --locked --manifest-path rust-client/Cargo.toml --lib --tests -- --test-threads=1

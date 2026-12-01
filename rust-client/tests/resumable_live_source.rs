@@ -82,7 +82,7 @@ fn opted_in_finite_authored_work_resumes_across_five_ms_polls() {
 }
 
 #[test]
-fn opted_in_non_yielding_loop_still_hits_the_existing_two_second_cap() {
+fn opted_in_non_yielding_loop_is_stopped_at_the_thirty_second_cap() {
     let mut runtime = runtime();
     let started = Instant::now();
     let first = runtime
@@ -100,7 +100,7 @@ fn opted_in_non_yielding_loop_still_hits_the_existing_two_second_cap() {
     // This cap counts execution inside the VM, not time spent sleeping or
     // waiting for the host scheduler. Leave wall-clock headroom on busy CI
     // machines, and check the actual execution counter on every active poll.
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(120);
     let mut result = completed(&first, job_id);
     let mut response = first;
     while result.is_none() && Instant::now() < deadline {
@@ -111,8 +111,9 @@ fn opted_in_non_yielding_loop_still_hits_the_existing_two_second_cap() {
         for row in response["job_diagnostics"].as_array().unwrap() {
             if row["job_id"].as_u64() == Some(job_id) {
                 let execution_ms = row["execution_ms"].as_f64().unwrap();
+                // One 5 ms slice may end just past the cap before the job is stopped.
                 assert!(
-                    execution_ms <= 2000.0,
+                    execution_ms <= 30_100.0,
                     "non-yielding job remained active beyond its CPU cap: {row}"
                 );
             }

@@ -15,10 +15,11 @@ fn protected_calls_convert_native_callback_errors_to_strings() {
         .unwrap();
     let raw: MultiValue = lua.load("return pcall(native_failure)").eval().unwrap();
     assert_eq!(raw.front(), Some(&Value::Boolean(false)));
-    let Some(Value::Error(error)) = raw.get(1) else {
-        panic!("Rust callback failure was not returned as mlua::Value::Error: {raw:?}");
+    // Like a Luau C function's error: the bare message as a string.
+    let Some(Value::String(message)) = raw.get(1) else {
+        panic!("Rust callback failure was not raised as a string: {raw:?}");
     };
-    assert!(error.to_string().contains("native callback failed"));
+    assert_eq!(message.to_str().unwrap(), "native callback failed");
     errors::install(&lua).unwrap();
     lua.load(
         r#"

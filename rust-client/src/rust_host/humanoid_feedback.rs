@@ -68,6 +68,10 @@ fn prepare<'a>(ctx: &WorldRef, feedback: &'a Json) -> mlua::Result<Option<Observ
             Ok(number)
         })
         .transpose()?;
+    // A seated humanoid stays Seated while the simulation reports it standing
+    // or falling in place (Humanoid.Sit is the client's own state).
+    let seated = property(ctx, id, "Sit").ok().and_then(|v| v.as_bool()).unwrap_or(false);
+    let state = state.map(|state| if seated && matches!(state, 5 | 8) { 13 } else { state });
     let old_state = if state.is_some() {
         humanoid_state::observed(ctx, id)?
     } else {
@@ -166,7 +170,20 @@ fn commit(lua: &Lua, ctx: &WorldRef, o: &Observation<'_>) -> mlua::Result<()> {
         }
     }
     if let Some((input, sequence)) = o.move_input { humanoid_move_observation::apply(lua, ctx, o.id, input, sequence)?; }
-    if let Some(speed) = o.speed.filter(|v| Some(*v) != o.old_speed) {
+    // Roblox order: the state change (StateChanged, FreeFalling(false) ...)
+    // first, then Running, so the Animate script ends on idle/walk after a
+    // landing instead of re-entering its fall pose.
+    if let Some(state) = o.state {
+        humanoid_state::emit(lua, ctx, o.id, o.old_state, state)?;
+    }
+    // Running fires when the speed changes and, like Roblox, whenever the
+    // humanoid enters the Running state (landing at speed 0 after a jump),
+    // which is what returns the Animate script from its fall pose.
+    let entered_running = o.state == Some(8) && o.old_state.is_some_and(|old| old != 8 && old != 13);
+    let running_speed = o.speed.filter(|v| Some(*v) != o.old_speed).or_else(|| {
+        entered_running.then(|| o.speed.or(o.old_speed).unwrap_or(0.0))
+    });
+    if let Some(speed) = running_speed {
         signals::fire(
             lua,
             ctx,
@@ -174,9 +191,6 @@ fn commit(lua: &Lua, ctx: &WorldRef, o: &Observation<'_>) -> mlua::Result<()> {
             "Running",
             MultiValue::from_vec(vec![Value::Number(speed)]),
         )?;
-    }
-    if let Some(state) = o.state {
-        humanoid_state::emit(lua, ctx, o.id, o.old_state, state)?;
     }
     for &(sequence, reached) in &o.move_to_finished {
         let cursor = ctx.borrow().nodes.get(o.id)

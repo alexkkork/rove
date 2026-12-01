@@ -198,7 +198,7 @@ pub(super) fn finite_cframe_arg(lua: &Lua, value: &Value) -> mlua::Result<CFrame
                 "spatial query CFrame must fit finite Vector3 coordinates",
             ));
         }
-        return Ok(CFrameValue::new(cf.position, cf.rotation));
+        return Ok(CFrameValue::new(cf.position, super::orthonormal_rotation(cf.rotation)));
     }
     drop(cf);
     finite_frame(&values::to_json(lua, value)?)
@@ -364,6 +364,30 @@ impl Body {
                 scale3(actual_size, 0.5),
                 kind,
             ))
+        }
+    }
+    /// A part being tested against (not the query's own part). Roblox never
+    /// fails a query because of a nearby part, so a MeshPart whose collision
+    /// mesh Rove has not decoded (or an unknown part class) answers as its
+    /// oriented bounding box instead of failing the whole query.
+    fn load_candidate(
+        ctx: &WorldRef,
+        id: &str,
+        pose: Option<CFrameValue>,
+        size: Option<V3>,
+        work: &mut usize,
+    ) -> mlua::Result<Self> {
+        match Self::load(ctx, id, pose.clone(), size, work) {
+            Err(e) if e.to_string().contains("collision geometry is unavailable") => {
+                let frame = finite_frame(&world::get_property(ctx, id, "CFrame")?)?;
+                let actual_frame = pose.unwrap_or(frame);
+                let actual_size = match size {
+                    Some(s) => s,
+                    None => point(&world::get_property(ctx, id, "Size")?)?,
+                };
+                Ok(Self::primitive(actual_frame, scale3(actual_size, 0.5), 1))
+            }
+            other => other,
         }
     }
     fn mesh(vertices: Vec<V3>, data: &Json, center: V3, work: &mut usize) -> mlua::Result<Self> {
@@ -876,7 +900,7 @@ fn get_parts(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
                         {
                             continue;
                         }
-                        let target = Body::load(ctx, candidate, None, None, &mut work)?;
+                        let target = Body::load_candidate(ctx, candidate, None, None, &mut work)?;
                         if overlap(&source, &target, tolerance, &mut work)? {
                             matched.push(candidate);
                         }
@@ -1060,7 +1084,7 @@ fn are_parts_touching_others(
                     continue;
                 }
                 let s = point(&world::get_property_from_world(&world, candidate, "Size")?)?;
-                let b = Body::load(ctx, candidate, None, None, &mut work)?;
+                let b = Body::load_candidate(ctx, candidate, None, None, &mut work)?;
                 (s, b)
             }
         };
@@ -1096,7 +1120,7 @@ fn are_parts_touching_others(
                     if cand_default_shrunk.is_none() {
                         let shrunk = cand_size.map(|s| (s - overlap_ignored).max(0.));
                         cand_default_shrunk =
-                            Some(Body::load(ctx, candidate, None, Some(shrunk), &mut work)?);
+                            Some(Body::load_candidate(ctx, candidate, None, Some(shrunk), &mut work)?);
                     }
                     let tgt_shrunk = cand_default_shrunk.as_ref().unwrap();
                     if overlap_beyond(
@@ -1133,7 +1157,7 @@ fn are_parts_touching_others(
                 Some(size_a),
                 &mut work,
             )?;
-            let body_b = Body::load(ctx, candidate, None, Some(size_b), &mut work)?;
+            let body_b = Body::load_candidate(ctx, candidate, None, Some(size_b), &mut work)?;
             if overlap_beyond(
                 src_unshrunk,
                 &cand_unshrunk,
@@ -1563,7 +1587,7 @@ fn sweep_world(
                                 }
                             }
                         } else {
-                            let target = Body::load(ctx, candidate, None, None, &mut work)?;
+                            let target = Body::load_candidate(ctx, candidate, None, None, &mut work)?;
                             if let Some(hit) = sweep(source, &target, motion, cur_limit, &mut work)?
                             {
                                 if better(hit.distance, candidate, &best) {

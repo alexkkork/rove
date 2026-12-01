@@ -1,0 +1,36 @@
+[package]
+name = "rove-web"
+version = "0.1.0"
+edition = "2021"
+description = "Rove on the web: the desktop app's engine behind an HTTP + WebSocket API, one private session per visitor"
+publish = false
+
+# Standalone: not part of any parent workspace.
+[workspace]
+
+[[bin]]
+name = "rove-web"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.7", features = ["ws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "signal"] }
+tower-http = { version = "0.6", features = ["cors", "limit"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+aes-gcm = "0.10"
+rand = "0.8"
+keyring = "3"
+base64 = "0.22"
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+uuid = { version = "1", features = ["v4"] }
+futures = "0.3"
+url = "2"
+sha2 = "0.10"
+# Client side of the WebSocket relay to the previous rove-web (rolling deploys).
+tokio-tungstenite = "0.24"
+
+[profile.release]
+codegen-units = 4
+opt-level = 3

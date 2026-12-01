@@ -1053,8 +1053,9 @@ impl PacketParser<'_> {
                     .properties
                     .get(property_id)
                     .ok_or_else(|| WireError::new("Invalid schema property index"))?;
-                let (value, compact_key) =
-                    self.direct_property_value(r, property.type_id, compressed, true)?;
+                let (value, compact_key) = self
+                    .direct_property_value(r, property.type_id, compressed, true)
+                    .map_err(|e| WireError::new(format!("{} ({}.{} type {}, after {:?})", e, class.name, property.name, property.type_id, properties.keys().last())))?;
                 properties.insert(property.name.clone(), value);
                 update_pending_compact(&mut pending_compact, &property.name, compact_key);
             }
@@ -1699,7 +1700,8 @@ impl PacketParser<'_> {
                 property.type_id,
                 true,
                 !matches!(property.name.as_str(), "Name" | "Parent"),
-            )?;
+            )
+            .map_err(|e| WireError::new(format!("{e} (change {} type {})", property.name, property.type_id)))?;
             if let Some((key, force_bytes)) = compact_key {
                 compact_property = Some((property.name.clone(), key, force_bytes));
             }
@@ -2416,13 +2418,16 @@ impl PacketParser<'_> {
             }
             61 => match r.varuint(32)? {
                 0 => Value::Null,
-                1 => read_content_id_value(r, self.schema, compressed)?,
+                // Content's Uri is a plain length-prefixed string, not the
+                // prefix-compressed ContentId form (live MeshPart.MeshContent:
+                // 0x38 then 56 bytes of "https://assetdelivery...").
+                1 => read_content_id_value(r, self.schema, false)?,
                 2 => key_to_value(read_key(r)?),
                 3 => {
                     let len = r.count(16 * 1024 * 1024)?;
                     bytes_or_text(r.take(len)?)
                 }
-                _ => return Err(WireError::new("Unsupported content marker")),
+                other => return Err(WireError::new(format!("Unsupported content marker {other} at {}", r.position()))),
             },
             63 => {
                 let count = r.i8()?;
@@ -2522,10 +2527,15 @@ impl PacketParser<'_> {
             return Err(WireError::new("Value nesting exceeds limit"));
         }
         let kind = r.u8()?;
-        if kind == 7 {
-            let _enum_id = r.u16()?;
+        let enum_id = if kind == 7 { Some(r.u16()?) } else { None };
+        let mut value = self.value(r, kind, false, depth, preserve_variants)?;
+        // A remote EnumItem names its enum on the wire (properties know it
+        // from the schema). Keep it so scripts get a real EnumItem.
+        if let (Some(id), Some(n)) = (enum_id, value.as_u64()) {
+            if let Some(desc) = self.schema.enums.get(usize::from(id)) {
+                value = json!({"$enum": {"type": desc.name, "value": n}});
+            }
         }
-        let value = self.value(r, kind, false, depth, preserve_variants)?;
         if preserve_variants {
             Ok(json!({"$remote_variant":{"type":kind,"value":value}}))
         } else {
@@ -2583,7 +2593,9 @@ pub(crate) fn compact_position(r: &mut Reader<'_>) -> Result<[Value; 3], WireErr
     } else if b <= 0x57 {
         65535.0
     } else {
-        2097151.0
+        // Roblox's reader divides by 2097200 here, not 2^21 - 1
+        // (RBX::Network compact Vector3, sub_104DC7C78).
+        2097200.0
     };
     let scale = 2f64.powi(i32::from(b >> 3));
     Ok(xyz.map(|v| json!((f64::from(v) / divisor) * scale)))
@@ -2620,7 +2632,7 @@ fn read_content_id_value(
     let prefix = schema
         .strings
         .get(index)
-        .ok_or_else(|| WireError::new("Invalid content prefix index"))?
+        .ok_or_else(|| WireError::new(format!("Invalid content prefix index {index} (marker {marker:#x}, {} prefixes)", schema.strings.len())))?
         .as_str();
     if marker & 1 != 0 {
         let mut num_buf = [0u8; 24];

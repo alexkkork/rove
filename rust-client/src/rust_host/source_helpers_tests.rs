@@ -622,7 +622,8 @@ fn saveinstance_and_getobjects_roundtrip_hierarchy_refs_properties_and_options()
         ls.Name = "Controller"
         ls.Source = "local status = 'ready & <ok>'\nreturn status"
 
-        local savedPath = saveinstance(model, { FilePath = "models/fortress.rbxmx" })
+        -- Rove's own writer; plain saveinstance runs UniversalSynSaveInstance.
+        local savedPath = saveinstance(model, { FilePath = "models/fortress.rbxmx", Native = true })
         assert(savedPath == "models/fortress.rbxmx")
         assert(isfile("models/fortress.rbxmx"))
 
@@ -719,7 +720,7 @@ fn saveinstance_and_getobjects_roundtrip_hierarchy_refs_properties_and_options()
                 n += 1
             end
         end
-        assert(not pcall(saveinstance, model, { FilePath = "models/over_quota.rbxmx" }))
+        assert(not pcall(saveinstance, model, { FilePath = "models/over_quota.rbxmx", Native = true }))
         return true
     "#,
         )
@@ -869,4 +870,208 @@ fn http_post_forwards_post_request_headers_and_isolates_executor_closures() {
     assert_eq!(values[1].as_string().unwrap().to_str().unwrap(), "ack:hello-post");
     super::super::host_io_bindings::close(&lua);
     server.join().unwrap();
+}
+
+#[test]
+fn workspace_dir_persists_files_across_clients_and_sees_outside_edits() {
+    let dir = std::env::temp_dir().join(format!("rove-ws-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::env::set_var("ROVE_WORKSPACE_DIR", &dir);
+    {
+        let (lua, _) = test_lua();
+        lua.load(r#"
+            makefolder("saves/old")
+            writefile("saves/a.txt", "one")
+            appendfile("saves/a.txt", "+two")
+            writefile("saves/old/gone.txt", "x")
+            delfolder("saves/old")
+        "#).exec().unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(dir.join("saves/a.txt")).unwrap(), "one+two");
+    assert!(!dir.join("saves/old").exists());
+    // A second client (a new VM) starts with the saved files.
+    let (lua, _) = test_lua();
+    assert_eq!(lua.load(r#"return readfile("saves/a.txt")"#).eval::<String>().unwrap(), "one+two");
+    // An edit made outside the client (the web file browser) shows up.
+    std::fs::write(dir.join("saves/b.txt"), "from the browser").unwrap();
+    std::fs::remove_file(dir.join("saves/a.txt")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert_eq!(lua.load(r#"return readfile("saves/b.txt")"#).eval::<String>().unwrap(), "from the browser");
+    assert!(!lua.load(r#"return isfile("saves/a.txt")"#).eval::<bool>().unwrap());
+    std::env::remove_var("ROVE_WORKSPACE_DIR");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn saveinstance_writes_every_property_as_the_type_studio_loads() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use md5::Digest as _;
+
+    // What a live client holds for replicated instances: SharedString and BinaryString
+    // values as text (or `$bytes_hex`), replication-only twins of saved properties, an enum
+    // as a plain number, and an empty classic content id next to its newer twin. Studio
+    // refused a place saved from these ("Invalid type conversion from string to SharedString").
+    let identity = json!([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+    let block = "CSGPHS\0\0\0\0BLOCK";
+    let attributes = "\u{1}\0\0\0\u{2}\0\0\0hp\u{3}\u{1}";
+    let leg = |id: &str, name: &str| {
+        json!({
+            "id": id, "class_name": "MeshPart", "name": name, "parent": "rig",
+            "properties": {
+                "PhysicalConfigData": block,
+                "PhysicsData": { "$bytes_hex": "00ff10" },
+                "MeshContent": "rbxassetid://3112043745",
+                "MeshId": "",
+                "TextureID": "rbxassetid://77",
+                "CollisionGroupReplicate": "Players",
+                "AttributesReplicate": attributes,
+                "Color3uint8": { "$color3": [1.0, 0.5, 0.0] },
+                "Material": 256,
+                "RenderFidelityReplicate": 1,
+                "Reflectance": 0,
+                "Transparency": 0.5,
+                "NetworkIsSleeping": true,
+                "ReplicationPV": { "$cframe": { "position": [9.0, 9.0, 9.0], "rotation": identity } },
+                "Size": { "$vector3": [1.0, 2.0, 3.0] },
+                "CFrame": { "$cframe": { "position": [4.0, 5.0, 6.0], "rotation": identity } }
+            }
+        })
+    };
+    let lua = Lua::new();
+    let world = Rc::new(RefCell::new(
+        World::from_snapshot(
+            &json!({
+                "version": 1, "sequence": 1,
+                "services": { "Workspace": "ws" },
+                "nodes": [
+                    { "id": "game", "class_name": "DataModel", "name": "Game", "parent": null, "properties": {} },
+                    { "id": "ws", "class_name": "Workspace", "name": "Workspace", "parent": "game", "properties": {} },
+                    { "id": "rig", "class_name": "Model", "name": "Rig", "parent": "ws", "properties": {
+                        "ModelMeshData": "",
+                        "SlimHash": "slim-bytes",
+                        "WorldPivotData": { "$cframe": { "position": [1.0, 2.0, 3.0], "rotation": identity } }
+                    } },
+                    leg("leg1", "LeftLeg"),
+                    leg("leg2", "RightLeg"),
+                    { "id": "vol", "class_name": "NumberValue", "name": "Volume", "parent": "rig", "properties": { "Value": 3 } },
+                    { "id": "count", "class_name": "IntValue", "name": "Count", "parent": "rig", "properties": { "Value": 7.0 } }
+                ]
+            }),
+            None,
+        )
+        .unwrap(),
+    ));
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler).unwrap();
+    super::super::install_bindings(&lua, &world).unwrap();
+    let xml: String = lua
+        .load(r#"return saveinstance(workspace.Rig, { FilePath = "rig.rbxmx", ReturnString = true })"#)
+        .eval()
+        .unwrap();
+    super::super::host_io_bindings::close(&lua);
+
+    let has = |needle: &str| xml.contains(needle);
+    let key = |bytes: &[u8]| STANDARD.encode(md5::Md5::digest(bytes));
+
+    // SharedString properties: a key in the instance, the bytes once in the table.
+    let block_key = key(block.as_bytes());
+    let slim_key = key(b"slim-bytes");
+    assert_eq!(xml.matches(&format!("<SharedString name=\"PhysicalConfigData\">{block_key}</SharedString>")).count(), 2);
+    assert!(has(&format!("<SharedString name=\"SlimHash\">{slim_key}</SharedString>")));
+    assert_eq!(
+        xml.matches(&format!("<SharedString md5=\"{block_key}\">{}</SharedString>", STANDARD.encode(block))).count(),
+        1,
+        "{xml}"
+    );
+    assert!(has(&format!("<SharedString md5=\"{slim_key}\">{}</SharedString>", STANDARD.encode("slim-bytes"))));
+    let table = xml.find("\t<SharedStrings>\n").expect("shared string table");
+    assert!(table > xml.rfind("</Item>").unwrap());
+    assert!(xml[table..].ends_with("\t</SharedStrings>\n</roblox>\n"));
+    // An empty SharedString is left out, and none is ever written as text.
+    assert!(!has("ModelMeshData"));
+    assert!(!has("<string name=\"PhysicalConfigData\"") && !has("<string name=\"SlimHash\""));
+
+    // BinaryString: base64, from text or raw bytes; attributes under their saved name.
+    assert!(has("<BinaryString name=\"PhysicsData\">AP8Q</BinaryString>"));
+    assert!(has(&format!("<BinaryString name=\"AttributesSerialize\">{}</BinaryString>", STANDARD.encode(attributes))));
+
+    // Replication-only names are saved under the name Studio loads, or not at all.
+    assert!(has("<string name=\"CollisionGroup\">Players</string>"));
+    assert!(has("<token name=\"RenderFidelity\">1</token>"));
+    for gone in ["Replicate", "ReplicationPV", "NetworkIsSleeping", "Archivable"] {
+        assert!(!has(gone), "{gone} should not be saved");
+    }
+
+    // Content: the newer type as <uri>, the classic one as <url>. The two names of one
+    // address always carry the same address: Studio refuses a file in which they differ.
+    assert!(has("<Content name=\"MeshContent\"><uri>rbxassetid://3112043745</uri></Content>"));
+    assert!(has("<Content name=\"TextureID\"><url>rbxassetid://77</url></Content>"));
+    assert!(has("<Content name=\"MeshId\"><url>rbxassetid://3112043745</url></Content>"));
+    assert!(!has("<url></url>") && !has("<url/>"));
+
+    // Enums, packed colours, optional CFrames and numbers by their declared type.
+    assert!(has("<token name=\"Material\">256</token>"));
+    assert!(has("<Color3uint8 name=\"Color3uint8\">4294934528</Color3uint8>"));
+    assert!(has("<OptionalCoordinateFrame name=\"WorldPivotData\">\n"));
+    assert!(has("<CFrame>\n") && has("</CFrame>\n") && has("</OptionalCoordinateFrame>\n"));
+    assert!(has("<float name=\"Reflectance\">0</float>"));
+    assert!(has("<float name=\"Transparency\">0.5</float>"));
+    assert!(has("<double name=\"Value\">3</double>"));
+    assert!(has("<int64 name=\"Value\">7</int64>"));
+    assert!(has("<Vector3 name=\"Size\"><X>1</X><Y>2</Y><Z>3</Z></Vector3>"));
+    assert!(has("<CoordinateFrame name=\"CFrame\">"));
+}
+
+#[test]
+fn saveinstance_too_big_with_shared_strings_is_saved_without_them() {
+    // A part whose collision data alone is bigger than the (lowered) size limit.
+    let big = "CSGPHS".to_owned() + &"x".repeat(60_000);
+    let lua = Lua::new();
+    let world = Rc::new(RefCell::new(
+        World::from_snapshot(
+            &json!({
+                "version": 1, "sequence": 1,
+                "services": { "Workspace": "ws" },
+                "nodes": [
+                    { "id": "game", "class_name": "DataModel", "name": "Game", "parent": null, "properties": {} },
+                    { "id": "ws", "class_name": "Workspace", "name": "Workspace", "parent": "game", "properties": {} },
+                    { "id": "rock", "class_name": "MeshPart", "name": "Rock", "parent": "ws", "properties": {
+                        "PhysicalConfigData": big,
+                        "MeshContent": "rbxassetid://1",
+                        "Size": { "$vector3": [4.0, 4.0, 4.0] }
+                    } }
+                ]
+            }),
+            None,
+        )
+        .unwrap(),
+    ));
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler).unwrap();
+    super::super::install_bindings(&lua, &world).unwrap();
+    let save = |options: &str| -> mlua::Result<String> {
+        lua.load(format!("return saveinstance(workspace.Rock, {{ FilePath = 'rock.rbxmx', ReturnString = true{options} }})"))
+            .eval()
+    };
+
+    // It fits: the data is saved.
+    let full = save("").unwrap();
+    assert!(full.contains("<SharedString name=\"PhysicalConfigData\">") && full.contains("\t<SharedStrings>\n"));
+    assert!(full.len() > 80_000);
+
+    // IgnoreSharedStrings leaves it out on request.
+    let light = save(", IgnoreSharedStrings = true").unwrap();
+    assert!(!light.contains("SharedString") && light.contains("<Content name=\"MeshContent\"><uri>rbxassetid://1</uri></Content>"));
+    assert!(light.len() < 4_000, "{}", light.len());
+
+    // Too big for the limit: saved without the data instead of failing.
+    rbx_xml::set_xml_limit(20_000);
+    let reduced = save("").unwrap();
+    assert_eq!(reduced, light);
+    // Too big even without it: a clear error, not a truncated file.
+    rbx_xml::set_xml_limit(300);
+    let error = save("").unwrap_err().to_string();
+    assert!(error.contains("saveinstance XML output exceeds 96 MiB limit"), "{error}");
+    rbx_xml::set_xml_limit(rbx_xml::MAX_XML_BYTES);
+    super::super::host_io_bindings::close(&lua);
 }

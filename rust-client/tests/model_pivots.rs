@@ -246,7 +246,7 @@ fn invalid_transforms_receivers_and_external_primaries_do_not_mutate() {
     } do assert(not pcall(call));same(p.CFrame,before) end
     local outside=part(workspace,CFrame.new(90,0,0));m.PrimaryPart=outside
     assert(not pcall(function() m:PivotTo(CFrame.new()) end));same(p.CFrame,before)
-    m:Destroy();assert(not pcall(function() m:GetPivot() end))
+    m:Destroy();assert(pcall(function() return m:GetPivot() end)) -- Roblox reads a destroyed model's last pivot
 "#);
 }
 
@@ -350,4 +350,20 @@ fn shipped_pivot_smoke_runs_through_the_official_vm() {
         Some(12.),
         "{result}"
     );
+}
+
+#[test]
+fn destroyed_models_answer_pivot_reads_but_refuse_moves() {
+    run(r#"
+    local d=Instance.new("Model",workspace);part(d,CFrame.new(5,0,0))
+    near(d:GetPivot().X,5);d:Destroy()
+    local ok,v=pcall(function() return d.WorldPivot end);assert(ok and typeof(v)=="CFrame",tostring(v))
+    ok,v=pcall(function() return d:GetPivot() end);assert(ok and typeof(v)=="CFrame",tostring(v))
+    assert(not pcall(function() d:PivotTo(CFrame.new()) end))
+    assert(not pcall(function() d.WorldPivot=CFrame.new() end))
+    local e=Instance.new("Model",workspace);part(e,CFrame.new(1,0,0));e.WorldPivot=CFrame.new(7,0,0)
+    e:Destroy();near(e.WorldPivot.X,7);near(e:GetPivot().X,7)
+    local f=Instance.new("Model",workspace);local fp=part(f,CFrame.new(9,0,0));f.PrimaryPart=fp
+    f:Destroy();assert(pcall(function() return f:GetPivot() end))
+"#);
 }

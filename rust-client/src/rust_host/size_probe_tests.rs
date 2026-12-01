@@ -75,15 +75,25 @@ fn prune_far_drops_only_pristine_far_parts() {
         assert!(world.borrow().nodes.peek(id).is_some());
     }
 
+    world.borrow().nodes.take_changes();
+    let before = world.borrow().nodes.epoch();
     let pruned = world.borrow_mut().nodes.prune_far(Some([0., 0., 0.]), 512., 100);
     assert_eq!(pruned, 2);
+    // Pruning moves the epoch and logs exactly the pruned ids, not an overflow.
+    assert_ne!(world.borrow().nodes.epoch(), before);
+    let mut changed: Vec<String> = world.borrow().nodes.take_changes().expect("logged ids")
+        .into_iter().map(String::from).collect();
+    changed.sort();
+    assert_eq!(changed, ["far", "far_mesh"]);
     // Near and non-geometry Folder keep wrappers; far Part and MeshPart drop back to projected stubs.
     assert!(world.borrow().nodes.peek("near").is_some());
     assert!(world.borrow().nodes.peek("far_folder").is_some());
     assert!(world.borrow().nodes.peek("far").is_none());
     assert!(world.borrow().nodes.peek("far_mesh").is_none());
-    // Second pass is a no-op.
+    // Second pass is a no-op and leaves the epoch alone.
+    let before = world.borrow().nodes.epoch();
     assert_eq!(world.borrow_mut().nodes.prune_far(Some([0., 0., 0.]), 512., 100), 0);
+    assert_eq!(world.borrow().nodes.epoch(), before);
 }
 
 #[test]

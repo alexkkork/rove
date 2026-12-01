@@ -12,30 +12,38 @@ pub struct Vector2 {
     pub y: f64,
 }
 impl Vector2 {
+    /// Roblox stores Vector2 components as 32-bit floats, so
+    /// `Vector2.new(0.1, 0).X` is 0.10000000149011612 (scripts and
+    /// obfuscators rely on it).
     pub fn new(x: f64, y: f64) -> Self {
-        Self { x, y }
+        Self { x: x as f32 as f64, y: y as f32 as f64 }
     }
     fn magnitude(self) -> f64 {
-        self.x.hypot(self.y)
+        // Roblox: sqrtf(x*x + y*y) in float32.
+        let (x, y) = (self.x as f32, self.y as f32);
+        (x * x + y * y).sqrt() as f64
     }
 }
 pub fn push_vector2(lua: &Lua, x: f64, y: f64) -> Result<AnyUserData> {
     lua.create_userdata(Vector2::new(x, y))
 }
-fn vector2_result(lua: &Lua, x: f64, y: f64) -> Result<AnyUserData> {
-    if !x.is_finite() || !y.is_finite() {
-        return Err(mlua::Error::RuntimeError(
-            "Vector2 result must be finite".into(),
-        ));
-    }
-    lua.create_userdata(Vector2::new(x, y))
-}
 impl fmt::Display for Vector2 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut buf = [0u8; 160];
-        let s = format_c_numbers(&mut buf, &[self.x, self.y], 17);
-        f.write_str(s)
+        f.write_str(&vector2_text(self.x, self.y))
     }
+}
+/// Roblox prints Vector2 (32-bit floats) with 9 significant digits
+/// ("0.100000001, 1"), and NaN or infinite components as NAN, INF and -INF.
+fn vector2_text(x: f64, y: f64) -> String {
+    let one = |v: f64| {
+        if v.is_finite() {
+            let mut buf = [0u8; 64];
+            format_c_numbers(&mut buf, &[v], 9).to_owned()
+        } else {
+            super::cframe::roblox_float_text_caps(v)
+        }
+    };
+    format!("{}, {}", one(x), one(y))
 }
 fn format_c_numbers<'a>(buf: &'a mut [u8], values: &[f64], precision: i32) -> &'a str {
     let mut offset = 0usize;
@@ -81,183 +89,131 @@ impl UserData for Vector2 {
                 lua.create_userdata(if m == 0.0 {
                     Self::new(f64::NAN, f64::NAN)
                 } else {
-                    Self::new(v.x / m, v.y / m)
+                    {
+                        let inv = 1.0f32 / (m as f32);
+                        Self::new(((v.x as f32) * inv) as f64, ((v.y as f32) * inv) as f64)
+                    }
                 })
             });
         }
     }
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         m.add_meta_method(MetaMethod::ToString, |lua, v, ()| {
-            let mut buf = [0u8; 160];
-            let s = format_c_numbers(&mut buf, &[v.x, v.y], 17);
-            lua.create_string(s.as_bytes())
+            lua.create_string(vector2_text(v.x, v.y))
         });
         m.add_meta_method(MetaMethod::NewIndex, |_, _, (k, _): (Value, Value)| {
             Err::<(), _>(mlua::Error::RuntimeError(format!(
                 "Vector2 values are immutable ({k:?})"
             )))
         });
-        m.add_meta_method(MetaMethod::Add, |lua, a, b: AnyUserData| {
-            let b = b.borrow::<Self>()?;
-            vector2_result(lua, a.x + b.x, a.y + b.y)
+        // Roblox: "invalid argument #1 (Vector2 expected, got Vector3)" when
+        // the left operand is the wrong one, #2 for the right one.
+        m.add_meta_function(MetaMethod::Add, |lua, args: mlua::MultiValue| {
+            let (a, b) = (v2_operand(lua, &args, 0)?, v2_operand(lua, &args, 1)?);
+            push_vector2(lua, a.x + b.x, a.y + b.y)
         });
-        m.add_meta_method(MetaMethod::Sub, |lua, a, b: AnyUserData| {
-            let b = b.borrow::<Self>()?;
-            vector2_result(lua, a.x - b.x, a.y - b.y)
+        m.add_meta_function(MetaMethod::Sub, |lua, args: mlua::MultiValue| {
+            let (a, b) = (v2_operand(lua, &args, 0)?, v2_operand(lua, &args, 1)?);
+            push_vector2(lua, a.x - b.x, a.y - b.y)
         });
-        m.add_meta_function(MetaMethod::Mul, |lua, (a, b): (Value, Value)| {
-            match (a, b) {
-                (Value::UserData(a), Value::UserData(b)) => {
-                    let a = a.borrow::<Self>()?;
-                    let b = b.borrow::<Self>()?;
-                    vector2_result(lua, a.x * b.x, a.y * b.y)
-                }
-                (Value::UserData(a), Value::Number(n)) => {
-                    let a = a.borrow::<Self>()?;
-                    if !n.is_finite() {
-                        return Err(mlua::Error::RuntimeError(
-                            "multiplier must be finite".into(),
-                        ));
-                    }
-                    vector2_result(lua, a.x * n, a.y * n)
-                }
-                (Value::UserData(a), Value::Integer(n)) => {
-                    let a = a.borrow::<Self>()?;
-                    let n = n as f64;
-                    vector2_result(lua, a.x * n, a.y * n)
-                }
-                (Value::Number(n), Value::UserData(b)) => {
-                    let b = b.borrow::<Self>()?;
-                    if !n.is_finite() {
-                        return Err(mlua::Error::RuntimeError(
-                            "multiplier must be finite".into(),
-                        ));
-                    }
-                    vector2_result(lua, n * b.x, n * b.y)
-                }
-                (Value::Integer(n), Value::UserData(b)) => {
-                    let b = b.borrow::<Self>()?;
-                    let n = n as f64;
-                    vector2_result(lua, n * b.x, n * b.y)
-                }
-                _ => Err(mlua::Error::RuntimeError(
-                    "Vector2 multiplication expects a Vector2 and number or Vector2".into(),
-                )),
-            }
-        });
-        for (meta, floor_div) in [(MetaMethod::Div, false), (MetaMethod::IDiv, true)] {
+        // Multiplication and division take a Vector2 and a Vector2 or number
+        // (numeric strings convert); NaN, infinite results and division by
+        // zero are allowed.
+        for (meta, verb, op) in [
+            (MetaMethod::Mul, "multiply", 0u8),
+            (MetaMethod::Div, "divide", 1u8),
+            (MetaMethod::IDiv, "floor divide", 2u8),
+        ] {
             m.add_meta_function(meta, move |lua, (a, b): (Value, Value)| {
-                let finish = |x: f64, y: f64| {
-                    if floor_div {
-                        vector2_result(lua, x.floor(), y.floor())
-                    } else {
-                        vector2_result(lua, x, y)
+                let operand = |v: &Value| -> Option<(f64, f64)> {
+                    if let Value::UserData(ud) = v {
+                        return ud.borrow::<Self>().ok().map(|v| (v.x, v.y));
                     }
+                    super::arg_cast::to_number(lua, Some(v)).map(|n| (n, n))
                 };
-                match (a, b) {
-                    (Value::UserData(a), Value::UserData(b)) => {
-                        let a = a.borrow::<Self>()?;
-                        let b = b.borrow::<Self>()?;
-                        if b.x == 0.0 || b.y == 0.0 {
-                            return Err(mlua::Error::RuntimeError(
-                                "Vector2 divisor components must be nonzero".into(),
-                            ));
-                        }
-                        finish(a.x / b.x, a.y / b.y)
+                let scalar = |v: &Value| !matches!(v, Value::UserData(_));
+                match (operand(&a), operand(&b)) {
+                    (Some((ax, ay)), Some((bx, by))) if !(scalar(&a) && scalar(&b)) => {
+                        // In float32, like Roblox: Vector2.new(0, 3) * 1.0000001
+                        // is 3.0000004768371582, and a Vector2 divided by a
+                        // number is multiplied by its reciprocal
+                        // (Vector2.new(41, 0) / 41 is 0.99999994).
+                        let by_scalar = op == 1 && scalar(&b);
+                        let f = |p: f64, q: f64| {
+                            let (p, q) = (p as f32, q as f32);
+                            (match op {
+                                0 => p * q,
+                                1 if by_scalar => p * (1.0 / q),
+                                1 => p / q,
+                                _ => (p / q).floor(),
+                            }) as f64
+                        };
+                        push_vector2(lua, f(ax, bx), f(ay, by))
                     }
-                    (Value::UserData(a), Value::Number(n)) if n.is_finite() && n != 0.0 => {
-                        let a = a.borrow::<Self>()?;
-                        finish(a.x / n, a.y / n)
-                    }
-                    (Value::UserData(a), Value::Integer(n)) if n != 0 => {
-                        let a = a.borrow::<Self>()?;
-                        let n = n as f64;
-                        finish(a.x / n, a.y / n)
-                    }
-                    (Value::Number(n), Value::UserData(b)) if n.is_finite() => {
-                        let b = b.borrow::<Self>()?;
-                        if b.x == 0.0 || b.y == 0.0 {
-                            return Err(mlua::Error::RuntimeError(
-                                "Vector2 divisor components must be nonzero".into(),
-                            ));
-                        }
-                        finish(n / b.x, n / b.y)
-                    }
-                    (Value::Integer(n), Value::UserData(b)) => {
-                        let b = b.borrow::<Self>()?;
-                        if b.x == 0.0 || b.y == 0.0 {
-                            return Err(mlua::Error::RuntimeError(
-                                "Vector2 divisor components must be nonzero".into(),
-                            ));
-                        }
-                        let n = n as f64;
-                        finish(n / b.x, n / b.y)
-                    }
-                    _ => Err(mlua::Error::RuntimeError(
-                        "Vector2 divisor must be nonzero".into(),
-                    )),
+                    _ => Err(mlua::Error::RuntimeError(format!(
+                        "attempt to {verb} a Vector2 with an incompatible value type or nil"
+                    ))),
                 }
             });
         }
-        m.add_meta_method(MetaMethod::Unm, |lua, a, ()| {
-            vector2_result(lua, -a.x, -a.y)
-        });
+        m.add_meta_method(MetaMethod::Unm, |lua, a, ()| push_vector2(lua, -a.x, -a.y));
         m.add_meta_method(MetaMethod::Eq, |_, a, b: AnyUserData| {
             Ok(b.borrow::<Self>()
                 .map(|b| a.x == b.x && a.y == b.y)
                 .unwrap_or(false))
         });
-        for name in ["Dot", "dot"] {
-            m.add_method(name, |_, a, b: AnyUserData| {
-                let b = b.borrow::<Self>()?;
-                Ok(a.x * b.x + a.y * b.y)
-            });
-        }
-        for name in ["Cross", "cross"] {
-            m.add_method(name, |_, a, b: AnyUserData| {
-                let b = b.borrow::<Self>()?;
-                Ok(a.x * b.y - a.y * b.x)
-            });
-        }
+        // Dot, Cross and Lerp are reflection-bound: "Argument 2 missing or
+        // nil", "Unable to cast double to Vector2", and a float alpha that
+        // takes booleans and strtod strings ("0.5x" is 0.5).
+        m.add_function("Dot", |lua, args: mlua::MultiValue| {
+            let (a, b) = (v2_reflect(lua, &args, 0)?, v2_reflect(lua, &args, 1)?);
+            Ok(((a.x as f32) * (b.x as f32) + (a.y as f32) * (b.y as f32)) as f64)
+        });
+        m.add_function("Cross", |lua, args: mlua::MultiValue| {
+            let (a, b) = (v2_reflect(lua, &args, 0)?, v2_reflect(lua, &args, 1)?);
+            Ok(((a.x as f32) * (b.y as f32) - (a.y as f32) * (b.x as f32)) as f64)
+        });
         for name in ["Lerp", "lerp"] {
-            m.add_method(name, |lua, a, (b, t): (AnyUserData, f64)| {
-                if !t.is_finite() {
-                    return Err(mlua::Error::RuntimeError("alpha must be finite".into()));
-                }
-                let b = b.borrow::<Self>()?;
-                vector2_result(lua, a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+            m.add_function(name, |lua, args: mlua::MultiValue| {
+                let (a, b) = (v2_reflect(lua, &args, 0)?, v2_reflect(lua, &args, 1)?);
+                let t32 = super::arg_cast::reflect_float(lua, &args, 2)?;
+                // float32, like Roblox: a + (b - a) * t.
+                let l = |p: f64, q: f64| ((p as f32) + ((q as f32) - (p as f32)) * t32) as f64;
+                push_vector2(lua, l(a.x, b.x), l(a.y, b.y))
             });
         }
-        m.add_method("Angle", |_, a, (b, signed): (AnyUserData, Option<Value>)| {
-            let signed = match signed {
-                None | Some(Value::Nil) => false,
-                Some(Value::Boolean(flag)) => flag,
-                Some(_) => {
-                    return Err(mlua::Error::RuntimeError(
-                        "Vector2:Angle signed flag must be a boolean".into(),
-                    ))
-                }
+        // The other methods check their arguments Luau-style.
+        m.add_function("Angle", |lua, args: mlua::MultiValue| {
+            if args.len() < 2 {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "Invalid number of arguments: {}, Vector2.Angle expects 2 or 3.",
+                    args.len()
+                )));
+            }
+            let (a, b) = (v2_check(lua, &args, 0, "Angle")?, v2_check(lua, &args, 1, "Angle")?);
+            let signed = if args.len() >= 3 {
+                super::arg_cast::check_boolean(lua, &args, 2, "Angle")?
+            } else {
+                false
             };
-            let b = b.borrow::<Self>()?;
             let v = (a.x * b.y - a.y * b.x).atan2(a.x * b.x + a.y * b.y);
             Ok((if signed { v } else { v.abs() }) as f32 as f64)
         });
-        m.add_method("Abs", |lua, a, ()| {
-            vector2_result(lua, a.x.abs(), a.y.abs())
-        });
-        m.add_method("Floor", |lua, a, ()| {
-            vector2_result(lua, a.x.floor(), a.y.floor())
-        });
-        m.add_method("Ceil", |lua, a, ()| {
-            vector2_result(lua, a.x.ceil(), a.y.ceil())
-        });
-        m.add_method("Sign", |lua, a, ()| {
-            vector2_result(lua, sign(a.x), sign(a.y))
-        });
-        m.add_method("FuzzyEq", |_, a, (b, eps): (AnyUserData, Option<f64>)| {
-            let b = b.borrow::<Self>()?;
-            let e = eps.unwrap_or(1e-5);
-            if !e.is_finite() || e.abs() > 0.1 {
+        m.add_function("FuzzyEq", |lua, args: mlua::MultiValue| {
+            if args.len() < 2 {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "Invalid number of arguments: {}, Vector2.FuzzyEq expects 2 or 3.",
+                    args.len()
+                )));
+            }
+            let (a, b) = (v2_check(lua, &args, 0, "FuzzyEq")?, v2_check(lua, &args, 1, "FuzzyEq")?);
+            let e = if args.len() >= 3 {
+                super::arg_cast::check_number(lua, &args, 2, "FuzzyEq")?
+            } else {
+                1e-5
+            };
+            // NaN passes the check (and then matches only equal components).
+            if e.abs() > 0.1 {
                 return Err(mlua::Error::RuntimeError(
                     "The eps value provided to FuzzyEq should be a small positive value <= 0.1"
                         .into(),
@@ -265,30 +221,50 @@ impl UserData for Vector2 {
             }
             Ok(fuzzy(a.x, b.x, e.abs()) && fuzzy(a.y, b.y, e.abs()))
         });
-        m.add_method("Min", |lua, a, others: mlua::MultiValue| {
-            let mut v = *a;
-            for o in &others {
-                let Value::UserData(ud) = o else {
-                    return Err(mlua::Error::RuntimeError("Vector2 expected".into()));
-                };
-                let o = ud.borrow::<Self>()?;
-                v.x = v.x.min(o.x);
-                v.y = v.y.min(o.y);
-            }
-            lua.create_userdata(v)
-        });
-        m.add_method("Max", |lua, a, others: mlua::MultiValue| {
-            let mut v = *a;
-            for o in &others {
-                let Value::UserData(ud) = o else {
-                    return Err(mlua::Error::RuntimeError("Vector2 expected".into()));
-                };
-                let o = ud.borrow::<Self>()?;
-                v.x = v.x.max(o.x);
-                v.y = v.y.max(o.y);
-            }
-            lua.create_userdata(v)
-        });
+        for (name, maximum) in [("Min", false), ("Max", true)] {
+            m.add_function(name, move |lua, args: mlua::MultiValue| {
+                let mut v = v2_check(lua, &args, 0, name)?;
+                for i in 1..args.len() {
+                    let o = v2_check(lua, &args, i, name)?;
+                    // Replaced unless strictly better: a NaN in either
+                    // operand comes from the argument.
+                    let pick = |r: f64, b: f64| {
+                        let keep = if maximum { b < r } else { b > r };
+                        if keep { r } else { b }
+                    };
+                    v = Vector2 { x: pick(v.x, o.x), y: pick(v.y, o.y) };
+                }
+                lua.create_userdata(v)
+            });
+        }
+        for (name, op) in [
+            ("Abs", f64::abs as fn(f64) -> f64),
+            ("Floor", f64::floor),
+            ("Ceil", f64::ceil),
+            ("Sign", sign),
+        ] {
+            m.add_function(name, move |lua, args: mlua::MultiValue| {
+                let a = v2_check(lua, &args, 0, name)?;
+                push_vector2(lua, op(a.x), op(a.y))
+            });
+        }
+    }
+}
+fn v2_reflect(lua: &Lua, args: &mlua::MultiValue, index: usize) -> Result<Vector2> {
+    super::arg_cast::reflect_userdata::<Vector2>(lua, args, index, "Vector2")
+}
+fn v2_check(lua: &Lua, args: &mlua::MultiValue, index: usize, function: &str) -> Result<Vector2> {
+    super::arg_cast::check_userdata::<Vector2>(lua, args, index, function, "Vector2")
+}
+/// An operand of Vector2 + and -.
+fn v2_operand(lua: &Lua, args: &mlua::MultiValue, index: usize) -> Result<Vector2> {
+    match args.get(index) {
+        Some(Value::UserData(ud)) if ud.borrow::<Vector2>().is_ok() => Ok(*ud.borrow::<Vector2>()?),
+        other => Err(mlua::Error::RuntimeError(format!(
+            "invalid argument #{} (Vector2 expected, got {})",
+            index + 1,
+            super::world::luau_typeof(lua, other.unwrap_or(&Value::Nil))
+        ))),
     }
 }
 fn sign(v: f64) -> f64 {
@@ -312,6 +288,12 @@ pub struct Color3 {
     pub b: f64,
 }
 impl Color3 {
+    /// Roblox stores Color3 components as float32: Color3.new(0.1, 0, 0).R
+    /// is 0.10000000149011612.
+    pub fn to_f32(self) -> Self {
+        let f = |v: f64| if v.is_finite() { v as f32 as f64 } else { v };
+        Color3 { r: f(self.r), g: f(self.g), b: f(self.b) }
+    }
     fn valid(self) -> bool {
         self.r.is_finite() && self.g.is_finite() && self.b.is_finite()
     }
@@ -347,6 +329,10 @@ impl UserData for Color3 {
         f.add_field_method_get("R", |_, v| Ok(v.r));
         f.add_field_method_get("G", |_, v| Ok(v.g));
         f.add_field_method_get("B", |_, v| Ok(v.b));
+        // Roblox also answers to lowercase r, g and b.
+        f.add_field_method_get("r", |_, v| Ok(v.r));
+        f.add_field_method_get("g", |_, v| Ok(v.g));
+        f.add_field_method_get("b", |_, v| Ok(v.b));
     }
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         m.add_meta_method(MetaMethod::ToString, |lua, v, ()| {
@@ -362,36 +348,40 @@ impl UserData for Color3 {
         m.add_meta_method(MetaMethod::Eq, |_, a, b: AnyUserData| {
             Ok(b.borrow::<Self>().map(|b| a == &*b).unwrap_or(false))
         });
-        m.add_method("Lerp", |lua, a, (b, t): (AnyUserData, f64)| {
-            let b = *b.borrow::<Self>()?;
-            let a = crate::engine_color3::Color3Value {
-                r: a.r,
-                g: a.g,
-                b: a.b,
-            };
-            let b = crate::engine_color3::Color3Value {
-                r: b.r,
-                g: b.g,
-                b: b.b,
-            };
-            let c = crate::engine_color3::lerp(a, b, t)
-                .map(|c| Self {
-                    r: c.r,
-                    g: c.g,
-                    b: c.b,
-                })
-                .ok_or_else(|| {
-                    mlua::Error::RuntimeError("Color3 components must be finite".into())
-                })?;
-            if !c.valid() {
+        // Lerp is reflection-bound ("Argument 2 missing or nil", "Unable to
+        // cast double to Color3", a float alpha that takes booleans and
+        // strtod strings); NaN and infinite results are allowed.
+        for name in ["Lerp", "lerp"] {
+            m.add_function(name, |lua, args: mlua::MultiValue| {
+                let a = super::arg_cast::reflect_userdata::<Self>(lua, &args, 0, "Color3")?;
+                let b = super::arg_cast::reflect_userdata::<Self>(lua, &args, 1, "Color3")?;
+                let t = super::arg_cast::reflect_float(lua, &args, 2)?;
+                // In float32: a + (b - a) * t.
+                let l = |p: f64, q: f64| {
+                    let (p, q) = (p as f32, q as f32);
+                    (p + (q - p) * t) as f64
+                };
+                lua.create_userdata(Self { r: l(a.r, b.r), g: l(a.g, b.g), b: l(a.b, b.b) })
+            });
+        }
+        // ToHSV clamps each component to [0, 1] first (Roblox warns "color
+        // values must be within the range of [0, 1]"); NaN stays NaN.
+        m.add_function("ToHSV", |lua, args: mlua::MultiValue| {
+            let c = super::arg_cast::check_userdata::<Self>(lua, &args, 0, "ToHSV", "Color3")?;
+            let clamp = |v: f64| if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v };
+            Ok(Self { r: clamp(c.r), g: clamp(c.g), b: clamp(c.b) }.hsv())
+        });
+        m.add_function("ToHex", |lua, args: mlua::MultiValue| {
+            let c = super::arg_cast::check_userdata::<Self>(lua, &args, 0, "ToHex", "Color3")?;
+            // Out-of-range components clamp (inf is "ff"); NaN has no hex code.
+            if c.r.is_nan() || c.g.is_nan() || c.b.is_nan() {
                 return Err(mlua::Error::RuntimeError(
-                    "Color3 components must be finite".into(),
+                    "Unable to convert color to valid hex code".into(),
                 ));
             }
-            lua.create_userdata(c)
+            let clamp = |v: f64| v.clamp(0.0, 1.0);
+            lua.create_string(Self { r: clamp(c.r), g: clamp(c.g), b: clamp(c.b) }.hex_bytes())
         });
-        m.add_method("ToHSV", |_, c, ()| Ok(c.hsv()));
-        m.add_method("ToHex", |lua, c, ()| lua.create_string(&c.hex_bytes()));
     }
 }
 
@@ -609,14 +599,11 @@ pub fn install(lua: &Lua) -> Result<()> {
     let v2 = lua.create_table()?;
     v2.set(
         "new",
-        lua.create_function(|lua, (x, y): (Option<f64>, Option<f64>)| {
-            let value = Vector2::new(x.unwrap_or(0.0), y.unwrap_or(0.0));
-            if value.x.is_nan() || value.y.is_nan() {
-                return Err(mlua::Error::RuntimeError(
-                    "Vector2 components must not be NaN".into(),
-                ));
-            }
-            lua.create_userdata(value)
+        // Roblox: each component is what tonumber gives (0 for anything else,
+        // NaN and inf included), stored as a float.
+        lua.create_function(|lua, args: mlua::MultiValue| {
+            use super::arg_cast::component;
+            lua.create_userdata(Vector2::new(component(lua, &args, 0), component(lua, &args, 1)))
         })?,
     )?;
     for (n, x, y) in [
@@ -627,30 +614,43 @@ pub fn install(lua: &Lua) -> Result<()> {
     ] {
         v2.set(n, lua.create_userdata(Vector2::new(x, y))?)?;
     }
-    for (name, maximum) in [("Min", false), ("Max", true)] {
+    // Vector2.min / Vector2.max (Roblox has no capitalised forms).
+    for (name, maximum) in [("min", false), ("max", true)] {
         v2.set(
             name,
             lua.create_function(move |lua, args: mlua::MultiValue| {
-                let mut it = args.iter();
-                let Some(Value::UserData(first)) = it.next() else {
-                    return Err(mlua::Error::RuntimeError(
-                        "Vector2.Min/Max needs at least one argument".into(),
-                    ));
-                };
-                let mut value = *first.borrow::<Vector2>()?;
-                for item in it {
-                    let Value::UserData(ud) = item else {
-                        return Err(mlua::Error::RuntimeError("Vector2 expected".into()));
+                let mut value: Option<Vector2> = None;
+                for (i, item) in args.iter().enumerate() {
+                    let v = match item {
+                        Value::UserData(ud) => ud.borrow::<Vector2>().ok().map(|v| *v),
+                        _ => None,
                     };
-                    let item = ud.borrow::<Vector2>()?;
-                    if maximum {
-                        value.x = value.x.max(item.x);
-                        value.y = value.y.max(item.y);
-                    } else {
-                        value.x = value.x.min(item.x);
-                        value.y = value.y.min(item.y);
-                    }
+                    let Some(v) = v else {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "invalid argument #{} to '{name}' (Vector2 expected, got {})",
+                            i + 1,
+                            super::world::luau_typeof(lua, item)
+                        )));
+                    };
+                    value = Some(match value {
+                        None => v,
+                        Some(mut acc) => {
+                            if maximum {
+                                acc.x = acc.x.max(v.x);
+                                acc.y = acc.y.max(v.y);
+                            } else {
+                                acc.x = acc.x.min(v.x);
+                                acc.y = acc.y.min(v.y);
+                            }
+                            acc
+                        }
+                    });
                 }
+                let Some(value) = value else {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "missing argument #1 to '{name}' (Vector2 expected)"
+                    )));
+                };
                 lua.create_userdata(value)
             })?,
         )?;
@@ -671,7 +671,7 @@ pub fn install(lua: &Lua) -> Result<()> {
                     "Color3 components must be finite".into(),
                 ));
             }
-            lua.create_userdata(c)
+            lua.create_userdata(c.to_f32())
         })?,
     )?;
     col.set(
@@ -680,7 +680,7 @@ pub fn install(lua: &Lua) -> Result<()> {
             let value = crate::engine_color3::from_rgb(r, g, b).ok_or_else(|| {
                 mlua::Error::RuntimeError("Color3 components must be finite".into())
             })?;
-            lua.create_userdata(color3_from_engine(value))
+            lua.create_userdata(color3_from_engine(value).to_f32())
         })?,
     )?;
     col.set(
@@ -689,7 +689,7 @@ pub fn install(lua: &Lua) -> Result<()> {
             let value = crate::engine_color3::from_hsv(h, s, v).ok_or_else(|| {
                 mlua::Error::RuntimeError("Color3 components must be finite".into())
             })?;
-            lua.create_userdata(color3_from_engine(value))
+            lua.create_userdata(color3_from_engine(value).to_f32())
         })?,
     )?;
     col.set(
@@ -715,7 +715,7 @@ pub fn install(lua: &Lua) -> Result<()> {
             let value = crate::engine_color3::from_hex(&bytes).ok_or_else(|| {
                 mlua::Error::RuntimeError("Color3.fromHex expects hexadecimal digits".into())
             })?;
-            lua.create_userdata(color3_from_engine(value))
+            lua.create_userdata(color3_from_engine(value).to_f32())
         })?,
     )?;
     col.set(
@@ -794,41 +794,119 @@ fn install_int_ctor(lua: &Lua, g: &mlua::Table, name: &str, dim: u8) -> Result<(
     g.set(name, t)
 }
 
-fn install_vector3(lua: &Lua) -> Result<()> {
-    let vector = lua.globals().get::<mlua::Table>("vector")?;
-    let fn_dot: mlua::Function = vector.get("dot")?;
-    let fn_cross: mlua::Function = vector.get("cross")?;
-    let fn_lerp: mlua::Function = vector.get("lerp")?;
-    let fn_angle: mlua::Function = vector.get("angle")?;
-    let fn_abs: mlua::Function = vector.get("abs")?;
-    let fn_floor: mlua::Function = vector.get("floor")?;
-    let fn_ceil: mlua::Function = vector.get("ceil")?;
-    let fn_sign: mlua::Function = vector.get("sign")?;
-    let fn_min: mlua::Function = vector.get("min")?;
-    let fn_max: mlua::Function = vector.get("max")?;
-    let fn_fuzzy_eq = lua.create_function(|_, (a, b, epsilon): (Vector, Vector, Option<f64>)| {
-        let e = epsilon.unwrap_or(1e-5);
-        if !e.is_finite() || e.abs() > 0.1 {
-            return Err(mlua::Error::RuntimeError(
-                "The eps value provided to FuzzyEq should be a small positive value <= 0.1"
-                    .into(),
-            ));
-        }
-        let eps_f32 = e.abs() as f32;
-        let component = |x: f32, y: f32| x == y || (x - y).abs() <= eps_f32 * (1.0 + x.abs());
-        Ok(component(a.x(), b.x()) && component(a.y(), b.y()) && component(a.z(), b.z()))
-    })?;
+/// A Vector3 argument of a Vector3 method (Luau-style error).
+fn v3_arg(lua: &Lua, args: &mlua::MultiValue, index: usize, function: &str) -> Result<[f32; 3]> {
+    super::arg_cast::check_vector3(lua, args, index, function)
+}
+fn v3_cross(a: [f32; 3], b: [f32; 3]) -> Vector {
+    Vector::new(a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+}
 
+fn install_vector3(lua: &Lua) -> Result<()> {
+    // Roblox's Vector3 methods are its own native functions, not the vector
+    // library: their argument errors name "Vector3" ("invalid argument #2 to
+    // 'Dot' (Vector3 expected, got number)"), and Angle, FuzzyEq, Max and Min
+    // differ in details (checked on a Roblox server).
+    let named = |name: &str, f: mlua::Function| -> Result<mlua::Function> {
+        super::closures::set_cname(lua, &f, name)?;
+        Ok(f)
+    };
+    let fn_dot = named("Dot", lua.create_function(|lua, args: mlua::MultiValue| {
+        let (a, b) = (v3_arg(lua, &args, 0, "Dot")?, v3_arg(lua, &args, 1, "Dot")?);
+        Ok((a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) as f64)
+    })?)?;
+    let fn_cross = named("Cross", lua.create_function(|lua, args: mlua::MultiValue| {
+        let (a, b) = (v3_arg(lua, &args, 0, "Cross")?, v3_arg(lua, &args, 1, "Cross")?);
+        Ok(v3_cross(a, b))
+    })?)?;
+    let lerp = |name: &'static str| {
+        lua.create_function(move |lua, args: mlua::MultiValue| {
+            let (a, b) = (v3_arg(lua, &args, 0, name)?, v3_arg(lua, &args, 1, name)?);
+            let t = super::arg_cast::check_number(lua, &args, 2, name)? as f32;
+            // Luau's lerp: exact at t == 1.
+            let l = |p: f32, q: f32| if t == 1.0 { q } else { p + (q - p) * t };
+            Ok(Vector::new(l(a[0], b[0]), l(a[1], b[1]), l(a[2], b[2])))
+        })
+    };
+    let fn_lerp = named("Lerp", lerp("Lerp")?)?;
+    // Roblox also has a lowercase `lerp` (debug name "lerp"); `dot`, `cross`
+    // and the other lowercase names do not exist.
+    let fn_lerp_lower = named("lerp", lerp("lerp")?)?;
+    let fn_angle = named("Angle", lua.create_function(|lua, args: mlua::MultiValue| {
+        if args.len() < 2 {
+            return Err(mlua::Error::RuntimeError(format!(
+                "Invalid number of arguments: {}, Vector3.Angle expect 2 or 3",
+                args.len()
+            )));
+        }
+        let (a, b) = (v3_arg(lua, &args, 0, "Angle")?, v3_arg(lua, &args, 1, "Angle")?);
+        // An explicit nil axis is an error; only a missing one is optional.
+        let axis = if args.len() >= 3 { Some(v3_arg(lua, &args, 2, "Angle")?) } else { None };
+        let c = v3_cross(a, b);
+        let sin = (c.x() * c.x() + c.y() * c.y() + c.z() * c.z()).sqrt();
+        let cos = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        // The result is a float: Vector3.xAxis:Angle(Vector3.yAxis) is
+        // 1.5707963705062866.
+        let mut angle = (sin as f64).atan2(cos as f64) as f32;
+        if let Some(axis) = axis {
+            if c.x() * axis[0] + c.y() * axis[1] + c.z() * axis[2] < 0.0 {
+                angle = -angle;
+            }
+        }
+        Ok(angle as f64)
+    })?)?;
+    let fn_fuzzy_eq = named("FuzzyEq", lua.create_function(|lua, args: mlua::MultiValue| {
+        let (a, b) = (v3_arg(lua, &args, 0, "FuzzyEq")?, v3_arg(lua, &args, 1, "FuzzyEq")?);
+        // Any epsilon is accepted (negative, huge, NaN); a value that is not
+        // a number leaves the default.
+        let e = super::arg_cast::to_number(lua, args.get(2)).unwrap_or(1e-5).abs() as f32;
+        let component = |x: f32, y: f32| x == y || (x - y).abs() <= e * (1.0 + x.abs());
+        Ok(component(a[0], b[0]) && component(a[1], b[1]) && component(a[2], b[2]))
+    })?)?;
+    let extreme = |name: &'static str, maximum: bool| {
+        lua.create_function(move |lua, args: mlua::MultiValue| {
+            let mut r = v3_arg(lua, &args, 0, name)?;
+            for i in 1..args.len() {
+                let b = v3_arg(lua, &args, i, name)?;
+                for k in 0..3 {
+                    // A component is replaced unless it is strictly better,
+                    // so a NaN in either operand comes from the argument.
+                    let keep = if maximum { b[k] < r[k] } else { b[k] > r[k] };
+                    if !keep {
+                        r[k] = b[k];
+                    }
+                }
+            }
+            Ok(Vector::new(r[0], r[1], r[2]))
+        })
+    };
+    let fn_max = named("Max", extreme("Max", true)?)?;
+    let fn_min = named("Min", extreme("Min", false)?)?;
+    let unary = |name: &'static str, op: fn(f32) -> f32| {
+        lua.create_function(move |lua, args: mlua::MultiValue| {
+            let a = v3_arg(lua, &args, 0, name)?;
+            Ok(Vector::new(op(a[0]), op(a[1]), op(a[2])))
+        })
+    };
+    let fn_abs = named("Abs", unary("Abs", f32::abs)?)?;
+    let fn_floor = named("Floor", unary("Floor", f32::floor)?)?;
+    let fn_ceil = named("Ceil", unary("Ceil", f32::ceil)?)?;
+    let fn_sign = named("Sign", unary("Sign", |v| if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 })?)?;
+
+    // Roblox hands out a fresh function on every index
+    // (Vector3.one.Dot ~= Vector3.one.Dot).
+    let clone = super::closures::clone_function(lua)?;
+    let fresh = move |f: &mlua::Function| -> Result<Value> { clone.call::<Value>(f) };
     let mt = lua.create_table()?;
     mt.set("__type", "Vector3")?;
-    mt.set("__metatable", "immutable Vector3")?;
+    mt.set("__metatable", "The metatable is locked")?;
     mt.set(
         "__index",
-        lua.create_function(move |_, (v, key): (Vector, Value)| {
+        lua.create_function(move |lua, (v, key): (Vector, Value)| {
             let Value::String(s) = key else {
                 return Err(mlua::Error::RuntimeError(format!(
-                    "attempt to index Vector3 with '{}'",
-                    key.type_name()
+                    "invalid argument #2 (string expected, got {})",
+                    super::world::luau_typeof(lua, &key)
                 )));
             };
             let bytes = s.as_bytes();
@@ -848,19 +926,20 @@ fn install_vector3(lua: &Lua) -> Result<()> {
                         v.z() * inv,
                     )))
                 }
-                b"Dot" | b"dot" => Ok(Value::Function(fn_dot.clone())),
-                b"Cross" | b"cross" => Ok(Value::Function(fn_cross.clone())),
-                b"Lerp" | b"lerp" => Ok(Value::Function(fn_lerp.clone())),
-                b"Angle" => Ok(Value::Function(fn_angle.clone())),
-                b"Abs" => Ok(Value::Function(fn_abs.clone())),
-                b"Floor" => Ok(Value::Function(fn_floor.clone())),
-                b"Ceil" => Ok(Value::Function(fn_ceil.clone())),
-                b"Sign" => Ok(Value::Function(fn_sign.clone())),
-                b"Min" => Ok(Value::Function(fn_min.clone())),
-                b"Max" => Ok(Value::Function(fn_max.clone())),
-                b"FuzzyEq" => Ok(Value::Function(fn_fuzzy_eq.clone())),
+                b"Dot" => fresh(&fn_dot),
+                b"Cross" => fresh(&fn_cross),
+                b"Lerp" => fresh(&fn_lerp),
+                b"lerp" => fresh(&fn_lerp_lower),
+                b"Angle" => fresh(&fn_angle),
+                b"Abs" => fresh(&fn_abs),
+                b"Floor" => fresh(&fn_floor),
+                b"Ceil" => fresh(&fn_ceil),
+                b"Sign" => fresh(&fn_sign),
+                b"Min" => fresh(&fn_min),
+                b"Max" => fresh(&fn_max),
+                b"FuzzyEq" => fresh(&fn_fuzzy_eq),
                 _ => Err(mlua::Error::RuntimeError(format!(
-                    "attempt to index Vector3 with '{}'",
+                    "{} is not a valid member of Vector3",
                     s.to_string_lossy()
                 ))),
             }
@@ -868,10 +947,18 @@ fn install_vector3(lua: &Lua) -> Result<()> {
     )?;
     mt.set(
         "__newindex",
-        lua.create_function(|_, (_a, _b, _c): (Value, Value, Value)| {
-            Err::<(), _>(mlua::Error::RuntimeError(
-                "Vector3 values are immutable".into(),
-            ))
+        lua.create_function(|lua, (_a, key, _c): (Value, Value, Value)| {
+            let key = match &key {
+                Value::String(s) => s.to_string_lossy().to_string(),
+                Value::Number(_) | Value::Integer(_) => lua.coerce_string(key.clone())?.map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+                other => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "invalid argument #2 (string expected, got {})",
+                        super::world::luau_typeof(lua, other)
+                    )))
+                }
+            };
+            Err::<(), _>(mlua::Error::RuntimeError(format!("{key} cannot be assigned to")))
         })?,
     )?;
     mt.set_readonly(true);
@@ -879,21 +966,18 @@ fn install_vector3(lua: &Lua) -> Result<()> {
     let t = lua.create_table()?;
     t.set(
         "new",
-        lua.create_function(|_, (x, y, z): (Option<f64>, Option<f64>, Option<f64>)| {
+        // Roblox: Vector3.new("x", {}, true) is 0, 0, 0; numeric strings convert.
+        lua.create_function(|lua, args: mlua::MultiValue| {
+            use super::arg_cast::component;
             Ok(Vector::new(
-                x.unwrap_or(0.) as f32,
-                y.unwrap_or(0.) as f32,
-                z.unwrap_or(0.) as f32,
+                component(lua, &args, 0) as f32,
+                component(lua, &args, 1) as f32,
+                component(lua, &args, 2) as f32,
             ))
         })?,
     )?;
-    let from_normal_id = lua.create_function(|_, item: AnyUserData| {
-        if !super::enums::enum_item_matches(&item, "NormalId")? {
-            return Err(mlua::Error::RuntimeError(
-                "Enum.NormalId item expected".into(),
-            ));
-        }
-        let face = super::enums::enum_item_value(&item)?;
+    let from_normal_id = lua.create_function(|lua, args: mlua::MultiValue| {
+        let face = super::enums::cast_enum_arg(lua, "NormalId", args.front(), 1)?;
         if !(0..6).contains(&face) {
             return Err(mlua::Error::RuntimeError(
                 "Enum.NormalId item expected".into(),
@@ -907,13 +991,38 @@ fn install_vector3(lua: &Lua) -> Result<()> {
             if axis == 2 { sign } else { 0.0 },
         ))
     })?;
+    // Vector3.min / Vector3.max over any number of vectors.
+    for (name, maximum) in [("min", false), ("max", true)] {
+        t.set(
+            name,
+            lua.create_function(move |lua, args: mlua::MultiValue| {
+                let mut value: Option<Vector> = None;
+                for (i, item) in args.iter().enumerate() {
+                    let Value::Vector(v) = item else {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "invalid argument #{} to '{name}' (Vector3 expected, got {})",
+                            i + 1,
+                            super::world::luau_typeof(lua, item)
+                        )));
+                    };
+                    value = Some(match value {
+                        None => *v,
+                        Some(acc) => {
+                            let pick = |a: f32, b: f32| if maximum { a.max(b) } else { a.min(b) };
+                            Vector::new(pick(acc.x(), v.x()), pick(acc.y(), v.y()), pick(acc.z(), v.z()))
+                        }
+                    });
+                }
+                value.map(Value::Vector).ok_or_else(|| {
+                    mlua::Error::RuntimeError(format!("missing argument #1 to '{name}' (Vector3 expected)"))
+                })
+            })?,
+        )?;
+    }
     t.set("FromNormalId", from_normal_id.clone())?;
     t.set("fromNormalId", from_normal_id)?;
-    let from_axis = lua.create_function(|_, item: AnyUserData| {
-        if !super::enums::enum_item_matches(&item, "Axis")? {
-            return Err(mlua::Error::RuntimeError("Enum.Axis item expected".into()));
-        }
-        match super::enums::enum_item_value(&item)? {
+    let from_axis = lua.create_function(|lua, args: mlua::MultiValue| {
+        match super::enums::cast_enum_arg(lua, "Axis", args.front(), 1)? {
             0 => Ok(Vector::new(1.0, 0.0, 0.0)),
             1 => Ok(Vector::new(0.0, 1.0, 0.0)),
             2 => Ok(Vector::new(0.0, 0.0, 1.0)),
@@ -1013,7 +1122,7 @@ fn decode_color(lua: &Lua, v: &Json) -> Result<Value> {
             "Color3 components must be finite".into(),
         ));
     }
-    Ok(Value::UserData(lua.create_userdata(color)?))
+    Ok(Value::UserData(lua.create_userdata(color.to_f32())?))
 }
 fn encode_color(u: &AnyUserData) -> Result<Option<Json>> {
     let Ok(v) = u.borrow::<Color3>() else {

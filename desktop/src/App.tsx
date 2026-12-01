@@ -2,19 +2,25 @@ import { AnimatePresence, motion } from "motion/react";
 import { useEffect } from "react";
 import { Cursor } from "./components/Cursor";
 import { Palette } from "./components/Palette";
+import { inApp, inWeb } from "./lib/ipc";
+import { ReportDialog } from "./components/ReportDialog";
 import { Toasts } from "./components/Toasts";
 import { NAV, TopBar } from "./components/TopBar";
 import { useStore } from "./lib/store";
 import { Accounts } from "./pages/Accounts";
 import { Execute } from "./pages/Execute";
+import { Files } from "./pages/Files";
 import { Home } from "./pages/Home";
 import { Monitor } from "./pages/Monitor";
 import { Play } from "./pages/Play";
 import { Servers } from "./pages/Servers";
 import { Settings } from "./pages/Settings";
 import { Tour } from "./tour/Tour";
+import { registerAccounts } from "./wizard-ai/agent";
+import { WizardPanel } from "./wizard-ai/WizardPanel";
+import { modKey } from "./lib/platform";
 
-const PAGES = { home: Home, accounts: Accounts, play: Play, servers: Servers, execute: Execute, monitor: Monitor, settings: Settings };
+const PAGES = { home: Home, accounts: Accounts, play: Play, servers: Servers, execute: Execute, files: Files, monitor: Monitor, settings: Settings };
 
 export function App() {
   const page = useStore((s) => s.page);
@@ -27,9 +33,16 @@ export function App() {
     void init();
   }, [init]);
 
+  // Rove lists the Roblox accounts that use it on rove.wtf (headshot and
+  // name only) to stop abuse of the shared wizard.
+  const accounts = useStore((s) => s.accounts);
+  useEffect(() => {
+    if (accounts.length) void registerAccounts();
+  }, [accounts]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!e.metaKey) return;
+      if (!modKey(e)) return;
       if (e.key.toLowerCase() === "k") {
         e.preventDefault();
         setPalette(!useStore.getState().palette);
@@ -54,7 +67,7 @@ export function App() {
         <AnimatePresence mode="wait" initial={false}>
           <motion.div
             key={page}
-            style={{ height: page === "execute" ? "100%" : undefined }}
+            style={{ height: page === "execute" || page === "files" ? "100%" : undefined }}
             // No filter here: a lingering `filter` keeps the whole page in its
             // own GPU layer. Transforms are cleared once the entrance ends.
             initial={reduced ? { opacity: 0 } : { opacity: 0, y: 10 }}
@@ -68,7 +81,9 @@ export function App() {
       </main>
       <Palette />
       <Toasts />
+      {(inWeb || inApp) && <ReportDialog />}
       <Tour />
+      <WizardPanel />
       {settings?.appearance.cursor !== false && <Cursor />}
     </div>
   );

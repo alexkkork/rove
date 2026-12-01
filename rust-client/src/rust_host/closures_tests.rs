@@ -163,8 +163,9 @@ fn stack_debug_and_environment_helpers_accept_integral_float_levels() {
             setfenv(0.0, env)
             local thread_env_ok = getfenv(0.0) == env
             setfenv(0, old)
-            local float_error = not pcall(getfenv, 1.5)
-            return info_ok, stack_env_ok, thread_env_ok, float_error
+            -- Roblox runs Luau's getfenv, which truncates a fractional level.
+            local fraction_ok = pcall(getfenv, 1.5)
+            return info_ok, stack_env_ok, thread_env_ok, fraction_ok
         "#,
         )
         .eval()
@@ -541,22 +542,31 @@ fn readonly_helpers_toggle_luau_table_write_protection() {
 #[test]
 fn profiler_spans_are_nested_and_validate_limits() {
     let lua = runtime();
-    let result: (bool, bool, bool) = lua
+    // Roblox (checked with oc-luau): an unmatched profileend succeeds (it
+    // only logs), long labels are accepted, and a missing/nil label has its
+    // own message.
+    let result: (bool, bool, bool, String) = lua
         .load(
             r#"
-            local unmatched = not pcall(debug.profileend)
+            local unmatched = pcall(debug.profileend)
             debug.profilebegin("outer")
             debug.profilebegin("inner")
             debug.profileend()
             debug.profileend()
-            local balanced = pcall(debug.profileend)
-            local oversized = not pcall(debug.profilebegin, string.rep("x", 257))
-            return unmatched, not balanced, oversized
+            local extra = pcall(debug.profileend)
+            local long = pcall(debug.profilebegin, string.rep("x", 1000))
+            debug.profileend()
+            local _, missing = pcall(debug.profilebegin)
+            return unmatched, extra, long, missing
         "#,
         )
         .eval()
-        .expect("profile span balance and label bound");
+        .expect("profile span balance and label rules");
     assert!(result.0 && result.1 && result.2);
+    assert_eq!(
+        result.3,
+        "debug.profilebegin(string) parameter must be string, got an unexpected type. Not opening profile block."
+    );
 }
 
 #[test]
@@ -586,18 +596,32 @@ fn profiler_report_tracks_completed_local_vm_spans() {
 #[test]
 fn memory_category_helpers_use_named_local_vm_categories() {
     let lua = runtime();
-    let result: (bool, bool) = lua
+    // Roblox (checked with oc-luau): setmemorycategory returns the previous
+    // name, accepts long names, keeps the name per thread (a new coroutine
+    // starts with its creator's) and resetmemorycategory leaves the name.
+    let result: (bool, String, bool, String, String, String) = lua
         .load(
             r#"
-            local valid = pcall(debug.setmemorycategory, "local-category")
+            local valid, previous = pcall(debug.setmemorycategory, "local-category")
             debug.resetmemorycategory()
-            local too_long = not pcall(debug.setmemorycategory, string.rep("x", 257))
-            return valid, too_long
+            local long = pcall(debug.setmemorycategory, string.rep("x", 1000))
+            debug.setmemorycategory("A")
+            local inherited
+            coroutine.wrap(function()
+                inherited = debug.getmemorycategory()
+                debug.setmemorycategory("B")
+            end)()
+            return valid, previous, long, inherited, debug.getmemorycategory(),
+                debug.setmemorycategory("C")
         "#,
         )
         .eval()
-        .expect("memory category name validation");
-    assert!(result.0 && result.1);
+        .expect("memory category names");
+    assert!(result.0 && result.2);
+    assert!(result.1.starts_with('='), "{}", result.1);
+    assert_eq!(result.3, "A");
+    assert_eq!(result.4, "A");
+    assert_eq!(result.5, "A");
 }
 
 #[test]
@@ -1052,4 +1076,42 @@ fn executor_closure_aliases_readonly_helpers_and_getrenv_isolation_are_complete(
         .eval()
         .expect("executor closure tagging and getrenv isolation");
     assert!(ok);
+}
+
+#[test]
+fn safe_environments_fastcall_builtins_until_getfenv_or_a_builtin_hook() {
+    // Roblox (checked with oc-luau): a script environment is a Luau safe
+    // environment, so builtins are fastcalls (an environment entry with the
+    // same name is not consulted) until getfenv deoptimizes it.
+    let lua = runtime();
+    let environment = |shadow: bool| {
+        let env = lua.create_table().unwrap();
+        if shadow {
+            env.set("type", lua.create_function(|_, _: mlua::Value| Ok("shadow")).unwrap())
+                .unwrap();
+        }
+        let metatable = lua.create_table().unwrap();
+        metatable.set("__index", lua.globals()).unwrap();
+        env.set_metatable(Some(metatable)).unwrap();
+        closures::raw_vm_debug::mark_environment_safe(&lua, env.clone()).unwrap();
+        env
+    };
+    let probe = |env: mlua::Table| -> mlua::Function {
+        lua.load("return function(x) return type(x) end")
+            .set_environment(env)
+            .eval()
+            .unwrap()
+    };
+    let shadowed = probe(environment(true));
+    assert_eq!(shadowed.call::<String>(1).unwrap(), "number");
+    lua.globals().set("shadowed", shadowed.clone()).unwrap();
+    lua.load("getfenv(shadowed)").exec().unwrap();
+    assert_eq!(shadowed.call::<String>(1).unwrap(), "shadow");
+
+    // Hooking a builtin from the executor deoptimizes safe environments so
+    // the hook is not bypassed by fastcalls.
+    let plain = probe(environment(false));
+    assert_eq!(plain.call::<String>(1).unwrap(), "number");
+    lua.load("hookfunction(type, function() return 'hooked' end)").exec().unwrap();
+    assert_eq!(plain.call::<String>(1).unwrap(), "hooked");
 }

@@ -98,11 +98,23 @@ pub(crate) fn received(
             .unwrap_or("");
         match action["kind"].as_str().unwrap_or("") {
             "create" => {
-                topology = true;
+                // Orphans received earlier, or children created in this batch, may hang
+                // under it: the whole subtree must be leaves.
+                if !(action
+                    .pointer("/node/class_name")
+                    .and_then(Json::as_str)
+                    .is_some_and(crate::rust_host::joint_graph::leaf_class)
+                    && crate::rust_host::joint_graph::leaf_instance(&ctx.borrow(), id))
+                {
+                    topology = true;
+                }
                 created.push(id.to_owned());
             }
             "remove" | "destroy" => {
-                topology = true;
+                // The subtree is detached by now; the world checked it before applying.
+                if ctx.borrow().received_removal_topology {
+                    topology = true;
+                }
             }
             "set" | "set_property" => {
                 for key in keys(action) {
@@ -112,7 +124,11 @@ pub(crate) fn received(
                     if matches!(key, "C0" | "C1" | "Transform") && joint(ctx, id) {
                         edits.entry(id.into()).or_default();
                     }
-                    if topology_key(key) {
+                    if topology_key(key)
+                        && !(key == "Parent"
+                            && (ctx.borrow().nodes.class_name(id).is_none()
+                                || crate::rust_host::joint_graph::leaf_instance(&ctx.borrow(), id)))
+                    {
                         topology = true;
                     }
                 }

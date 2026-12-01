@@ -23,7 +23,7 @@ fn complete_engine_smoke_runs_through_the_persistent_runtime() {
         let result = runtime.status(job).unwrap();
         if result["completed"] == true {
             successful(&result).unwrap();
-            assert_eq!(result["values"][0]["passed"], json!(19.0), "{result}");
+            assert_eq!(result["values"][0]["passed"], json!(20.0), "{result}");
             // Persistent output preserves the legacy numeric-key table shape.
             let checks = result["values"][0]["checks"].as_object().unwrap();
             let expected = [
@@ -46,6 +46,7 @@ fn complete_engine_smoke_runs_through_the_persistent_runtime() {
                 "tween and sound playback",
                 "executor and crypto helpers",
                 "physics, teleport and simradius",
+                "actors, saveinstance, terrain, camera, constraints and ui",
             ];
             assert_eq!(checks.len(), expected.len(), "{result}");
             for (index, name) in expected.into_iter().enumerate() {

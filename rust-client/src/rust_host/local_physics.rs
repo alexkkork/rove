@@ -9,7 +9,7 @@
 //!    `setphysicsenabled(true)` are active.
 
 use super::super::{
-    actors, cframe::CFrameValue, closures, humanoid_state, joint_graph, signals, world,
+    actors, cframe::CFrameValue, closures, geometry, humanoid_state, joint_graph, signals, world,
 };
 use mlua::{Lua, MultiValue, Value};
 use serde_json::{json, Value as Json};
@@ -543,7 +543,7 @@ fn harvest_activity(
     }
 
     // 2. Check cached mover/constraint instances (`NodeMap::class_ids_any` is cached!).
-    let mover_ids = ctx.borrow().nodes.class_ids_any(MOVER_CLASSES);
+    let mover_ids = ctx.borrow().nodes.class_ids_unordered(MOVER_CLASSES);
     for mover_id in mover_ids {
         if let Some(part_id) = active_mover_target_part(ctx, &mover_id, workspace_id) {
             if excluded_root != Some(part_id.as_str()) {
@@ -554,7 +554,7 @@ fn harvest_activity(
     let constraint_ids = ctx
         .borrow()
         .nodes
-        .class_ids_any(MECHANICAL_CONSTRAINT_CLASSES);
+        .class_ids_unordered(MECHANICAL_CONSTRAINT_CLASSES);
     for cid in constraint_ids {
         if let Some(parts) = active_mechanical_constraint_parts(ctx, &cid, workspace_id) {
             for part_id in parts.into_iter().flatten() {
@@ -566,7 +566,7 @@ fn harvest_activity(
     }
 
     // 3. Check Humanoids for active local intents (`MoveDirection`, `Jump`).
-    let humanoid_ids = ctx.borrow().nodes.class_ids("Humanoid");
+    let humanoid_ids = ctx.borrow().nodes.class_ids_unordered(&["Humanoid"]);
     for hid in humanoid_ids {
         if excluded_hum == Some(hid.as_str()) || !ctx.borrow().nodes.is_live(&hid) {
             continue;
@@ -1346,21 +1346,27 @@ fn run_simulation(
     let mut colliders = Vec::<StaticCollider>::new();
     let mut touch_candidates = Vec::<TouchCandidate>::new();
     let mut unanchored_candidates = Vec::<String>::new();
+    let mut sparse_terrain_ids = Vec::<String>::new();
 
     for id in &root_descendants {
         let Some(cls) = ctx.borrow().nodes.class_name(id).map(str::to_owned) else {
             continue;
         };
         if cls == "Terrain" {
-            if colliders.len() < MAX_COLLIDERS && read_bool(ctx, id, "CanCollide") != Some(false) {
-                if let Some(bounds) = read_terrain_bounds(ctx, id) {
-                    colliders.push(StaticCollider {
-                        id: None,
-                        character_ancestor: None,
-                        bounds,
-                        surface: SurfaceProps::default(),
-                        can_touch: false,
-                    });
+            if read_bool(ctx, id, "CanCollide") != Some(false) {
+                if geometry::terrain_has_sparse_voxels(ctx, id) {
+                    sparse_terrain_ids.push(id.clone());
+                }
+                if colliders.len() < MAX_COLLIDERS {
+                    if let Some(bounds) = read_terrain_bounds(ctx, id) {
+                        colliders.push(StaticCollider {
+                            id: None,
+                            character_ancestor: None,
+                            bounds,
+                            surface: SurfaceProps::default(),
+                            can_touch: false,
+                        });
+                    }
                 }
             }
             continue;
@@ -1426,6 +1432,94 @@ fn run_simulation(
                         assembly_idx: None,
                         bounds: Aabb3::from_center_extents(pos, world_extents(&rot, half)),
                     });
+                }
+            }
+        }
+    }
+
+    // Add nearby solid 4x4x4 sparse Terrain voxels as static colliders when active parts exist.
+    if !unanchored_candidates.is_empty() && colliders.len() < MAX_COLLIDERS {
+        let terrain_candidates: Vec<String> = {
+            let w = ctx.borrow();
+            w.nodes
+                .class_ids("Terrain")
+                .into_iter()
+                .filter(|tid| {
+                    w.nodes.is_live(tid)
+                        && w.nodes.live_parent_str(tid).as_deref() == Some(world_root_id)
+                })
+                .collect()
+        };
+        for tid in terrain_candidates {
+            if !sparse_terrain_ids.contains(&tid)
+                && read_bool(ctx, &tid, "CanCollide") != Some(false)
+                && geometry::terrain_has_sparse_voxels(ctx, &tid)
+            {
+                sparse_terrain_ids.push(tid);
+            }
+        }
+    }
+    if !sparse_terrain_ids.is_empty()
+        && !unanchored_candidates.is_empty()
+        && colliders.len() < MAX_COLLIDERS
+    {
+        let mut seen_cells = HashSet::<(usize, [i32; 3])>::new();
+        for cand_id in &unanchored_candidates {
+            if colliders.len() >= MAX_COLLIDERS {
+                break;
+            }
+            let Some((pos, rot)) = read_part_frame(ctx, cand_id) else {
+                continue;
+            };
+            let Some(size) = read_part_size(ctx, cand_id) else {
+                continue;
+            };
+            let ext = world_extents(&rot, [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5]);
+            let vel = read_vec3_prop(ctx, cand_id, "AssemblyLinearVelocity").unwrap_or([0.0; 3]);
+            let disp = [
+                vel[0] * dt,
+                vel[1] * dt - 0.5 * gravity * dt * dt,
+                vel[2] * dt,
+            ];
+            let margin = 12.0;
+            let q_min = [
+                pos[0].min(pos[0] + disp[0]) - ext[0] - margin,
+                pos[1].min(pos[1] + disp[1]) - ext[1] - margin,
+                pos[2].min(pos[2] + disp[2]) - ext[2] - margin,
+            ];
+            let q_max = [
+                pos[0].max(pos[0] + disp[0]) + ext[0] + margin,
+                pos[1].max(pos[1] + disp[1]) + ext[1] + margin,
+                pos[2].max(pos[2] + disp[2]) + ext[2] + margin,
+            ];
+            for (t_idx, tid) in sparse_terrain_ids.iter().enumerate() {
+                let budget = MAX_COLLIDERS.saturating_sub(colliders.len()).min(256);
+                if budget == 0 {
+                    break;
+                }
+                for (min, max) in
+                    geometry::terrain_solid_aabb_near(ctx, Some(tid), q_min, q_max, budget)
+                {
+                    let cell_key = (
+                        t_idx,
+                        [
+                            (min[0] / 4.0).round() as i32,
+                            (min[1] / 4.0).round() as i32,
+                            (min[2] / 4.0).round() as i32,
+                        ],
+                    );
+                    if seen_cells.insert(cell_key) {
+                        colliders.push(StaticCollider {
+                            id: None,
+                            character_ancestor: None,
+                            bounds: Aabb3 { min, max },
+                            surface: SurfaceProps::default(),
+                            can_touch: false,
+                        });
+                        if colliders.len() >= MAX_COLLIDERS {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -3648,8 +3742,15 @@ fn finalize_humanoid_step(
             if !asm.was_grounded && matches!(cur_state, 3 | 5) {
                 emit_humanoid_state_change(lua, ctx, hid, 7)?;
             }
-            if read_humanoid_state(ctx, hid) != 8 {
+            let entered_running = read_humanoid_state(ctx, hid) != 8;
+            if entered_running {
                 emit_humanoid_state_change(lua, ctx, hid, 8)?;
+                // Roblox fires Running on entering the state even at the same
+                // speed (landing at 0 after a jump): the Animate script leaves
+                // its fall pose on that event.
+                if let Some(ctrl) = state_rc.borrow_mut().active_humanoids.get_mut(hid) {
+                    ctrl.last_speed = -1.0;
+                }
             }
             let horiz_speed = if arrived_after_step {
                 0.0
@@ -4331,6 +4432,9 @@ fn read_terrain_bounds(ctx: &world::WorldRef, id: &str) -> Option<Aabb3> {
         let (pos, rot) = read_part_frame(ctx, id).unwrap_or(([0.0; 3], IDENTITY_ROT));
         let half = [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5];
         return Some(Aabb3::from_center_extents(pos, world_extents(&rot, half)));
+    }
+    if id.starts_with("__terrain__:") || geometry::terrain_has_sparse_voxels(ctx, id) {
+        return None;
     }
     Some(Aabb3 {
         min: [-2048.0, -512.0, -2048.0],
@@ -5685,6 +5789,45 @@ mod tests {
             -- VoidDebris fell below -50 and was destroyed, while server_owned ServerVoidPart stayed untouched!
             assert(workspace:FindFirstChild("VoidDebris") == nil)
             assert(workspace:FindFirstChild("ServerVoidPart") ~= nil)
+        "#,
+        )
+        .exec()
+        .unwrap();
+    }
+
+    #[test]
+    fn falling_parts_land_on_sparse_terrain_fill_block_and_drop_when_cleared() {
+        let (lua, ctx, sched) = setup_world(vec![]);
+        lua.load(
+            r#"
+            setphysicsenabled(true)
+            workspace.Terrain:FillBlock(CFrame.new(0, 22, 0), Vector3.new(16, 4, 16), Enum.Material.Grass)
+            local cratePart = Instance.new("Part", workspace)
+            cratePart.Name = "TerrainCrate"
+            cratePart.Anchored = false
+            cratePart.Size = Vector3.new(2, 2, 2)
+            cratePart.CFrame = CFrame.new(0, 28, 0)
+        "#,
+        )
+        .exec()
+        .unwrap();
+
+        pump_frames(&lua, &ctx, &sched, 30, 1.0 / 60.0);
+        lua.load(
+            r#"
+            -- Top of FillBlock is Y = 24, so a 2x2x2 part rests at Y = 25!
+            assert(math.abs(workspace.TerrainCrate.Position.Y - 25.0) < 0.05, tostring(workspace.TerrainCrate.Position.Y))
+            workspace.Terrain:Clear()
+            workspace.TerrainCrate.AssemblyLinearVelocity = Vector3.new(0, -5, 0)
+        "#,
+        )
+        .exec()
+        .unwrap();
+
+        pump_frames(&lua, &ctx, &sched, 25, 1.0 / 60.0);
+        lua.load(
+            r#"
+            assert(workspace.TerrainCrate.Position.Y < 20.0, tostring(workspace.TerrainCrate.Position.Y))
         "#,
         )
         .exec()

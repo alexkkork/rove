@@ -313,6 +313,120 @@ allocation architecture across `client-core` and `rust-client`:
   `examples/rust-host-smoke.luau` in `0.041 s` at `14.2 MiB` peak memory
   footprint (`26.4 MiB` max RSS).
 
+## Parallel Luau, Actors, `saveinstance`, `Terrain` voxels, camera, constraints, services, and UI (Wave 10, Nov 28)
+
+- **Parallel Luau & sUNC Actor / CommChannel APIs (`scheduler.rs`, `actors.rs`)**:
+  adds per-task `task.desynchronize()`, `task.synchronize()`, and executor-marked
+  `isparallel()`, plus non-materializing `getactors()`, on-demand cross-VM
+  `run_on_actor(actor, chunk, ...)` with incremental world/journal sync, and
+  bounded 256-channel `create_comm_channel()` / `get_comm_channel(id)`
+  `BindableEvent` bridges across the root VM and child `ActorVm`s.
+- **`saveinstance` / `GetObjects`, `HttpPost`, FFlags, and `messagebox` (`source_helpers.rs`, `host_io_bindings.rs`)**:
+  adds `saveinstance` / `saveplace` Roblox XML v4 (`.rbxlx`/`.rbxmx`)
+  serialization (non-materializing `with_node` reads, deterministic `RBX...`
+  `<Ref>` linking, `Decompile`, `RemovePlayerCharacters`, `NilInstances`,
+  `ReturnString`, workspace quota enforcement), `DataModel:GetObjects` /
+  `GetObjects` XML hydration, `HttpPost` / `HttpPostAsync` / `httppost`,
+  bounded 512-entry `getfflag` / `setfflag`, and headless `messagebox`.
+- **Zero-idle-RAM sparse `Terrain` voxels & physics integration (`geometry.rs`, `geometry_part_queries.rs`, `local_physics.rs`)**:
+  adds lazy weak-world-keyed `4x4x4`-stud sparse voxel storage (`0 B` when
+  unused, shrinking back to `0 B` on `Clear()`), 15 coordinate and voxel editing
+  methods (`WorldToCell*`, `CellToWorld`, `CellCenterToWorld`, `FillBlock`,
+  `FillBall`, `FillCylinder`, `FillWedge`, `FillRegion`, `ReplaceMaterial`,
+  `ReadVoxels`, `WriteVoxels`, `Clear`, `CountCells`), 3D Amanatides-Woo DDA
+  `Raycast` + `Blockcast`/`Spherecast`/`Shapecast` + box/radius overlap
+  integration (honoring `IgnoreWater`), and nearby solid voxel collider landing
+  in `local_physics.rs`.
+- **`Camera` wallchecks & pose controls (`camera.rs`)**:
+  adds zero-stub-materialization `Camera:GetPartsObscuringTarget` (OBB, `Ball`,
+  `Cylinder`, `WedgePart`, `CornerWedgePart` + ancestor `ignoreList`) and
+  Poppercam `GetLargestCutoffDistance`, plus `GetRenderCFrame`, `PanUnits`,
+  `TiltUnits`, `Zoom`, `Interpolate`, and non-intrusive `Focus`/`CameraType`/VR
+  property fallbacks.
+- **`Tool` combat/equip lifecycle, `Humanoid` accessories, joints, and mechanical constraints (`movement.rs`, `joint_graph.rs`, `local_physics.rs`)**:
+  adds `Tool:Activate` / `Deactivate`, `Equipped` / `Unequipped` +
+  `ContextActionService.LocalToolEquipped` / `LocalToolUnequipped` and
+  bidirectional `Grip` basis sync; `Humanoid:GetAccessories` / `AddAccessory`
+  (`AccessoryWeld`) / `RemoveAccessories`; `BasePart:GetJoints` / `BreakJoints` /
+  `CanCollideWith` / `Resize` and `Model:BreakJoints`; and 2-stage mechanical
+  constraints (`SpringConstraint`, `RopeConstraint`, `RodConstraint`,
+  `HingeConstraint`, `PrismaticConstraint`, `NoCollisionConstraint`),
+  `CustomPhysicalProperties` bounce/friction, dynamic part-vs-part collisions,
+  and `Workspace.FallenPartsDestroyHeight` void cleanup.
+- **Expanded services & modern UI layout constraints (`services.rs`, `gui.rs`)**:
+  adds `MarketplaceService`, `BadgeService`, `GroupService`, `Lighting` (solar
+  vectors + `ClockTime`/`TimeOfDay`/`MinutesAfterMidnight` sync), `Chat`,
+  `SocialService`, `AvatarEditorService`, `PhysicsService` collision-group CRUD,
+  `DataModel:BindToClose` / `GetJobsInfo`, zero-materialization `UIScale` /
+  `UISizeConstraint` / `UIAspectRatioConstraint` / `UIPageLayout` (`Next`,
+  `Previous`, `JumpTo`, `JumpToIndex`, page signals) / `UITableLayout`, and
+  `GuiService:GetScreenResolution` / `SelectedObject` / `AutoSelectGuiEnabled`.
+- **Verification**: 1,948 default / 1,952 `embedded-worker` tests green across
+  `rust-client` (1,628), `client-core` (259), `terminal` (46 default / 50
+  `embedded-worker`), `rust-runtime-sys` (8), and `animation-codec` (7) with 0
+  compiler warnings (`RUSTFLAGS="-D warnings"` across `--all-targets`); release
+  `rove run` completes all 20 checks in `examples/rust-host-smoke.luau` in
+  `0.065 s` at `16.0 MiB` peak memory footprint (`28.9 MiB` max RSS), and
+  `memory_bench 100000` stays at `52.1 MiB` peak memory footprint idle (`62.6 MiB`
+  RSS, `483 B/node`) with zero startup bloat.
+
+## Place-saving scripts (`synsaveinstance`, Nov 30)
+
+`saveinstance()` runs UniversalSynSaveInstance, the save script most executors
+use (binary `.rbxl` files, decompiled scripts, mesh and collision data). It is
+fetched from its author at the first save (Codeberg first: the GitHub repository
+was taken down in November 2026) and kept in the workspace as
+`ussi_cache/saveinstance.luau` for when neither answers; it is not bundled, since
+its licence requires its own credit and licence to travel with it. All of its
+options work, e.g. `saveinstance({ FilePath = "place.rbxl", Decompile = false })`.
+`synsaveinstance` is the same function.
+
+Rove's own XML writer stays available as `saveinstance(..., { Native = true })`,
+and is used for `ReturnString = true` and whenever the script cannot run (it is
+retried once first, since a live game keeps changing while it is saved).
+
+A save script reads every property Roblox's API lists on every instance and
+treats the answers as a real client's. What the engine guarantees for that:
+
+- **Roblox's API description** (`reflection.rs`, `reflection.tsv`, generated by
+  `tools/gen-studio-schema.py` with the table the built-in `saveinstance` uses):
+  `ReflectionService:GetClass` / `GetClasses` / `GetPropertiesOfClass` and the
+  `SecurityCapabilities` datatype. A method the engine does not implement is
+  still a function, which fails when it is called, so
+  `pcall(service.Method, service)` works as in Roblox.
+- **A property reads the same way on every instance of its class.** A server
+  leaves a property out when it has the class default; on an instance received
+  in full such a property reads as that default instead of failing. A property
+  is found before a child of the same name, unless it refers to an object.
+- **Declared types.** A `Content` property is a `Content` value even when the
+  world holds its address as text. The two names of an asset address (`Image`
+  and `ImageContent`, `SoundId` and `AudioContent`, `MeshId` and
+  `MeshContent`, 67 pairs) always agree, whichever one was sent or set: Studio
+  refuses a file in which they differ. `Sound` playback finds its asset through
+  either name.
+- **Stored names through `gethiddenproperty`** (`saved_properties.rs`): `size`,
+  `Color3uint8`, `shape`, `AttributesSerialize` (Roblox's binary attribute
+  form), `Tags`, `WorldPivotData` and the other names a place file stores
+  properties by, on received instances and on ones made locally, with Roblox's
+  default where an instance was never sent a value.
+- **Around it**: `version()` is the Roblox client version; `HttpService:JSONEncode`
+  writes `null` for a value JSON has no form for instead of failing;
+  `DateTime:FormatUniversalTime` / `FormatLocalTime` take Roblox's format tokens
+  (`YYYY`, `LL`, `LTS`, `[text]`) in `en-us` and `en-gb`; `EncodingService` has
+  its Base64, Zstandard and hash methods; `zstdcompress(data, level)` takes up
+  to 128 MiB; `appendfile` appends in place; `game.PlaceVersion` exists.
+
+Checked by `rust-client/tests/save_tool_surface.rs`, and by saving live
+games (Murder Mystery 2: 28,635 instances, 166 shared strings) with plain
+`saveinstance()` and opening the results in Roblox Studio. Getting there also
+fixed reads in live sessions generally: enums and flags that arrived as plain
+numbers, CFrames received as rotation ids or compressed quaternions, attachment
+frames left at their default, 13 enums newer than the engine's list, defaults
+for properties a server leaves out, waits inside script-resumed coroutines, and
+two errors that ended a whole session (an attribute update for an unknown
+instance, a full movement queue). The script itself leaves out player characters and `Players`
+unless its `SavePlayerCharacters` / `IsolatePlayers` options are set.
+
 Remaining limits: streaming windows driven by the server's own highlight sets
 are not implemented yet, places with custom loading/terrain-streaming gates can
 still withhold character spawn until their custom handshake completes, and

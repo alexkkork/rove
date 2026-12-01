@@ -58,6 +58,8 @@ const LUA_VECTOR_TYPE* luaV_tovector(const TValue* obj)
     return nullptr;
 }
 
+void rove_ci_slack_check(lua_State* L); // ldo.cpp
+
 static LUAU_FORCEINLINE void callTMluau(lua_State* L, StkId top, Closure* ccl, int nresults)
 {
     if (++L->nCcalls >= LUAI_MAXCCALLS)
@@ -98,6 +100,7 @@ static LUAU_FORCEINLINE void callTMluau(lua_State* L, StkId top, Closure* ccl, i
 
     L->top = restorestack(L, funcoffset) + nresults;
     L->nCcalls--;
+    rove_ci_slack_check(L); // Rove: see luaD_growCI
 }
 
 static StkId callTMres(lua_State* L, StkId res, const TValue* f, const TValue* p1, const TValue* p2)

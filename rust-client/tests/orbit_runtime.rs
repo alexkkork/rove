@@ -337,3 +337,35 @@ fn a_new_received_root_pose_corrects_the_local_pivot_even_when_values_repeat() {
     assert_eq!(corrected.rotation, IDENTITY);
     assert!(!corrected.server_acceptance_confirmed);
 }
+
+/// A script that sets the root's CFrame every frame (an orbit) must have each new pose sent.
+/// Applying the pivot resets the step clock, so that tick has no fixed step; it is marked
+/// `pivoted` so the session still sends it (only stepped frames went out before).
+#[test]
+fn a_tick_that_applies_a_script_cframe_is_sent_with_that_pose() {
+    let world = WorldStore::from_snapshot(&fixture()).unwrap();
+    let mut prediction = LocalPrediction::default();
+    let mut now = 1.0;
+    let mut sent = 0;
+    for step in 0..40u64 {
+        now += 1.0 / 60.0;
+        let x = 80. + step as f64;
+        let intent = json!({"kind":"PivotTo","sequence":step + 1,"instance_id":"1:3","player_id":"1:2","root_id":"1:6",
+            "cframe":cf([x, 2., 80.])});
+        let frame = prediction
+            .advance(&world.view(), &parents(), "1:2", 42, 7, true, &[intent], now)
+            .unwrap()
+            .unwrap();
+        assert!(frame.pivoted, "step {step}");
+        assert_eq!(frame.position[0], x);
+        if frame.fixed_steps > 0 || frame.pivoted {
+            sent += 1;
+        }
+    }
+    assert_eq!(sent, 40, "every scripted pose goes out");
+    let after = prediction
+        .advance(&world.view(), &parents(), "1:2", 42, 7, true, &[], now + 1.0 / 60.0)
+        .unwrap()
+        .unwrap();
+    assert!(!after.pivoted, "a tick without a script write is an ordinary step");
+}

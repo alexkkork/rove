@@ -704,8 +704,19 @@ fn expected(class: &str, method: &str) -> mlua::Error {
 }
 
 fn tag_arg(value: &Value) -> mlua::Result<String> {
-    let Value::String(value) = value else {
-        return Err(mlua::Error::RuntimeError("tag must be a string".into()));
+    // Roblox (checked) accepts a number as its text: AddTag(5) adds "5".
+    let owned;
+    let value = match value {
+        Value::String(value) => value,
+        Value::Integer(i) => {
+            owned = i.to_string();
+            return Ok(owned);
+        }
+        Value::Number(n) => {
+            owned = if n.fract() == 0.0 && n.abs() < 1e15 { format!("{}", *n as i64) } else { n.to_string() };
+            return Ok(owned);
+        }
+        _ => return Err(mlua::Error::RuntimeError("tag must be a string".into())),
     };
     let bytes = value.as_bytes();
     if bytes.is_empty() || bytes.len() > 65_536 || bytes.contains(&0) {
@@ -943,11 +954,9 @@ fn collection_method(
                 if let Some(root) = world.nodes.first_live_id_of_class("DataModel") {
                     world
                         .nodes
-                        .ids()
+                        .live_ids_with_tag(&tag)
                         .filter(|node_id| {
-                            world.nodes.is_live(node_id)
-                                && world.nodes.has_tag(node_id, &tag)
-                                && node_tags_known(&world, node_id)
+                            node_tags_known(&world, node_id)
                                 && is_in_datamodel_with_root(&world, node_id, &root)
                         })
                         .map(str::to_owned)
@@ -2040,15 +2049,13 @@ fn http_method(
     let mut result = MultiValue::new();
     match method {
         "JSONEncode" => {
-            if values.len() != 1 {
-                return Err(mlua::Error::RuntimeError(
-                    "JSONEncode expects one value".into(),
-                ));
+            if values.is_empty() {
+                return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()));
             }
-            let encoded = values::json_encode_value(lua, &values[0])?;
-            result.push_back(Value::String(lua.create_string(
-                serde_json::to_string(&encoded).map_err(mlua::Error::external)?,
-            )?));
+            let mut out = String::new();
+            let mut seen = Vec::new();
+            roblox_json_encode(&values[0], &mut out, &mut seen)?;
+            result.push_back(Value::String(lua.create_string(out)?));
         }
         "JSONDecode" => {
             if values.len() != 1 {
@@ -2056,13 +2063,17 @@ fn http_method(
                     "JSONDecode expects one string".into(),
                 ));
             }
-            let Value::String(input) = &values[0] else {
-                return Err(mlua::Error::RuntimeError(
-                    "JSONDecode expects a string".into(),
-                ));
+            // Roblox accepts a number (coerced to text) and reports any parse
+            // failure as "Can't parse JSON".
+            let input = match &values[0] {
+                Value::String(s) => s.clone(),
+                v @ (Value::Number(_) | Value::Integer(_)) => lua
+                    .coerce_string(v.clone())?
+                    .ok_or_else(|| mlua::Error::RuntimeError("Can't parse JSON".into()))?,
+                _ => return Err(mlua::Error::RuntimeError("Can't parse JSON".into())),
             };
-            let decoded: Json =
-                serde_json::from_slice(&input.as_bytes()).map_err(mlua::Error::external)?;
+            let decoded: Json = serde_json::from_slice(&input.as_bytes())
+                .map_err(|_| mlua::Error::RuntimeError("Can't parse JSON".into()))?;
             result.push_back(values::from_json(lua, &decoded)?);
         }
         "GenerateGUID" => {
@@ -2109,10 +2120,13 @@ fn http_method(
                     "UrlEncode expects one string".into(),
                 ));
             }
-            let Value::String(input) = &values[0] else {
-                return Err(mlua::Error::RuntimeError(
-                    "UrlEncode expects a string".into(),
-                ));
+            // Roblox accepts numbers (as their text).
+            let input = match &values[0] {
+                Value::String(s) => s.clone(),
+                v @ (Value::Number(_) | Value::Integer(_)) => lua
+                    .coerce_string(v.clone())?
+                    .ok_or_else(|| mlua::Error::RuntimeError("Argument 1 missing or nil".into()))?,
+                _ => return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into())),
             };
             let bytes = input.as_bytes();
             if bytes.len() > MAX_URL_BYTES {
@@ -2123,7 +2137,8 @@ fn http_method(
             let mut output = Vec::with_capacity(bytes.len() * 3);
             const HEX: &[u8; 16] = b"0123456789ABCDEF";
             for &byte in bytes.iter() {
-                if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                // Roblox escapes "~" too (only A-Z a-z 0-9 - _ . stay as-is).
+                if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
                     output.push(byte);
                 } else {
                     output.extend_from_slice(&[
@@ -2223,6 +2238,127 @@ fn test_service(
     Ok(MultiValue::new())
 }
 
+/// HttpService:JSONEncode as Roblox writes it: JavaScript number text (no
+/// "+" in exponents), NaN/inf and buffers as tagged objects, other userdata
+/// as null, arrays when [1] is present, integer-truncated number keys.
+fn roblox_json_encode(value: &Value, out: &mut String, seen: &mut Vec<*const std::ffi::c_void>) -> mlua::Result<()> {
+    use std::fmt::Write as _;
+    match value {
+        Value::Nil => out.push_str("null"),
+        Value::Boolean(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Integer(i) => roblox_json_number(*i as f64, out),
+        Value::Number(n) => roblox_json_number(*n, out),
+        Value::String(s) => {
+            let text = s.to_string_lossy();
+            out.push_str(&serde_json::to_string(&text.to_string()).map_err(mlua::Error::external)?);
+        }
+        Value::Buffer(b) => {
+            use base64::Engine as _;
+            let bytes = b.to_vec();
+            let _ = write!(
+                out,
+                "{{\"m\":null,\"t\":\"buffer\",\"base64\":\"{}\"}}",
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            );
+        }
+        Value::Table(t) => {
+            let ptr = t.to_pointer();
+            if seen.contains(&ptr) {
+                return Err(mlua::Error::RuntimeError("tables cannot be cyclic".into()));
+            }
+            seen.push(ptr);
+            let first: Value = t.raw_get(1)?;
+            if !first.is_nil() {
+                out.push('[');
+                let n = t.raw_len();
+                for i in 1..=n {
+                    if i > 1 {
+                        out.push(',');
+                    }
+                    roblox_json_encode(&t.raw_get::<Value>(i)?, out, seen)?;
+                }
+                out.push(']');
+            } else {
+                let mut entries: Vec<(String, Value)> = Vec::new();
+                for pair in t.pairs::<Value, Value>() {
+                    let (k, v) = pair?;
+                    let key = match &k {
+                        Value::String(s) => s.to_string_lossy().to_string(),
+                        Value::Integer(i) => i.to_string(),
+                        Value::Number(n) => format!("{}", n.trunc() as i64),
+                        Value::Boolean(_) => {
+                            return Err(mlua::Error::RuntimeError("Invalid table key type used".into()))
+                        }
+                        _ => continue,
+                    };
+                    entries.push((key, v));
+                }
+                if entries.is_empty() {
+                    out.push_str("[]");
+                } else {
+                    entries.sort_by(|a, b| a.0.cmp(&b.0));
+                    out.push('{');
+                    for (i, (k, v)) in entries.iter().enumerate() {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        out.push_str(&serde_json::to_string(k).map_err(mlua::Error::external)?);
+                        out.push(':');
+                        roblox_json_encode(v, out, seen)?;
+                    }
+                    out.push('}');
+                }
+            }
+            seen.pop();
+        }
+        _ => out.push_str("null"),
+    }
+    Ok(())
+}
+
+/// A double as JavaScript's Number#toString writes it, without the "+" in
+/// positive exponents ("1e22", "9223372036854776000", "0.000001", "1e-7").
+fn roblox_json_number(x: f64, out: &mut String) {
+    if x.is_nan() || x.is_infinite() {
+        let v = if x.is_nan() { "nan" } else if x > 0. { "inf" } else { "-inf" };
+        out.push_str(&format!("{{\"m\":null,\"t\":\"numeric\",\"v\":\"{v}\"}}"));
+        return;
+    }
+    if x == 0. {
+        out.push_str(if x.is_sign_negative() { "-0" } else { "0" });
+        return;
+    }
+    if x < 0. {
+        out.push('-');
+    }
+    // Shortest round-trip digits and decimal exponent n (value = 0.d1..dk * 10^n).
+    let sci = format!("{:e}", x.abs());
+    let (mant, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let digits: String = mant.chars().filter(|c| c.is_ascii_digit()).collect();
+    let k = digits.len() as i32;
+    let n = exp.parse::<i32>().unwrap_or(0) + 1;
+    if k <= n && n <= 21 {
+        out.push_str(&digits);
+        out.extend(std::iter::repeat('0').take((n - k) as usize));
+    } else if 0 < n && n <= 21 {
+        out.push_str(&digits[..n as usize]);
+        out.push('.');
+        out.push_str(&digits[n as usize..]);
+    } else if -6 < n && n <= 0 {
+        out.push_str("0.");
+        out.extend(std::iter::repeat('0').take((-n) as usize));
+        out.push_str(&digits);
+    } else {
+        out.push_str(&digits[..1]);
+        if k > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        out.push('e');
+        out.push_str(&(n - 1).to_string());
+    }
+}
+
 fn run_state(
     _lua: &Lua,
     ctx: &WorldRef,
@@ -2290,14 +2426,7 @@ fn run_info(
             ctx.borrow().sequence.min(i64::MAX as u64) as i64,
         )),
         "GetRobloxVersion" => {
-            let version = ctx
-                .borrow()
-                .snapshot
-                .get("runtime_version")
-                .and_then(Json::as_str)
-                .unwrap_or("0.745.0.7450000")
-                .to_owned();
-            out.push_back(Value::String(lua.create_string(version)?));
+            out.push_back(Value::String(lua.create_string(roblox_version(ctx))?));
         }
         "GetCoreScriptVersion" => {
             out.push_back(Value::String(lua.create_string("745")?));
@@ -2427,6 +2556,82 @@ run_info_wrapper!(run_rollout, "GetControlAndVariantRolloutFlags");
 run_info_wrapper!(run_ixp, "GetRobloxClientIxpEnrolledExperiments");
 run_info_wrapper!(run_script_time, "GetTotalScriptPlusExecutionTime");
 run_info_wrapper!(run_noop, "Pause");
+
+fn run_bind_simulation(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    run_bind(lua, ctx, id, "BindToSimulation", "PreSimulation", args)
+}
+fn run_bind_animation(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    run_bind(lua, ctx, id, "BindToAnimation", "PreAnimation", args)
+}
+/// RunService:BindToSimulation / BindToAnimation(callback, frequency?, priority?):
+/// calls `callback(deltaTime)` every simulation (or animation) step at the
+/// requested Enum.StepFrequency and returns the RBXScriptConnection.
+fn run_bind(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    method: &str,
+    event: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
+    use mlua::ObjectLike as _;
+    let mut args = args.into_iter();
+    let callback = match args.next() {
+        Some(Value::Function(f)) => f,
+        other => {
+            let got = match &other {
+                None | Some(Value::Nil) => "nil",
+                Some(Value::Integer(_)) | Some(Value::Number(_)) => "number",
+                Some(Value::UserData(_)) => "userdata",
+                Some(v) => v.type_name(),
+            };
+            return Err(mlua::Error::RuntimeError(format!(
+                "invalid argument #1 to '{method}' (function expected, got {got})"
+            )));
+        }
+    };
+    let hz = match args.next() {
+        None | Some(Value::Nil) => 60.,
+        Some(value) => {
+            let item = match &value {
+                Value::UserData(ud) => ud.get::<i64>("Value").ok(),
+                Value::Integer(n) => Some(*n),
+                Value::Number(n) => Some(*n as i64),
+                _ => None,
+            };
+            match item {
+                Some(0) => 60.,
+                Some(1) => 30.,
+                Some(2) => 15.,
+                Some(3) => 10.,
+                Some(4) => 5.,
+                Some(5) => 1.,
+                _ => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "invalid argument #2 to '{method}' (Enum.StepFrequency expected)"
+                    )))
+                }
+            }
+        }
+    };
+    let interval: f64 = 1. / hz;
+    let pending = std::cell::Cell::new(0f64);
+    let wrapper = lua.create_function(move |_, delta: Option<f64>| {
+        let total = pending.get() + delta.unwrap_or(1. / 60.).max(0.);
+        // A little slack so 60 Hz binds fire on every 60 Hz frame.
+        if total + 1e-4 < interval {
+            pending.set(total);
+            return Ok(());
+        }
+        pending.set(0.);
+        callback.call::<()>(total)
+    })?;
+    let Value::UserData(signal) = super::signals::signal(lua, ctx, id, event)? else {
+        return Err(mlua::Error::RuntimeError(format!("{method} is unavailable")));
+    };
+    let connection: Value = signal.call_method("Connect", wrapper)?;
+    Ok(MultiValue::from_vec(vec![connection]))
+}
 
 fn run_service_getter(
     lua: &Lua,
@@ -4825,8 +5030,10 @@ fn sound_service_play_local_sound(
     // engine-local play state directly without fabricating network effects.
     if let Value::UserData(ref ud) = target {
         if let Ok(Value::Function(play_fn)) = ud.get::<Value>("Play") {
-            play_fn.call::<()>(Value::UserData(ud.clone()))?;
-            return Ok(MultiValue::new());
+            if !super::reflection::is_stand_in(lua, &play_fn) {
+                play_fn.call::<()>(Value::UserData(ud.clone()))?;
+                return Ok(MultiValue::new());
+            }
         }
     }
     let sound_uri = world::get_property(ctx, &sound_id, "SoundId")
@@ -5082,7 +5289,7 @@ fn ensure_user_settings(lua: &Lua, ctx: &WorldRef) -> mlua::Result<String> {
     if matches!(lua.globals().get::<Value>("Enum")?, Value::Nil) {
         super::enums::install(lua)?;
     }
-    let enums: mlua::Table = lua.globals().get("Enum")?;
+    let enums: mlua::Table = super::enums::enums_table(lua)?;
     for (enum_type, item_name, property) in [
         (
             "ComputerCameraMovementMode",
@@ -5248,6 +5455,18 @@ fn game_settings(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> mlua::
     Ok(out)
 }
 
+/// The Roblox client version this session presents: the snapshot's own when it
+/// records one, else the version used for the join (or the built-in fallback
+/// offline). Never blocks on the network.
+fn roblox_version(ctx: &WorldRef) -> String {
+    ctx.borrow()
+        .snapshot
+        .get("runtime_version")
+        .and_then(Json::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(crate::client_version::known_version)
+}
+
 macro_rules! method_wrapper {
     ($name:ident, $target:ident, $method:literal) => {
         fn $name(
@@ -5267,6 +5486,22 @@ method_wrapper!(players_players, players, "players");
 method_wrapper!(players_by_user_id, players, "GetPlayerByUserId");
 method_wrapper!(players_from_character, players, "GetPlayerFromCharacter");
 method_wrapper!(player_distance, player_method, "DistanceFromCharacter");
+
+/// `Player:Kick(message)` from a client: the local player leaves the game
+/// with that message; any other player is Roblox's LocalScript error.
+fn player_kick(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    let this = world::instance(lua, ctx, id)?;
+    let local: Value = lua.load("return game:GetService('Players').LocalPlayer").eval()?;
+    if !lua.load("local a, b = ... return a ~= nil and a == b").call::<bool>((this, local))? {
+        return Err(mlua::Error::RuntimeError("Cannot kick a non-local Player from a LocalScript".into()));
+    }
+    let message = match args.into_iter().next() {
+        None | Some(Value::Nil) => String::new(),
+        Some(value) => lua.coerce_string(value)?.map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+    };
+    crate::session_control::request_kick(message);
+    Ok(MultiValue::new())
+}
 method_wrapper!(player_mouse, player_method, "GetMouse");
 method_wrapper!(player_network_ping, player_method, "GetNetworkPing");
 method_wrapper!(player_is_friends_with, player_method, "IsFriendsWith");
@@ -8546,7 +8781,8 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
                 "version takes no arguments".into(),
             ));
         }
-        Ok(env!("CARGO_PKG_VERSION"))
+        // Roblox's version() is the client build ("0.748.0.7481526").
+        Ok(crate::client_version::current_version())
     })?;
     lua.globals().set("version", runtime_version.clone())?;
     lua.globals().set("Version", runtime_version)?;
@@ -8663,6 +8899,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         world::register_method(ctx, "Players", name, method);
     }
     world::register_method(ctx, "Player", "DistanceFromCharacter", player_distance);
+    world::register_method(ctx, "Player", "Kick", player_kick);
     world::register_method(ctx, "Player", "GetMouse", player_mouse);
     for (name, method) in [
         ("GetNetworkPing", player_network_ping as world::Method),
@@ -8784,10 +9021,10 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         ("Stop", run_noop),
         ("Reset", run_noop),
         ("SetPredictionMode", run_noop),
-        ("BindToSimulation", run_noop),
-        ("BindToSimulationParallel", run_noop),
-        ("BindToAnimation", run_noop),
-        ("BindToAnimationParallel", run_noop),
+        ("BindToSimulation", run_bind_simulation),
+        ("BindToSimulationParallel", run_bind_simulation),
+        ("BindToAnimation", run_bind_animation),
+        ("BindToAnimationParallel", run_bind_animation),
     ] {
         world::register_method(ctx, "RunService", name, method);
     }

@@ -67,17 +67,18 @@ pub fn decode_packet_adaptive(payload: &[u8], schema: &Schema) -> Result<Packet,
 
 /// Tolerant decode used by the live receiver: records that fail part-way are
 /// dropped individually instead of discarding the whole packet.
+///
+/// The PV format is chosen per record from its bytes. Roblox picks AdaptivePV
+/// from a per-connection capability as well as `DebugAdaptivePVCompressor`
+/// (InstanceStateSerializationManager, type 57), so servers that announce
+/// the legacy format can still send AdaptivePV. Record bodies are length
+/// prefixed: the format that exactly accounts for the body is the one sent.
 pub fn decode_packet_lenient(
     payload: &[u8],
     schema: &Schema,
-    legacy_pv: bool,
+    _legacy_pv: bool,
 ) -> Result<Packet, WireError> {
-    let pv_mode = if legacy_pv {
-        PvDecodeMode::Legacy
-    } else {
-        PvDecodeMode::RequireConfigOrProbe
-    };
-    decode_packet_mode(payload, schema, pv_mode, true)
+    decode_packet_mode(payload, schema, PvDecodeMode::RequireConfigOrProbe, true)
 }
 
 fn decode_packet_mode(
@@ -224,21 +225,23 @@ fn decode_packet_mode(
     })
 }
 
+/// The property for a dirty bit. Bits past the class's ISR table are
+/// attribute slots (Roblox: "Invalid ISR attribute id" in the receive path),
+/// not entries of the plain property list; they end property decoding.
 fn lookup_isr_property<'a>(
     class: &ClassDesc,
     schema: &'a Schema,
     bit: usize,
 ) -> Option<&'a PropertyDesc> {
+    if class.isr_properties.is_empty() {
+        // A schema without an ISR table (older captures and tests) numbers
+        // ISR bits by the plain property list.
+        return class.properties.get(bit).and_then(|pid| schema.properties.get(*pid as usize));
+    }
     class
         .isr_properties
         .get(bit)
         .and_then(|pid| schema.properties.get(*pid as usize))
-        .or_else(|| {
-            class
-                .properties
-                .get(bit)
-                .and_then(|pid| schema.properties.get(*pid as usize))
-        })
 }
 
 fn has_later_dirty_bit(mask: &[u64; 4], bit: usize, bits: usize) -> bool {
@@ -289,7 +292,9 @@ fn probe_remaining_fields(
             continue;
         }
         let Some(property) = lookup_isr_property(class, schema, j) else {
-            return false;
+            // An attribute slot: its payload is not a property value, and
+            // everything before it decoded cleanly.
+            return j >= class.isr_properties.len() && !class.isr_properties.is_empty();
         };
         match decode_isr_property(
             probe, property, class, schema, mask, j, bits, lod, pv_mode, false,
@@ -770,6 +775,15 @@ fn rotation(r: &mut Reader<'_>, lod: u8, selector: u8) -> Result<[f64; 9], WireE
         ];
         return Ok([a[0], b[0], c[0], a[1], b[1], c[1], a[2], b[2], c[2]]);
     }
+    // Roblox's legacy PV readers (sub_105031450 and its LOD variants):
+    // 25..=30 carry no bytes and mean no rotation; 31 is seven raw f32s.
+    if (25..=30).contains(&selector) {
+        return Ok([1., 0., 0., 0., 1., 0., 0., 0., 1.]);
+    }
+    if selector == 31 {
+        let _ = r.take(28)?;
+        return Ok([1., 0., 0., 0., 1., 0., 0., 0., 1.]);
+    }
     if selector != 0 {
         return Err(WireError::new(format!(
             "Unsupported ISR PV rotation selector {selector}"
@@ -844,7 +858,8 @@ fn velocity(r: &mut Reader<'_>, lod: u8) -> Result<[f64; 3], WireError> {
         // header>>4 is 4 bits (0..15); the bias is 1 for the shipped
         // encoding, negative results only occur for the zero-header case
         // handled above, so any value is usable.
-        let exponent = (i32::from(header >> 4) - 1).max(0);
+        // ldexp(1, (header >> 4) - 1), as Roblox decodes it (sub_104DC8598).
+        let exponent = i32::from(header >> 4) - 1;
         let word = r.u32()?;
         let quantized = [
             signed(word >> 20, 12),
@@ -1270,7 +1285,10 @@ impl Receiver {
         world: &WorldView,
     ) -> Option<Prepared> {
         self.received += 1;
-        let pv_mode = if self.legacy {
+        // Live (lenient) reception picks the PV format per record from its
+        // bytes: servers announcing legacy PV can still send AdaptivePV
+        // (see `decode_packet_lenient`).
+        let pv_mode = if self.legacy && !self.lenient {
             PvDecodeMode::Legacy
         } else {
             PvDecodeMode::RequireConfigOrProbe

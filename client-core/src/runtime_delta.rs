@@ -1084,6 +1084,7 @@ pub fn normalize_remote_variant(value: &Value, depth: usize) -> Result<Value, St
                 Ok(raw.clone())
             }
         }
+        7 if raw.get("$enum").is_some() => Ok(raw.clone()),
         0 | 2 | 3 | 6 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21
         | 22 | 24 | 25 | 26 | 28 | 33 | 34 | 35 | 36 | 37 | 38 | 39 | 42 | 43 | 44 | 46 | 47
         | 48 | 49 | 50 | 52 | 53 | 54 | 55 | 56 | 58 | 59 | 60 | 61 | 62 | 63 | 65 | 66 | 67
@@ -1190,6 +1191,7 @@ fn normalize_remote_variant_in_place(value: &mut Value, depth: usize) -> Result<
                 raw
             }
         }
+        7 if raw.get("$enum").is_some() => raw,
         0 | 2 | 3 | 6 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21
         | 22 | 24 | 25 | 26 | 28 | 33 | 34 | 35 | 36 | 37 | 38 | 39 | 42 | 43 | 44 | 46 | 47
         | 48 | 49 | 50 | 52 | 53 | 54 | 55 | 56 | 58 | 59 | 60 | 61 | 62 | 63 | 65 | 66 | 67
@@ -2185,9 +2187,15 @@ mod tests {
             normalize_remote_variant(&typed(40, json!([[1, 2], [3, 4]])), 0).unwrap(),
             json!({"$rect":[{"$vector2":[1,2]},{"$vector2":[3,4]}]})
         );
+        // An EnumItem without its enum's name can't be rebuilt; with it, it
+        // passes through as an `$enum` value.
         assert_eq!(
             normalize_remote_variant(&typed(7, json!(2)), 0).unwrap(),
             json!({"$unsupported_remote_type":7})
+        );
+        assert_eq!(
+            normalize_remote_variant(&typed(7, json!({"$enum":{"type":"Material","value":256}})), 0).unwrap(),
+            json!({"$enum":{"type":"Material","value":256}})
         );
         assert!(normalize_remote_variant(&typed(30, json!({})), 0).is_err());
 

@@ -349,7 +349,9 @@ fn owned_part_feedback_rejects_stale_property_revisions() {
 fn gravity_validation_and_queue_limit_do_not_partially_write_workspace() {
     let (lua, world) = runtime();
     let before = world::get_property(&world, "ws", "Gravity").unwrap();
-    lua.load("for _,v in {math.huge,0/0,-1,1000001,'heavy'} do assert(not pcall(function() workspace.Gravity=v end)) end").exec().unwrap();
+    // Roblox (checked with oc-luau): a non-numeric string writes 0 with a warning rather
+    // than failing, so only out-of-range numbers are checked here.
+    lua.load("for _,v in {math.huge,0/0,-1,1000001} do assert(not pcall(function() workspace.Gravity=v end)) end").exec().unwrap();
     assert_eq!(world::get_property(&world, "ws", "Gravity").unwrap(), before);
     super::limit_actor_intents(&lua, 0);
     assert!(!lua.load("return pcall(function() workspace.Gravity=0 end)").eval::<bool>().unwrap());
@@ -365,7 +367,9 @@ fn gravity_validation_and_queue_limit_do_not_partially_write_workspace() {
 fn walk_speed_validation_and_queue_capacity_precede_property_mutation() {
     let (lua, world) = runtime();
     let before = world::get_property(&world, "hum", "WalkSpeed").ok();
-    lua.load("h=game:GetService('Players'):FindFirstChild('LocalPlayer').Character.Humanoid; for _,v in {math.huge,0/0,-1,10001,'fast'} do assert(not pcall(function() h.WalkSpeed=v end)) end").exec().unwrap();
+    // Roblox (checked with oc-luau): a non-numeric string writes 0 with a warning rather
+    // than failing, so only out-of-range numbers are checked here.
+    lua.load("h=game:GetService('Players'):FindFirstChild('LocalPlayer').Character.Humanoid; for _,v in {math.huge,0/0,-1,10001} do assert(not pcall(function() h.WalkSpeed=v end)) end").exec().unwrap();
     assert_eq!(world::get_property(&world, "hum", "WalkSpeed").ok(), before);
     super::limit_actor_intents(&lua, 0);
     assert!(!lua.load("return pcall(function() h.WalkSpeed=24 end)").eval::<bool>().unwrap());

@@ -428,3 +428,21 @@ vec(ca.WorldPosition,Vector3.new(41,52,63));vec(a.WorldPosition,Vector3.new(11,2
 assert(ca:GetConstraints()[1]==copy.HingeConstraint and #ca:GetConstraints()==1)"###,
     );
 }
+
+/// A save script reads every attachment it collected, and the game may destroy one (or its
+/// part) before the read: Roblox answers with the last values, and only writes fail.
+#[test]
+fn destroyed_attachments_answer_reads_but_refuse_writes() {
+    run(r#"
+        local p=Instance.new("Part",workspace);p.Anchored=true;p.CFrame=CFrame.new(10,0,0)
+        local a=Instance.new("Attachment",p);a.CFrame=CFrame.new(1,2,3)
+        local b=Instance.new("Attachment",p);b.Position=Vector3.new(4,0,0)
+        vec(a.WorldPosition,Vector3.new(11,2,3))
+        a:Destroy()
+        frame(a.CFrame,CFrame.new(1,2,3));vec(a.Position,Vector3.new(1,2,3))
+        assert(typeof(a.WorldCFrame)=="CFrame" and typeof(a.WorldPosition)=="Vector3")
+        p:Destroy()
+        vec(b.Position,Vector3.new(4,0,0));assert(typeof(b.WorldPosition)=="Vector3")
+        assert(not pcall(function() a.Position=Vector3.zero end))
+    "#);
+}

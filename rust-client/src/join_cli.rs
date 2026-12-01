@@ -302,7 +302,7 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                     if let Some(seconds) = session_seconds {
                         let runtime_config = runtime_config.map(|config| config.with_animation_backend(
                             std::sync::Arc::new(crate::animation_assets::AnimationAssetBackend::authenticated(
-                                crate::engine_services::local_text::default_content_root(), session))));
+                                crate::engine_services::local_text::default_content_root(), session.with_asset_place(allocation.place_id)))));
                         let live = crate::live_session::run_with_options(
                             &allocation,
                             seconds,

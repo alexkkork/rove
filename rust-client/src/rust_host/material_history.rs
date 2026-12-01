@@ -95,10 +95,9 @@ fn material_targets(world: &World) -> MaterialTargets {
         add_ancestors(world, svc, &mut ids);
     }
     let mut variants = 0usize;
-    for id in world
-        .nodes
-        .matching_class_ids(|c| matches!(c, "MaterialService" | "MaterialVariant"))
-    {
+    // The node map keeps these classes' ids current; order does not matter for a set.
+    for id in world.nodes.class_ids_unordered(&["MaterialService", "MaterialVariant"]) {
+        let id = id.as_str();
         if !world.nodes.is_live(id) {
             continue;
         }
@@ -166,10 +165,7 @@ impl Causes {
                             let unresolved = orphan_parents.get_or_insert_with(|| {
                                 world
                                     .nodes
-                                    .orphan_ids()
-                                    .into_iter()
-                                    .filter_map(|child| world.nodes.parent(&child).flatten())
-                                    .collect()
+                                    .orphan_parents()
                             });
                             return unresolved.contains(id);
                         }
@@ -286,14 +282,71 @@ impl Causes {
     }
 }
 pub(crate) fn affects_property(world: &World, id: &str, key: &str) -> bool {
-    key == "Parent"
-        || match world.nodes.class_name(id) {
-            Some("MaterialVariant") => {
-                matches!(key, "Name" | "BaseMaterial" | "CustomPhysicalProperties")
-            }
-            Some("MaterialService") => fields::OVERRIDE_FIELDS.contains(&key),
-            _ => false,
+    match world.nodes.class_name(id) {
+        Some("MaterialVariant") => {
+            matches!(key, "Name" | "Parent" | "BaseMaterial" | "CustomPhysicalProperties")
         }
+        Some("MaterialService") => key == "Parent" || fields::OVERRIDE_FIELDS.contains(&key),
+        // Moving anything else changes a variant's ancestry only if it holds one.
+        _ => key == "Parent" && holds_variant(world, id),
+    }
+}
+
+/// Whether a live MaterialVariant has `id` among its (live) ancestors.
+fn holds_variant(world: &World, id: &str) -> bool {
+    world.nodes.class_ids_unordered(&["MaterialVariant"]).iter().any(|variant| {
+        let mut cursor = world.nodes.live_parent(variant);
+        for _ in 0..1024 {
+            let Some(parent) = cursor else { return false };
+            if parent == id {
+                return true;
+            }
+            cursor = world.nodes.live_parent(&parent);
+        }
+        false
+    })
+}
+
+/// First receipt position of each MaterialVariant seen in a world's order. The order only
+/// grows between `order_epoch` bumps, so an id's first position never moves.
+#[derive(Default)]
+pub(crate) struct VariantOrder {
+    epoch: u64,
+    first: HashMap<String, usize>,
+}
+
+/// Live MaterialVariants in the order a scan of `header_order` meets them.
+fn variants_in_order(world: &World) -> Vec<String> {
+    let mut ids: Vec<String> = world
+        .nodes
+        .class_ids_unordered(&["MaterialVariant"])
+        .into_iter()
+        .filter(|id| world.nodes.class_name(id) == Some("MaterialVariant") && world.nodes.is_live(id))
+        .collect();
+    if ids.is_empty() {
+        return ids;
+    }
+    let mut cache = world.variant_order.borrow_mut();
+    if cache.epoch != world.order_epoch {
+        cache.epoch = world.order_epoch;
+        cache.first.clear();
+    }
+    let mut missing: HashSet<&str> =
+        ids.iter().map(String::as_str).filter(|id| !cache.first.contains_key(*id)).collect();
+    if !missing.is_empty() {
+        for (position, id) in world.header_order().enumerate() {
+            if missing.remove(id) {
+                cache.first.insert(id.to_owned(), position);
+                if missing.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    // An id missing from the order is one a header scan never meets.
+    ids.retain(|id| cache.first.contains_key(id));
+    ids.sort_by_key(|id| cache.first[id]);
+    ids
 }
 fn property(world: &World, id: &str, key: &str) -> Option<Json> {
     if let Some(node) = world.nodes.peek(id) {
@@ -362,9 +415,7 @@ pub(crate) fn capture(world: &World, causes: Option<&Causes>) -> Snapshot {
     let mut variants = Vec::new();
     let mut count = 0;
     let mut bytes = 0;
-    for id in world.header_order().filter(|id| {
-        world.nodes.class_name(id) == Some("MaterialVariant") && world.nodes.is_live(id)
-    }) {
+    for id in variants_in_order(world).iter().map(String::as_str) {
         count += 1;
         if count > LIMIT {
             return Snapshot(None);
@@ -601,6 +652,64 @@ mod tests {
         assert!(history.0.entries.len() <= 4);
         assert!(!history.0.overflow.current(u64::MAX));
     }
+    #[test]
+    fn variants_follow_receipt_order_and_only_their_holders_count_as_material_moves() {
+        fn scanned(world: &World) -> Vec<String> {
+            world
+                .header_order()
+                .filter(|id| world.nodes.class_name(id) == Some("MaterialVariant") && world.nodes.is_live(id))
+                .map(str::to_owned)
+                .collect()
+        }
+        let node = |id: &str, class: &str, parent: &str| {
+            json!({"id": id, "class_name": class, "name": id, "parent": parent, "properties": {}})
+        };
+        let mut nodes = vec![
+            json!({"id": "s", "class_name": "MaterialService", "name": "MaterialService", "parent": null, "properties": {}}),
+            node("ws", "Workspace", "s"),
+            node("f", "Folder", "s"),
+        ];
+        for i in 0..40 {
+            nodes.push(node(&format!("p{i}"), "Part", "ws"));
+            if i % 7 == 3 {
+                nodes.push(node(&format!("v{i}"), "MaterialVariant", if i % 2 == 0 { "f" } else { "s" }));
+            }
+        }
+        let mut world = World::from_snapshot(&json!({"version": 1, "sequence": 0, "nodes": nodes}), None).unwrap();
+        assert_eq!(variants_in_order(&world), scanned(&world));
+        assert_eq!(scanned(&world).len(), 6);
+        let mut sequence = 0;
+        let mut apply = |world: &mut World, actions: Json| {
+            let mut actions = actions;
+            for action in actions.as_array_mut().unwrap() {
+                sequence += 1;
+                action["sequence"] = json!(sequence);
+            }
+            world
+                .apply_delta(&json!({"version": 1, "delta": true, "sequence": sequence, "actions": actions}), None)
+                .unwrap();
+        };
+        apply(&mut world, json!([
+            {"kind": "create", "node": node("late", "MaterialVariant", "f")},
+            {"kind": "remove", "id": "v10"},
+        ]));
+        assert_eq!(variants_in_order(&world), scanned(&world));
+        // A removed id received again keeps its first receipt position, as the scan does.
+        apply(&mut world, json!([{"kind": "create", "node": node("v10", "MaterialVariant", "s")}]));
+        assert_eq!(variants_in_order(&world), scanned(&world));
+        assert!(scanned(&world).iter().position(|id| id == "v10") < scanned(&world).iter().position(|id| id == "late"));
+        apply(&mut world, json!([{"kind": "create", "node": node("p99", "Part", "ws")}]));
+        assert_eq!(variants_in_order(&world), scanned(&world));
+
+        assert!(affects_property(&world, "f", "Parent"), "holds variants");
+        assert!(affects_property(&world, "s", "Parent"), "the service");
+        assert!(affects_property(&world, "v3", "Parent"));
+        assert!(affects_property(&world, "v3", "Name"));
+        assert!(!affects_property(&world, "p1", "Parent"), "holds none");
+        assert!(!affects_property(&world, "ws", "Parent"), "holds none");
+        assert!(!affects_property(&world, "f", "Name"));
+    }
+
     #[test]
     fn captures_leave_unrelated_properties_and_ancestors_unmaterialized() {
         use crate::{

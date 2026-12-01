@@ -1,4 +1,5 @@
-//! One Animator evaluation commits all Motor6D and Bone targets together.
+//! One Animator evaluation commits all Motor6D, Bone and AnimationConstraint
+//! targets together.
 use super::*;
 
 pub(crate) fn apply(
@@ -27,8 +28,10 @@ pub(crate) fn apply(
             .nodes
             .get(id)
             .is_some_and(|n| n.class_name == "Motor6D");
-        if !motor && !world::is_a(ctx, id, "Bone") {
-            return Err(err("animation target must be Motor6D or Bone"));
+        // AnimationConstraint (the avatar joint upgrade) is posed through its
+        // Transform like a Bone.
+        if !motor && !world::is_a(ctx, id, "Bone") && !world::is_a(ctx, id, "AnimationConstraint") {
+            return Err(err("animation target must be Motor6D, Bone or AnimationConstraint"));
         }
         let target = Frame::from_cf(cf)?;
         let old = world::get_property(ctx, id, "Transform").unwrap_or(Json::Null);

@@ -776,6 +776,15 @@ fn camera_subject(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Va
         let world = ctx.borrow();
         let name = world.nodes.header_name(&player)?.into_owned();
         let workspace = world.services.get("Workspace")?.clone();
+        // Cached and checked again on every use, unlike listing Workspace's children
+        // (thousands in a big game) on every read of CameraSubject.
+        if let Some(found) = world::character_model_named(&world, &name) {
+            if world.nodes.is_live(&found)
+                && world.nodes.parent(&found).flatten().as_deref() == Some(workspace.as_str())
+            {
+                return Some(found);
+            }
+        }
         drop(world);
         world::children(ctx, &workspace).into_iter().find(|child| {
             let w = ctx.borrow();
@@ -795,9 +804,7 @@ fn camera_subject(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Va
     }
     // Before the character arrives the engine still reports a subject for a
     // local camera; use any character Humanoid so `.Position` never nils.
-    let fallback = world::ordered_matching_ids(ctx, |class| class == "Humanoid")
-        .into_iter()
-        .next();
+    let fallback = world::first_ordered_matching_id(ctx, |class| class == "Humanoid");
     match fallback {
         Some(humanoid) => world::instance(lua, ctx, &humanoid).map(Some),
         None => Ok(Some(Value::Nil)),

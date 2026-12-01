@@ -73,6 +73,10 @@ impl PhysicalPropertiesValue {
             values[3] = 1.0;
             values[4] = 1.0;
         }
+        // Roblox: AcousticAbsorption defaults to 1 for the 3- and 5-value forms.
+        if arguments.len() < 6 {
+            values[5] = 1.0;
+        }
         Self::from_six(values)
     }
 
@@ -159,10 +163,10 @@ mod tests {
         let three = PhysicalPropertiesValue::from_arguments(&[0.7, 0.3, 0.5]).unwrap();
         assert_eq!(
             three.components(),
-            [0.7f64 as f32, 0.3f64 as f32, 0.5f64 as f32, 1.0, 1.0, 0.0]
+            [0.7f64 as f32, 0.3f64 as f32, 0.5f64 as f32, 1.0, 1.0, 1.0]
         );
         let five = PhysicalPropertiesValue::from_arguments(&[0.7, 0.3, 0.5, 4.0, 5.0]).unwrap();
-        assert_eq!(five.acoustic_absorption, 0.0);
+        assert_eq!(five.acoustic_absorption, 1.0);
         let clamped =
             PhysicalPropertiesValue::from_arguments(&[-10.0, 3.0, 4.0, 101.0, -1.0, 2.0]).unwrap();
         assert_eq!(clamped.components(), [0.0001, 2.0, 1.0, 100.0, 0.0, 1.0]);

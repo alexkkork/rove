@@ -132,10 +132,12 @@ impl DisplayInfo {
     fn from_world(world: &world::World) -> Self {
         match world.snapshot.get("display") {
             Some(value) => Self::from_json(value),
+            // No display configured: Roblox's desktop client, whose topbar
+            // takes the top 58 px (GetGuiInset() is 0, 58).
             None => Self {
                 size: Some([1920.0, 1080.0]),
                 device_insets: [0.; 4],
-                core_insets: [0.; 4],
+                core_insets: HEADLESS_CORE_INSETS,
                 topbar_insets: None,
             },
         }
@@ -3628,8 +3630,15 @@ fn gui_service_property(
         return Ok(None);
     }
     let value = match key {
-        // Headless desktop topbar has no inset; PlayerModule reads the Rect.
-        "TopbarInset" => json!({"$rect":[{"$vector2":[0,0]},{"$vector2":[0,0]}]}),
+        // The area right of the menu buttons, as tall as the topbar inset
+        // (TopbarPlus and PlayerModule read its Height to pick a layout).
+        "TopbarInset" => {
+            let display = DisplayInfo::from_world(&ctx.borrow());
+            let width = display.size.map_or(0., |s| s[0]);
+            let height = display.core_insets[1];
+            let left = if height > 0. { TOPBAR_MENU_WIDTH.min(width) } else { 0. };
+            json!({"$rect":[{"$vector2":[left,0]},{"$vector2":[width,height]}]})
+        }
         "ViewportSizeInMM" => json!({"$vector2":[0,0]}),
         "PreferredTextSize" => json!({"$enum":{"type":"PreferredTextSize","name":"Medium","value":1}}),
         "DisplayScalingMode" => {
@@ -3911,6 +3920,10 @@ fn is_ten_foot_interface(
     Ok(mlua::MultiValue::from_vec(vec![mlua::Value::Boolean(false)]))
 }
 
+/// Roblox's current topbar: 58 px tall, the menu buttons take the left 104 px.
+const HEADLESS_CORE_INSETS: [f64; 4] = [0., 58., 0., 0.];
+const TOPBAR_MENU_WIDTH: f64 = 104.;
+
 fn get_gui_inset(
     lua: &mlua::Lua,
     ctx: &WorldRef,
@@ -3926,7 +3939,7 @@ fn get_gui_inset(
             Some(d) => DisplayInfo::parse_insets(d.get("core_insets"))
                 .or_else(|| DisplayInfo::parse_insets(d.get("device_insets")))
                 .unwrap_or([0.; 4]),
-            None => [0.; 4],
+            None => HEADLESS_CORE_INSETS,
         }
     };
     Ok(mlua::MultiValue::from_vec(vec![
@@ -5202,8 +5215,11 @@ fn absolute_value(
     // Layout can be unresolvable before a ScreenGui is parented (the engine
     // reports zero rather than throwing), so fall back to an empty box.
     let disp = DisplayInfo::from_world(&ctx.borrow());
+    let size = disp.size;
     let b = with_layout_scratch(|scratch| box_for_scratch(ctx, id, disp, scratch, None, 0))
-        .unwrap_or_default();
+        .ok()
+        .filter(|b| b.attached || b.w != 0. || b.h != 0.)
+        .unwrap_or_else(|| detached_box(ctx, id, size.unwrap_or([0., 0.]), 0));
     let value = match key {
         "AbsoluteSize" => json!({"$vector2":[b.w,b.h]}),
         "AbsolutePosition" => json!({"$vector2":[b.x,b.y]}),
@@ -5874,5 +5890,47 @@ mod perf_invariants {
                 "{gui_or_part} materialized during layout/hit-test/render"
             );
         }
+    }
+}
+
+/// Layout of a GUI that isn't in a rendered tree (an unparented ScreenGui,
+/// Studio's edit mode). Roblox still lays it out: the root LayerCollector
+/// spans the display and each GuiObject resolves Position, Size and
+/// AnchorPoint against its parent, so an offset-sized Frame reports its
+/// offsets (263x107) as AbsoluteSize.
+fn detached_box(ctx: &WorldRef, id: &str, display: [f64; 2], depth: usize) -> Box2 {
+    let root = Box2 { x: 0., y: 0., w: display[0], h: display[1], scale: 1., rotation: 0., attached: false };
+    if depth > 256 || !world::is_a(ctx, id, "GuiObject") {
+        return root;
+    }
+    let parent = ctx.borrow().nodes.get(id).and_then(|n| n.parent.clone());
+    let p = match parent {
+        Some(parent) if world::is_a(ctx, &parent, "GuiObject") => detached_box(ctx, &parent, display, depth + 1),
+        _ => root,
+    };
+    let udim2 = |key: &str| -> [f64; 4] {
+        world::get_property(ctx, id, key)
+            .ok()
+            .and_then(|v| udim2(&v))
+            .map(|(x, y)| [x[0], x[1], y[0], y[1]])
+            .unwrap_or([0., 0., 0., 0.])
+    };
+    let anchor = world::get_property(ctx, id, "AnchorPoint")
+        .ok()
+        .and_then(|v| v.get("$vector2").and_then(Json::as_array).cloned())
+        .and_then(|a| Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?]))
+        .unwrap_or([0., 0.]);
+    let size = udim2("Size");
+    let position = udim2("Position");
+    let w = size[0] * p.w + size[1];
+    let h = size[2] * p.h + size[3];
+    Box2 {
+        x: p.x + position[0] * p.w + position[1] - anchor[0] * w,
+        y: p.y + position[2] * p.h + position[3] - anchor[1] * h,
+        w,
+        h,
+        scale: 1.,
+        rotation: 0.,
+        attached: false,
     }
 }

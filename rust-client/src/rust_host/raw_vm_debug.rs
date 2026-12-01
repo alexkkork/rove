@@ -3,7 +3,7 @@
 use mlua::{AnyUserData, Function, Lua, Table, Thread, UserData, Value, Variadic};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     rc::Rc,
     time::Instant,
 };
@@ -83,6 +83,9 @@ where
 }
 
 fn set_table_readonly(lua: &Lua, table: Table, readonly: bool) -> mlua::Result<()> {
+    // A writable builtin library table can have its functions replaced, and
+    // scripts' fastcalls would skip the replacement.
+    let library = !readonly && is_builtin_library(lua, &table)?;
     unsafe {
         lua.exec_raw::<()>((table,), |state| {
             let slot = mlua::ffi::lua_gettop(state);
@@ -90,8 +93,24 @@ fn set_table_readonly(lua: &Lua, table: Table, readonly: bool) -> mlua::Result<(
             mlua::ffi::lua_setsafeenv(state, slot, 0);
             mlua::ffi::lua_setsafeenv(state, mlua::ffi::LUA_GLOBALSINDEX, 0);
             mlua::ffi::lua_remove(state, slot);
-        })
+        })?;
     }
+    if library {
+        deoptimize_safe_environments(lua)?;
+    }
+    Ok(())
+}
+
+fn is_builtin_library(lua: &Lua, table: &Table) -> mlua::Result<bool> {
+    let globals = lua.globals();
+    for name in ["math", "string", "table", "bit32", "buffer", "vector", "utf8", "coroutine", "os"] {
+        if let Value::Table(library) = globals.raw_get::<Value>(name)? {
+            if library.to_pointer() == table.to_pointer() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 pub fn install(lua: &Lua) -> mlua::Result<()> {
@@ -948,6 +967,79 @@ pub fn stack_environment(lua: &Lua, level: i32) -> mlua::Result<Option<Table>> {
     }
 }
 
+unsafe extern "C-unwind" {
+    fn rove_vm_deoptimize_safe_environments(state: *mut mlua::ffi::lua_State);
+    fn rove_vm_getmemcat(state: *mut mlua::ffi::lua_State) -> std::ffi::c_int;
+    fn rove_vm_set_thread_safeenv(
+        state: *mut mlua::ffi::lua_State,
+        enabled: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+}
+
+const SAFE_ENVIRONMENTS: &str = "Rove.SafeEnvironments";
+
+/// Roblox runs each script in a Luau safe environment (sandboxed, not shared
+/// with other scripts): builtins called through GETIMPORT/FASTCALL take the
+/// fastcall path (no call frame) and pcall of a function is a fast protected
+/// call, until getfenv/setfenv deoptimizes it. The environment is remembered
+/// (weakly) so that an executor hook of a builtin can deoptimize it again.
+pub fn mark_environment_safe(lua: &Lua, environment: Table) -> mlua::Result<()> {
+    let registered = match lua.named_registry_value::<Option<Table>>(SAFE_ENVIRONMENTS)? {
+        Some(table) => table,
+        None => {
+            let table = lua.create_table()?;
+            let weak_keys = lua.create_table()?;
+            weak_keys.set("__mode", "k")?;
+            table.set_metatable(Some(weak_keys))?;
+            lua.set_named_registry_value(SAFE_ENVIRONMENTS, table.clone())?;
+            table
+        }
+    };
+    registered.raw_set(environment.clone(), true)?;
+    unsafe {
+        lua.exec_raw::<()>((environment,), |state| {
+            let slot = mlua::ffi::lua_gettop(state);
+            mlua::ffi::lua_setsafeenv(state, slot, 1);
+            mlua::ffi::lua_remove(state, slot);
+        })
+    }
+}
+
+/// Deoptimize every safe script environment, so builtin calls in scripts go
+/// through the (possibly replaced) library functions again.
+pub fn deoptimize_safe_environments(lua: &Lua) -> mlua::Result<()> {
+    unsafe {
+        lua.exec_raw::<()>((), |state| {
+            rove_vm_deoptimize_safe_environments(state);
+        })
+    }
+}
+
+/// Run a chunk load with the running thread's globals marked unsafe, so Luau
+/// does not resolve imports at load time. Script threads use their safe
+/// environment as globals, and a load from such a thread (require, loadstring,
+/// getscriptclosure) must not cache that thread's globals in another chunk.
+pub fn without_load_time_imports<R>(
+    lua: &Lua,
+    load: impl FnOnce() -> mlua::Result<R>,
+) -> mlua::Result<R> {
+    let previous = unsafe {
+        lua.exec_raw::<bool>((), |state| {
+            let previous = rove_vm_set_thread_safeenv(state, 0);
+            mlua::ffi::lua_pushboolean(state, previous);
+        })?
+    };
+    let result = load();
+    if previous {
+        unsafe {
+            lua.exec_raw::<()>((), |state| {
+                rove_vm_set_thread_safeenv(state, 1);
+            })?;
+        }
+    }
+    result
+}
+
 pub fn mark_environment_unsafe(lua: &Lua, environment: Table) -> mlua::Result<()> {
     unsafe {
         lua.exec_raw::<()>((environment,), |state| {
@@ -1104,21 +1196,43 @@ fn install_profiler(lua: &Lua, debug: &Table) -> mlua::Result<()> {
 
     debug.set(
         "profilebegin",
-        lua.create_function(|lua, label: String| {
-            if label.len() > PROFILE_MAX_LABEL_BYTES {
-                return Err(mlua::Error::RuntimeError(
-                    "profile label exceeds 256 bytes".into(),
-                ));
-            }
+        lua.create_function(|lua, args: mlua::MultiValue| {
+            // Roblox (checked): no argument or nil is its own message, other
+            // non-strings are the usual Luau argument error (numbers coerce);
+            // long labels and deep nesting are accepted.
+            let label = match args.front() {
+                None | Some(Value::Nil) => {
+                    return Err(mlua::Error::RuntimeError(
+                        "debug.profilebegin(string) parameter must be string, got an unexpected type. Not opening profile block.".into(),
+                    ))
+                }
+                Some(value @ (Value::String(_) | Value::Integer(_) | Value::Number(_))) => lua
+                    .coerce_string(value.clone())?
+                    .map(|label| label.to_string_lossy())
+                    .unwrap_or_default(),
+                Some(other) => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "invalid argument #1 to 'profilebegin' (string expected, got {})",
+                        super::super::world::luau_typeof(lua, other)
+                    )))
+                }
+            };
+            let label = if label.len() > PROFILE_MAX_LABEL_BYTES {
+                label.chars().scan(0, |size, c| {
+                    *size += c.len_utf8();
+                    (*size <= PROFILE_MAX_LABEL_BYTES).then_some(c)
+                }).collect()
+            } else {
+                label
+            };
             let thread = current_thread(lua)?;
             let record = profile_record(lua, thread, true)?.ok_or_else(|| {
                 mlua::Error::RuntimeError("could not create profiler record".into())
             })?;
             let mut data = record.borrow_mut::<ProfileData>()?;
             if data.stack.len() >= PROFILE_MAX_DEPTH {
-                return Err(mlua::Error::RuntimeError(
-                    "profile nesting exceeds 128 spans".into(),
-                ));
+                // Keep the local record bounded; Roblox accepts deeper nesting.
+                return Ok(());
             }
             if !data.by_label.contains_key(&label) && data.by_label.len() < PROFILE_MAX_LABELS {
                 data.by_label.insert(label.clone(), (0, 0.0));
@@ -1132,19 +1246,17 @@ fn install_profiler(lua: &Lua, debug: &Table) -> mlua::Result<()> {
     )?;
     debug.set(
         "profileend",
-        lua.create_function(|lua, ()| {
+        lua.create_function(|lua, _: mlua::MultiValue| {
+            // Roblox only logs "No active profile annotation" for an
+            // unmatched profileend; the call itself succeeds.
             let thread = current_thread(lua)?;
-            let record = profile_record(lua, thread, false)?.ok_or_else(|| {
-                mlua::Error::RuntimeError(
-                    "profileend called without a matching profilebegin".into(),
-                )
-            })?;
+            let Some(record) = profile_record(lua, thread, false)? else {
+                return Ok(());
+            };
             let mut data = record.borrow_mut::<ProfileData>()?;
-            let span = data.stack.pop().ok_or_else(|| {
-                mlua::Error::RuntimeError(
-                    "profileend called without a matching profilebegin".into(),
-                )
-            })?;
+            let Some(span) = data.stack.pop() else {
+                return Ok(());
+            };
             let elapsed = span.started.elapsed().as_secs_f64();
             data.completed = data.completed.saturating_add(1);
             data.elapsed_seconds += elapsed;
@@ -1176,43 +1288,100 @@ pub fn profiler_report(lua: &Lua, thread: &Thread) -> mlua::Result<Option<Profil
 }
 
 fn install_memory_categories(lua: &Lua, debug: &Table) -> mlua::Result<()> {
-    let names = Rc::new(RefCell::new(HashMap::<String, i32>::new()));
-    let set_names = names.clone();
+    // Roblox (checked): the category name belongs to the thread and new
+    // threads start with their creator's; before any set it is "=" plus the
+    // script's chunk name. setmemorycategory returns the previous name and
+    // accepts any string (numbers coerce), resetmemorycategory leaves the
+    // name unchanged. The VM memory category carries the inheritance: Luau
+    // gives a new thread its creator's active category.
+    let names_by_category = Rc::new(RefCell::new(Vec::<String>::new()));
+    let thread_names = lua.create_table()?;
+    let weak_keys = lua.create_table()?;
+    weak_keys.set("__mode", "k")?;
+    thread_names.set_metatable(Some(weak_keys))?;
+    fn default_category(lua: &Lua) -> String {
+        // The innermost Luau function on the stack (pcall and other C callers
+        // are skipped).
+        let mut level = 1;
+        loop {
+            let found = lua.inspect_stack(level, |d| {
+                let source = d.source();
+                (source.what != "C").then(|| source.short_src.map(|s| s.to_string()).unwrap_or_default())
+            });
+            match found {
+                None => return "=".into(),
+                Some(Some(source)) => return format!("={source}"),
+                Some(None) => level += 1,
+            }
+        }
+    }
+    let current = {
+        let names_by_category = names_by_category.clone();
+        let thread_names = thread_names.clone();
+        move |lua: &Lua| -> mlua::Result<String> {
+            let thread = current_thread(lua)?;
+            if let Some(name) = thread_names.raw_get::<Option<String>>(thread)? {
+                return Ok(name);
+            }
+            let category = unsafe {
+                lua.exec_raw::<i64>((), |state| {
+                    mlua::ffi::lua_pushinteger(state, rove_vm_getmemcat(state) as _);
+                })?
+            };
+            Ok(usize::try_from(category - 1)
+                .ok()
+                .and_then(|index| names_by_category.borrow().get(index).cloned())
+                .unwrap_or_else(|| default_category(lua)))
+        }
+    };
+    let get_current = current.clone();
+    debug.set(
+        "getmemorycategory",
+        lua.create_function(move |lua, _: mlua::MultiValue| get_current(lua))?,
+    )?;
+    for (name, message) in [
+        ("dumpheap", "debug.dumpheap is not enabled."),
+        ("dumprefs", "debug.dumprefs is not enabled."),
+        ("tracerefs", "debug.tracerefs is not enabled."),
+        ("loadmodule", "debug.loadmodule is not enabled."),
+        ("dumpcodesize", "dumpcodesize can only be called from CommandBar"),
+    ] {
+        debug.set(
+            name,
+            lua.create_function(move |_, _: mlua::MultiValue| -> mlua::Result<()> {
+                Err(mlua::Error::RuntimeError(message.into()))
+            })?,
+        )?;
+    }
     debug.set(
         "setmemorycategory",
-        lua.create_function(move |lua, name: String| {
-            if name.len() > 256 {
-                return Err(mlua::Error::RuntimeError(
-                    "memory category name exceeds 256 bytes".into(),
-                ));
-            }
+        lua.create_function(move |lua, name: mlua::LuaString| {
+            let name = name.to_string_lossy();
+            let previous = current(lua)?;
             let category = {
-                let mut names = set_names.borrow_mut();
-                if let Some(&category) = names.get(&name) {
-                    category
-                } else {
-                    let category = i32::try_from(names.len() + 1).map_err(|_| {
-                        mlua::Error::RuntimeError("local VM memory category limit exceeded".into())
-                    })?;
-                    if category >= LUA_MEMORY_CATEGORIES {
-                        return Err(mlua::Error::RuntimeError(
-                            "local VM memory category limit exceeded".into(),
-                        ));
+                let mut names = names_by_category.borrow_mut();
+                match names.iter().position(|known| *known == name) {
+                    Some(index) => index + 1,
+                    None if names.len() + 1 < LUA_MEMORY_CATEGORIES as usize => {
+                        names.push(name.clone());
+                        names.len()
                     }
-                    names.insert(name, category);
-                    category
+                    // Out of VM categories: the name is still reported.
+                    None => 0,
                 }
             };
+            thread_names.raw_set(current_thread(lua)?, name)?;
             unsafe {
                 lua.exec_raw::<()>((), |state| {
-                    mlua::ffi::lua_setmemcat(state, category);
-                })
+                    mlua::ffi::lua_setmemcat(state, category as i32);
+                })?;
             }
+            Ok(previous)
         })?,
     )?;
     debug.set(
         "resetmemorycategory",
-        lua.create_function(|lua, ()| unsafe {
+        lua.create_function(|lua, _: mlua::MultiValue| unsafe {
             lua.exec_raw::<()>((), |state| {
                 mlua::ffi::lua_setmemcat(state, 0);
             })

@@ -2,6 +2,27 @@
 use super::*;
 use std::{cell::RefCell, collections::HashMap};
 
+/// Whether `id` is, or sits inside, a model directly under Workspace that is named like
+/// the local player (their character), without resolving `Player.Character`.
+pub(super) fn touches_local_character(ctx: &WorldRef, id: &str) -> bool {
+    let world = ctx.borrow();
+    let Some(player) = world.snapshot.get("local_player").and_then(Json::as_str) else {
+        return false;
+    };
+    let Some(name) = world.nodes.header_name(player) else {
+        return false;
+    };
+    let mut current = Some(id.to_owned());
+    for _ in 0..64 {
+        let Some(node) = current else { return false };
+        if world.nodes.header_name(&node).is_some_and(|n| n.as_ref() == name.as_ref()) {
+            return true;
+        }
+        current = world.nodes.live_parent(&node);
+    }
+    true
+}
+
 pub(super) fn local_root(ctx: &WorldRef) -> Option<(String, String, String)> {
     find_root(ctx, None)
 }
@@ -194,12 +215,56 @@ fn active_character_mover_velocity(
     character: &str,
     root: &str,
 ) -> Option<[f64; 3]> {
-    let (bv_ids, lv_ids) = {
+    {
         let w = ctx.borrow();
-        (
-            w.nodes.class_ids("BodyVelocity").to_vec(),
-            w.nodes.class_ids("LinearVelocity").to_vec(),
-        )
+        // Usually there are none: the per-class "first live" cache survives
+        // unrelated world changes, unlike the member lists.
+        if w.nodes.first_live_id_of_class("BodyVelocity").is_none()
+            && w.nodes.first_live_id_of_class("LinearVelocity").is_none()
+        {
+            return None;
+        }
+    }
+    // Only movers whose part belongs to the character can apply. Find them from the
+    // unordered per-class index; with at most one there is nothing to order, so the
+    // ordered (and, after any insert, rebuilt) full lists are needed only with two.
+    let (bv_ids, lv_ids) = {
+        let (bv_all, lv_all) = {
+            let w = ctx.borrow();
+            (
+                w.nodes.class_ids_unordered(&["BodyVelocity"]),
+                w.nodes.class_ids_unordered(&["LinearVelocity"]),
+            )
+        };
+        let live_parent = |id: &str| {
+            let w = ctx.borrow();
+            w.nodes.is_live(id).then(|| w.nodes.live_parent(id)).flatten()
+        };
+        let bv_near: Vec<String> = bv_all
+            .into_iter()
+            .filter(|id| live_parent(id).is_some_and(|part| part_belongs_to_character(ctx, &part, character, root)))
+            .collect();
+        let lv_near: Vec<String> = lv_all
+            .into_iter()
+            .filter(|id| {
+                let Some(parent) = live_parent(id) else { return false };
+                let attached = world::get_property(ctx, id, "Attachment0")
+                    .ok()
+                    .and_then(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned))
+                    .and_then(|attachment| live_parent(&attachment))
+                    .unwrap_or(parent);
+                part_belongs_to_character(ctx, &attached, character, root)
+            })
+            .collect();
+        if bv_near.len() + lv_near.len() <= 1 {
+            (bv_near, lv_near)
+        } else {
+            let w = ctx.borrow();
+            (
+                w.nodes.class_ids("BodyVelocity").to_vec(),
+                w.nodes.class_ids("LinearVelocity").to_vec(),
+            )
+        }
     };
 
     // Check LinearVelocity constraints first (newest wins).

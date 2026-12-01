@@ -699,10 +699,10 @@ fn deferred_client_callback_preserves_its_registrars_budget_and_default_cap() {
             )
             .unwrap();
         let registration = lua.load("workspace.Function.OnClientInvoke=function() callback_work(); local sum=0; for i=1,10000 do sum+=i end; return sum end").into_function().unwrap();
+        // A registrar's own budget carries over to its callback: a small cap
+        // stops the 300 ms callback, a larger one lets it finish.
         let mut policy = scheduler::TaskPolicy::default();
-        if extended {
-            policy.total = Duration::from_secs(2);
-        }
+        policy.total = if extended { Duration::from_secs(2) } else { Duration::from_millis(250) };
         scheduler::enqueue_with_policy(&lua, registration, mlua::MultiValue::new(), policy)
             .unwrap();
         scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
@@ -820,9 +820,12 @@ fn zero_alloc_byte_counters_enforce_exact_argument_and_queue_budgets() {
     super::fire_client_event(&lua, &ctx, "event", &json!([exact_str])).unwrap();
     scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
     assert_eq!(lua.globals().get::<i64>("received_len").unwrap(), 65_534);
-    assert!(super::fire_client_event(&lua, &ctx, "event", &json!([over_str])).is_err());
-
-    let oversized_variant = json!([{"$remote_variant": {"type": 2, "value": "c".repeat(65_535)}}]);
+    // Server data larger than the outgoing cap is delivered (Roblox servers
+    // send big tables); only pathological sizes are refused.
+    super::fire_client_event(&lua, &ctx, "event", &json!([over_str])).unwrap();
+    let huge = "c".repeat(super::MAX_RECEIVED_BYTES);
+    assert!(super::fire_client_event(&lua, &ctx, "event", &json!([huge.clone()])).is_err());
+    let oversized_variant = json!([{"$remote_variant": {"type": 2, "value": huge}}]);
     assert!(super::fire_client_event(&lua, &ctx, "event", &oversized_variant).is_err());
 
     // reflected_signals::queue byte accumulation cap (256 KiB).

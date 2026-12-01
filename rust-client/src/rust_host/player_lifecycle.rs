@@ -249,19 +249,22 @@ fn inside(
     id: &str,
     roots: &HashSet<&str>,
 ) -> bool {
-    let mut id = Some(id.to_owned());
-    let mut seen = HashSet::new();
-    while let Some(current) = id {
+    // Called for every player and character on every removal: one world borrow, and a
+    // depth bound instead of a visited set (a cycle just runs out the bound).
+    let world = ctx.borrow();
+    let mut current = id.to_owned();
+    for _ in 0..4096 {
         if roots.contains(current.as_str()) {
             return true;
         }
-        if !seen.insert(current.clone()) {
-            break;
+        let next = match parents.get(&current) {
+            Some(parent) => parent.clone(),
+            None => world.nodes.parent(&current).flatten(),
+        };
+        match next {
+            Some(next) => current = next,
+            None => return false,
         }
-        id = parents
-            .get(&current)
-            .cloned()
-            .unwrap_or_else(|| ctx.borrow().nodes.parent(&current).flatten());
     }
     false
 }

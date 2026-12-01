@@ -236,8 +236,10 @@ fn invalid_arguments_and_missing_meshes_report_errors() {
     }
     for i,f in bad do assert(not pcall(f),"accepted invalid case "..i) end
     local mesh=part(Vector3.new(10,0,0),nil,nil,"MeshPart")
-    local ok,e=pcall(function() world:Shapecast(source,Vector3.new(20,0,0)) end)
-    assert(not ok and string.find(e,"collision geometry"))
+    -- A nearby MeshPart without decoded collision data answers as its box;
+    -- Roblox never fails a query because of a part being tested against.
+    local ok,e=pcall(function() return world:Shapecast(source,Vector3.new(20,0,0)) end)
+    assert(ok,e)
     mesh:Destroy(); source:Destroy()
     assert(not pcall(function() world:Shapecast(source,Vector3.xAxis) end))
     "#);

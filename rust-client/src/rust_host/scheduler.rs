@@ -18,7 +18,12 @@ pub type SchedulerRef = Rc<RefCell<Scheduler>>;
 const MAX_PENDING: usize = 16_384;
 const MIN_RETAINED_CAPACITY: usize = 32;
 const MAX_WAIT_SECONDS: f64 = 86_400.0;
-const NONYIELDING_LIMIT: Duration = Duration::from_secs(2);
+// Roblox lets a script run about 10 s without yielding before "Script
+// timeout: exhausted allowed execution time". Long work is still split into
+// 5 ms slices across frames, so the client stays responsive meanwhile.
+const NONYIELDING_LIMIT: Duration = Duration::from_secs(10);
+/// CPU a task may use between yields (game scripts, callbacks, spawns).
+pub(super) const DEFAULT_TASK_TOTAL: Duration = Duration::from_secs(10);
 
 #[inline]
 fn empty_owner() -> Arc<str> {
@@ -110,7 +115,7 @@ impl Default for TaskPolicy {
     fn default() -> Self {
         Self {
             slice: Duration::from_millis(5),
-            total: Duration::from_millis(250),
+            total: DEFAULT_TASK_TOTAL,
             resume_across_frames: true,
             non_yielding_limit: NONYIELDING_LIMIT,
         }
@@ -241,6 +246,9 @@ struct TaskState {
     interactive_eligible: bool,
     context_cached: bool,
     parallel: bool,
+    /// How many event deliveries deep this task runs (an event handler that
+    /// fires an event starts a handler one deeper); Roblox stops at 80.
+    event_depth: u8,
 }
 
 impl Default for TaskState {
@@ -257,6 +265,7 @@ impl Default for TaskState {
             interactive_eligible: false,
             context_cached: false,
             parallel: false,
+            event_depth: 0,
         }
     }
 }
@@ -491,11 +500,11 @@ impl Scheduler {
             return;
         }
         if self.remove_diagnostic(&key).is_some() {
-            self.diagnostic_order.retain(|queued| *queued != key);
+            remove_queued(&mut self.diagnostic_order, key);
             self.maybe_shrink_diagnostics();
         }
         if self.outcomes.remove(&key).is_some() {
-            self.outcome_order.retain(|queued| *queued != key);
+            remove_queued(&mut self.outcome_order, key);
             self.maybe_shrink_outcomes();
         }
     }
@@ -663,6 +672,21 @@ fn safe_owner_label(owner: &str) -> String {
             '_'
         }
     }).collect()
+}
+
+/// Event re-entrancy depth of a scheduled task (0 for anything else).
+pub(crate) fn event_depth(lua: &Lua, thread: &Thread) -> u32 {
+    lua.app_data_ref::<SchedulerRef>()
+        .and_then(|s| s.borrow().tasks.get(&thread_key(thread)).map(|t| t.event_depth as u32))
+        .unwrap_or(0)
+}
+
+pub(crate) fn set_event_depth(lua: &Lua, thread: &Thread, depth: u32) {
+    if let Some(s) = lua.app_data_ref::<SchedulerRef>() {
+        if let Some(task) = s.borrow_mut().tasks.get_mut(&thread_key(thread)) {
+            task.event_depth = depth.min(u8::MAX as u32) as u8;
+        }
+    }
 }
 
 fn thread_key(thread: &Thread) -> usize {
@@ -868,6 +892,12 @@ fn enqueue_inner(
         ..policy
     };
     let thread = lua.create_thread(function.clone())?;
+    if let Some(creator) = creator {
+        // A new thread takes the running thread's globals; a callback thread
+        // takes its creator's instead (on Roblox an event handler's
+        // getfenv(0) is the connecting script's environment).
+        inherit_thread_globals(lua, creator, &thread)?;
+    }
     let scheduler = lua
         .app_data_ref::<SchedulerRef>()
         .ok_or_else(|| mlua::Error::RuntimeError("scheduler is not installed".into()))?
@@ -991,6 +1021,26 @@ pub fn is_parallel(lua: &Lua) -> bool {
 }
 
 /// Switch the current coroutine between desynchronized (`true`) and synchronized (`false`) state.
+/// Roblox runs `task.desynchronize` / `task.synchronize` only for scripts under an Actor;
+/// elsewhere (scripts, coroutines, executor threads) both fail with
+/// `task.desynchronize() may only be called from a script that is a descendant of an Actor`
+/// (checked on a Roblox server). Rove runs Actor scripts only in Actor VMs, whose world
+/// carries an Actor namespace.
+fn require_actor_vm(lua: &Lua, name: &str) -> Result<()> {
+    let Some(world) = lua
+        .app_data_ref::<std::rc::Weak<RefCell<super::world::World>>>()
+        .and_then(|weak| weak.upgrade())
+    else {
+        return Ok(());
+    };
+    if super::world::uses_actor_namespace(&world) {
+        return Ok(());
+    }
+    Err(mlua::Error::RuntimeError(format!(
+        "task.{name}() may only be called from a script that is a descendant of an Actor"
+    )))
+}
+
 pub fn set_parallel(lua: &Lua, parallel: bool) -> Result<()> {
     let current = lua.current_thread();
     let scheduler = lua
@@ -1211,12 +1261,20 @@ pub fn take_yielded(scheduler: &SchedulerRef, thread: &Thread) -> Option<MultiVa
     }
 }
 
+/// Remove `key` from a diagnostics or outcome queue. Each key is queued at most once, and a
+/// reused thread address is usually one that finished recently, so look from the back.
+fn remove_queued(order: &mut VecDeque<usize>, key: usize) {
+    if let Some(index) = order.iter().rposition(|queued| *queued == key) {
+        order.remove(index);
+    }
+}
+
 pub fn take_outcome(scheduler: &SchedulerRef, thread: &Thread) -> Option<TaskOutcome> {
     let key = thread_key(thread);
     let mut state = scheduler.borrow_mut();
     let outcome = state.outcomes.remove(&key);
     if outcome.is_some() {
-        state.outcome_order.retain(|item| *item != key);
+        remove_queued(&mut state.outcome_order, key);
         state.maybe_shrink_outcomes();
     }
     outcome
@@ -1249,20 +1307,63 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
     let task = lua.create_table()?;
     let marker = scheduler.borrow_mut().ensure_marker(lua)?;
 
-    let spawn = lua.create_function(|lua, (function, args): (Function, MultiValue)| {
-        enqueue(lua, function, args)
+    // Roblox's task.spawn/defer/delay take a function or a coroutine; a
+    // coroutine is resumed in place (GoodSignal's reusable runner threads).
+    fn schedule(lua: &Lua, target: Value, args: MultiValue, name: &str) -> Result<Thread> {
+        match target {
+            Value::Function(function) => enqueue(lua, function, args),
+            Value::Thread(thread) => {
+                if !thread.is_resumable() {
+                    return Err(mlua::Error::RuntimeError("cannot resume dead coroutine".into()));
+                }
+                resume(lua, thread.clone(), args)?;
+                Ok(thread)
+            }
+            // Roblox's wording has no "got <type>" here.
+            _ => Err(mlua::Error::RuntimeError(format!(
+                "invalid argument #1 to '{name}' (function or thread expected)"
+            ))),
+        }
+    }
+    // task.spawn runs the thread now, up to its first yield, before
+    // returning (libraries such as GoodSignal reuse one runner coroutine and
+    // depend on it). task.defer waits for the end of the current step.
+    let spawn = lua.create_function(|lua, (target, args): (Value, MultiValue)| {
+        let thread = schedule(lua, target, args, "spawn")?;
+        let scheduler = lua
+            .app_data_ref::<SchedulerRef>()
+            .ok_or_else(|| mlua::Error::RuntimeError("scheduler is not installed".into()))?
+            .clone();
+        let _ = step_specific_thread(lua, &scheduler, Instant::now(), Duration::from_millis(100), &thread);
+        Ok(thread)
     })?;
-    task.set("spawn", spawn.clone())?;
-    task.set("defer", spawn)?;
+    let defer = lua.create_function(|lua, (target, args): (Value, MultiValue)| {
+        schedule(lua, target, args, "defer")
+    })?;
+    task.set("spawn", spawn)?;
+    task.set("defer", defer)?;
 
     let delay = lua.create_function(
-        |lua, (seconds, function, args): (f64, Function, MultiValue)| {
-            if !seconds.is_finite() || !(0.0..=MAX_WAIT_SECONDS).contains(&seconds) {
-                return Err(mlua::Error::RuntimeError(
-                    "invalid task.delay duration".into(),
-                ));
-            }
-            let thread = lua.create_thread(function)?;
+        |lua, (seconds, target, args): (Option<f64>, Value, MultiValue)| {
+            // Roblox: the duration is optional (nil means the next step) and
+            // is clamped rather than rejected; the target is checked first.
+            let seconds = match seconds {
+                None => 0.0,
+                Some(s) if s.is_nan() || s < 0.0 => 0.0,
+                Some(s) => s.min(MAX_WAIT_SECONDS),
+            };
+            let (thread, fresh) = match target {
+                Value::Function(function) => (lua.create_thread(function)?, true),
+                Value::Thread(thread) if thread.is_resumable() => (thread, false),
+                Value::Thread(_) => {
+                    return Err(mlua::Error::RuntimeError("cannot resume dead coroutine".into()))
+                }
+                _ => {
+                    return Err(mlua::Error::RuntimeError(
+                        "invalid argument #2 to 'delay' (function or thread expected)".into(),
+                    ))
+                }
+            };
             let scheduler = lua
                 .app_data_ref::<SchedulerRef>()
                 .ok_or_else(|| mlua::Error::RuntimeError("scheduler is not installed".into()))?
@@ -1274,14 +1375,16 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
                 let state = scheduler.borrow();
                 inherit_parent_metadata(&state, &parent, true)
             };
-            install_thread_context(
-                lua,
-                &scheduler,
-                &thread,
-                identity,
-                owner.as_ref(),
-                script.clone(),
-            )?;
+            if fresh {
+                install_thread_context(
+                    lua,
+                    &scheduler,
+                    &thread,
+                    identity,
+                    owner.as_ref(),
+                    script.clone(),
+                )?;
+            }
             let retain_script = owner.starts_with("script:") && script.is_some();
             {
                 let mut state = scheduler.borrow_mut();
@@ -1308,10 +1411,40 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
     )?;
     task.set("delay", delay)?;
 
-    let wait_setup: Function = lua.load(
-        "return function(task, marker) task.wait = function(seconds)\n            seconds = seconds or 0\n            if type(seconds) ~= 'number' or seconds ~= seconds or seconds < 0 or seconds > 86400 then error('invalid task.wait duration', 2) end\n            return coroutine.yield(marker, seconds)\n        end end",
-    ).eval()?;
-    wait_setup.call::<()>((task.clone(), marker))?;
+    // task.wait yields (marker, seconds); the scheduler resumes the thread
+    // with the elapsed time (native, see rust-runtime-sys vm_closures.cpp).
+    task.set("wait", super::closures::make_task_wait(lua, Value::Table(marker.clone()))?)?;
+    // A task.wait yielded to a script's coroutine.resume (native, vm_closures.cpp) instead of
+    // to the scheduler is handed over here: the thread sleeps and wakes like any other.
+    lua.set_named_registry_value("Rove.TaskWaitMarker", marker.clone())?;
+    let adopt_wait = lua.create_function(|lua, (thread, seconds): (Thread, Value)| {
+        let seconds = lua_number(&seconds)
+            .filter(|seconds| seconds.is_finite() && (0.0..=MAX_WAIT_SECONDS).contains(seconds))
+            .ok_or_else(|| mlua::Error::RuntimeError("invalid task.wait duration".into()))?;
+        let scheduler = lua
+            .app_data_ref::<SchedulerRef>()
+            .ok_or_else(|| mlua::Error::RuntimeError("scheduler is not installed".into()))?
+            .clone();
+        let started = Instant::now();
+        let policy = current_policy(lua);
+        let key = thread_key(&thread);
+        let mut state = scheduler.borrow_mut();
+        if state.tasks.contains_key(&key) {
+            state.set_task_parked(key, false);
+        }
+        state.remove_queued_thread(key);
+        state.enqueue(
+            thread,
+            MultiValue::new(),
+            Some(started + Duration::from_secs_f64(seconds)),
+            policy,
+        )?;
+        if let Some(item) = state.sleeping.last_mut() {
+            item.wake = Some(Wake::Wait { started });
+        }
+        Ok(())
+    })?;
+    lua.set_named_registry_value("Rove.AdoptWait", adopt_wait)?;
 
     let close_thread: Function = lua.globals().get::<Table>("coroutine")?.get("close")?;
     let cancel = lua.create_function(move |lua, thread: Thread| {
@@ -1336,8 +1469,14 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
         Ok(())
     })?;
     task.set("cancel", cancel)?;
-    let desynchronize = lua.create_function(|lua, ()| set_parallel(lua, true))?;
-    let synchronize = lua.create_function(|lua, ()| set_parallel(lua, false))?;
+    let desynchronize = lua.create_function(|lua, ()| {
+        require_actor_vm(lua, "desynchronize")?;
+        set_parallel(lua, true)
+    })?;
+    let synchronize = lua.create_function(|lua, ()| {
+        require_actor_vm(lua, "synchronize")?;
+        set_parallel(lua, false)
+    })?;
     task.set("desynchronize", desynchronize)?;
     task.set("synchronize", synchronize)?;
     lua.globals().set("task", task.clone())?;
@@ -1361,21 +1500,51 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
             end end",
         )
         .eval()?;
-    let legacy_wait: Function = legacy_wait_factory.call((task.get::<Function>("wait")?, runtime_clock))?;
+    let legacy_wait: Function = legacy_wait_factory.call((task.get::<Function>("wait")?, runtime_clock.clone()))?;
     lua.globals().set("wait", legacy_wait)?;
 
-    let legacy_spawn_delay_factory: Function = lua
-        .load(
-            "return function(task)\n\
-                return function(callback, ...) task.defer(callback, ...) end,\n\
-                    function(seconds, callback, ...) task.delay(seconds, callback, ...) end\n\
-            end",
-        )
-        .eval()?;
-    let (legacy_spawn, legacy_delay): (Function, Function) =
-        legacy_spawn_delay_factory.call(task.clone())?;
-    lua.globals().set("spawn", legacy_spawn)?;
-    lua.globals().set("delay", legacy_delay)?;
+    // Roblox (checked): spawn/delay are native functions that only check
+    // the argument count ("Spawn function requires 1 argument", "delay
+    // function requires 2 arguments"). The callback is called later with the
+    // elapsed wait time and the runtime clock, not with extra arguments; a
+    // non-function fails only in its own thread ("attempt to call a nil
+    // value"). delay takes a number or numeric string; anything else, or a
+    // negative time, waits one step. Spawn/Delay are separate functions.
+    let task_defer: Function = task.get("defer")?;
+    let task_delay: Function = task.get("delay")?;
+    for (spawn_name, delay_name) in [("spawn", "delay"), ("Spawn", "Delay")] {
+        let defer = task_defer.clone();
+        let clock = runtime_clock.clone();
+        let spawn = lua.create_function(move |lua, args: MultiValue| {
+            let Some(callback) = args.into_iter().next() else {
+                return Err(mlua::Error::RuntimeError("Spawn function requires 1 argument".into()));
+            };
+            let now = clock.call::<f64>(())?;
+            defer.call::<MultiValue>((legacy_callback(lua, callback)?, 0.0, now))?;
+            Ok(())
+        })?;
+        let delay = task_delay.clone();
+        let clock = runtime_clock.clone();
+        let delay_fn = lua.create_function(move |lua, args: MultiValue| {
+            if args.len() < 2 {
+                return Err(mlua::Error::RuntimeError("delay function requires 2 arguments".into()));
+            }
+            let mut args = args.into_iter();
+            let seconds = match args.next() {
+                Some(Value::Integer(n)) => n as f64,
+                Some(Value::Number(n)) => n,
+                Some(Value::String(text)) => text.to_str().ok().and_then(|t| t.trim().parse::<f64>().ok()).unwrap_or(0.0),
+                _ => 0.0,
+            };
+            let seconds = if seconds.is_nan() || seconds < 0.0 { 0.0 } else { seconds };
+            let callback = legacy_callback(lua, args.next().unwrap_or(Value::Nil))?;
+            let now = clock.call::<f64>(())?;
+            delay.call::<MultiValue>((seconds, callback, seconds, now + seconds))?;
+            Ok(())
+        })?;
+        lua.globals().set(spawn_name, spawn)?;
+        lua.globals().set(delay_name, delay_fn)?;
+    }
 
     // Caller origin is independent of the editable identity number. Game
     // script tasks and their descendants retain their source-owned context.
@@ -1458,47 +1627,10 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
         };
         install_thread_context(lua, &scheduler, &child, identity, owner.as_ref(), script)
     })?;
-    let coroutine = lua.globals().get::<Table>("coroutine")?;
-    let current_preempt_marker = lua.create_function(|lua, ()| {
-        Ok(lua
-            .named_registry_value::<Table>(deadline_interrupt::MARKER_KEY)
-            .ok())
-    })?;
-    let wrap_coroutines: Function = lua
-        .load(
-            r#"return function(co, native_create, native_resume, inherit, current_preempt_marker)
-                co.create = function(fn) local thread = native_create(fn); inherit(thread); return thread end
-                co.resume = function(thread, ...)
-                    local args = table.pack(...)
-                    while true do
-                        local result = table.pack(native_resume(thread, table.unpack(args, 1, args.n)))
-                        local marker = current_preempt_marker()
-                        if result[1] and marker ~= nil and result[2] == marker then
-                            coroutine.yield(marker)
-                            args = table.pack()
-                        else
-                            return table.unpack(result, 1, result.n)
-                        end
-                    end
-                end
-                co.wrap = function(fn)
-                    local thread = co.create(fn)
-                    return function(...)
-                        local result = table.pack(co.resume(thread, ...))
-                        if not result[1] then error(result[2], 2) end
-                        return table.unpack(result, 2, result.n)
-                    end
-                end
-            end"#,
-        )
-        .eval()?;
-    wrap_coroutines.call::<()>((
-        coroutine.clone(),
-        coroutine.get::<Function>("create")?,
-        coroutine.get::<Function>("resume")?,
-        inherit,
-        current_preempt_marker,
-    ))?;
+    // coroutine.create/wrap (native, see rust-runtime-sys vm_closures.cpp)
+    // give each new coroutine its parent's identity and script, and pass a
+    // host preemption up to the scheduler boundary.
+    super::closures::add_coroutine_hook(lua, super::closures::CoroutineHook::Create, inherit)?;
     Ok(())
 }
 
@@ -2046,7 +2178,7 @@ mod queue_diagnostic_tests {
         let lua = Lua::new();
         let scheduler = Rc::new(RefCell::new(Scheduler::new()));
         install(&lua, &scheduler).unwrap();
-        lua.load("background=0; for i=1,20 do task.spawn(function() background+=1 end) end").exec().unwrap();
+        lua.load("background=0; for i=1,20 do task.defer(function() background+=1 end) end").exec().unwrap();
         let first=enqueue_with_policy(&lua,lua.load("return 41").into_function().unwrap(),MultiValue::new(),TaskPolicy::default()).unwrap();
         let second=enqueue_with_policy(&lua,lua.load("return 42").into_function().unwrap(),MultiValue::new(),TaskPolicy::default()).unwrap();
         let report=step_interactive(&lua,&scheduler,Duration::from_millis(20));
@@ -2253,7 +2385,7 @@ mod queue_diagnostic_tests {
         let job = enqueue_with_policy(
             &lua,
             lua.load(
-                "task.spawn(function() table.insert(events,'callback') end); task.wait(0); for _=1,40 do slow_tick() end; return table.concat(events,',')",
+                "task.defer(function() table.insert(events,'callback') end); task.wait(0); for _=1,40 do slow_tick() end; return table.concat(events,',')",
             )
             .into_function()
             .unwrap(),
@@ -2735,6 +2867,31 @@ mod repeated_preemption_progress_tests {
         assert_eq!(calls.load(Ordering::Relaxed), 16);
         assert_eq!(values.front().and_then(Value::as_integer), Some(136));
     }
+}
+
+fn inherit_thread_globals(lua: &Lua, creator: &Thread, thread: &Thread) -> Result<()> {
+    unsafe {
+        lua.exec_raw::<()>((creator, thread), |state| {
+            let thread_slot = mlua::ffi::lua_gettop(state);
+            mlua::ffi::lua_getfenv(state, thread_slot - 1);
+            if mlua::ffi::lua_istable(state, -1) != 0 {
+                mlua::ffi::lua_setfenv(state, thread_slot);
+            }
+            mlua::ffi::lua_settop(state, thread_slot - 2);
+        })
+    }
+}
+
+/// The function a legacy spawn/delay thread runs: the callback itself, or for
+/// any other value a function that fails the way calling that value does.
+fn legacy_callback(lua: &Lua, callback: Value) -> Result<Function> {
+    if let Value::Function(function) = callback {
+        return Ok(function);
+    }
+    let message = format!("attempt to call a {} value", super::world::luau_typeof(lua, &callback));
+    lua.create_function(move |_, _: MultiValue| -> Result<()> {
+        Err(mlua::Error::RuntimeError(message.clone()))
+    })
 }
 
 #[cfg(test)]

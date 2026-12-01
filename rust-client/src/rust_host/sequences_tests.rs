@@ -21,7 +21,8 @@ fn number_sequence_builds_points_and_roundtrips_wire_value() {
         )
         .eval()
         .unwrap();
-    assert_eq!(result, "NumberSequence (2 keypoints):1, 5, 0");
+    // Roblox prints keypoints as "time value envelope " (trailing space).
+    assert_eq!(result, "0 2 0 1 5 0 :1 5 0 ");
     let json = json!({"$number_sequence":[
         {"$number_keypoint":[0.0,2.0,0.0]},
         {"$number_keypoint":[1.0,5.0,0.0]}
@@ -117,19 +118,27 @@ fn brickcolor_rgb_accepts_mixed_numeric_channels() {
 }
 
 #[test]
-fn brickcolor_mixed_rgb_preserves_channel_validation() {
+fn brickcolor_rgb_form_coerces_like_roblox() {
+    // Roblox (checked on a server): the r, g, b form reads each channel with
+    // lua_tonumber (anything else is 0) and never errors; NaN and inf match
+    // no palette colour and give Medium stone grey.
     let lua = lua();
-    for source in [
-        "BrickColor.new(1, '0.5', 0)",
-        "BrickColor.new(1, false, 0)",
-        "BrickColor.new(1, nil, 0)",
-        "BrickColor.new(1, math.huge, 0)",
-        "BrickColor.new(1, 0/0, 0)",
-        "BrickColor.new(1, -0.5, 0)",
-        "BrickColor.new(1, 1.5, 0)",
-    ] {
-        assert!(lua.load(source).exec().is_err(), "must reject {source}");
-    }
+    let ok: bool = lua
+        .load(
+            r#"
+            assert(BrickColor.new(1, '0.5', 0) == BrickColor.new(1, 0.5, 0))
+            assert(BrickColor.new(1, false, 0) == BrickColor.new(1, 0, 0))
+            assert(BrickColor.new(1, nil, 0) == BrickColor.new(1, 0, 0))
+            assert(BrickColor.new(1, 0/0, 0).Number == 194)
+            assert(BrickColor.new(1, math.huge, 0).Number == 194)
+            assert(BrickColor.new(255, 0, 0).Name == "Really red")
+            assert(BrickColor.new("x", "y").Name == "Really black")
+            return true
+            "#,
+        )
+        .eval()
+        .unwrap();
+    assert!(ok);
 }
 
 #[test]
@@ -185,13 +194,6 @@ fn brickcolor_named_constructors_random_palette_and_properties() {
                 {BrickColor.Yellow(), 24, "Bright yellow"},
                 {BrickColor.Green(), 28, "Dark green"},
                 {BrickColor.Blue(), 23, "Bright blue"},
-                {BrickColor.MediumStoneGrey(), 194, "Medium stone grey"},
-                {BrickColor.InstitutionalWhite(), 1001, "Institutional white"},
-                {BrickColor.ReallyRed(), 1004, "Really red"},
-                {BrickColor.ReallyBlack(), 1003, "Really black"},
-                {BrickColor.ReallyBlue(), 1010, "Really blue"},
-                {BrickColor.LimeGreen(), 1020, "Lime green"},
-                {BrickColor.NewYeller(), 1009, "New Yeller"},
             }
             for _, item in ipairs(expected) do
                 local bc, num, name = item[1], item[2], item[3]
@@ -227,20 +229,32 @@ fn brickcolor_named_constructors_random_palette_and_properties() {
         .unwrap();
     assert!(ok);
 
+    // Roblox (checked on a server) accepts these: palette indices are rounded
+    // reflection ints, extra arguments are ignored, BrickColor.new() is Really
+    // black and an unknown palette number is Medium stone grey.
+    let ok: bool = lua
+        .load(
+            r#"
+            assert(BrickColor.palette(1.5) == BrickColor.palette(2))
+            assert(BrickColor.palette('0') == BrickColor.palette(0) and BrickColor.palette(0, 1) == BrickColor.palette(0))
+            assert(typeof(BrickColor.random(1)) == "BrickColor")
+            assert(BrickColor.new().Name == "Really black" and BrickColor.new(1.5).Name == "White")
+            assert(BrickColor.new(0/0).Number == 194 and BrickColor.new(math.huge).Number == 194)
+            return true
+            "#,
+        )
+        .eval()
+        .unwrap();
+    assert!(ok);
+
     for bad in [
         "BrickColor.palette()",
         "BrickColor.palette(-1)",
         "BrickColor.palette(128)",
-        "BrickColor.palette(1.5)",
         "BrickColor.palette(0/0)",
-        "BrickColor.palette('0')",
-        "BrickColor.palette(0, 1)",
-        "BrickColor.random(1)",
-        "BrickColor.new()",
-        "BrickColor.new(1.5)",
-        "BrickColor.new(0/0)",
-        "BrickColor.new(math.huge)",
-        "BrickColor.ReallyRed().Number = 1",
+        "BrickColor.palette({})",
+        "BrickColor.new(true)",
+        "BrickColor.Red().Number = 1",
         "BrickColor.White = nil",
     ] {
         assert!(lua.load(bad).exec().is_err(), "must reject {bad}");
@@ -268,7 +282,8 @@ fn number_and_color_sequence_overloads_wire_roundtrip_and_edge_cases() {
                 ColorSequenceKeypoint.new(0.5, Color3.new(0, 1, 0)),
                 ColorSequenceKeypoint.new(1, Color3.new(0, 0, 1)),
             })
-            assert(#c3.Keypoints == 3 and tostring(c3) == "ColorSequence (3 keypoints)")
+            -- Roblox prints each keypoint as "time r g b 0 ".
+            assert(#c3.Keypoints == 3 and tostring(c3) == "0 1 0 0 0 0.5 0 1 0 0 1 0 0 1 0 ")
             return true
             "#,
         )

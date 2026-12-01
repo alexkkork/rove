@@ -14,20 +14,26 @@ type NodeData = super::super::NodeData;
 
 /// Low two bits of a slot word:
 /// - `0b00` (`word != 0`): full `Box<Node>` (`align_of::<Node>() >= 8`).
-/// - `0b01` (`OVERLAY`): `Box<AlignedOverlay>`, with 5 entry flag bits in `(word >> 1) & 0x1F`.
-/// - `0b10` (`EMPTY_TAG`): empty stub, with 5 entry flag bits in `(word >> 2) & 0x1F`.
+/// - `0b01` (`OVERLAY`): `Box<AlignedOverlay>`, with 6 entry flag bits in `(word >> 1) & 0x3F`.
+/// - `0b10` (`EMPTY_TAG`): empty stub, with 6 entry flag bits in `(word >> 2) & 0x3F`.
+/// Entry flag: Parent was set to nil locally (reads as a `Parent` override).
+const PARENT_DETACHED: u8 = 16;
+/// Entry flag: an orphan whose missing parent reads as nil in this world
+/// (an Actor fork), with no local override. Set without expanding the record.
+const ORPHAN_DETACHED: u8 = 32;
+const ANY_DETACHED: u8 = PARENT_DETACHED | ORPHAN_DETACHED;
 const OVERLAY: usize = 0b01;
 const EMPTY_TAG: usize = 0b10;
 const TAG_MASK: usize = 0b11;
-const FLAGS_MASK: usize = 0x1F;
-const OVERLAY_ALIGN: usize = 64;
+const FLAGS_MASK: usize = 0x3F;
+const OVERLAY_ALIGN: usize = 128;
 const OVERLAY_PTR_MASK: usize = !(OVERLAY_ALIGN - 1);
 
 /// `size_of::<NodeData>()` is 128 bytes (a multiple of 64), so aligning the
 /// overlay allocation to 64 bytes adds zero padding bytes while guaranteeing 6
 /// low zero bits for the overlay tag plus all 5 entry flag bits. That packs
 /// `NodeEntry` into 24 bytes (40-byte `Rc` allocation instead of 48 bytes).
-#[repr(align(64))]
+#[repr(align(128))]
 struct AlignedOverlay(NodeData);
 
 /// An entry's expanded state and stub/overlay flags in one word: empty stub, a
@@ -304,7 +310,7 @@ impl NodeEntry {
     }
     #[inline]
     pub fn is_parent_detached(&self) -> bool {
-        self.node.full().is_none() && (self.node.flags() & 16 != 0)
+        self.node.full().is_none() && (self.node.flags() & ANY_DETACHED != 0)
     }
     #[inline]
     pub fn full_node(&self) -> Option<&Node> {
@@ -394,7 +400,7 @@ impl NodeEntry {
         if let Some(node) = self.node.full() {
             return node.parent.as_deref().map(Cow::Borrowed);
         }
-        if self.node.flags() & 16 != 0 {
+        if self.node.flags() & ANY_DETACHED != 0 {
             return None;
         }
         projected_parent_cow(self.projected.as_ref().unwrap())
@@ -406,7 +412,7 @@ impl NodeEntry {
         if let Some(node) = self.node.full() {
             return node.parent.as_deref() == Some(parent) && node.name == name;
         }
-        if self.node.flags() & 16 != 0 {
+        if self.node.flags() & ANY_DETACHED != 0 {
             return false;
         }
         let projected = self.projected.as_ref().unwrap();
@@ -419,7 +425,7 @@ impl NodeEntry {
         }
         self.node.full().map_or_else(
             || {
-                (self.node.flags() & 16 == 0)
+                (self.node.flags() & ANY_DETACHED == 0)
                     && self.projected.as_ref().unwrap().parent_matches(parent)
             },
             |node| node.parent.as_deref() == Some(parent),
@@ -447,7 +453,7 @@ impl NodeEntry {
             name: projected
                 .name()
                 .unwrap_or_else(|_| projected.class_name().to_owned()),
-            parent: if flags & 16 != 0 {
+            parent: if flags & ANY_DETACHED != 0 {
                 None
             } else {
                 match projected.parent() {
@@ -466,7 +472,7 @@ impl NodeEntry {
             projected: Some(projected.clone()),
             data: if overlay.is_some() {
                 overlay
-            } else if flags & 16 != 0 {
+            } else if flags & PARENT_DETACHED != 0 {
                 let mut data = NodeData::default();
                 data.local_overrides
                     .insert("Parent".into(), serde_json::Value::Null);
@@ -488,13 +494,24 @@ impl NodeEntry {
     /// shared form and gains only the `NodeData`, instead of a full wrapper.
     pub fn data_mut(&mut self) -> &mut NodeData {
         let flags = self.node.flags();
-        if self.node.is_empty() && self.projected.is_some() && flags & 16 == 0 {
+        if self.node.is_empty() && self.projected.is_some() && flags & PARENT_DETACHED == 0 {
             self.node.set_overlay(NodeData::default(), flags);
         }
         if self.node.is_overlay() {
             return self.node.overlay_mut().unwrap();
         }
         std::ops::DerefMut::deref_mut(self.node_mut())
+    }
+    /// Read an orphan's Parent as nil with no local override. A stub or
+    /// overlay keeps its shared record (only a flag changes); a full node
+    /// just clears its parent.
+    pub fn detach_orphan(&mut self) {
+        if let Some(node) = self.node.full_mut() {
+            node.parent = None;
+            return;
+        }
+        let flags = self.node.flags() | ORPHAN_DETACHED;
+        self.node.set_flags(flags);
     }
     /// Update a pristine stub's projected record handle in place.
     pub fn update_stub_projected(&mut self, projected: ProjectedNode) {
@@ -505,7 +522,7 @@ impl NodeEntry {
     /// allocating and then immediately discarding a full `Node` wrapper.
     pub fn mark_stub_destroyed(&mut self) {
         debug_assert!(self.is_stub());
-        let flags = self.node.flags() | 1 | 16;
+        let flags = self.node.flags() | 1 | PARENT_DETACHED;
         self.node.set_flags(flags);
     }
     /// `check` on the local data (full wrapper or overlay), without expanding.
@@ -661,3 +678,4 @@ impl NodeEntry {
         true
     }
 }
+

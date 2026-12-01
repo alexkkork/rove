@@ -76,8 +76,9 @@ impl Write for DeadlineStream {
 // USSI downloads versioned API dumps through HttpService. Keep a clear upper
 // bound, but allow the multi-megabyte documents its serializer needs.
 const HTTP_RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
-const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
-const WEBSOCKET_CONNECT_TIMEOUT: Duration = HTTP_REQUEST_TIMEOUT;
+// Codeberg, where UniversalSynSaveInstance and its helpers live, often takes 30-40 s.
+const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const WEBSOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const WEBSOCKET_POLL_BUDGET: Duration = Duration::from_millis(2);
 const HTTP_TRACE_LIMIT: u64 = 1024 * 1024;
 const HTTP_TRACE_LINE_LIMIT: usize = 4096;
@@ -615,8 +616,16 @@ fn operation_with_ws_timeout(v: Value, websocket_timeout: Duration) -> Result<Va
                 if headers.len() > 64 {
                     return Err("too many HTTP headers".into());
                 }
+                let identify = v["Identify"].as_bool() == Some(true);
                 for (key, value) in headers {
                     let value = value.as_str().ok_or("header value must be text")?;
+                    if identify
+                        && [crate::executor_identity::USER_IDENTIFIER_HEADER, crate::executor_identity::FINGERPRINT_HEADER]
+                            .iter()
+                            .any(|name| key.eq_ignore_ascii_case(name))
+                    {
+                        continue;
+                    }
                     if key.len() + value.len() > 8192
                         || key.contains(['\r', '\n'])
                         || value.contains(['\r', '\n'])
@@ -625,6 +634,20 @@ fn operation_with_ws_timeout(v: Value, websocket_timeout: Duration) -> Result<Va
                     }
                     request = request.set(key, value);
                 }
+            }
+            // game:HttpGet/HttpPost carry the session headers a real client
+            // sends (Luarmor and others read Roblox-Game-Id).
+            if v["RobloxHeaders"].as_bool() == Some(true) {
+                if let Some((session, game)) = crate::session_control::roblox_headers() {
+                    request = request.set("Roblox-Session-Id", &session).set("Roblox-Game-Id", &game);
+                }
+            }
+            // UNC `request` identification headers, set after the script's
+            // own headers so a script cannot replace them.
+            if v["Identify"].as_bool() == Some(true) {
+                request = request
+                    .set(crate::executor_identity::USER_IDENTIFIER_HEADER, crate::executor_identity::user_identifier())
+                    .set(crate::executor_identity::FINGERPRINT_HEADER, crate::executor_identity::fingerprint());
             }
             let trace = if method == "GET" {
                 response_trace_config()

@@ -73,16 +73,41 @@ fn json_encoded_len(value: &Value) -> Result<usize> {
     Ok(counter.0)
 }
 
+/// Where Rove's data files (the pinned PlayerScripts bundle and API dump)
+/// live: `ROVE_DATA_ROOT` when it holds them (an installed app ships them
+/// beside itself), otherwise the source tree this binary was built from.
+pub fn data_root() -> &'static Path {
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        if let Some(root) = std::env::var_os("ROVE_DATA_ROOT").map(PathBuf::from) {
+            if root.join("vendor/roblox-player-scripts-745").is_dir() {
+                return root;
+            }
+        }
+        // A downloaded command-line build: `data/` beside the executable.
+        if let Some(root) = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("data"))) {
+            if root.join("vendor/roblox-player-scripts-745").is_dir() {
+                return root;
+            }
+        }
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root parent of rust-client")
+            .to_path_buf()
+    })
+}
+
 #[inline]
 fn pinned_repo_root() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root parent of rust-client")
+    data_root()
 }
 
 fn is_pinned_repo_root(repo_root: &Path) -> bool {
     let pinned = pinned_repo_root();
-    if repo_root == pinned {
+    // Callers name the pinned data by the source tree this binary was built
+    // from; an installed app keeps the same data under `ROVE_DATA_ROOT`.
+    let built_from = Path::new(env!("CARGO_MANIFEST_DIR")).parent();
+    if repo_root == pinned || Some(repo_root) == built_from {
         return true;
     }
     static PINNED_CANONICAL: OnceLock<Option<PathBuf>> = OnceLock::new();

@@ -1005,7 +1005,8 @@ fn gui_service_screen_resolution_selected_object_and_selection_signals() {
 
             gs.AutoSelectGuiEnabled = false
             assert(gs.AutoSelectGuiEnabled == false)
-            assert(not pcall(function() gs.AutoSelectGuiEnabled = "no" end))
+            -- Roblox (checked with oc-luau): bool properties take any value by truthiness ("no" would set it
+            -- to true), so no failing write is checked here.
 
             local b1 = Instance.new("TextButton", sg)
             b1.Name = "Btn1"

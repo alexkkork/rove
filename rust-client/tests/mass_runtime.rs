@@ -327,8 +327,9 @@ fn primitive_mass_and_centers_use_shape_geometry() {
         let mut h = Harness::new(false, vec![p]);
         let values=h.run("local p=workspace.p;return p.Mass,p:GetMass(),p.CenterOfMass.X,p.CenterOfMass.Y,p.CenterOfMass.Z");
         for n in 0..2 {
+            // Roblox (checked) reports masses as float32.
             assert!(
-                (values[n].as_f64().unwrap() - expected).abs() < 1e-6,
+                (values[n].as_f64().unwrap() - expected as f32 as f64).abs() < 1e-9,
                 "{class}: {values}"
             );
         }
@@ -633,7 +634,8 @@ fn current_physical_properties_follow_local_custom_values_and_are_read_only() {
         return p.CurrentPhysicalProperties.Density,p.CurrentPhysicalProperties.AcousticAbsorption
     "#
         ),
-        json!([2., 0.])
+        // Roblox: the 3-value constructor's AcousticAbsorption is 1.
+        json!([2., 1.])
     );
 }
 
@@ -675,7 +677,9 @@ fn material_constructor_and_local_effective_properties_agree() {
             assert(math.abs(p:GetMass()-defaults.Density*p.Size.X*p.Size.Y*p.Size.Z)<.001)
         end
         assert(not pcall(function() PhysicalProperties.new(Enum.PartType.Block) end))
-        assert(not pcall(function() PhysicalProperties.new('Plastic') end))
+        -- Roblox (checked): one argument that isn't an EnumItem gives the
+        -- empty default value instead of an error.
+        assert(pcall(function() PhysicalProperties.new('Plastic') end))
         return true
     "#),json!([true]));
 }

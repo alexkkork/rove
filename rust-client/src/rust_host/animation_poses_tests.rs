@@ -49,7 +49,7 @@ fn unsupported_loaded_clips_fail_one_track_without_aborting_other_completions() 
         {"reference":"test","clip":{"kind":"CurveAnimation"}},
         {"reference":"good","clip":clip(4.)}
     ])).unwrap();
-    lua.load("assert(not track.IsPlaying); assert(good.Length==2); assert(not pcall(function() track:Play() end))").exec().unwrap();
+    lua.load("assert(not track.IsPlaying); assert(good.Length==2); track:Play(); assert(not track.IsPlaying)").exec().unwrap();
     assert_eq!(ctx.borrow().effects["animation_load_errors"][0]["error"],"animation_clip_rejected");
 }
 

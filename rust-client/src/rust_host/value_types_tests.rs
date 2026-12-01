@@ -89,7 +89,7 @@ fn physical_properties_preserves_defaults_clamps_and_wire_tag() {
     let json = values::to_json(&lua, &value).unwrap();
     assert_eq!(
         json,
-        json!({"$physical_properties":[0.0001f32,2.0f32,0.5f32,1.0f32,1.0f32,0.0f32]})
+        json!({"$physical_properties":[0.0001f32,2.0f32,0.5f32,1.0f32,1.0f32,1.0f32]}) // Roblox: AcousticAbsorption defaults to 1
     );
     let rebuilt = values::from_json(&lua, &json).unwrap();
     assert_eq!(values::to_json(&lua, &rebuilt).unwrap(), json);
@@ -166,17 +166,28 @@ fn color3_hex_hsv_static_to_hsv_and_lerp_cover_valid_and_error_cases() {
             local h1, s1, v1 = hsv_c:ToHSV()
             local h2, s2, v2 = Color3.toHSV(hsv_c)
             assert(h1 == h2 and s1 == s2 and v1 == v2)
-            assert(math.abs(h1 - 0.25) < 1e-9 and math.abs(s1 - 0.5) < 1e-9 and math.abs(v1 - 0.8) < 1e-9)
+            -- Color3 components are float32 in Roblox (V comes back as 0.800000012).
+            assert(math.abs(h1 - 0.25) < 1e-6 and math.abs(s1 - 0.5) < 1e-6 and math.abs(v1 - 0.8) < 1e-6)
 
             local rh, rs, rv = Color3.toHSV(Color3.fromRGB(255, 0, 0))
             assert(rh == 1 and rs == 1 and rv == 1)
             local bh, bs, bv = Color3.toHSV(Color3.new(0, 0, 0))
             assert(bh == 0 and bs == 0 and bv == 0)
 
+            -- Roblox (checked on a server) accepts these: numbers convert to
+            -- hex text, extra arguments are ignored, a NaN hue gives black and
+            -- an infinite saturation propagates.
+            assert(Color3.fromHex(123) == Color3.fromHex("#112233"))
+            assert(Color3.fromHex("#fff", "#000") == Color3.new(1, 1, 1))
+            assert(select("#", Color3.toHSV(Color3.new(), Color3.new())) == 3)
+            assert(Color3.fromHSV(0/0, 1, 1) == Color3.new(0, 0, 0))
+            local inf_s = Color3.fromHSV(1, math.huge, 1)
+            assert(inf_s.R == 1 and inf_s.G == -math.huge)
+
             local lerped = Color3.new(0, 0.2, 1):Lerp(Color3.new(1, 0.6, 0), 0.25)
-            assert(math.abs(lerped.R - 0.25) < 1e-9)
-            assert(math.abs(lerped.G - 0.3) < 1e-9)
-            assert(math.abs(lerped.B - 0.75) < 1e-9)
+            assert(math.abs(lerped.R - 0.25) < 1e-6)
+            assert(math.abs(lerped.G - 0.3) < 1e-6)
+            assert(math.abs(lerped.B - 0.75) < 1e-6)
             return true
             "##,
         )
@@ -196,15 +207,11 @@ fn color3_hex_hsv_static_to_hsv_and_lerp_cover_valid_and_error_cases() {
         "Color3.fromHex('0x112233')",
         "Color3.fromHex('#12345g')",
         "Color3.fromHex('zzz')",
-        "Color3.fromHex(123)",
         "Color3.fromHex(nil)",
-        "Color3.fromHex('#fff', '#000')",
         "Color3.toHSV()",
         "Color3.toHSV('not a color')",
-        "Color3.toHSV(Color3.new(), Color3.new())",
-        "Color3.fromHSV(0/0, 1, 1)",
-        "Color3.fromHSV(1, math.huge, 1)",
-        "Color3.new():Lerp(Color3.new(1,1,1), 0/0)",
+        // Roblox (checked): a NaN alpha is allowed (the result is NaN).
+        "Color3.new():Lerp(Color3.new(1,1,1))",
         "Color3.new():Lerp('bad', 0.5)",
         "Color3.toHSV = nil",
     ] {
@@ -253,8 +260,9 @@ fn udim_and_udim2_operators_unary_minus_aliases_and_lerp() {
             assert(sum.Width == sum.X and sum.Height == sum.Y)
             assert(sum.Width == UDim.new(0.2, 10) and sum.Height == UDim.new(0.8, -20))
 
+            -- Roblox rounds the lerped offset half away from zero (10.5 -> 11).
             local mid = UDim2.new(0, 0, 1, 10):Lerp(UDim2.new(1, 21, 0, -10), 0.5)
-            assert(mid == UDim2.new(0.5, 10, 0.5, 0))
+            assert(mid == UDim2.new(0.5, 11, 0.5, 0))
             return true
             "#,
         )
@@ -262,17 +270,28 @@ fn udim_and_udim2_operators_unary_minus_aliases_and_lerp() {
         .unwrap();
     assert!(ok);
 
+    // Roblox (checked): missing or non-numeric components are 0, and an
+    // offset out of the 32-bit range is -2147483648.
+    lua.load(
+        r#"
+        assert(UDim2.fromScale(0.5) == UDim2.new(0.5, 0, 0, 0))
+        assert(UDim2.fromScale(nil, 0.5) == UDim2.new(0, 0, 0.5, 0))
+        assert(UDim2.fromOffset(10) == UDim2.new(0, 10, 0, 0))
+        assert(UDim2.fromOffset(10, 1e20) == UDim2.new(0, 10, 0, -2147483648))
+        assert(UDim.new("x", 7.9) == UDim.new(0, 7))
+        assert(tostring(UDim.new(0/0, 0/0)) == "NAN, -2147483648")
+        "#,
+    )
+    .exec()
+    .unwrap();
     for bad in [
         "return UDim.new(1, 2) + 5",
         "return UDim.new(1, 2) - UDim2.new()",
         "return UDim2.new() + UDim.new(1, 2)",
         "return UDim2.new() - 3",
-        "return UDim2.fromScale(0.5)",
-        "return UDim2.fromScale('0.5', 0.5)",
-        "return UDim2.fromOffset(10)",
-        "return UDim2.fromOffset(10, 1e20)",
         "return UDim2.new():Lerp(UDim.new(), 0.5)",
-        "return UDim2.new():Lerp(UDim2.new(), 0/0)",
+        // Roblox (checked): a NaN alpha is allowed; a missing one is not.
+        "return UDim2.new():Lerp(UDim2.new())",
         "UDim2.fromScale = nil",
     ] {
         assert!(lua.load(bad).exec().is_err(), "must reject {bad}");
@@ -329,8 +348,19 @@ fn ray_rect_and_region3_cover_overloads_grid_expansion_and_errors() {
             assert_eq!(values::to_json(lua, &decoded).unwrap(), wire);
         }
 
+        // Roblox (checked): Rect.new(math.huge, 0, 1, 1) is "1, 0, INF, 1";
+        // Ray.new() and Region3.new() take zero vectors. A zero Ray's Unit is
+        // NaN and an inverted Region3 still snaps, so neither is rejected.
+        lua.load(
+            r#"
+            assert(tostring(Rect.new(math.huge, 0, 1, 1)) == "1, 0, INF, 1")
+            assert(Ray.new().Origin == Vector3.zero and Ray.new().Direction == Vector3.zero)
+            assert(Region3.new().Size == Vector3.zero)
+            "#,
+        )
+        .exec()
+        .unwrap();
         for bad in [
-            "return Ray.new(Vector3.zero, Vector3.zero).Unit",
             "return Ray.new(Vector3.zero, Vector3.one):ClosestPoint('bad')",
             "return Ray.new(Vector3.zero, Vector3.one):Distance(123)",
             "Ray.new(Vector3.zero, Vector3.one).Origin = Vector3.one",
@@ -338,10 +368,12 @@ fn ray_rect_and_region3_cover_overloads_grid_expansion_and_errors() {
             "return Region3.new(Vector3.zero, Vector3.one):ExpandToGrid(-4)",
             "return Region3.new(Vector3.zero, Vector3.one):ExpandToGrid(0/0)",
             "return Region3.new(Vector3.zero, Vector3.one):ExpandToGrid(math.huge)",
-            "return Region3.new(Vector3.one, Vector3.zero):ExpandToGrid(4)",
             "Region3.new(Vector3.zero, Vector3.one).Size = Vector3.zero",
             "return Rect.new(1, 2, 3)",
-            "return Rect.new(math.huge, 0, 1, 1)",
+            "return Rect.new(Vector2.zero)",
+            "return Rect.new(Vector2.zero, 1)",
+            "return Ray.new(Vector3.zero, nil)",
+            "return Region3.new(nil)",
         ] {
             assert!(lua.load(bad).exec().is_err(), "must reject {bad}");
         }

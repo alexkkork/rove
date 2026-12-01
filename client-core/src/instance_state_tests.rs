@@ -172,14 +172,17 @@ fn references_allow_null_and_format_requires_received_feature_configuration() {
     );
     assert_eq!(result.records[0].fields["PhysicsRepRootRef"], Value::Null);
     assert!(decode_packet(&packet(1, 0, &[(42, 4, vec![0xe1])]), &schema(), false).is_err());
-    for selector in 25..=31 {
-        assert!(decode_packet(
-            &packet(1, 0, &[(42, 4, vec![0xe0 | selector])]),
-            &schema(),
-            true
-        )
-        .is_err());
+    // Roblox's legacy readers: 25..=30 are "no rotation" with no bytes; 31
+    // is followed by seven f32s (28 bytes).
+    for selector in 25..=30 {
+        let decoded = decode_packet(&packet(1, 0, &[(42, 4, vec![0xe0 | selector])]), &schema(), true).unwrap();
+        let rotation = &decoded.records[0].fields["ReplicationPV"]["rotation"];
+        assert_eq!(rotation, &json!([1., 0., 0., 0., 1., 0., 0., 0., 1.]));
     }
+    assert!(decode_packet(&packet(1, 0, &[(42, 4, vec![0xe0 | 31])]), &schema(), true).is_err());
+    let mut full = vec![0xe0 | 31];
+    full.extend([0u8; 28]);
+    assert!(decode_packet(&packet(1, 0, &[(42, 4, full)]), &schema(), true).is_ok());
 }
 
 #[test]
@@ -1152,4 +1155,19 @@ fn lenient_mode_probes_compatible_pv_and_swallows_adaptive_pv_without_dropping_l
         .prepare(&mixed_pkt, &multi_schema, &world.view())
         .unwrap();
     assert_eq!(prepared.records.len(), 2);
+}
+
+#[test]
+fn live_adaptive_pv_decodes_even_when_the_server_announces_legacy_pv() {
+    // A HumanoidRootPart record captured from a live Crossroads server whose
+    // protocol sync said DebugAdaptivePVCompressor=false. Read as legacy PV it
+    // leaves 8 bytes over and lands players thousands of studs away; it is
+    // AdaptivePV: header, 8-byte position, 5-byte velocity, 5-byte rotation.
+    let body = hex("5058449ffa77c09d550000fe0f009d188eeda5");
+    let mask = 4; // bit 2 = ReplicationPV in the test schema
+    let decoded = decode_packet_lenient(&packet(1, 0, &[(42, mask, body)]), &schema(), true).unwrap();
+    let pv = &decoded.records[0].fields["ReplicationPV"];
+    assert_eq!(pv["wire_format"], "adaptive_pv", "{pv}");
+    let position: Vec<f64> = pv["position"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    assert!(position.iter().all(|c| c.abs() < 1000.0), "{position:?}");
 }

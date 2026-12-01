@@ -698,8 +698,10 @@ fn chat_property(
         "ChatTranslationEnabled" | "ChatTranslationFTUXShown" | "ChatTranslationToggleEnabled" => {
             json!(false)
         }
-        "HasSeenDeprecationDialog" | "IsLegacyChatDisabled" | "PlatformIntegratedChat" => {
-            json!(true)
+        "HasSeenDeprecationDialog" | "IsLegacyChatDisabled" => json!(true),
+        // An Enum.RolloutState in Roblox, not a flag.
+        "PlatformIntegratedChat" => {
+            json!({"$enum":{"type":"RolloutState","name":"Enabled","value":2}})
         }
         _ => return Ok(None),
     };

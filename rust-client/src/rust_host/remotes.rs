@@ -22,6 +22,11 @@ const MAX_QUEUE_ROWS: usize = 64;
 const MAX_QUEUE_BYTES: usize = 256 * 1024;
 const MAX_ROW_BYTES: usize = 128 * 1024;
 const MAX_ARGUMENT_BYTES: usize = 65_536;
+/// Data the server sends is bounded by the network layer already; Roblox
+/// delivers large tables (inventories, shop data) to clients. These only stop
+/// pathological JSON, measured on the (larger) JSON form.
+const MAX_RECEIVED_BYTES: usize = 32 * 1024 * 1024;
+const MAX_RECEIVED_ITEMS: usize = 1_000_000;
 const MAX_ITEMS: usize = 10_000;
 const MAX_DEPTH: usize = 16;
 /// The host actor IO router reserves a separate JSON-safe token lane for Actor
@@ -138,7 +143,7 @@ fn validate_remote_arguments(
             },
         ));
     }
-    let mut remaining = MAX_ITEMS;
+    let mut remaining = MAX_RECEIVED_ITEMS;
     let mut bytes = 0usize;
     for (index, value) in values.iter().enumerate() {
         if let Err(failure) = validate_remote_json_detailed(value, 0, &mut remaining, "$".to_owned()) {
@@ -152,7 +157,7 @@ fn validate_remote_arguments(
             }));
         }
         bytes = bytes.saturating_add(json_encoded_len(value));
-        if bytes > MAX_ARGUMENT_BYTES {
+        if bytes > MAX_RECEIVED_BYTES {
             return Err((index + 1, RemoteJsonFailure {
                 path: "$".to_owned(),
                 shape: top_level_json_shape(value),
@@ -210,10 +215,24 @@ fn remote_variant_budget(
 fn normalize_received_remote_arguments(
     values: &[Json],
 ) -> Result<Option<Vec<Json>>, (usize, RemoteJsonFailure)> {
+    // Typed values can sit inside plain arrays/tables too (not only as whole
+    // arguments); any of them means the tuple needs normalizing.
+    fn has_variant(value: &Json, depth: usize) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        match value {
+            Json::Object(map) => {
+                map.contains_key("$remote_variant") || map.values().any(|v| has_variant(v, depth + 1))
+            }
+            Json::Array(items) => items.iter().any(|v| has_variant(v, depth + 1)),
+            _ => false,
+        }
+    }
     let Some((index, _)) = values
         .iter()
         .enumerate()
-        .find(|(_, value)| value.get("$remote_variant").is_some())
+        .find(|(_, value)| has_variant(value, 0))
     else {
         return Ok(None);
     };
@@ -230,7 +249,7 @@ fn normalize_received_remote_arguments(
     let encoded_bytes = values.iter().fold(0usize, |total, value| {
         total.saturating_add(json_encoded_len(value))
     });
-    if encoded_bytes > MAX_ARGUMENT_BYTES {
+    if encoded_bytes > MAX_RECEIVED_BYTES {
         return Err((
             index + 1,
             RemoteJsonFailure {
@@ -240,7 +259,7 @@ fn normalize_received_remote_arguments(
             },
         ));
     }
-    let mut remaining = MAX_ITEMS;
+    let mut remaining = MAX_RECEIVED_ITEMS;
     for (index, value) in values.iter().enumerate() {
         if let Err(failure) = remote_variant_budget(value, 0, &mut remaining, "$".to_owned()) {
             return Err((index + 1, failure));
@@ -250,7 +269,7 @@ fn normalize_received_remote_arguments(
         .iter()
         .enumerate()
         .map(|(index, value)| {
-            normalize_remote_variant(value, 0).map_err(|reason| {
+            normalize_nested_variants(value, 0).map_err(|reason| {
                 (
                     index + 1,
                     RemoteJsonFailure {
@@ -263,6 +282,27 @@ fn normalize_received_remote_arguments(
         })
         .collect::<Result<Vec<_>, _>>()
         .map(Some)
+}
+
+/// Normalize typed remote values wherever they appear in a received value.
+fn normalize_nested_variants(value: &Json, depth: usize) -> Result<Json, String> {
+    if depth > 32 {
+        return Err("remote value nesting exceeds limit".into());
+    }
+    match value {
+        Json::Object(map) if map.contains_key("$remote_variant") => normalize_remote_variant(value, 0),
+        Json::Object(map) => map
+            .iter()
+            .map(|(k, v)| Ok((k.clone(), normalize_nested_variants(v, depth + 1)?)))
+            .collect::<Result<serde_json::Map<_, _>, String>>()
+            .map(Json::Object),
+        Json::Array(items) => items
+            .iter()
+            .map(|v| normalize_nested_variants(v, depth + 1))
+            .collect::<Result<Vec<_>, String>>()
+            .map(Json::Array),
+        other => Ok(other.clone()),
+    }
 }
 
 struct PendingCall {
@@ -590,17 +630,27 @@ fn validate_remote_json_detailed(
                         Err(remote_json_failure(value, path, "invalid remote BrickColor"))
                     }
                 }
-                "$datetime" => {
+                "$datetime" | "$datetime_us" => {
                     let Some(n) = body.as_f64() else {
                         return Err(remote_json_failure(value, path, "invalid remote DateTime"));
                     };
+                    let scale = if tag == "$datetime" { 1.0 } else { 1000.0 };
                     if n.is_finite()
                         && n.fract() == 0.0
-                        && (-17_987_443_200_000.0..=253_402_300_799_999.0).contains(&n)
+                        && (-17_987_443_200_000.0 * scale..=253_402_300_799_999.0 * scale + (scale - 1.0)).contains(&n)
                     {
                         Ok(())
                     } else {
                         Err(remote_json_failure(value, path, "invalid remote DateTime"))
+                    }
+                }
+                "$enum" => {
+                    if body.get("type").and_then(Json::as_str).is_some()
+                        && body.get("value").and_then(Json::as_i64).is_some()
+                    {
+                        Ok(())
+                    } else {
+                        Err(remote_json_failure(value, path, "invalid remote EnumItem"))
                     }
                 }
                 "$remote_array" => {
@@ -1382,7 +1432,7 @@ pub fn complete_server_results(
                     .get("values")
                     .and_then(Json::as_array)
                     .ok_or_else(|| error("invalid RemoteFunction return tuple"))?;
-                let mut items = MAX_ITEMS;
+                let mut items = MAX_RECEIVED_ITEMS;
                 let mut invalid_result = (values_json.len() > MAX_ARGUMENTS).then(|| {
                     remote_argument_diagnostic("server-to-client", "RemoteFunction.InvokeServer result", MAX_ARGUMENTS + 1,
                         &RemoteJsonFailure { path: "$".to_owned(), shape: "argument-count limit".to_owned(), reason: "return tuple exceeds argument limit".to_owned() })
@@ -1403,13 +1453,13 @@ pub fn complete_server_results(
                         ));
                         break;
                     }
-                    if validate_received_refs(ctx, value).is_err() || bytes > MAX_ARGUMENT_BYTES {
+                    if validate_received_refs(ctx, value).is_err() || bytes > MAX_RECEIVED_BYTES {
                         invalid_result = Some(remote_argument_diagnostic(
                             "server-to-client", "RemoteFunction.InvokeServer result", index + 1,
                             &RemoteJsonFailure {
                                 path: "$".to_owned(),
                                 shape: top_level_json_shape(value),
-                                reason: if bytes > MAX_ARGUMENT_BYTES { "remote argument byte limit exceeded" } else { "invalid or unavailable Remote Instance reference" }.to_owned(),
+                                reason: if bytes > MAX_RECEIVED_BYTES { "remote argument byte limit exceeded" } else { "invalid or unavailable Remote Instance reference" }.to_owned(),
                             },
                         ));
                         break;

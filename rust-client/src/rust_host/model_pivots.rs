@@ -103,6 +103,31 @@ fn live(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
     }
     Ok(())
 }
+/// Reads (WorldPivot, GetPivot) work on an instance a script still holds after it was
+/// destroyed, as in Roblox, which answers with the last value; only writes need a live
+/// instance. A save script reading a model the game destroys mid-save otherwise fails.
+fn readable(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
+    if !ctx.borrow().nodes.contains_key(id) {
+        return Err(err("pivot receiver is unavailable or destroyed"));
+    }
+    Ok(())
+}
+/// The pivot stored on the model itself (set by a script or received), if any.
+fn stored_pivot(ctx: &WorldRef, id: &str) -> Option<Frame> {
+    let known = {
+        let w = ctx.borrow();
+        let n = w.nodes.get(id)?;
+        n.local_overrides.contains_key("WorldPivot")
+            || n.properties.contains_key("WorldPivot")
+            || n.projected
+                .as_ref()
+                .is_some_and(|p| p.property("WorldPivot").ok().flatten().is_some())
+    };
+    if !known {
+        return None;
+    }
+    frame(ctx, id, "WorldPivot").ok()
+}
 fn model(ctx: &WorldRef, id: &str) -> bool {
     world::is_a(ctx, id, "Model") || world::is_a(ctx, id, "Terrain")
 }
@@ -327,6 +352,12 @@ fn bounds_impl(
     Ok((axes.mul(center)?, size))
 }
 fn world_pivot(ctx: &WorldRef, id: &str, ids: Option<&[String]>) -> mlua::Result<Frame> {
+    // A destroyed model keeps answering reads (Roblox returns its last pivot); its parts
+    // are gone with it, so there are no bounds to measure: use the stored pivot, else the origin.
+    if !ctx.borrow().nodes.is_live(id) {
+        readable(ctx, id)?;
+        return Ok(stored_pivot(ctx, id).unwrap_or_else(Frame::identity));
+    }
     if !automatic(ctx, id) {
         let w = ctx.borrow();
         let n = w.nodes.get(id).ok_or_else(|| err("model is unavailable"))?;
@@ -387,7 +418,10 @@ fn world_pivot(ctx: &WorldRef, id: &str, ids: Option<&[String]>) -> mlua::Result
     Ok(bounds_impl(ctx, ids, Frame::identity(), has_humanoid)?.0)
 }
 fn pivot(ctx: &WorldRef, id: &str, ids: Option<&[String]>) -> mlua::Result<Frame> {
-    live(ctx, id)?;
+    readable(ctx, id)?;
+    if model(ctx, id) && !ctx.borrow().nodes.is_live(id) {
+        return world_pivot(ctx, id, None);
+    }
     if model(ctx, id) {
         if let Some(part) = primary(ctx, id)? {
             return frame(ctx, &part, "CFrame")?.mul(frame(ctx, &part, "PivotOffset")?);
@@ -611,7 +645,7 @@ fn get_pivot(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Res
         return Err(err("GetPivot expects no arguments"));
     }
     Ok(MultiValue::from_vec(vec![Value::UserData(
-        lua.create_userdata(pivot(ctx, id, None)?.value())?,
+        lua.create_userdata(settled_read(ctx, id, pivot(ctx, id, None))?.value().to_f32())?,
     )]))
 }
 fn get_bounds(
@@ -631,7 +665,7 @@ fn get_bounds(
     Ok(MultiValue::from_vec(if size_only {
         vec![size]
     } else {
-        vec![Value::UserData(lua.create_userdata(cf.value())?), size]
+        vec![Value::UserData(lua.create_userdata(cf.value().to_f32())?), size]
     }))
 }
 fn pivot_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
@@ -743,10 +777,18 @@ fn get_world_pivot(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<V
     if !model(ctx, id) {
         return Ok(None);
     }
-    live(ctx, id)?;
+    readable(ctx, id)?;
     Ok(Some(Value::UserData(
-        lua.create_userdata(world_pivot(ctx, id, None)?.value())?,
+        lua.create_userdata(settled_read(ctx, id, world_pivot(ctx, id, None))?.value().to_f32())?,
     )))
+}
+/// A read on an instance the game has since destroyed answers with the origin when its
+/// pivot can no longer be worked out (its parts went with it); Roblox never fails the read.
+fn settled_read(ctx: &WorldRef, id: &str, read: mlua::Result<Frame>) -> mlua::Result<Frame> {
+    match read {
+        Err(_) if !ctx.borrow().nodes.is_live(id) => Ok(Frame::identity()),
+        other => other,
+    }
 }
 fn set_world_pivot(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> mlua::Result<bool> {
     if !model(ctx, id) {
@@ -853,7 +895,7 @@ pub(super) fn install(ctx: &WorldRef) {
             }
             let part = primary(ctx, id)?.ok_or_else(|| err("model has no PrimaryPart"))?;
             Ok(MultiValue::from_vec(vec![Value::UserData(
-                lua.create_userdata(frame(ctx, &part, "CFrame")?.value())?,
+                lua.create_userdata(frame(ctx, &part, "CFrame")?.value().to_f32())?,
             )]))
         },
     );

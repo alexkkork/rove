@@ -17,6 +17,9 @@
 #include "lbytecode.h"
 
 #include <string.h>
+#if defined(__SSE__) || defined(_M_X64) || defined(__x86_64__)
+#include <xmmintrin.h>
+#endif
 
 LUAU_FASTFLAGVARIABLE(DebugLuauUserDefinedClassesRuntime)
 LUAU_FASTFLAGVARIABLE(LuauPromoteProto)
@@ -3994,6 +3997,13 @@ exit:;
 
 void luau_execute(lua_State* L)
 {
+#if defined(__SSE__) || defined(_M_X64) || defined(__x86_64__)
+    // Rove: Roblox runs Luau with flush-to-zero on (denormal results become
+    // 0, e.g. string.pack("<f", 2^-149) is 00000000); denormal inputs are not
+    // flushed (DAZ stays off).
+    if (!(_mm_getcsr() & _MM_FLUSH_ZERO_ON))
+        _mm_setcsr(_mm_getcsr() | _MM_FLUSH_ZERO_ON);
+#endif
     if (L->singlestep)
         luau_execute<true>(L);
     else

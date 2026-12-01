@@ -1,0 +1,1212 @@
+//! Roblox's own description of its API: every class, its properties (type, whether Studio
+//! saves it, whether scripts may read it) and its method names.
+//!
+//! Three things are built on it:
+//!
+//! * `ReflectionService`, which scripts such as save tools query for what to save.
+//! * The `SecurityCapabilities` datatype that its filters and results use.
+//! * Members the engine has no value for. Roblox never fails an index of a member its API
+//!   has, so a method the engine does not implement is still a function (it fails when it
+//!   is called, where `pcall(instance.Method, instance)` expects it to), and a property
+//!   whose type has one natural empty value reads as that value.
+//!
+//! The table is `reflection.tsv`, generated from Roblox's API dump by
+//! `tools/gen-studio-schema.py`. It is read in place: the only thing built from it is a
+//! 960-entry index of where each class's line starts.
+
+use super::{
+    enums,
+    world::{self, WorldRef},
+};
+use mlua::{
+    AnyUserData, Lua, MetaMethod, MultiValue, Table, UserData, UserDataFields, UserDataMethods,
+    Value,
+};
+use serde_json::{json, Value as Json};
+use std::sync::OnceLock;
+
+const TABLE: &str = include_str!("reflection.tsv");
+const CAPABILITY_ENUM: &str = "SecurityCapability";
+
+fn error(message: impl Into<String>) -> mlua::Error {
+    mlua::Error::RuntimeError(message.into())
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Class {
+    pub(super) name: &'static str,
+    /// Empty for the root class.
+    pub(super) parent: &'static str,
+    tags: &'static str,
+    members: &'static str,
+}
+
+impl Class {
+    pub(super) fn is_service(&self) -> bool {
+        self.tags.contains('S')
+    }
+
+    pub(super) fn creatable(&self) -> bool {
+        !self.tags.contains('N')
+    }
+
+    /// The properties this class declares itself, in name order.
+    pub(super) fn properties(&self) -> impl Iterator<Item = Property> {
+        self.members.split('\t').filter_map(Property::parse)
+    }
+
+    fn declares_method(&self, name: &str) -> bool {
+        self.members
+            .split('\t')
+            .any(|field| field.strip_prefix("m|") == Some(name))
+    }
+}
+
+/// How a property's type is classified, as in Roblox's API dump.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Category {
+    Primitive,
+    DataType,
+    Enum,
+    Class,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Property {
+    pub(super) name: &'static str,
+    /// Roblox's type name ("bool", "Vector3"), the enum's name, or the class of a reference.
+    pub(super) type_name: &'static str,
+    pub(super) category: Category,
+    flags: &'static str,
+    read: u8,
+    write: u8,
+    /// Roblox's default as its dump prints it, for saved properties whose text is
+    /// unambiguous.
+    default: Option<&'static str>,
+    /// The other name of the same asset address: `Image` for `ImageContent` and back.
+    twin: Option<&'static str>,
+}
+
+impl Property {
+    // p<read><write><flags>|<category><type>|<name>[|~<twin>][|<default>]
+    fn parse(field: &'static str) -> Option<Self> {
+        let mut parts = field.strip_prefix('p')?.splitn(4, '|');
+        let (head, kind, name) = (parts.next()?, parts.next()?, parts.next()?);
+        let mut extra = parts.next();
+        let mut twin = None;
+        if let Some(rest) = extra.and_then(|extra| extra.strip_prefix('~')) {
+            let (pair, after) = rest.split_once('|').map_or((rest, None), |(a, b)| (a, Some(b)));
+            twin = Some(pair);
+            extra = after;
+        }
+        let default = extra;
+        let levels = head.as_bytes();
+        if levels.len() < 2 || kind.len() < 2 || !kind.is_char_boundary(1) {
+            return None;
+        }
+        let category = match kind.as_bytes()[0] {
+            b'P' => Category::Primitive,
+            b'D' => Category::DataType,
+            b'E' => Category::Enum,
+            b'C' => Category::Class,
+            _ => return None,
+        };
+        Some(Self {
+            name,
+            type_name: &kind[1..],
+            category,
+            flags: &head[2..],
+            read: levels[0].wrapping_sub(b'0'),
+            write: levels[1].wrapping_sub(b'0'),
+            default,
+            twin,
+        })
+    }
+
+    /// Roblox's default for this property, when the table has one.
+    fn default_value(&self) -> Option<Json> {
+        let text = self.default?;
+        if self.category == Category::Enum {
+            let value = enums::catalog_items(self.type_name)?
+                .into_iter()
+                .find(|(name, _)| name == text)?
+                .1;
+            return Some(json!({"$enum":{"type":self.type_name,"name":text,"value":value}}));
+        }
+        match self.type_name {
+            "bool" => Some(Json::Bool(text == "true")),
+            "string" => Some(json!(text)),
+            "int" | "int64" => text.parse::<i64>().ok().map(Json::from),
+            "float" | "double" => text.parse::<f64>().ok().filter(|n| n.is_finite()).map(Json::from),
+            "Vector3" => {
+                let parts: Vec<f64> = text.split(',').filter_map(|part| part.trim().parse().ok()).collect();
+                (parts.len() == 3).then(|| json!({"$vector3": parts}))
+            }
+            _ => None,
+        }
+    }
+
+    /// Studio both loads and saves it.
+    pub(super) fn serialized(&self) -> bool {
+        self.flags.contains('l') && self.flags.contains('s')
+    }
+
+    pub(super) fn scriptable(&self) -> bool {
+        !self.flags.contains('n')
+    }
+
+    fn read_only(&self) -> bool {
+        self.flags.contains('r')
+    }
+
+    /// Never sent by a server, so every client holds Roblox's default for it.
+    fn never_replicated(&self) -> bool {
+        self.flags.contains('x')
+    }
+}
+
+fn classes() -> &'static [Class] {
+    static INDEX: OnceLock<Vec<Class>> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut classes: Vec<Class> = TABLE
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .filter_map(|line| {
+                let mut fields = line.splitn(4, '\t');
+                Some(Class {
+                    name: fields.next()?,
+                    parent: fields.next()?,
+                    tags: fields.next()?,
+                    members: fields.next().unwrap_or(""),
+                })
+            })
+            .collect();
+        classes.sort_unstable_by_key(|class| class.name);
+        classes
+    })
+}
+
+pub(super) fn class(name: &str) -> Option<Class> {
+    let classes = classes();
+    classes
+        .binary_search_by(|class| class.name.cmp(name))
+        .ok()
+        .map(|at| classes[at])
+}
+
+/// A class and its ancestors, nearest first.
+fn lineage(name: &str) -> impl Iterator<Item = Class> {
+    let mut next = class(name);
+    // Roblox's hierarchy is under ten deep; the bound only guards a bad table.
+    let mut left = 64;
+    std::iter::from_fn(move || {
+        let current = next?;
+        left -= 1;
+        next = (left > 0 && !current.parent.is_empty())
+            .then(|| class(current.parent))
+            .flatten();
+        Some(current)
+    })
+}
+
+/// The property `key` of `class_name`, with the class that declares it.
+pub(super) fn property(class_name: &str, key: &str) -> Option<(Class, Property)> {
+    lineage(class_name).find_map(|class| {
+        class
+            .properties()
+            .find(|property| property.name == key)
+            .map(|property| (class, property))
+    })
+}
+
+/// The capability Roblox requires to call `class_name`'s method `key`, with
+/// the method name its error uses (`getDebugId` reports `GetDebugId`).
+pub(super) fn method_capability(class_name: &str, key: &str) -> Option<(&'static str, &'static str)> {
+    let table = super::method_security::METHOD_SECURITY;
+    let mut upper = key.to_owned();
+    if let Some(first) = upper.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    lineage(class_name).find_map(|class| {
+        [key, upper.as_str()].into_iter().find_map(|name| {
+            table
+                .binary_search_by(|row| (row.0, row.1).cmp(&(class.name, name)))
+                .ok()
+                .map(|i| (table[i].2, table[i].3))
+        })
+    })
+}
+
+/// Roblox (checked): a thread without the capability can index the method
+/// but calling it, with any self, raises this error.
+pub(super) fn check_method_capability(lua: &Lua, class_name: &str, key: &str) -> mlua::Result<()> {
+    match method_capability(class_name, key) {
+        Some((capability, name)) if !super::scheduler::has_capability(lua, capability) => Err(error(format!(
+            "The current thread cannot call '{name}' (lacking capability {capability})"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Whether Roblox's API gives `class_name` a method called `key`.
+pub(super) fn has_method(class_name: &str, key: &str) -> bool {
+    lineage(class_name).any(|class| class.declares_method(key))
+}
+
+// ---------------------------------------------------------------------------------------
+// Members the engine has no value for.
+
+/// The value of a property that was never received, when its type has exactly one natural
+/// empty value: no object, no text, no offset. Types whose defaults differ by property
+/// (numbers, booleans, enums, vectors, colours) have none here, so those reads still fail
+/// rather than report a value that may be wrong.
+fn empty_value(property: &Property) -> Option<Json> {
+    if property.category == Category::Class {
+        return Some(Json::Null);
+    }
+    match property.type_name {
+        "string" | "ContentId" | "BinaryString" | "SharedString" | "ProtectedString" => {
+            Some(json!(""))
+        }
+        "Content" => Some(json!({"$content":{"source_type":0}})),
+        "CFrame" => Some(json!({"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}})),
+        "OptionalCoordinateFrame" | "PhysicalProperties" => Some(Json::Null),
+        _ => None,
+    }
+}
+
+/// The empty value of `key` on this instance, if Roblox's API gives its class that property
+/// and the instance is complete: made locally, or received with all of its properties, so a
+/// property that is missing has its default.
+pub(super) fn missing_property_value(ctx: &WorldRef, id: &str, key: &str) -> Option<Json> {
+    let class_name = ctx.borrow().nodes.class_name(id)?.to_owned();
+    let (_, property) = property(&class_name, key)?;
+    // The other name of an asset address may hold what this one does not.
+    if let Some(twin) = property.twin {
+        let (set, held) = address_parts(&ctx.borrow(), id, twin);
+        if let Some(source) = set.or(held) {
+            return Some(in_declared_type(&property, source));
+        }
+        // Neither name holds anything: the pair's shared default, else no address.
+        let source = paired_default(&class_name, key, twin).unwrap_or_else(|| json!(""));
+        return Some(in_declared_type(&property, source));
+    }
+    // Only what a place file keeps has a default to fall back on. A value that exists
+    // only while a session runs (`JobId`) is never made up.
+    if !property.serialized() {
+        return None;
+    }
+    if !property.never_replicated() && !world::holds_all_it_received(ctx, id) {
+        return None;
+    }
+    property
+        .default_value()
+        .or_else(|| inherited_default(owner_of(&class_name, key)?, key))
+        .or_else(|| empty_value(&property))
+        .or_else(|| neutral_value(&property))
+        // A saved flag scripts cannot read is off until something turns it on.
+        .or_else(|| (!property.scriptable() && property.type_name == "bool").then(|| json!(false)))
+}
+
+/// The neutral value of a property's type, for a saved property that has no default
+/// anywhere (it is declared on a singleton or an abstract class): false, zero, black, the
+/// first item of its enum. A save script reads every saved property on every instance and
+/// stops at the first one that fails, so a plain value is better than none.
+fn neutral_value(property: &Property) -> Option<Json> {
+    if property.category == Category::Enum {
+        let items = enums::catalog_items(property.type_name)?;
+        let (name, value) = items
+            .iter()
+            .find(|(_, value)| *value == 0)
+            .or_else(|| items.first())?
+            .clone();
+        return Some(json!({"$enum":{"type":property.type_name,"name":name,"value":value}}));
+    }
+    Some(match property.type_name {
+        "bool" => json!(false),
+        "int" | "int64" | "float" | "double" => json!(0),
+        "Vector3" => json!({"$vector3":[0.0, 0.0, 0.0]}),
+        "Vector2" => json!({"$vector2":[0.0, 0.0]}),
+        "Color3" => json!({"$color3":[0.0, 0.0, 0.0]}),
+        "NumberRange" => json!({"$number_range":[0.0, 0.0]}),
+        "UDim" => json!({"$udim":[0.0, 0]}),
+        "UDim2" => json!({"$udim2":[{"$udim":[0.0, 0]}, {"$udim":[0.0, 0]}]}),
+        "Font" => json!({"$font":{"family":"rbxasset://fonts/families/SourceSansPro.json","weight":400,"style":0}}),
+        _ => return None,
+    })
+}
+
+fn owner_of(class_name: &str, key: &str) -> Option<&'static str> {
+    property(class_name, key).map(|(owner, _)| owner.name)
+}
+
+/// The default of a property declared on a class that cannot be created (`BasePart`,
+/// `GuiObject`, `LayerCollector`), which Roblox's API dump therefore has none for: the
+/// default the property has on the classes that can be created and inherit it, when they
+/// all agree.
+fn inherited_default(owner: &str, key: &str) -> Option<Json> {
+    let mut found: Option<Json> = None;
+    for class in classes() {
+        if !class.creatable() || !lineage(class.name).any(|ancestor| ancestor.name == owner) {
+            continue;
+        }
+        if let Some(value) = world::instance_new_default(class.name, key) {
+            match &found {
+                None => found = Some(value),
+                Some(previous) if *previous == value => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    found
+}
+
+/// Every `Content` property's name ends in "Content", bar two.
+fn content_name(key: &str) -> bool {
+    key.ends_with("Content") || key == "DisplayImage" || key == "PackageContentSerialize"
+}
+
+fn content_from_address(address: &str) -> Json {
+    if address.is_empty() {
+        return json!({"$content":{"source_type":0}});
+    }
+    let hex: String = address.bytes().map(|byte| format!("{byte:02x}")).collect();
+    json!({"$content":{"source_type":1,"uri_hex":hex}})
+}
+
+/// A stored address as the `Content` value scripts get for it. A number is an asset id.
+fn as_content(value: Json) -> Json {
+    match &value {
+        Json::String(address) => content_from_address(address),
+        Json::Number(id) => match id.as_i64() {
+            Some(id) if id > 0 => content_from_address(&format!("rbxassetid://{id}")),
+            _ => content_from_address(""),
+        },
+        Json::Null => json!({"$content":{"source_type":0}}),
+        _ if bytes_address(&value).is_some() => match bytes_address(&value) {
+            Some("") | None => json!({"$content":{"source_type":0}}),
+            Some(hex) => json!({"$content":{"source_type":1,"uri_hex":hex.to_ascii_lowercase()}}),
+        },
+        _ if value.get("$content").is_some() && no_address(&value) && value["$content"].get("object_id").is_none() => {
+            json!({"$content":{"source_type":0}})
+        }
+        _ => value,
+    }
+}
+
+/// A stored address as the asset-id number a numeric id property holds (CharacterMesh).
+fn as_asset_number(value: Json) -> Json {
+    if value.is_number() {
+        return value;
+    }
+    let text = as_address(value);
+    let digits: String = text
+        .as_str()
+        .unwrap_or("")
+        .rsplit(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap_or("")
+        .to_owned();
+    json!(digits.parse::<i64>().unwrap_or(0))
+}
+
+/// `source`, an address taken from either name of a pair, in the type `property` declares.
+fn in_declared_type(property: &Property, source: Json) -> Json {
+    match property.type_name {
+        "Content" => as_content(source),
+        "int64" => as_asset_number(source),
+        _ => as_address(source),
+    }
+}
+
+/// A stored address as the asset-id text scripts get for it. A `Content` that refers to
+/// an object instead of an address has no text form.
+fn as_address(value: Json) -> Json {
+    let Some(content) = value.get("$content") else {
+        return value;
+    };
+    let hex = content.get("uri_hex").and_then(Json::as_str).unwrap_or("");
+    let bytes: Option<Vec<u8>> = (0..hex.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok())
+        .collect();
+    match bytes {
+        Some(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => json!(text),
+            // Not text: keep the bytes, so the pair still holds one address.
+            Err(_) => json!({"$bytes_hex": hex.to_ascii_lowercase()}),
+        },
+        None => json!(""),
+    }
+}
+
+/// The hex of an address held as raw bytes (`{"$bytes_hex": ...}`), which is how the world
+/// keeps text that is not valid UTF-8.
+pub(super) fn bytes_address(value: &Json) -> Option<&str> {
+    let object = value.as_object()?;
+    if object.len() != 1 {
+        return None;
+    }
+    object.get("$bytes_hex")?.as_str()
+}
+
+/// What the world holds under one name of an asset address. A null there (some servers send
+/// an unset `Content` as null) holds no address at all, so it never outranks the other name.
+fn address_parts(world: &world::World, id: &str, key: &str) -> (Option<Json>, Option<Json>) {
+    let (set, held) = world::stored_parts(world, id, key);
+    (set.filter(|value| !value.is_null()), held.filter(|value| !value.is_null()))
+}
+
+fn no_address(value: &Json) -> bool {
+    match value {
+        Json::String(address) => address.is_empty(),
+        // A numeric asset id (CharacterMesh) of 0 or less names no asset.
+        Json::Number(id) => id.as_i64().is_none_or(|id| id <= 0),
+        Json::Null => true,
+        other if bytes_address(other).is_some() => bytes_address(other).is_some_and(str::is_empty),
+        other => other.get("$content").is_some_and(|content| {
+            content.get("object_id").is_none()
+                && content.get("uri_hex").and_then(Json::as_str).is_none_or(str::is_empty)
+        }),
+    }
+}
+
+/// Whether `key` could be one name of an asset address: a `Content` property, or the
+/// asset-id text it is paired with. One short search of a fixed list, so it can sit in
+/// front of every text read; the table is consulted only for names that pass.
+pub(super) fn address_name(key: &str) -> bool {
+    static NAMES: OnceLock<Vec<&'static str>> = OnceLock::new();
+    let names = NAMES.get_or_init(|| {
+        let mut names: Vec<&'static str> = classes()
+            .iter()
+            .flat_map(Class::properties)
+            .filter(|property| property.twin.is_some())
+            .map(|property| property.name)
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    });
+    content_name(key) || names.binary_search(&key).is_ok()
+}
+
+/// Whether Roblox's API declares `class.key` as an enum.
+pub(super) fn is_enum_property(class_name: &str, key: &str) -> bool {
+    property(class_name, key).is_some_and(|(_, property)| property.category == Category::Enum)
+}
+
+/// Whether Roblox's API declares `class.key` as text of some kind.
+pub(super) fn text_property(class_name: &str, key: &str) -> bool {
+    property(class_name, key).is_some_and(|(_, property)| {
+        matches!(
+            property.type_name,
+            "string" | "ContentId" | "BinaryString" | "SharedString" | "ProtectedString"
+        )
+    })
+}
+
+/// Whether Roblox's API declares `class.key` as a boolean.
+pub(super) fn is_bool_property(class_name: &str, key: &str) -> bool {
+    property(class_name, key).is_some_and(|(_, property)| property.type_name == "bool")
+}
+
+/// A received number in the type Roblox declares for its property: a live server sends
+/// enums and some flags as plain integers, and the schema it sends does not cover every
+/// class. Everything else is returned unchanged.
+/// A received `PhysicalProperties` that arrived without its type tag (as five or six numbers,
+/// or as named fields) in the form the engine reads. Anything else is returned unchanged.
+pub(super) fn coerce_physical(class_name: &str, key: &str, value: Json) -> Json {
+    if !matches!(&value, Json::Array(_) | Json::Object(_)) || value.get("$physical_properties").is_some() {
+        return value;
+    }
+    if !property(class_name, key).is_some_and(|(_, property)| property.type_name == "PhysicalProperties") {
+        return value;
+    }
+    const FIELDS: [(&str, &str); 6] = [
+        ("density", "Density"),
+        ("friction", "Friction"),
+        ("elasticity", "Elasticity"),
+        ("friction_weight", "FrictionWeight"),
+        ("elasticity_weight", "ElasticityWeight"),
+        ("acoustic_absorption", "AcousticAbsorption"),
+    ];
+    let numbers: Option<Vec<f64>> = match &value {
+        Json::Array(items) if matches!(items.len(), 5 | 6) => items.iter().map(Json::as_f64).collect(),
+        Json::Object(map) => {
+            let mut out = Vec::with_capacity(6);
+            for (index, (lower, upper)) in FIELDS.iter().enumerate() {
+                match map.get(*lower).or_else(|| map.get(*upper)).and_then(Json::as_f64) {
+                    Some(number) => out.push(number),
+                    // Older values have no acoustic absorption; Roblox's default is 1.
+                    None if index == 5 => out.push(1.0),
+                    None => return value,
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    };
+    match numbers {
+        Some(numbers) if numbers.iter().all(|n| n.is_finite()) => json!({"$physical_properties": numbers}),
+        _ => value,
+    }
+}
+
+pub(super) fn coerce_number(class_name: &str, key: &str, value: Json) -> Json {
+    let Some(number) = value.as_i64().or_else(|| value.as_f64().filter(|n| n.fract() == 0.0).map(|n| n as i64)) else {
+        return value;
+    };
+    let Some((_, property)) = property(class_name, key) else {
+        return value;
+    };
+    match property.category {
+        Category::Enum => enums::catalog_items(property.type_name)
+            .and_then(|items| items.into_iter().find(|(_, v)| i64::from(*v) == number))
+            .map(|(name, _)| json!({"$enum":{"type":property.type_name,"name":name,"value":number}}))
+            .unwrap_or(value),
+        _ if property.type_name == "bool" => Json::Bool(number != 0),
+        _ => value,
+    }
+}
+
+/// The other name of the asset address `key` names on this class, if it is one of a pair.
+pub(super) fn address_twin(class_name: &str, key: &str) -> Option<&'static str> {
+    property(class_name, key)?.1.twin
+}
+
+/// The value one name of an asset address takes from its twin, in the type `key` declares:
+/// when a script set the twin, when the instance holds nothing under `key`, or when it
+/// holds an empty value there and an address under the twin. `None` when `key`'s own
+/// value stands. The same order `declared` reads a pair in.
+pub(super) fn address_through_twin(
+    world: &world::World,
+    id: &str,
+    class_name: &str,
+    key: &str,
+) -> Option<Json> {
+    let (_, property) = property(class_name, key)?;
+    let twin = property.twin?;
+    let (set, held) = address_parts(world, id, key);
+    if set.is_some() {
+        return None;
+    }
+    let (twin_set, twin_held) = address_parts(world, id, twin);
+    // On an instance made here an empty held value is the constructor's.
+    let local = world.nodes.server_owned(id) == Some(false);
+    let held = held.filter(|value| !(local && no_address(value)));
+    let twin_held = twin_held.filter(|value| !(local && no_address(value)));
+    let source = match (held, twin_set, twin_held) {
+        (None, None, None) => paired_default(class_name, key, twin)?,
+        (_, Some(set), _) => set,
+        (None, None, Some(held)) => held,
+        (Some(own), None, Some(other)) if no_address(&own) && !no_address(&other) => other,
+        // Both hold an address: the asset id follows its Content twin.
+        (Some(_), None, Some(other)) if property.type_name != "Content" && !no_address(&other) => other,
+        _ => return None,
+    };
+    Some(in_declared_type(&property, source))
+}
+
+/// The default of a pair of address names, as one address: whichever of the two class
+/// defaults holds an address (`None` when neither does).
+fn paired_default(class_name: &str, key: &str, twin: &str) -> Option<Json> {
+    [key, twin]
+        .into_iter()
+        .filter_map(|name| {
+            world::constructor_default(class_name, name)
+                .ok()
+                .map(|(value, _)| value)
+                .or_else(|| world::instance_new_default(class_name, name))
+        })
+        .find(|value| !no_address(value))
+}
+
+/// What a script reads for `key` given the value the world produced for it.
+///
+/// An asset address has two names in Roblox, the older asset-id text (`Image`) and the
+/// newer `Content` value (`ImageContent`), and the two always agree. The world often
+/// holds only one of them, or holds a `Content` address as plain text. This returns the
+/// value under the type Roblox declares, taken from whichever name actually holds it: a
+/// value a script set here first, then one that was received, then the default.
+pub(super) fn declared(
+    world: &world::World,
+    id: &str,
+    class_name: &str,
+    key: &str,
+    value: Json,
+) -> Json {
+    if value.is_number() && !address_name(key) {
+        return coerce_number(class_name, key, value);
+    }
+    // Roblox never answers nil for a text property or an asset address: a null the world
+    // holds reads as the empty value, and an address then still reads through its twin.
+    let value = match (value.is_null(), property(class_name, key)) {
+        (true, Some((_, p))) if matches!(p.type_name, "Content" | "ContentId") => {
+            empty_value(&p).unwrap_or(value)
+        }
+        (true, _) if text_property(class_name, key) => return json!(""),
+        _ => value,
+    };
+    if matches!(value, Json::Array(_)) || (value.is_object() && key.ends_with("PhysicalProperties")) {
+        return coerce_physical(class_name, key, value);
+    }
+    // Only text and Content values can be an address, and few property names are.
+    let address_like =
+        matches!(value, Json::String(_) | Json::Number(_))
+            || value.get("$content").is_some()
+            || bytes_address(&value).is_some();
+    if !address_like || !address_name(key) {
+        return value;
+    }
+    let Some((_, property)) = property(class_name, key) else {
+        return value;
+    };
+    if !matches!(property.type_name, "Content" | "ContentId" | "int64") {
+        return if value.is_number() { coerce_number(class_name, key, value) } else { value };
+    }
+    let source = match property.twin {
+        None => value,
+        Some(twin) => {
+            let (set, held) = address_parts(world, id, key);
+            let (twin_set, twin_held) = address_parts(world, id, twin);
+            // Of two received values, an address beats an empty one: the empty one is
+            // a default that was filled in, since Roblox keeps the pair equal. When both
+            // hold an address the Content one is the reference, so the two can never be
+            // written differently (the same asset can be spelled in more than one way).
+            let held = match (held, twin_held) {
+                (Some(own), Some(other)) if no_address(&own) && !no_address(&other) => Some(other),
+                (Some(_), Some(other)) if property.type_name != "Content" && !no_address(&other) => Some(other),
+                (own, other) => own.or(other),
+            };
+            // On an instance made here an empty held value is the constructor's, not a
+            // choice anyone made, so it gives way to the pair's default.
+            let local = world.nodes.server_owned(id) == Some(false);
+            let held = held.filter(|value| !(local && no_address(value)));
+            match set.or(twin_set).or(held) {
+                Some(source) => source,
+                // Neither name holds anything: both read the default, which Roblox keeps as
+                // the same address (ParticleEmitter's texture is a non-empty default).
+                None => paired_default(class_name, key, twin).unwrap_or(value),
+            }
+        }
+    };
+    in_declared_type(&property, source)
+}
+
+/// Whether `instance[key]` names a property before it can name a child. Roblox resolves
+/// members first, so a child called "Wind" never hides `Workspace.Wind`. Object references
+/// are left out: the world often answers those with the child itself (`Workspace.Terrain`).
+pub(super) fn shadows_child(class_name: &str, key: &str) -> bool {
+    static NAMES: OnceLock<Vec<&'static str>> = OnceLock::new();
+    let names = NAMES.get_or_init(|| {
+        let mut names: Vec<&'static str> = classes()
+            .iter()
+            .flat_map(Class::properties)
+            .filter(|property| property.scriptable() && property.category != Category::Class)
+            .map(|property| property.name)
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    });
+    // Almost every child name fails this first test, which is a dozen comparisons.
+    names.binary_search(&key).is_ok()
+        && property(class_name, key)
+            .is_some_and(|(_, property)| property.scriptable() && property.category != Category::Class)
+}
+
+/// What indexing `instance[key]` gives after the world had nothing for it. Returns the
+/// original error when Roblox's API has no such member either.
+pub(super) fn member_fallback(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    key: &str,
+    original: mlua::Error,
+) -> mlua::Result<Value> {
+    // Only "the world has no value" is answered here; a refused read stays refused.
+    if !original.to_string().contains("unavailable in snapshot") {
+        return Err(original);
+    }
+    let Some(class_name) = ctx.borrow().nodes.class_name(id).map(str::to_owned) else {
+        return Err(original);
+    };
+    // Roblox (checked) also answers a secured method's lower-case alias
+    // (`getDebugId`), naming the real method in its error.
+    if has_method(&class_name, key) || method_capability(&class_name, key).is_some() {
+        // One function per member, as Roblox hands out (`a.F == a.F`).
+        let cache_key = format!("{class_name}\0{key}");
+        let cache = stand_in_cache(lua)?;
+        if let Some(f) = cache.raw_get::<Option<mlua::Function>>(cache_key.as_str())? {
+            return Ok(Value::Function(f));
+        }
+        let message = format!("{key} is not available for {class_name} in this client");
+        let (class_owned, key_owned) = (class_name.clone(), key.to_owned());
+        let stand_in = lua.create_function(move |lua, _: MultiValue| -> mlua::Result<()> {
+            check_method_capability(lua, &class_owned, &key_owned)?;
+            Err(error(message.clone()))
+        })?;
+        stand_ins(lua)?.raw_set(stand_in.clone(), true)?;
+        cache.raw_set(cache_key, stand_in.clone())?;
+        return Ok(Value::Function(stand_in));
+    }
+    // A property scripts cannot read stays unreadable here; gethiddenproperty is its door.
+    let Some((_, declared)) = property(&class_name, key) else {
+        return Err(original);
+    };
+    if !declared.scriptable() {
+        return Err(original);
+    }
+    if declared.type_name == "SecurityCapabilities" {
+        return empty_capabilities(lua);
+    }
+    match missing_property_value(ctx, id, key) {
+        Some(value) => world::value_from_json(lua, ctx, &value),
+        None => Err(original),
+    }
+}
+
+/// Stand-ins by "class\0member", so repeated lookups return the same function.
+fn stand_in_cache(lua: &Lua) -> mlua::Result<Table> {
+    const KEY: &str = "__rove_method_stand_in_cache";
+    if let Ok(table) = lua.named_registry_value::<Table>(KEY) {
+        return Ok(table);
+    }
+    let table = lua.create_table()?;
+    lua.set_named_registry_value(KEY, table.clone())?;
+    Ok(table)
+}
+
+/// The stand-ins handed out so far, held weakly so they are collected with their users.
+fn stand_ins(lua: &Lua) -> mlua::Result<Table> {
+    const KEY: &str = "__rove_method_stand_ins";
+    if let Ok(table) = lua.named_registry_value::<Table>(KEY) {
+        return Ok(table);
+    }
+    let table = lua.create_table()?;
+    let meta = lua.create_table()?;
+    meta.set("__mode", "k")?;
+    table.set_metatable(Some(meta))?;
+    lua.set_named_registry_value(KEY, table.clone())?;
+    Ok(table)
+}
+
+/// Whether a function is a stand-in for a method the engine does not implement. Engine
+/// code that looks a method up before choosing how to do something must ask this, because
+/// the lookup itself no longer fails.
+pub(super) fn is_stand_in(lua: &Lua, function: &mlua::Function) -> bool {
+    stand_ins(lua)
+        .and_then(|table| table.raw_get::<Option<bool>>(function.clone()))
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+}
+
+// ---------------------------------------------------------------------------------------
+// SecurityCapabilities
+
+/// An immutable set of `Enum.SecurityCapability` items, one bit per item value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SecurityCapabilities(u64);
+
+impl SecurityCapabilities {
+    fn all() -> Self {
+        Self(
+            enums::catalog_items(CAPABILITY_ENUM)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|(_, value)| bit(*value))
+                .fold(0, |set, bit| set | bit),
+        )
+    }
+
+    fn named(name: &str) -> Self {
+        Self(
+            enums::catalog_items(CAPABILITY_ENUM)
+                .unwrap_or_default()
+                .iter()
+                .find(|(item, _)| item == name)
+                .and_then(|(_, value)| bit(*value))
+                .unwrap_or(0),
+        )
+    }
+}
+
+fn bit(value: i32) -> Option<u64> {
+    (0..64).contains(&value).then(|| 1u64 << value)
+}
+
+/// The set named by a call's arguments: capability items, or one other set.
+fn capability_arguments(args: MultiValue, what: &str) -> mlua::Result<u64> {
+    let mut set = 0;
+    for value in args {
+        let Value::UserData(item) = &value else {
+            return Err(error(format!("{what} expects Enum.SecurityCapability items")));
+        };
+        if let Ok(other) = item.borrow::<SecurityCapabilities>() {
+            set |= other.0;
+        } else if enums::enum_item_matches(item, CAPABILITY_ENUM).unwrap_or(false) {
+            set |= bit(enums::enum_item_value(item)?)
+                .ok_or_else(|| error("unknown Enum.SecurityCapability item"))?;
+        } else {
+            return Err(error(format!("{what} expects Enum.SecurityCapability items")));
+        }
+    }
+    Ok(set)
+}
+
+impl UserData for SecurityCapabilities {
+    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
+        fields.add_meta_field("__type", "SecurityCapabilities");
+    }
+
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("Add", |_, this, args: MultiValue| {
+            Ok(Self(this.0 | capability_arguments(args, "SecurityCapabilities:Add")?))
+        });
+        methods.add_method("Remove", |_, this, args: MultiValue| {
+            Ok(Self(this.0 & !capability_arguments(args, "SecurityCapabilities:Remove")?))
+        });
+        methods.add_method("Contains", |_, this, args: MultiValue| {
+            let wanted = capability_arguments(args, "SecurityCapabilities:Contains")?;
+            Ok(this.0 & wanted == wanted)
+        });
+        methods.add_meta_method(MetaMethod::Eq, |_, this, other: AnyUserData| {
+            Ok(other
+                .borrow::<SecurityCapabilities>()
+                .map(|other| *this == *other)
+                .unwrap_or(false))
+        });
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            let names: Vec<String> = enums::catalog_items(CAPABILITY_ENUM)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(_, value)| bit(*value).is_some_and(|bit| this.0 & bit != 0))
+                .map(|(name, _)| name)
+                .collect();
+            Ok(names.join(" | "))
+        });
+        methods.add_meta_method(
+            MetaMethod::NewIndex,
+            |_, _, (key, _): (Value, Value)| -> mlua::Result<()> {
+                Err(error(format!("SecurityCapabilities values are immutable ({key:?})")))
+            },
+        );
+    }
+}
+
+/// An empty `SecurityCapabilities`, Roblox's default for `Instance.Capabilities`.
+pub(super) fn empty_capabilities(lua: &Lua) -> mlua::Result<Value> {
+    lua.create_userdata(SecurityCapabilities::default()).map(Value::UserData)
+}
+
+// ---------------------------------------------------------------------------------------
+// ReflectionService
+
+struct Filter {
+    is_a: Option<String>,
+    exclude_inherited: bool,
+}
+
+fn filter(value: Option<&Value>, method: &str) -> mlua::Result<Filter> {
+    let table = match value {
+        None | Some(Value::Nil) => {
+            return Ok(Filter {
+                is_a: None,
+                exclude_inherited: false,
+            })
+        }
+        Some(Value::Table(table)) => table,
+        Some(_) => return Err(error(format!("{method} filter must be a table"))),
+    };
+    // `Security` widens what a script may see. Scripts here already see every member, so
+    // it is checked for its type and otherwise has nothing to add.
+    match table.get::<Value>("Security")? {
+        Value::Nil => {}
+        Value::UserData(set) if set.is::<SecurityCapabilities>() => {}
+        _ => return Err(error(format!("{method} filter Security must be SecurityCapabilities"))),
+    }
+    Ok(Filter {
+        is_a: table.get::<Option<String>>("IsA")?,
+        exclude_inherited: table.get::<Option<bool>>("ExcludeInherited")?.unwrap_or(false),
+    })
+}
+
+fn class_name_argument(value: Option<&Value>, method: &str) -> mlua::Result<String> {
+    match value {
+        Some(Value::String(name)) => Ok(name.to_str()?.to_string()),
+        _ => Err(error(format!("{method} expects a class name"))),
+    }
+}
+
+/// The capabilities that open a member guarded at `level`; `None` when nothing does.
+fn permit(lua: &Lua, level: u8) -> mlua::Result<Option<AnyUserData>> {
+    let set = match level {
+        0 => SecurityCapabilities::default(),
+        1 => SecurityCapabilities::named("Plugin"),
+        2 => SecurityCapabilities::named("LocalUser"),
+        3 => SecurityCapabilities::named("RobloxScript"),
+        4 => SecurityCapabilities::named("RobloxEngine"),
+        6 => SecurityCapabilities::named("WritePlayer"),
+        _ => return Ok(None),
+    };
+    lua.create_userdata(set).map(Some)
+}
+
+fn reflected_class(lua: &Lua, class: Class) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    table.set("Name", class.name)?;
+    // Every class of the API can be written to a file; what a file keeps of it is
+    // decided property by property.
+    table.set("Serialized", true)?;
+    if !class.parent.is_empty() {
+        table.set("Superclass", class.parent)?;
+    }
+    let subclasses = lua.create_table()?;
+    for child in classes().iter().filter(|child| child.parent == class.name) {
+        subclasses.push(child.name)?;
+    }
+    table.set("Subclasses", subclasses)?;
+    let permits = lua.create_table()?;
+    let open = lua.create_userdata(SecurityCapabilities::default())?;
+    if class.is_service() {
+        permits.set("GetService", open.clone())?;
+    }
+    if class.creatable() {
+        permits.set("New", open)?;
+    }
+    table.set("Permits", permits)?;
+    Ok(table)
+}
+
+/// The engine's own name for a type, where it differs from the name scripts see.
+fn engine_type(type_name: &str) -> &str {
+    match type_name {
+        "CFrame" => "CoordinateFrame",
+        "Rect" => "Rect2D",
+        "Vector3int16" => "Vector3Int16",
+        "Vector2int16" => "Vector2Int16",
+        "Region3int16" => "Region3Int16",
+        other => other,
+    }
+}
+
+fn reflected_property(lua: &Lua, owner: Class, property: Property) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    table.set("Name", property.name)?;
+    table.set("Owner", owner.name)?;
+    table.set("Serialized", property.serialized())?;
+    let kind = lua.create_table()?;
+    match property.category {
+        Category::Enum => {
+            kind.set("Category", "Enum")?;
+            kind.set("EngineType", "Enum")?;
+            kind.set("EnumType", property.type_name)?;
+        }
+        Category::Class => {
+            kind.set("Category", "Class")?;
+            kind.set("EngineType", "RefType")?;
+            kind.set("InstanceType", property.type_name)?;
+        }
+        Category::Primitive | Category::DataType => {
+            let category = if property.category == Category::Primitive {
+                "Primitive"
+            } else {
+                "DataType"
+            };
+            kind.set("Category", category)?;
+            kind.set("EngineType", engine_type(property.type_name))?;
+        }
+    }
+    table.set("Type", kind)?;
+    // A property scripts cannot reach has no permits at all.
+    let permits = lua.create_table()?;
+    if property.scriptable() {
+        if let Some(read) = permit(lua, property.read)? {
+            permits.set("Read", read.clone())?;
+            permits.set("ReadParallel", read)?;
+        }
+        if !property.read_only() {
+            if let Some(write) = permit(lua, property.write)? {
+                permits.set("Write", write.clone())?;
+                permits.set("WriteParallel", write)?;
+            }
+        }
+    }
+    table.set("Permits", permits)?;
+    Ok(table)
+}
+
+fn receiver(ctx: &WorldRef, id: &str, method: &str) -> mlua::Result<()> {
+    let world = ctx.borrow();
+    if world.nodes.class_name(id) != Some("ReflectionService") || !world.nodes.is_live(id) {
+        return Err(error(format!("{method} requires ReflectionService")));
+    }
+    Ok(())
+}
+
+fn get_class(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    receiver(ctx, id, "GetClass")?;
+    let args: Vec<Value> = args.into_iter().collect();
+    let name = class_name_argument(args.first(), "GetClass")?;
+    let filter = filter(args.get(1), "GetClass")?;
+    let found = class(&name).filter(|class| match &filter.is_a {
+        Some(ancestor) => lineage(class.name).any(|class| class.name == ancestor),
+        None => true,
+    });
+    Ok(MultiValue::from_vec(vec![match found {
+        Some(class) => Value::Table(reflected_class(lua, class)?),
+        None => Value::Nil,
+    }]))
+}
+
+fn get_classes(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    receiver(ctx, id, "GetClasses")?;
+    let args: Vec<Value> = args.into_iter().collect();
+    let filter = filter(args.first(), "GetClasses")?;
+    let list = lua.create_table()?;
+    for class in classes() {
+        if let Some(ancestor) = &filter.is_a {
+            if !lineage(class.name).any(|class| class.name == ancestor) {
+                continue;
+            }
+        }
+        list.push(reflected_class(lua, *class)?)?;
+    }
+    Ok(MultiValue::from_vec(vec![Value::Table(list)]))
+}
+
+fn get_properties(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
+    receiver(ctx, id, "GetPropertiesOfClass")?;
+    let args: Vec<Value> = args.into_iter().collect();
+    let name = class_name_argument(args.first(), "GetPropertiesOfClass")?;
+    let filter = filter(args.get(1), "GetPropertiesOfClass")?;
+    if class(&name).is_none() {
+        return Ok(MultiValue::from_vec(vec![Value::Nil]));
+    }
+    let list = lua.create_table()?;
+    for owner in lineage(&name) {
+        for property in owner.properties() {
+            list.push(reflected_property(lua, owner, property)?)?;
+        }
+        if filter.exclude_inherited {
+            break;
+        }
+    }
+    Ok(MultiValue::from_vec(vec![Value::Table(list)]))
+}
+
+pub(super) fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    world::register_method(ctx, "ReflectionService", "GetClass", get_class);
+    world::register_method(ctx, "ReflectionService", "GetClasses", get_classes);
+    world::register_method(ctx, "ReflectionService", "GetPropertiesOfClass", get_properties);
+
+    let constructors = lua.create_table()?;
+    constructors.set(
+        "new",
+        lua.create_function(|_, args: MultiValue| {
+            Ok(SecurityCapabilities(capability_arguments(
+                args,
+                "SecurityCapabilities.new",
+            )?))
+        })?,
+    )?;
+    // A script run here is not held to a capability set, so its own set is all of them.
+    constructors.set(
+        "fromCurrent",
+        lua.create_function(|_, ()| Ok(SecurityCapabilities::all()))?,
+    )?;
+    constructors.set_readonly(true);
+    lua.globals().set("SecurityCapabilities", constructors)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_table_describes_classes_properties_and_methods() {
+        let part = class("Part").unwrap();
+        assert_eq!(part.parent, "FormFactorPart");
+        assert!(part.creatable() && !part.is_service());
+        let workspace = class("Workspace").unwrap();
+        assert!(workspace.is_service() && !workspace.creatable());
+        assert!(class("NotAClass").is_none());
+
+        // Inherited members resolve through the class chain.
+        let (owner, anchored) = property("MeshPart", "Anchored").unwrap();
+        assert_eq!(owner.name, "BasePart");
+        assert_eq!((anchored.type_name, anchored.category), ("bool", Category::Primitive));
+        assert!(anchored.serialized() && anchored.scriptable());
+        let (_, material) = property("Part", "Material").unwrap();
+        assert_eq!((material.type_name, material.category), ("Material", Category::Enum));
+        let (_, primary) = property("Model", "PrimaryPart").unwrap();
+        assert_eq!((primary.type_name, primary.category), ("BasePart", Category::Class));
+        // Saved but out of a script's reach, and replicated but never saved.
+        let (_, attributes) = property("Part", "AttributesSerialize").unwrap();
+        assert!(attributes.serialized() && !attributes.scriptable());
+        assert!(!property("Part", "AttributesReplicate").unwrap().1.serialized());
+        assert!(property("Part", "NotAProperty").is_none());
+
+        assert!(has_method("Part", "GetMass") && has_method("Part", "Destroy"));
+        assert!(has_method("AssetService", "GetGamePlacesAsync"));
+        assert!(!has_method("Part", "GetGamePlacesAsync") && !has_method("NotAClass", "Destroy"));
+    }
+
+    #[test]
+    fn only_types_with_one_empty_value_have_a_missing_value() {
+        let empty = |class: &str, key: &str| empty_value(&property(class, key).unwrap().1);
+        assert_eq!(empty("Weld", "Part0"), Some(Json::Null));
+        assert_eq!(empty("Decal", "Texture"), Some(json!("")));
+        assert_eq!(empty("Decal", "TextureContent"), Some(json!({"$content":{"source_type":0}})));
+        assert!(empty("Attachment", "CFrame").unwrap().get("$cframe").is_some());
+        assert_eq!(empty("Model", "WorldPivotData"), Some(Json::Null));
+        // A saved property scripts cannot read keeps Roblox's default with it.
+        let default = |class: &str, key: &str| property(class, key).unwrap().1.default_value();
+        assert_eq!(default("Model", "ScaleFactor"), Some(json!(1.0)));
+        assert_eq!(default("Model", "NeedsPivotMigration"), Some(json!(false)));
+        assert_eq!(default("PartOperation", "InitialSize"), Some(json!({"$vector3":[1.0, 1.0, 1.0]})));
+        assert_eq!(
+            default("Part", "shape"),
+            Some(json!({"$enum":{"type":"PartType","name":"Block","value":1}}))
+        );
+        assert_eq!(default("Part", "Anchored"), None);
+        // An address reads as Content or as asset-id text, whichever the property declares.
+        let content = json!({"$content":{"source_type":1,"uri_hex":"72627861737365746964".to_owned() + "3a2f2f31"}});
+        assert_eq!(as_content(json!("rbxassetid://1")), content);
+        assert_eq!(as_content(json!("")), json!({"$content":{"source_type":0}}));
+        assert_eq!(as_address(content.clone()), json!("rbxassetid://1"));
+        assert_eq!(as_address(json!({"$content":{"source_type":0}})), json!(""));
+        assert_eq!(as_address(json!("rbxassetid://2")), json!("rbxassetid://2"));
+        assert!(no_address(&json!("")) && no_address(&json!({"$content":{"source_type":0}})));
+        assert!(!no_address(&content) && !no_address(&json!("rbxassetid://1")));
+        // Both names of a pair know each other; other properties have no twin.
+        assert_eq!(property("ImageLabel", "Image").unwrap().1.twin, Some("ImageContent"));
+        assert_eq!(property("ImageLabel", "ImageContent").unwrap().1.twin, Some("Image"));
+        assert_eq!(property("Sound", "AudioContent").unwrap().1.twin, Some("SoundId"));
+        assert_eq!(property("MeshPart", "MeshId").unwrap().1.twin, Some("MeshContent"));
+        assert_eq!(property("Part", "Name").unwrap().1.twin, None);
+        assert!(address_name("Image") && address_name("MeshContent") && address_name("SoundId"));
+        assert!(!address_name("Name") && !address_name("Text"));
+        // A property is found before a child of the same name, unless it refers to an object.
+        assert!(shadows_child("Workspace", "Wind") && shadows_child("Part", "Transparency"));
+        assert!(!shadows_child("Workspace", "Terrain") && !shadows_child("Model", "PrimaryPart"));
+        assert!(!shadows_child("Workspace", "SomeChild") && !shadows_child("Part", "size"));
+        // A number, a boolean, an enum or a size is different for every property.
+        for (class, key) in [
+            ("Model", "ScaleFactor"),
+            ("Part", "CanCollide"),
+            ("Part", "Material"),
+            ("Part", "Size"),
+            ("Part", "Color"),
+        ] {
+            assert_eq!(empty(class, key), None, "{class}.{key}");
+        }
+    }
+}

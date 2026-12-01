@@ -60,11 +60,12 @@ pub(super) fn state(lua: &Lua, ctx: &WorldRef) -> mlua::Result<Rc<RefCell<State>
     Ok(value)
 }
 pub(super) fn motor_state(ctx: &WorldRef, id: &str) -> Option<Json> {
+    // Read without expanding: this runs for every joint when the joint
+    // graph is first built, and untouched received joints have no state.
     ctx.borrow()
         .nodes
-        .get(id)
-        .and_then(|n| n.properties.get(MOTOR))
-        .cloned()
+        .with_node(id, |n| n.properties.get(MOTOR).cloned())
+        .flatten()
 }
 
 pub(crate) fn remember_received_motor(
@@ -140,11 +141,47 @@ pub(crate) fn changed(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::R
             s.dirty = true;
             return Ok(());
         }
-        let mut affected = HashSet::from([id.to_owned()]);
-        affected.extend(world::descendants(ctx, id));
-        s.active.retain(|joint, (a, b)| {
-            !affected.contains(joint) && !affected.contains(a) && !affected.contains(b)
-        });
+        // Joints moved with this subtree: walk up from each active joint and
+        // its parts (a handful) instead of collecting every descendant,
+        // which rebuilt a child index on each reparent.
+        // Joints in one model share their ancestors, so each walk records its answer for
+        // every instance it passed and later walks stop at the first known one.
+        let world = ctx.borrow();
+        let mut known: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        let mut in_subtree = |node: &str| {
+            if node == id {
+                return true;
+            }
+            if let Some(&answer) = known.get(node) {
+                return answer;
+            }
+            let mut path = Vec::new();
+            let mut current = Some(node.to_owned());
+            let mut answer = false;
+            for _ in 0..256 {
+                match current {
+                    Some(ref n) if n == id => {
+                        answer = true;
+                        break;
+                    }
+                    Some(n) => {
+                        if let Some(&seen) = known.get(&n) {
+                            answer = seen;
+                            break;
+                        }
+                        current = world.nodes.parent(&n).flatten();
+                        path.push(n);
+                    }
+                    None => break,
+                }
+            }
+            for n in path {
+                known.insert(n, answer);
+            }
+            answer
+        };
+        s.active.retain(|joint, (a, b)| !in_subtree(joint) && !in_subtree(a) && !in_subtree(b));
+        drop(world);
         s.dirty = true;
     } else if key == "Anchored" && world::is_a(ctx, id, "BasePart") {
         s.dirty = true;

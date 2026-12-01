@@ -34,6 +34,7 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Syst
 [patch.crates-io]
 quinn-proto = { path = "../vendor/quinn-proto" }
 mlua-sys = { path = "../rust-runtime-sys/vendor/mlua-sys" }
+mlua = { path = "../rust-runtime-sys/vendor/mlua" }
 libmimalloc-sys = { path = "../rust-client/vendor/libmimalloc-sys" }
 
 [profile.release]

@@ -114,6 +114,71 @@ fn container_in(
     }
     Ok(None)
 }
+/// `container_in` for every joint and endpoint of one graph build. The world does not change
+/// during a build and joints in one model share their ancestors, so each walk records its
+/// answer for every instance it passed and later walks stop at the first known one. Only
+/// answers are recorded; a walk that fails (unresolved or cyclic ancestry) fails again.
+#[derive(Default)]
+struct Containers {
+    known: [HashMap<String, Option<String>>; 2],
+    /// Whether each class met is a WorldRoot.
+    world_roots: HashMap<String, bool>,
+}
+impl Containers {
+    fn of(&mut self, ctx: &world::World, start: &str, allow_service: bool) -> mlua::Result<Option<String>> {
+        let Self { known, world_roots } = self;
+        let known = &mut known[usize::from(allow_service)];
+        if let Some(answer) = known.get(start) {
+            return Ok(answer.clone());
+        }
+        let mut path: Vec<String> = Vec::new();
+        let mut current = Some(start.to_owned());
+        let mut answer = None;
+        while let Some(id) = current {
+            if let Some(found) = known.get(&id) {
+                answer = found.clone();
+                break;
+            }
+            if path.len() >= 100_000 || (path.len() > 1024 && path.contains(&id)) {
+                return Err(err("joint ancestry contains a cycle or exceeds its limit"));
+            }
+            // One record lookup per step: class, liveness and parent together.
+            let Some((class, live, parent)) = ctx.nodes.ancestry_header(&id) else {
+                return Err(err("joint ancestry is unresolved"));
+            };
+            let world_root = match world_roots.get(class) {
+                Some(&cached) => cached,
+                None => {
+                    let is_root = class == "WorldRoot"
+                        || world::class_chain(class).iter().any(|c| c == "WorldRoot");
+                    world_roots.insert(class.to_owned(), is_root);
+                    is_root
+                }
+            };
+            let next = if !live {
+                None
+            } else if world_root {
+                answer = Some(id.clone());
+                None
+            } else if allow_service && class == "JointsService" {
+                answer = Some("@JointsService".into());
+                None
+            } else {
+                parent.map(std::borrow::Cow::into_owned)
+            };
+            let done = next.is_none();
+            path.push(id);
+            if done {
+                break;
+            }
+            current = next;
+        }
+        for id in path {
+            known.insert(id, answer.clone());
+        }
+        Ok(answer)
+    }
+}
 fn endpoint(
     ctx: &world::World,
     joint: &str,
@@ -279,6 +344,106 @@ const GRAPH_CACHE_LIMIT: usize = 64;
 
 /// Mark a world topology edit. Callers must use this only for connectivity
 /// inputs, never ordinary poses or unrelated replicated properties.
+struct Candidates {
+    epoch: u64,
+    scanned: usize,
+    ids: Vec<Box<str>>,
+}
+thread_local! {
+    /// Joint candidate ids per (world uid, scope), in world order.
+    static CANDIDATES: RefCell<HashMap<(u64, Scope), Candidates>> = RefCell::new(HashMap::new());
+}
+
+/// Ids of the joint classes `scope` covers, in world order, destroyed ones included:
+/// kept per world and scope and extended by the entries appended since the last call.
+pub(crate) fn candidate_ids(ctx: &world::World, scope: Scope) -> Vec<Box<str>> {
+    let accepts = |class: &str| {
+        if scope == Scope::Rigid {
+            rigid_class(class)
+        } else {
+            joint_class(class)
+        }
+    };
+    let key = (ctx.uid, scope);
+    CANDIDATES.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.len() > 16 && !cache.contains_key(&key) {
+                cache.clear();
+            }
+            let entry = cache.entry(key).or_insert_with(|| Candidates {
+                epoch: ctx.order_epoch,
+                scanned: 0,
+                ids: Vec::new(),
+            });
+            if entry.epoch != ctx.order_epoch || entry.scanned > ctx.order_len() {
+                *entry = Candidates { epoch: ctx.order_epoch, scanned: 0, ids: Vec::new() };
+            }
+            for id in ctx.header_order_from(entry.scanned) {
+                if ctx.nodes.class_name(id).is_some_and(accepts) {
+                    entry.ids.push(id.into());
+                }
+            }
+            entry.scanned = ctx.order_len();
+            entry.ids.clone()
+    })
+}
+
+/// Classes that are never a part or a joint: effects, sounds, lights, decals, value objects,
+/// remotes and 2D GUI. One with no children cannot change the joint graph by being created,
+/// removed, moved or edited.
+pub(crate) const LEAF_CLASSES: &[&str] = &[
+    "Sound", "SoundGroup", "ParticleEmitter", "Trail", "Beam", "Fire", "Smoke", "Sparkles",
+    "Explosion", "PointLight", "SpotLight", "SurfaceLight", "Highlight", "Decal", "Texture",
+    "SelectionBox", "BoxHandleAdornment", "SphereHandleAdornment", "StringValue", "IntValue",
+    "NumberValue", "BoolValue", "ObjectValue", "CFrameValue", "Vector3Value", "Color3Value",
+    "BrickColorValue", "RayValue", "RemoteEvent", "RemoteFunction", "UnreliableRemoteEvent",
+    "BindableEvent", "BindableFunction", "Animation", "AnimationTrack", "Frame", "TextLabel",
+    "TextButton", "TextBox", "ImageLabel", "ImageButton", "ScrollingFrame", "UICorner",
+    "UIStroke", "UIGradient", "UIPadding", "UIListLayout", "UIGridLayout",
+    "UIAspectRatioConstraint", "UIScale", "UISizeConstraint", "UITextSizeConstraint",
+    "BillboardGui", "SurfaceGui", "ScreenGui",
+    "UIFlexItem", "UITableLayout", "UIPageLayout", "CanvasGroup", "VideoFrame",
+    "TextChatMessageProperties", "ChorusSoundEffect", "CompressorSoundEffect",
+    "DistortionSoundEffect", "EchoSoundEffect", "EqualizerSoundEffect", "FlangeSoundEffect",
+    "PitchShiftSoundEffect", "ReverbSoundEffect", "TremoloSoundEffect", "SpecialMesh",
+    "BlockMesh", "CylinderMesh", "FileMesh", "SurfaceAppearance", "Shirt", "Pants",
+    "ShirtGraphic", "BodyColors", "HumanoidDescription", "BodyPartDescription",
+    "AccessoryDescription", "WrapTarget", "WrapLayer", "ClickDetector", "ProximityPrompt",
+    "IntConstrainedValue", "DoubleConstrainedValue", "NumberPose", "Pose", "Keyframe",
+    "KeyframeSequence", "KeyframeMarker", "BloomEffect", "BlurEffect", "ColorCorrectionEffect",
+    "SunRaysEffect", "DepthOfFieldEffect", "Atmosphere", "Sky", "Clouds",
+    "ImageHandleAdornment", "LineHandleAdornment", "CylinderHandleAdornment",
+    "ConeHandleAdornment", "SelectionSphere",
+];
+
+pub(crate) fn leaf_class(class: &str) -> bool {
+    LEAF_CLASSES.contains(&class)
+}
+
+/// A leaf-class instance whose descendants are all leaf classes (one holding a part, an
+/// attachment or a joint is not a leaf). Large subtrees are not walked and do not count.
+pub(crate) fn leaf_instance(world: &world::World, id: &str) -> bool {
+    leaf_subtree(world, id, 1024)
+}
+
+fn leaf_subtree(world: &world::World, id: &str, limit: usize) -> bool {
+    let mut pending = vec![id.to_owned()];
+    let mut visited = 0usize;
+    while let Some(current) = pending.pop() {
+        visited += 1;
+        if visited > limit || !world.nodes.class_name(&current).is_some_and(leaf_class) {
+            return false;
+        }
+        pending.extend(world.children_of(&current));
+    }
+    true
+}
+
+/// Records that can matter to the joint graph; leaf records come and go freely.
+fn graph_relevant_count(world: &world::World) -> usize {
+    world.nodes.len().saturating_sub(world.nodes.class_count(LEAF_CLASSES))
+}
+
 pub(crate) fn invalidate_cache(ctx: &WorldRef) {
     {
         let mut world = ctx.borrow_mut();
@@ -297,7 +462,7 @@ impl Graph {
         let world_key = Rc::as_ptr(ctx) as usize;
         let (topology_revision, node_count) = {
             let world = ctx.borrow();
-            (world.joint_topology_revision, world.nodes.len())
+            (world.joint_topology_revision, graph_relevant_count(&world))
         };
         if let Some(graph) = GRAPH_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
@@ -340,20 +505,22 @@ impl Graph {
         Ok(graph)
     }
     pub(crate) fn build_in_world(ctx: &world::World, scope: Scope) -> mlua::Result<Self> {
-        let ids = ctx
-            .header_order()
-            .filter(|id| {
-                if !ctx.nodes.is_live(id) {
-                    return false;
-                }
-                ctx.nodes.class_name(id).is_some_and(|class| {
-                    if scope == Scope::Rigid {
-                        rigid_class(class)
-                    } else {
-                        joint_class(class)
-                    }
-                })
-            })
+        let accepts = |class: &str| {
+            if scope == Scope::Rigid {
+                rigid_class(class)
+            } else {
+                joint_class(class)
+            }
+        };
+        // The world's order only grows between replacements, so the joint candidates are
+        // kept per world and scope, and only entries appended since are scanned (a full
+        // scan per received batch dominated streaming games). Liveness and class are
+        // checked again here, so the result equals filtering the whole order.
+        let candidates = candidate_ids(ctx, scope);
+        let ids = candidates
+            .iter()
+            .map(AsRef::as_ref)
+            .filter(|id: &&str| ctx.nodes.is_live(id) && ctx.nodes.class_name(id).is_some_and(accepts))
             .map(str::to_owned)
             .collect::<Vec<_>>();
         if ids.len() > 100_000 {
@@ -365,6 +532,7 @@ impl Graph {
             by_id: HashMap::new(),
         };
         let mut dsu = Dsu::default();
+        let mut containers = Containers::default();
         for id in ids {
             if !ctx.nodes.is_live(&id) {
                 continue;
@@ -416,7 +584,7 @@ impl Graph {
                     Json::Bool(true) => {}
                     _ => return Err(err("joint Enabled state is unavailable")),
                 }
-                let root = container_in(
+                let root = containers.of(
                     ctx,
                     &id,
                     parts && !matches!(class.as_str(), "WeldConstraint" | "NoCollisionConstraint"),
@@ -425,7 +593,7 @@ impl Graph {
                     inactive = true;
                 }
                 if let Some(a) = &edge.a {
-                    let first = container_in(ctx, a, false)?;
+                    let first = containers.of(ctx, a, false)?;
                     if first.is_none() {
                         inactive = true;
                     }
@@ -433,7 +601,7 @@ impl Graph {
                         inactive = true;
                     }
                     if let Some(b) = &edge.b {
-                        let second = container_in(ctx, b, false)?;
+                        let second = containers.of(ctx, b, false)?;
                         let reference_only = matches!(class.as_str(), "VectorForce" | "Torque");
                         if first != second || a == b && !reference_only {
                             inactive = true;
@@ -506,7 +674,13 @@ impl Graph {
                 if !e.rigid {
                     continue;
                 }
+                // A joint whose other part hasn't replicated connects nothing,
+                // like an inactive joint in Roblox. Unknown joint state (no
+                // Enabled received) still fails rather than being guessed.
                 if let Some(error) = &e.error {
+                    if error.to_string().contains("joint endpoint is unresolved") {
+                        continue;
+                    }
                     return Err(err(format!("connected parts unavailable: {error}")));
                 }
                 if !e.active {
@@ -993,9 +1167,7 @@ pub(crate) fn can_collide_with(
                 }
             }
         }
-        if g1 != "Default" || g2 != "Default" {
-            return Err(err("collision group matrix is unavailable"));
-        }
+        // Unknown groups behave like Default without the server's matrix.
         return Ok(MultiValue::from_vec(vec![Value::Boolean(true)]));
     }
     let default_row = rows.iter().find(|r| r.id == 0).unwrap();
@@ -1211,6 +1383,124 @@ mod graph_cache_tests {
             {"id":"c","class_name":"Part","name":"c","parent":"workspace","properties":{"Anchored":false}},
             {"id":"joint","class_name":"Weld","name":"joint","parent":"a","properties":{"Enabled":true,"Part0":{"$ref":"a"},"Part1":{"$ref":"b"}}}
         ]}), None).unwrap()
+    }
+
+    /// The per-build container memo answers exactly as walking each start on its own, in any
+    /// order: through a Model chain, a JointsService, a destroyed ancestor, a missing parent
+    /// (an error, never recorded) and a detached subtree.
+    #[test]
+    fn container_memo_matches_walking_each_start() {
+        let world = World::from_snapshot(&json!({"version":1,"sequence":7,"services":{"Workspace":"workspace"},"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"workspace","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"joints","class_name":"JointsService","name":"JointsService","parent":"game"},
+            {"id":"m1","class_name":"Model","name":"m1","parent":"workspace"},
+            {"id":"m2","class_name":"Model","name":"m2","parent":"m1"},
+            {"id":"p1","class_name":"Part","name":"p1","parent":"m2"},
+            {"id":"p2","class_name":"Part","name":"p2","parent":"m1"},
+            {"id":"w1","class_name":"Weld","name":"w1","parent":"joints"},
+            {"id":"vp","class_name":"ViewportFrame","name":"vp","parent":"game"},
+            {"id":"wm","class_name":"WorldModel","name":"wm","parent":"vp"},
+            {"id":"p3","class_name":"Part","name":"p3","parent":"wm"},
+            {"id":"loose","class_name":"Model","name":"loose","parent":null},
+            {"id":"p4","class_name":"Part","name":"p4","parent":"loose"},
+            {"id":"lost","class_name":"Part","name":"lost","parent":"nowhere"},
+            {"id":"dead","class_name":"Model","name":"dead","parent":"workspace"},
+            {"id":"p5","class_name":"Part","name":"p5","parent":"dead"}
+        ]}), None).unwrap();
+        let mut world = world;
+        world.nodes.get_mut("dead").unwrap().destroyed = true;
+        let ids = ["p1","p2","m2","w1","p3","p4","lost","p5","m1","workspace","game","joints","wm","dead","nowhere"];
+        let expected = |start: &str, allow: bool| format!("{:?}", container_in(&world, start, allow).map_err(|e| e.to_string()));
+        for order in [ids.to_vec(), ids.iter().rev().copied().collect::<Vec<_>>()] {
+            let mut memo = Containers::default();
+            for _round in 0..2 {
+                for allow in [false, true] {
+                    for id in &order {
+                        let got = format!("{:?}", memo.of(&world, id, allow).map_err(|e| e.to_string()));
+                        assert_eq!(got, expected(id, allow), "{id} allow_service={allow}");
+                    }
+                }
+            }
+        }
+        assert_eq!(container_in(&world, "p1", false).unwrap().as_deref(), Some("workspace"));
+        assert_eq!(container_in(&world, "w1", true).unwrap().as_deref(), Some("@JointsService"));
+        assert_eq!(container_in(&world, "p5", false).unwrap(), None);
+        assert!(container_in(&world, "lost", false).is_err());
+    }
+
+    /// Received batches that only touch childless leaf instances keep the cached graph; a
+    /// leaf that holds a jointed part, or that orphans attach to, still rebuilds it.
+    #[test]
+    fn leaf_only_receipts_keep_the_graph_and_leaves_holding_parts_do_not() {
+        let ctx = Rc::new(RefCell::new(World::from_snapshot(&json!({"version":1,"sequence":7,"services":{"Workspace":"workspace"},"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"workspace","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"a","class_name":"Part","name":"a","parent":"workspace","properties":{"Anchored":false}},
+            {"id":"b","class_name":"Part","name":"b","parent":"workspace","properties":{"Anchored":false}},
+            {"id":"joint","class_name":"Weld","name":"joint","parent":"a","properties":{"Enabled":true,"Part0":{"$ref":"a"},"Part1":{"$ref":"b"}}},
+            {"id":"snd","class_name":"Sound","name":"snd","parent":"a"},
+            {"id":"holder","class_name":"Sound","name":"holder","parent":"workspace"},
+            {"id":"c","class_name":"Part","name":"c","parent":"holder","properties":{"Anchored":false}},
+            {"id":"joint2","class_name":"Weld","name":"joint2","parent":"c","properties":{"Enabled":true,"Part0":{"$ref":"a"},"Part1":{"$ref":"c"}}}
+        ]}), None).unwrap()));
+        let mut sequence = 7;
+        let mut receive = |actions: Json| {
+            let mut actions = actions;
+            for action in actions.as_array_mut().unwrap() {
+                sequence += 1;
+                action["sequence"] = json!(sequence);
+            }
+            ctx.borrow_mut()
+                .apply_delta(&json!({"version":1,"delta":true,"sequence":sequence,"actions":actions}), None)
+                .unwrap();
+            Graph::build(&ctx, Scope::Rigid).unwrap()
+        };
+        let first = Graph::build(&ctx, Scope::Rigid).unwrap();
+        let active = |graph: &Graph, id: &str| graph.edges.iter().any(|e| e.id == id && e.active);
+        assert!(active(&first, "joint") && active(&first, "joint2"));
+        for actions in [
+            json!([{"kind":"create","node":{"id":"fx","class_name":"ParticleEmitter","name":"fx","parent":"a"}}]),
+            json!([{"kind":"set","id":"fx","fields":{"Enabled":false}}]),
+            json!([{"kind":"set","id":"fx","fields":{"Parent":{"$ref":"b"}}}]),
+            json!([{"kind":"remove","id":"snd"}]),
+            json!([{"kind":"remove","id":"fx"}]),
+        ] {
+            let graph = receive(actions.clone());
+            assert!(Rc::ptr_eq(&first, &graph), "{actions}");
+        }
+        // Removing a leaf that holds a jointed part detaches the part.
+        let graph = receive(json!([{"kind":"remove","id":"holder"}]));
+        assert!(!Rc::ptr_eq(&first, &graph));
+        assert!(active(&graph, "joint") && !active(&graph, "joint2"));
+        // A part that arrived before its (leaf) parent: the parent's creation attaches it.
+        let before = receive(json!([{"kind":"create","node":{"id":"orphan","class_name":"Part","name":"orphan","parent":"later"}}]));
+        let after = receive(json!([{"kind":"create","node":{"id":"later","class_name":"Sound","name":"later","parent":"workspace"}}]));
+        assert!(!Rc::ptr_eq(&before, &after));
+        // A GUI tree arriving in one batch keeps it.
+        let gui = receive(json!([
+            {"kind":"create","node":{"id":"sg","class_name":"ScreenGui","name":"sg","parent":"workspace"}},
+            {"kind":"create","node":{"id":"fr","class_name":"Frame","name":"fr","parent":"sg"}},
+            {"kind":"create","node":{"id":"lb","class_name":"TextLabel","name":"lb","parent":"fr"}},
+            {"kind":"create","node":{"id":"fl","class_name":"UIFlexItem","name":"fl","parent":"lb"}}
+        ]));
+        assert!(Rc::ptr_eq(&after, &gui));
+        // A leaf holding a part is not a leaf: moving it rebuilds.
+        let parted = receive(json!([{"kind":"create","node":{"id":"in_gui","class_name":"Part","name":"in_gui","parent":"fr"}}]));
+        let moved = receive(json!([{"kind":"set","id":"sg","fields":{"Parent":{"$ref":"game"}}}]));
+        assert!(!Rc::ptr_eq(&parted, &moved));
+        let after = moved;
+        // Rewriting a joint field with the value it holds keeps the graph; a new value does not.
+        let same = receive(json!([{"kind":"set","id":"joint","fields":{"Part1":{"$ref":"b"},"Enabled":true}}]));
+        assert!(Rc::ptr_eq(&after, &same));
+        let changed = receive(json!([{"kind":"set","id":"joint","fields":{"Enabled":false}}]));
+        assert!(!Rc::ptr_eq(&after, &changed));
+        // A part created in the same batch as a leaf is not a leaf-only batch.
+        let created = receive(json!([
+            {"kind":"create","node":{"id":"d","class_name":"Part","name":"d","parent":"workspace"}},
+            {"kind":"create","node":{"id":"fx2","class_name":"Sound","name":"fx2","parent":"d"}}
+        ]));
+        assert!(!Rc::ptr_eq(&after, &created));
     }
 
     #[test]

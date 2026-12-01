@@ -1,4 +1,4 @@
-export type Page = "home" | "accounts" | "play" | "servers" | "execute" | "monitor" | "settings";
+export type Page = "home" | "accounts" | "play" | "servers" | "execute" | "files" | "monitor" | "settings";
 
 export interface AppInfo {
   version: string;
@@ -8,6 +8,8 @@ export interface AppInfo {
   vault_error: string | null;
   platform: string;
   arch: string;
+  /** Rove on the web only. */
+  web?: { idle_minutes: number; max_clients: number };
 }
 
 export interface Account {
@@ -153,6 +155,8 @@ export interface Settings {
   execution: { autoexec: boolean; clear_on_run: boolean };
   appearance: { accent: Accent; cursor: boolean; grain: boolean; reduced_motion: boolean; sounds: boolean };
   onboarding: { completed: boolean; skipped: boolean };
+  /** hwid: what clients send as Rove-Fingerprint. */
+  identity: { hwid: string };
 }
 
 export type ServerMode = "any" | "same" | "spread" | "job";

@@ -146,12 +146,63 @@ pub struct Node {
 /// change to one script never copies the others.
 pub(crate) type ScriptCatalog = Arc<HashMap<String, Arc<CatalogEntry>>>;
 
-/// One admitted script: its metadata plus its bytecode kept as raw bytes
-/// (half the size of the hex text it arrives as). `to_json` rebuilds the
-/// exact admitted JSON entry when a script is loaded.
+/// One admitted script: its metadata plus its bytecode, kept as bytes (half
+/// the size of the hex text it arrives as) and, when that pays off,
+/// zstd-compressed: a big game holds thousands of scripts for the whole
+/// session but reads each one's bytecode only when it loads. `to_json`
+/// rebuilds the exact admitted JSON entry.
 pub(crate) struct CatalogEntry {
     meta: Json,
-    bytecode: Option<Box<[u8]>>,
+    bytecode: Option<StoredBytecode>,
+}
+
+/// Script bytecode at rest.
+enum StoredBytecode {
+    Raw(Box<[u8]>),
+    /// A zstd frame and the exact decompressed length.
+    Zstd(Box<[u8]>, u32),
+}
+
+/// Bytecode smaller than this is kept as is: a zstd frame has fixed overhead.
+const COMPRESS_MIN_BYTES: usize = 256;
+/// Level 3 is zstd's default: about 2.5x on Luau bytecode at several hundred
+/// MB/s, so admitting a big game's scripts costs milliseconds.
+const COMPRESS_LEVEL: i32 = 3;
+
+impl StoredBytecode {
+    fn new(bytes: Vec<u8>) -> Self {
+        if bytes.len() >= COMPRESS_MIN_BYTES && bytes.len() <= u32::MAX as usize {
+            if let Ok(frame) = zstd::bulk::compress(&bytes, COMPRESS_LEVEL) {
+                // Keep the compressed form only when it saves at least a quarter.
+                if frame.len() <= bytes.len() / 4 * 3 {
+                    return Self::Zstd(frame.into_boxed_slice(), bytes.len() as u32);
+                }
+            }
+        }
+        Self::Raw(bytes.into_boxed_slice())
+    }
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Raw(bytes) => bytes.is_empty(),
+            Self::Zstd(_, len) => *len == 0,
+        }
+    }
+    fn bytes(&self) -> std::borrow::Cow<'_, [u8]> {
+        match self {
+            Self::Raw(bytes) => std::borrow::Cow::Borrowed(bytes),
+            Self::Zstd(frame, len) => std::borrow::Cow::Owned(
+                // A frame this process wrote cannot fail to round-trip.
+                zstd::bulk::decompress(frame, *len as usize).expect("stored bytecode decompresses"),
+            ),
+        }
+    }
+    /// Heap bytes held.
+    #[cfg(test)]
+    fn stored_len(&self) -> usize {
+        match self {
+            Self::Raw(bytes) | Self::Zstd(bytes, _) => bytes.len(),
+        }
+    }
 }
 
 impl CatalogEntry {
@@ -167,7 +218,7 @@ impl CatalogEntry {
                     let digit = |c: u8| (c as char).to_digit(16).ok_or("invalid script bytecode encoding");
                     out.push((digit(pair[0])? * 16 + digit(pair[1])?) as u8);
                 }
-                Some(out.into_boxed_slice())
+                Some(StoredBytecode::new(out))
             }
             Some(_) => return Err("invalid script bytecode".into()),
         };
@@ -175,8 +226,9 @@ impl CatalogEntry {
     }
     pub(crate) fn to_json(&self) -> Json {
         let mut value = self.meta.clone();
-        if let (Some(bytes), Some(object)) = (&self.bytecode, value.as_object_mut()) {
+        if let (Some(stored), Some(object)) = (&self.bytecode, value.as_object_mut()) {
             const HEX: &[u8; 16] = b"0123456789abcdef";
+            let bytes = stored.bytes();
             let mut text = String::with_capacity(bytes.len() * 2);
             for byte in bytes.iter() {
                 text.push(HEX[(byte >> 4) as usize] as char);
@@ -190,6 +242,11 @@ impl CatalogEntry {
     pub(crate) fn has_code(&self) -> bool {
         self.meta.get("source").and_then(Json::as_str).is_some()
             || self.bytecode.as_ref().is_some_and(|b| !b.is_empty())
+    }
+    /// Bytes the bytecode occupies at rest (compressed when that was smaller).
+    #[cfg(test)]
+    pub(crate) fn stored_bytecode_len(&self) -> usize {
+        self.bytecode.as_ref().map_or(0, StoredBytecode::stored_len)
     }
 }
 
@@ -210,6 +267,12 @@ pub struct World {
     /// Advances only when joint connectivity inputs change. Pose receipts can
     /// advance `sequence` many times without invalidating the rigid graph.
     pub(crate) joint_topology_revision: u64,
+    /// Set by `apply_delta` before applying: the batch removes something that is not a
+    /// childless leaf, so the joint graph changes.
+    pub(crate) received_removal_topology: bool,
+    /// Set by `apply_delta` before applying: the batch removes something that can change
+    /// which scripts run (see `removal_changes_runnable`).
+    pub(crate) received_removal_runnable: bool,
     /// Changes only when Actor runnable-source admission inputs change.
     pub(crate) actor_runnable_revision: u64,
     /// Root topology revision last merged into this Actor fork.
@@ -222,7 +285,11 @@ pub struct World {
     /// count, player name) -> result. Hierarchy events in one delta read
     /// Character thousands of times; this keeps that from being a world scan
     /// each time.
-    character_lookup: std::cell::RefCell<Option<(u64, String, Option<String>)>>,
+    character_lookup: std::cell::RefCell<CharacterLookups>,
+    /// Broad-phase data for raycasts, refreshed from the node change log.
+    pub(crate) ray_cache: std::cell::RefCell<super::geometry::RayCache>,
+    /// MaterialVariant receipt positions for material captures.
+    pub(crate) variant_order: std::cell::RefCell<super::material_history::VariantOrder>,
     /// (parent id, "$Attribute<name>") -> synthetic holder id, built lazily.
     /// Attribute receipts look holders up per attribute; without this every
     /// lookup was a whole-world child scan.
@@ -248,6 +315,10 @@ pub struct World {
     local_namespace: String,
     next_local_id: u64,
     node_order: Vec<Arc<str>>,
+    /// Bumped whenever `node_order` is replaced rather than appended to.
+    pub(crate) order_epoch: u64,
+    /// Unique per World value (forks get their own), for caches keyed by world.
+    pub(crate) uid: u64,
     local_revision: u64,
 }
 
@@ -300,6 +371,128 @@ pub(super) fn instance_full_name(world: &World, instance_id: &str) -> mlua::Resu
 }
 
 impl World {
+    pub(crate) fn order_len(&self) -> usize {
+        self.node_order.len()
+    }
+    /// Children of `id` in order, through the node map's child index (no world scan).
+    /// For a received action that `action_affects_actor_runnable` accepts, whether it can
+    /// change which scripts may run (applied, so the world holds its result). Removals
+    /// always can. Otherwise the instance must be a script or an Actor, or the action must
+    /// place an instance that has children (a subtree, or orphans that arrived before it).
+    /// Enabled toggles on effects and reparented leaves no longer count, which in a busy
+    /// game was nearly every batch.
+    /// Whether a received action can change the joint graph: creating, removing or moving
+    /// (or editing joint fields of) anything but a childless leaf instance.
+    fn action_changes_joint_topology(&self, action: &Json) -> bool {
+        use super::joint_graph::{leaf_class, leaf_instance};
+        match action["kind"].as_str() {
+            Some("create") => {
+                let leaf = action
+                    .pointer("/node/class_name")
+                    .and_then(Json::as_str)
+                    .is_some_and(leaf_class);
+                // Orphans received earlier, or children created in this batch, may hang
+                // under it: the whole subtree must be leaves.
+                !(leaf
+                    && action
+                        .pointer("/node/id")
+                        .and_then(Json::as_str)
+                        .is_some_and(|id| leaf_instance(self, id)))
+            }
+            // Decided before applying (`received_removal_topology`): applying detaches the
+            // removed subtree, so a leaf holding a part would look childless afterwards.
+            Some("remove" | "destroy") => {
+                let mut removed = action["id"]
+                    .as_str()
+                    .into_iter()
+                    .chain(action["ids"].as_array().into_iter().flatten().filter_map(Json::as_str))
+                    .peekable();
+                removed.peek().is_none() || removed.any(|id| !leaf_instance(self, id))
+            }
+            Some("set" | "set_property") => {
+                // A set on an instance this client doesn't have changes nothing.
+                action_topology_fields(action)
+                    && !action["id"].as_str().is_some_and(|id| {
+                        self.nodes.class_name(id).is_none() || leaf_instance(self, id)
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a received removal can change which scripts run, judged on the world before
+    /// the batch: the instance is a script or an Actor, holds anything, or is unknown.
+    fn removal_changes_runnable(&self, action: &Json) -> bool {
+        let mut removed = action["id"]
+            .as_str()
+            .into_iter()
+            .chain(action["ids"].as_array().into_iter().flatten().filter_map(Json::as_str))
+            .peekable();
+        removed.peek().is_none()
+            || removed.any(|id| match self.nodes.class_name(id) {
+                None => true,
+                Some(class) => {
+                    matches!(class, "LocalScript" | "Script" | "Actor")
+                        || !self.children_of(id).is_empty()
+                }
+            })
+    }
+
+    /// The effective values of the joint fields a received set writes (Parent from the
+    /// header), or None when the instance or one of the values is unavailable.
+    fn topology_field_values(&self, action: &Json) -> Option<Vec<Json>> {
+        let id = action["id"].as_str()?;
+        self.nodes.class_name(id)?;
+        let mut keys: Vec<&str> = action["fields"]
+            .as_object()
+            .map(|fields| fields.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        keys.extend(action["property"].as_str().or_else(|| action["key"].as_str()));
+        keys.into_iter()
+            .filter(|key| joint_topology_property(key))
+            .map(|key| {
+                if key == "Parent" {
+                    Some(json!(self.nodes.parent(id).flatten()))
+                } else {
+                    super::joint_graph::property_in_world(self, id, key).ok()
+                }
+            })
+            .collect()
+    }
+
+    fn received_action_changes_runnable(&self, action: &Json) -> bool {
+        let kind = action["kind"].as_str();
+        if matches!(kind, Some("remove" | "destroy")) {
+            // Decided before applying (`received_removal_runnable`).
+            return self.received_removal_runnable;
+        }
+        let Some(id) = action["id"]
+            .as_str()
+            .or_else(|| action.pointer("/node/id").and_then(Json::as_str))
+        else {
+            return true;
+        };
+        let Some(class) = self
+            .nodes
+            .class_name(id)
+            .or_else(|| action.pointer("/node/class_name").and_then(Json::as_str))
+        else {
+            return true;
+        };
+        if matches!(class, "LocalScript" | "Script" | "Actor") {
+            return true;
+        }
+        let places = kind == Some("create")
+            || action["fields"].get("Parent").is_some()
+            || action["property"].as_str().or_else(|| action["key"].as_str()) == Some("Parent");
+        places && !self.children_of(id).is_empty()
+    }
+    pub(crate) fn children_of(&self, id: &str) -> Vec<String> {
+        self.nodes.children(id, &self.node_order)
+    }
+    pub(crate) fn header_order_from(&self, start: usize) -> impl Iterator<Item = &str> {
+        self.node_order[start.min(self.node_order.len())..].iter().map(AsRef::as_ref)
+    }
     pub(crate) fn header_order(&self) -> impl Iterator<Item = &str> {
         self.node_order.iter().map(AsRef::as_ref)
     }
@@ -334,7 +527,11 @@ impl World {
             actor_last_root_topology_revision: self.actor_last_root_topology_revision,
             script_catalog_generation: self.script_catalog_generation.clone(),
             script_catalog: self.script_catalog.clone(),
-            character_lookup: std::cell::RefCell::new(None),
+            character_lookup: std::cell::RefCell::new(CharacterLookups::default()),
+            ray_cache: Default::default(),
+            received_removal_topology: false,
+            received_removal_runnable: false,
+            variant_order: Default::default(),
             attribute_holders: std::cell::RefCell::new(None),
             actor_sync_stamp: None,
             lightweight_assets: self.lightweight_assets,
@@ -354,6 +551,8 @@ impl World {
             local_namespace: self.local_namespace.clone(),
             next_local_id: self.next_local_id,
             node_order: self.node_order.clone(),
+            order_epoch: self.order_epoch,
+            uid: next_world_uid(),
             local_revision: self.local_revision,
         }
     }
@@ -464,8 +663,9 @@ impl World {
         topology_merge_changed |= orphaned
             .iter()
             .any(|id| self.nodes.parent(id).flatten().is_some());
+        // Flag the orphans instead of expanding each into a full copy.
         for id in orphaned {
-            merged.get_mut(&id).unwrap().parent = None;
+            merged.detach_orphan(&id);
         }
 
         self.nodes = merged;
@@ -486,6 +686,7 @@ impl World {
             }
         }
         self.node_order = order;
+        self.order_epoch = self.order_epoch.wrapping_add(1);
         topology_merge_changed
     }
 
@@ -574,7 +775,11 @@ impl World {
             actor_last_root_topology_revision: None,
             script_catalog_generation: Arc::new(()),
             script_catalog: Arc::new(HashMap::new()),
-            character_lookup: std::cell::RefCell::new(None),
+            character_lookup: std::cell::RefCell::new(CharacterLookups::default()),
+            ray_cache: Default::default(),
+            received_removal_topology: false,
+            received_removal_runnable: false,
+            variant_order: Default::default(),
             attribute_holders: std::cell::RefCell::new(None),
             actor_sync_stamp: None,
             lightweight_assets: root
@@ -597,6 +802,8 @@ impl World {
             local_namespace: "local".into(),
             next_local_id: 1,
             node_order: Vec::with_capacity(node_count),
+            order_epoch: 0,
+            uid: next_world_uid(),
             local_revision: 0,
         };
         for record in records.into_iter().flatten() {
@@ -945,6 +1152,39 @@ impl World {
         let mut before_services: Option<HashMap<String, String>> = None;
         let before_sequence = self.sequence;
         let before_order_len = self.node_order.len();
+        let removals = |action: &Json| {
+            action["sequence"].as_u64().unwrap_or(0) > before_sequence
+                && matches!(action["kind"].as_str(), Some("remove" | "destroy"))
+        };
+        self.received_removal_runnable = delta["actions"].as_array().is_some_and(|actions| {
+            actions.iter().any(|action| removals(action) && self.removal_changes_runnable(action))
+        });
+        // The effective joint field values received sets are about to write. A set that
+        // leaves them unchanged (the same value again, or a field a local write overrides)
+        // cannot change the joint graph.
+        let topology_fields_before: HashMap<usize, Vec<Json>> = delta["actions"]
+            .as_array()
+            .map(|actions| {
+                actions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, action)| {
+                        action["sequence"].as_u64().unwrap_or(0) > before_sequence
+                            && matches!(action["kind"].as_str(), Some("set" | "set_property"))
+                            && action_topology_fields(action)
+                    })
+                    .filter_map(|(index, action)| Some((index, self.topology_field_values(action)?)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Removals are judged on the world before this batch (see action_changes_joint_topology).
+        self.received_removal_topology = delta["actions"].as_array().is_some_and(|actions| {
+            actions.iter().any(|action| {
+                action["sequence"].as_u64().unwrap_or(0) > before_sequence
+                    && matches!(action["kind"].as_str(), Some("remove" | "destroy"))
+                    && self.action_changes_joint_topology(action)
+            })
+        });
         let mut before_metadata = Vec::new();
         let before_catalog = self.script_catalog.clone();
         if let Some(root) = delta.as_object() {
@@ -967,6 +1207,7 @@ impl World {
             self.sequence = before_sequence;
             self.script_catalog = before_catalog;
             self.node_order.truncate(before_order_len);
+            self.order_epoch = self.order_epoch.wrapping_add(1);
             if let Some(snapshot) = self.snapshot.as_object_mut() {
                 snapshot.insert("sequence".into(), json!(before_sequence));
                 for (key, value) in before_metadata {
@@ -991,14 +1232,30 @@ impl World {
             self.material_history
                 .record(before, after, true, self.sequence);
         }
-        let topology_changed = delta["actions"].as_array().is_some_and(|actions| {
-            actions.iter().any(|action| {
-                action["sequence"].as_u64().unwrap_or(0) > before_sequence
-                    && (matches!(action["kind"].as_str(), Some("create" | "remove" | "destroy"))
-                        || (matches!(action["kind"].as_str(), Some("set" | "set_property"))
-                            && action_topology_fields(action)))
+        let noop_topology_sets: std::collections::HashSet<usize> = delta["actions"]
+            .as_array()
+            .map(|actions| {
+                topology_fields_before
+                    .iter()
+                    .filter(|(index, before)| {
+                        self.topology_field_values(&actions[**index]).is_some_and(|after| {
+                            after.len() == before.len()
+                                && after.iter().zip(before.iter()).all(|(a, b)| attribute_value_eq(a, b))
+                        })
+                    })
+                    .map(|(index, _)| *index)
+                    .collect()
             })
-        });
+            .unwrap_or_default();
+        let topology_changed = self.received_removal_topology
+            || delta["actions"].as_array().is_some_and(|actions| {
+                actions.iter().enumerate().any(|(index, action)| {
+                    action["sequence"].as_u64().unwrap_or(0) > before_sequence
+                        && !matches!(action["kind"].as_str(), Some("remove" | "destroy"))
+                        && !noop_topology_sets.contains(&index)
+                        && self.action_changes_joint_topology(action)
+                })
+            });
         if topology_changed {
             self.joint_topology_revision = self.joint_topology_revision.wrapping_add(1);
         }
@@ -1008,6 +1265,7 @@ impl World {
                 actions.iter().any(|action| {
                     action["sequence"].as_u64().unwrap_or(0) > before_sequence
                         && action_affects_actor_runnable(action)
+                        && self.received_action_changes_runnable(action)
                 })
             });
         if runnable_changed {
@@ -1078,7 +1336,10 @@ impl World {
             .get("actions")
             .and_then(Json::as_array)
             .ok_or("world delta actions must be an array")?;
-        if actions.len() > 10_000 {
+        // Updates queue up while a long script holds the engine (a place save in a 20,000-
+        // instance game), and refusing a batch ends the session. The queue feeding these
+        // batches is bounded by size; this only stops a malformed one.
+        if actions.len() > 200_000 {
             return Err("world delta action limit exceeded".into());
         }
         if let Some(player) = root.get("local_player") {
@@ -1466,9 +1727,36 @@ impl World {
                         .ok_or("attribute update is missing")?;
                     let key = required_string(update.get("name"), "attribute name")?;
                     if !self.nodes.contains_key(&id) {
+                        // Like a property set: live reception skips updates for instances
+                        // it was never sent, instead of ending the whole session.
+                        if self.tolerate_unknown_sets {
+                            continue;
+                        }
                         return Err("attribute update references unknown node".into());
                     }
                     remember_node(&self.nodes, before_nodes, &id);
+                    // An untouched received record reads its attributes from the
+                    // shared record. When that record already holds this exact
+                    // value, refreshing the stub's handle is the whole update;
+                    // expanding it into a full node would keep a private copy
+                    // of every attribute forever.
+                    let projected = shared.and_then(|v| v.lookup_node(&id));
+                    if let (Some(proj), true) =
+                        (&projected, update.get("known").and_then(Json::as_bool) == Some(true))
+                    {
+                        let untouched = self
+                            .nodes
+                            .entry(&id)
+                            .is_some_and(|entry| entry.is_stub() && !entry.is_parent_detached());
+                        if untouched
+                            && update.get("value").is_some_and(|value| {
+                                proj.raw().metadata_field("attributes", &key).as_ref() == Some(value)
+                            })
+                        {
+                            self.nodes.update_stub_projected(&id, proj.clone());
+                            continue;
+                        }
+                    }
                     let node = self.nodes.get_mut(&id).unwrap();
                     if let Some(projected) = shared.and_then(|v| v.lookup_node(&id)) {
                         node.projected = Some(projected);
@@ -2572,6 +2860,18 @@ fn canonical_member<'a>(class: &str, key: &'a str) -> &'a str {
         "childAdded" => "ChildAdded",
         "getFullName" => "GetFullName",
         "character" if class == "Player" => "Character",
+        "getMass" => "GetMass",
+        "breakJoints" => "BreakJoints",
+        "makeJoints" => "MakeJoints",
+        "resize" => "Resize",
+        "brickColor" => "BrickColor",
+        "loadAnimation" if matches!(class, "Humanoid" | "AnimationController" | "Animator") => "LoadAnimation",
+        "takeDamage" if class == "Humanoid" => "TakeDamage",
+        "getService" | "service" if class == "DataModel" => "GetService",
+        "localPlayer" if class == "Players" => "LocalPlayer",
+        "numPlayers" if class == "Players" => "NumPlayers",
+        "GetModelSize" => "GetExtentsSize",
+        "GetModelCFrame" => "GetBoundingBox",
         "TextWrap" if matches!(class, "TextLabel" | "TextButton" | "TextBox") => "TextWrapped",
         _ => key,
     }
@@ -2886,13 +3186,13 @@ fn decode_enum_tag(lua: &Lua, tag: &Json) -> mlua::Result<Value> {
         .get("value")
         .and_then(Json::as_i64)
         .ok_or_else(|| mlua::Error::RuntimeError("$enum.value must be an integer".into()))?;
-    let enum_root: mlua::Table = lua.globals().get("Enum")?;
+    let enum_root: mlua::Table = super::enums::enums_table(lua)?;
     let enum_type: AnyUserData = enum_root.get(enum_name)?;
     let item = if let Some(name) = tag.get("name").and_then(Json::as_str) {
         enum_type.get::<Value>(name)?
     } else {
         let from_value: mlua::Function = enum_type.get("FromValue")?;
-        from_value.call::<Value>(expected as f64)?
+        from_value.call::<Value>((enum_type.clone(), expected as f64))?
     };
     let Value::UserData(item) = item else {
         return Err(mlua::Error::RuntimeError("unknown $enum value".into()));
@@ -3007,7 +3307,9 @@ fn begin_instance_handle_wait(
 fn wait_target(ctx: &WorldRef, id: &str, child_name: Option<&str>) -> Option<String> {
     let world = ctx.borrow();
     if let Some(name) = child_name {
-        if !world.nodes.is_live(id) {
+        // A destroyed instance can still hold children (Instance.new parents
+        // to it); Roblox's WaitForChild finds them.
+        if !world.nodes.contains_key(id) {
             return None;
         }
         world.nodes.child_named(id, name, &world.node_order)
@@ -3049,8 +3351,16 @@ fn begin_instance_wait(
     if let Some(target) = wait_target(&world, id, child_name.as_deref()) {
         return Ok((true, instance(lua, &world, &target)?));
     }
-    if timeout == Some(0.0) || (child_name.is_some() && !world.borrow().nodes.is_live(id)) {
+    if timeout == Some(0.0) {
         return Ok((true, Value::Nil));
+    }
+    // Roblox: WaitForChild on a destroyed instance suspends the caller for
+    // good (no child can arrive; even a timeout never fires).
+    if child_name.is_some() && !world.borrow().nodes.is_live(id) {
+        if unsafe { mlua::ffi::lua_isyieldable(lua.state()) } == 0 {
+            return Err(mlua::Error::RuntimeError("thread is not yieldable".into()));
+        }
+        return Ok((false, Value::Nil));
     }
     let waiters = lua
         .app_data_ref::<InstanceHandleWaiters>()
@@ -3059,9 +3369,11 @@ fn begin_instance_wait(
         })?
         .clone();
     if unsafe { mlua::ffi::lua_isyieldable(lua.state()) } == 0 {
-        return Err(mlua::Error::RuntimeError(format!(
-            "{operation} requires a scheduled yieldable thread"
-        )));
+        return Err(mlua::Error::RuntimeError(if child_name.is_some() {
+            "thread is not yieldable".to_owned()
+        } else {
+            format!("{operation} requires a scheduled yieldable thread")
+        }));
     }
     resolve_instance_handle_waiters(lua, &world)?;
     let (token, thread) = {
@@ -3262,6 +3574,21 @@ fn child_wait_function(lua: &Lua) -> mlua::Result<mlua::Function> {
         )
         .eval()?;
     let function = wrapper.call::<mlua::Function>(register)?;
+    // Native and named, like Roblox's (debug.info is "[C]", setfenv fails),
+    // with Roblox's argument errors raised from that native frame.
+    let check = lua.create_function(|lua, args: MultiValue| {
+        let receiver_ok = matches!(args.front(), Some(Value::UserData(ud)) if ud.borrow::<InstanceHandle>().is_ok());
+        if !receiver_ok {
+            return Ok(Value::String(lua.create_string(
+                "Expected ':' not '.' calling member function WaitForChild",
+            )?));
+        }
+        if matches!(args.get(1), None | Some(Value::Nil)) {
+            return Ok(Value::String(lua.create_string("Argument 1 missing or nil")?));
+        }
+        Ok(Value::Nil)
+    })?;
+    let function = super::closures::wrap_builtin_checked(lua, function, check, "WaitForChild")?;
     lua.set_app_data(ChildWaitFunction(function.clone()));
     Ok(function)
 }
@@ -3304,6 +3631,33 @@ pub fn get_property(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
     get_property_from_world(&ctx.borrow(), id, key)
 }
 
+/// What the world itself holds for `key` on this instance, never a class default: the
+/// value a script set here, and the value the instance was made or received with.
+pub(crate) fn stored_parts(world: &World, id: &str, key: &str) -> (Option<Json>, Option<Json>) {
+    world
+        .nodes
+        .with_node(id, |node| {
+            let data = node.data.as_ref();
+            let set = data.and_then(|data| data.local_overrides.get(key)).cloned();
+            let held = data
+                .and_then(|data| data.properties.own().get(key))
+                .cloned()
+                .or_else(|| {
+                    node.projected
+                        .as_ref()
+                        .and_then(|projected| projected.property(key).ok().flatten())
+                });
+            (set, held)
+        })
+        .unwrap_or((None, None))
+}
+
+/// The value the world itself holds for `key`, a script-set one first.
+pub(crate) fn stored_property(ctx: &WorldRef, id: &str, key: &str) -> Option<Json> {
+    let (set, held) = stored_parts(&ctx.borrow(), id, key);
+    set.or(held)
+}
+
 pub(crate) fn received_creation_complete(ctx: &WorldRef, id: &str) -> bool {
     let world = ctx.borrow();
     if let Some(node) = world.nodes.peek(id) {
@@ -3315,8 +3669,12 @@ pub(crate) fn received_creation_complete(ctx: &WorldRef, id: &str) -> bool {
 }
 
 /// Find a Workspace child Model whose name matches `player_name`.
+/// `Player.Character` answers per player name: (received sequence when looked up, result).
+pub(crate) type CharacterLookups = HashMap<Box<str>, (u64, Option<String>)>;
+const MAX_CHARACTER_LOOKUPS: usize = 256;
+
 fn character_named_for(world: &World, player_name: &str) -> Option<String> {
-    if let Some((sequence, name, result)) = world.character_lookup.borrow().as_ref() {
+    if let Some((sequence, result)) = world.character_lookup.borrow().get(player_name) {
         let still_valid = result.as_deref().is_none_or(|id| {
             world.nodes.is_live(id)
                 && world.nodes.name_matches(id, player_name)
@@ -3328,16 +3686,36 @@ fn character_named_for(world: &World, player_name: &str) -> Option<String> {
                     .and_then(|parent| world.nodes.class_name(&parent).map(|c| c == "Workspace"))
                     == Some(true)
         });
-        if *sequence == world.sequence && name == player_name && still_valid {
+        // A found character is checked again above, so it is reused across received
+        // batches; only "not found" waits for the next batch (an arriving character).
+        if still_valid && (result.is_some() || *sequence == world.sequence) {
             return result.clone();
         }
     }
     let result = character_named_for_uncached(world, player_name);
-    *world.character_lookup.borrow_mut() = Some((world.sequence, player_name.to_owned(), result.clone()));
+    let mut lookups = world.character_lookup.borrow_mut();
+    if lookups.len() >= MAX_CHARACTER_LOOKUPS && !lookups.contains_key(player_name) {
+        lookups.clear();
+    }
+    lookups.insert(player_name.into(), (world.sequence, result.clone()));
     result
 }
 
 fn character_named_for_uncached(world: &World, player_name: &str) -> Option<String> {
+    // A character is a Model directly under Workspace: look among Workspace's children
+    // (child index) instead of every Model in the world.
+    if let Some(workspace) = world.services.get("Workspace") {
+        if world.nodes.class_name(workspace) == Some("Workspace") {
+            return world
+                .children_of(workspace)
+                .into_iter()
+                .find(|id| {
+                    world.nodes.class_name(id) == Some("Model")
+                        && world.nodes.is_live(id)
+                        && world.nodes.name_matches(id, player_name)
+                });
+        }
+    }
     for id in world.nodes.matching_class_ids(|class| class == "Model") {
         if world.nodes.name_matches(id, player_name)
             && world
@@ -3358,7 +3736,29 @@ pub(crate) fn get_property_from_world(world: &World, id: &str, key: &str) -> mlu
         .nodes
         .entry(id)
         .ok_or_else(|| mlua::Error::RuntimeError("instance is not in this world".into()))?;
-    get_property_from_entry(world, id, key, entry)
+    let result = get_property_from_entry(world, id, key, entry);
+    // One name of an asset address that holds nothing of its own reads through the other
+    // (`SoundId` through `AudioContent`), ahead of any class default. Only text, a Content
+    // value or a failed read can be an address, so every other read skips the name check.
+    let address_like = match &result {
+        Ok(Json::String(_) | Json::Number(_)) | Err(_) => true,
+        Ok(value) => value.get("$content").is_some() || super::reflection::bytes_address(value).is_some(),
+    };
+    if address_like && super::reflection::address_name(key) {
+        if let Some(address) = super::reflection::address_through_twin(world, id, entry.class_name(), key) {
+            return Ok(address);
+        }
+    }
+    match result {
+        Ok(value) if value.is_number() => {
+            Ok(super::reflection::coerce_number(entry.class_name(), key, value))
+        }
+        Ok(value) if key.ends_with("PhysicalProperties") => {
+            Ok(super::reflection::coerce_physical(entry.class_name(), key, value))
+        }
+        Ok(Json::Null) if super::reflection::text_property(entry.class_name(), key) => Ok(json!("")),
+        other => other,
+    }
 }
 
 fn get_property_from_entry(
@@ -3368,6 +3768,54 @@ fn get_property_from_entry(
     entry: &world_nodes::NodeEntry,
 ) -> mlua::Result<Json> {
     let class_name = entry.class_name();
+    // BaseScript.Enabled is the modern spelling of the inverse of Disabled;
+    // servers may replicate only one of them.
+    if key == "Enabled" && matches!(class_name, "Script" | "LocalScript") {
+        let has_enabled = entry
+            .full_node()
+            .is_some_and(|node| node.properties.contains_key("Enabled") || node.local_overrides.contains_key("Enabled"))
+            || entry.projected().is_some_and(|p| p.property("Enabled").ok().flatten().is_some());
+        if !has_enabled {
+            if let Ok(disabled) = get_property_from_entry(world, id, "Disabled", entry) {
+                if let Some(disabled) = disabled.as_bool() {
+                    return Ok(json!(!disabled));
+                }
+            }
+            return Ok(json!(true));
+        }
+    }
+    // Humanoid.RootPart is not replicated: Roblox derives it from the
+    // character's HumanoidRootPart.
+    if key == "RootPart" && class_name == "Humanoid" {
+        let stored = entry
+            .full_node()
+            .and_then(|node| node.local_overrides.get(key).cloned().or_else(|| node.properties.get(key).cloned()))
+            .or_else(|| entry.projected().and_then(|p| p.property(key).ok().flatten()));
+        if stored.as_ref().is_none_or(|v| v.is_null()) {
+            let root = world
+                .nodes
+                .parent(id)
+                .flatten()
+                .and_then(|model| world.nodes.child_named(&model, "HumanoidRootPart", &world.node_order))
+                .filter(|part| {
+                    world.nodes.is_live(part)
+                        && world.nodes.class_name(part).is_some_and(|c| class_is_a(c, "BasePart"))
+                });
+            return Ok(root.map_or(Json::Null, |part| json!({"$ref": part})));
+        }
+    }
+    // Animation.AnimationId reads the replicated AnimationContent first: a
+    // default or empty AnimationId must not hide the real asset (the
+    // character's Animate script loads every animation by AnimationId).
+    if key == "AnimationId"
+        && !entry.full_node().is_some_and(|node| node.local_overrides.contains_key(key))
+    {
+        if let Ok(value) = get_property_from_entry(world, id, "AnimationContent", entry) {
+            if value.as_str().is_some_and(|v| !v.is_empty()) {
+                return Ok(value);
+            }
+        }
+    }
     if key == "BrickColor" && class_is_a(class_name, "BasePart") {
         if let Ok(color) = get_property_from_entry(world, id, "Color", entry) {
             return super::sequences::closest_brick_json(&color);
@@ -3613,6 +4061,21 @@ fn get_property_from_node(world: &World, id: &str, key: &str, node: &Node) -> ml
     ) {
         return Ok(default);
     }
+    if node.received_creation_complete || world.tolerate_unknown_sets || !node.server_owned {
+        let face = || node.properties.get("FontFace").cloned();
+        if let Some(value) = not_replicated_default(&node.class_name, key, face) {
+            return Ok(value);
+        }
+    }
+    if let Some(value) = super::compat_members::client_default(&node.class_name, key) {
+        return Ok(value);
+    }
+    // A fully received object omits properties that still hold their default.
+    if node.server_owned && node.received_creation_complete {
+        if let Some(value) = instance_new_default(&node.class_name, canonical_hidden_property_str(&node.class_name, key)) {
+            return Ok(value);
+        }
+    }
     Err(mlua::Error::RuntimeError(format!(
         "property '{key}' unavailable in snapshot for {} ({})",
         node.class_name, node.class_name
@@ -3623,8 +4086,57 @@ fn get_property_from_node(world: &World, id: &str, key: &str, node: &Node) -> ml
 // rbx_reflection_database (see docs/property-defaults.md). Static data: it
 // costs no memory until a lookup.
 include!("instance_new_defaults.rs");
+include!("not_replicated.rs");
 
-fn instance_new_default(class: &str, key: &str) -> Option<Json> {
+fn is_not_replicated(class: &str, key: &str) -> bool {
+    class_chain(class)
+        .iter()
+        .any(|c| NOT_REPLICATED.binary_search(&(c.as_str(), key)).is_ok())
+}
+
+/// `Enum.Font` for a FontFace: the legacy font with the same family, weight
+/// and style, else `Unknown` (as Roblox reports for faces with no enum).
+fn font_enum_from_face(face: &Json) -> Option<Json> {
+    let body = face.get("$font")?;
+    let family = body.get("family")?.as_str()?;
+    let weight = body.get("weight").and_then(Json::as_i64).unwrap_or(400);
+    let style = body.get("style").and_then(Json::as_i64).unwrap_or(0);
+    let name = family
+        .strip_prefix("rbxasset://fonts/families/")
+        .and_then(|f| f.strip_suffix(".json"));
+    let value = name
+        .and_then(|name| {
+            super::misc_values::LEGACY_FONTS
+                .iter()
+                .position(|(n, w, st)| *n == name && i64::from(*w) == weight && i64::from(*st) == style)
+        })
+        .unwrap_or(100);
+    enum_item_json("Font", value as i64)
+}
+
+fn enum_item_json(enum_type: &str, value: i64) -> Option<Json> {
+    let name = super::enums::catalog_items(enum_type)?
+        .into_iter()
+        .find(|(_, v)| i64::from(*v) == value)?
+        .0;
+    Some(json!({"$enum": {"type": enum_type, "name": name, "value": value}}))
+}
+
+/// A property Roblox never replicates, on an object the server sent: the
+/// client sees the class default (or, for `Font`, the face's legacy font).
+fn not_replicated_default(class: &str, key: &str, face: impl FnOnce() -> Option<Json>) -> Option<Json> {
+    if !is_not_replicated(class, key) {
+        return super::compat_members::client_default(class, key);
+    }
+    if key == "Font" {
+        if let Some(font) = face().as_ref().and_then(font_enum_from_face) {
+            return Some(font);
+        }
+    }
+    instance_new_default(class, key)
+}
+
+pub(crate) fn instance_new_default(class: &str, key: &str) -> Option<Json> {
     let index = INSTANCE_NEW_DEFAULTS
         .binary_search_by(|(c, k, _)| (*c, *k).cmp(&(class, key)))
         .ok()?;
@@ -3639,12 +4151,27 @@ fn default_for_unavailable(ctx: &WorldRef, id: &str, key: &str, error: &mlua::Er
     if !error.to_string().contains("unavailable in snapshot") {
         return None;
     }
-    let world = ctx.borrow();
-    if world.nodes.server_owned(id) != Some(false) {
+    // A server leaves a property out when it has the class default, so on an instance
+    // received in full a missing property reads as that default, as on one made here.
+    if !holds_all_it_received(ctx, id) {
         return None;
     }
+    let world = ctx.borrow();
     let class = world.nodes.class_name(id)?;
     instance_new_default(class, canonical_hidden_property_str(class, key))
+        .or_else(|| super::compat_members::client_default(class, key))
+}
+
+/// Whether what this instance does not hold has its default: it was made here, or it was
+/// received with all of its properties (or the session treats every instance that way).
+pub(crate) fn holds_all_it_received(ctx: &WorldRef, id: &str) -> bool {
+    {
+        let world = ctx.borrow();
+        if world.tolerate_unknown_sets || world.nodes.server_owned(id) == Some(false) {
+            return true;
+        }
+    }
+    received_creation_complete(ctx, id)
 }
 
 fn get_property_from_projected(
@@ -3705,6 +4232,12 @@ fn get_property_from_projected(
         if let Ok((value, _)) = constructor_default(class_name, key) {
             return Ok(value);
         }
+        // The server leaves out properties that still hold their default
+        // when it creates an object; a Roblox client fills them from the
+        // class defaults (ImageLabel.ImageColor3, Shirt.Color3, chat config).
+        if let Some(value) = instance_new_default(class_name, canonical_hidden_property_str(class_name, key)) {
+            return Ok(value);
+        }
     }
     if let Some(value) = client_omitted_default(
         class_name,
@@ -3731,6 +4264,15 @@ fn get_property_from_projected(
             "property '{key}' unavailable in lightweight asset mode"
         )));
     }
+    if projected_complete || world.tolerate_unknown_sets {
+        let face = || projected.property("FontFace").ok().flatten();
+        if let Some(value) = not_replicated_default(class_name, key, face) {
+            return Ok(value);
+        }
+    }
+    if let Some(value) = super::compat_members::client_default(class_name, key) {
+        return Ok(value);
+    }
     Err(mlua::Error::RuntimeError(format!(
         "property '{key}' unavailable in snapshot for {class_name} ({class_name})"
     )))
@@ -3744,6 +4286,11 @@ fn client_omitted_default(class: &str, key: &str, complete: bool, local: bool) -
     // Value holders always answer their typed empty `Value`.
     if let Some(default) = value_object_default(class, key) {
         return Some(default);
+    }
+    // Never replicated, so every client holds Roblox's default, whatever else of the
+    // instance was received.
+    if key == "SourceAssetId" {
+        return Some(json!(-1));
     }
     // InputBinding is client-built by PlayerModule; replicated copies omit
     // most defaults (scale vectors, thresholds, enum directions).
@@ -3791,7 +4338,7 @@ fn client_omitted_default(class: &str, key: &str, complete: bool, local: bool) -
         return match key {
             "CreatorType" => Some(json!({"$enum":{"type":"CreatorType","name":"User","value":0}})),
             "CreatorId" => Some(json!(0)),
-            "PlaceId" | "GameId" => Some(json!(0)),
+            "PlaceId" | "GameId" | "PlaceVersion" => Some(json!(0)),
             "Genre" => Some(json!({"$enum":{"type":"Genre","name":"All","value":1}})),
             _ => None,
         };
@@ -4283,7 +4830,36 @@ pub fn set_property(
     key: &str,
     value: Json,
 ) -> mlua::Result<()> {
-    set_property_value(lua, ctx, id, key, value)
+    set_property_value(lua, ctx, id, key, value)?;
+    release_address_twin(ctx, id, key);
+    Ok(())
+}
+
+/// Roblox keeps the two names of an asset address equal: setting `Image` changes
+/// `ImageContent` and back. Here the name that was just set becomes the only one holding a
+/// value of its own, so a read of the other name goes through it.
+fn release_address_twin(ctx: &WorldRef, id: &str, key: &str) {
+    if !super::reflection::address_name(key) {
+        return;
+    }
+    let twin = {
+        let world = ctx.borrow();
+        world
+            .nodes
+            .class_name(id)
+            .and_then(|class| super::reflection::address_twin(class, key))
+    };
+    let Some(twin) = twin else {
+        return;
+    };
+    let (set, held) = stored_parts(&ctx.borrow(), id, twin);
+    if set.is_none() && held.is_none() {
+        return;
+    }
+    if let Some(data) = ctx.borrow_mut().nodes.data_mut(id) {
+        data.local_overrides.remove(twin);
+        data.properties.remove(twin);
+    }
 }
 
 
@@ -4583,6 +5159,22 @@ pub fn ordered_ids(ctx: &WorldRef) -> Vec<String> {
         .collect()
 }
 
+/// The first id in world order whose class `matches`, without listing the rest.
+pub(crate) fn first_ordered_matching_id(ctx: &WorldRef, matches: impl Fn(&str) -> bool) -> Option<String> {
+    let world = ctx.borrow();
+    world
+        .node_order
+        .iter()
+        .find(|id| world.nodes.class_name(id.as_ref()).is_some_and(&matches))
+        .map(|id| id.to_string())
+}
+
+/// The character model named `player_name` under Workspace (cached; see
+/// `character_named_for`).
+pub(crate) fn character_model_named(world: &World, player_name: &str) -> Option<String> {
+    character_named_for(world, player_name)
+}
+
 pub(crate) fn ordered_matching_ids(ctx: &WorldRef, matches: impl Fn(&str) -> bool) -> Vec<String> {
     let world = ctx.borrow();
     world
@@ -4713,7 +5305,7 @@ pub(crate) fn write_row_properties(
     properties: &super::property_map::PropertyMap,
 ) {
     if properties.defaults().is_some() {
-        node.insert("properties".into(), Json::Object(properties.own().clone()));
+        node.insert("properties".into(), Json::Object(properties.own().to_map()));
         node.insert(CONSTRUCTOR_DEFAULTS_MARKER.into(), Json::Bool(true));
         if !properties.hidden().is_empty() {
             node.insert(HIDDEN_DEFAULTS_MARKER.into(), json!(properties.hidden()));
@@ -4937,6 +5529,23 @@ pub(crate) fn create_animation_node(
     create_initialized_instance(lua, ctx, class, parent, Some((name, properties)))
 }
 
+/// The constructor description for `class`, or Instance.new's error for a
+/// class this thread cannot create (Roblox's wording; scripts compare it).
+fn creatable_description(lua: &Lua, class: &str) -> mlua::Result<&'static Json> {
+    if class == "Player" && !super::scheduler::has_capability(lua, "WritePlayer") {
+        return Err(mlua::Error::RuntimeError(
+            "The current thread cannot create 'Player' (lacking capability WritePlayer)".into(),
+        ));
+    }
+    (if class == "Player" {
+        Some(local_player_constructor())
+    } else {
+        constructor_class(class)
+    })
+    .filter(|v| v.get("creatable").and_then(Json::as_bool) == Some(true))
+    .ok_or_else(|| mlua::Error::RuntimeError(format!("Unable to create an Instance of type \"{class}\"")))
+}
+
 fn create_initialized_instance(
     lua: &Lua,
     ctx: &WorldRef,
@@ -4944,25 +5553,12 @@ fn create_initialized_instance(
     parent: Option<&str>,
     initial: Option<(&str, JsonMap<String, Json>)>,
 ) -> mlua::Result<Value> {
-    if class == "Player" && !super::scheduler::has_capability(lua, "WritePlayer") {
-        return Err(mlua::Error::RuntimeError(
-            "Player construction: lacking capability WritePlayer".into(),
-        ));
-    }
-    let description = (if class == "Player" {
-        Some(local_player_constructor())
-    } else {
-        constructor_class(class)
-    })
-    .filter(|v| v.get("creatable").and_then(Json::as_bool) == Some(true))
-    .ok_or_else(|| {
-        mlua::Error::RuntimeError(format!(
-            "class '{class}' is not a supported creatable class"
-        ))
-    })?;
+    let description = creatable_description(lua, class)?;
     let parent = parent.map(ToOwned::to_owned);
+    // Roblox accepts a destroyed parent here (Instance.new("Folder", gone)
+    // parents the new instance to it); only an unknown instance is an error.
     if let Some(id) = &parent {
-        if !ctx.borrow().nodes.is_live(id) {
+        if !ctx.borrow().nodes.contains_key(id) {
             return Err(mlua::Error::RuntimeError(
                 "Parent belongs to a different world snapshot".into(),
             ));
@@ -5196,6 +5792,7 @@ fn local_service_supported(class: &str) -> bool {
             | "MaterialService"
             | "JointsService"
             | "EncodingService"
+            | "ReflectionService"
             | "PathfindingService"
             | "CorePackages"
             | "SharedTableRegistry"
@@ -5260,11 +5857,30 @@ pub fn ensure_client_service(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Re
     }
     let existing = {
         let mut world = ctx.borrow_mut();
-        let existing_id = world
+        // Prefer the replicated service (a real client sees the server's
+        // StarterPlayer, not a copy); fall back to one made locally.
+        let game_id = world.nodes.first_live_id_of_class("DataModel");
+        let candidates: Vec<String> = world
             .nodes
             .matching_class_ids(|node_class| node_class == class)
-            .find(|id| world.nodes.server_owned(id) == Some(false) && world.nodes.is_live(id))
-            .map(str::to_owned);
+            .filter(|id| world.nodes.is_live(id))
+            .map(str::to_owned)
+            .collect();
+        // Engine-driven services (RunService, UserInputService, ...) must stay
+        // the local node the engine fires events on. Plain containers that
+        // the server replicates (StarterPlayer and friends) are the server's
+        // instance on a real client, so prefer that over a local copy.
+        let container = matches!(
+            class,
+            "StarterPlayer" | "StarterPack" | "StarterGui" | "Teams" | "ReplicatedFirst" | "JointsService" | "MaterialService"
+        );
+        let local = candidates.iter().find(|id| world.nodes.server_owned(id) == Some(false));
+        let replicated = candidates.iter().find(|id| {
+            world.nodes.server_owned(id) == Some(true)
+                && game_id.is_some()
+                && world.nodes.parent(id).flatten() == game_id
+        });
+        let existing_id = if container { replicated.or(local) } else { local }.cloned();
         if let Some(id) = existing_id {
             world.services.insert(class.to_owned(), id.clone());
             Some(id)
@@ -5654,12 +6270,15 @@ pub fn clone_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Result<
     }
     let mut clones = Vec::with_capacity(selected.len());
     for source_id in &selected {
+        // A copy of the source, without expanding an untouched received
+        // template into a cached full node: templates (StarterGui,
+        // StarterPlayerScripts …) are cloned once per spawn and otherwise
+        // never read, so they stay compact.
         let mut original = {
             let world = ctx.borrow();
             world
                 .nodes
-                .get(source_id)
-                .cloned()
+                .with_node(source_id, Node::clone)
                 .ok_or_else(|| mlua::Error::RuntimeError("clone source disappeared".into()))?
         };
         let mut properties = if let Some(projected) = &original.projected {
@@ -5953,6 +6572,13 @@ fn stub_cannot_have_property_entry(
     let Some(projected) = entry.projected() else {
         return false;
     };
+    // Client-side defaults (RunContext, locale ids ...) answer properties
+    // the server never sends.
+    if super::compat_members::client_default(class, property_key).is_some()
+        || (property_key == "Enabled" && matches!(class, "Script" | "LocalScript"))
+    {
+        return false;
+    }
     if matches!(
         raw_key,
         "Tags"
@@ -6044,7 +6670,7 @@ fn try_luau_property_from_stub(
     if key == "CFrame" && !class_is_a(class_name, "Attachment") {
         if let Some((pos, rot)) = projected.projected_cframe() {
             return Some(
-                lua.create_userdata(super::cframe::CFrameValue::new(pos, rot))
+                lua.create_userdata(super::cframe::CFrameValue::new(pos, rot).to_f32())
                     .map(Value::UserData),
             );
         }
@@ -6073,6 +6699,9 @@ fn try_luau_property_from_stub(
         return Some(Ok(Value::Boolean(b)));
     }
     if let Some(i) = projected.property_i64(key) {
+        if super::reflection::is_bool_property(class_name, key) {
+            return None;
+        }
         return Some(Ok(Value::Integer(i)));
     }
     if let Some(f) = projected.property_f64(key) {
@@ -6098,7 +6727,7 @@ fn try_luau_property_from_stub(
                     r: c[0],
                     g: c[1],
                     b: c[2],
-                })
+                }.to_f32())
                 .map(Value::UserData),
             );
         }
@@ -6108,6 +6737,10 @@ fn try_luau_property_from_stub(
         if v[0].is_finite() && v[1].is_finite() {
             return Some(super::numeric::push_vector2(lua, v[0], v[1]).map(Value::UserData));
         }
+        return None;
+    }
+    // Text that may be an asset address takes the path that types it and reads its pair.
+    if super::reflection::address_name(key) {
         return None;
     }
     if let Some(s) = projected.property_cow_str(key) {
@@ -6200,8 +6833,19 @@ impl UserData for InstanceHandle {
                 None => lua.create_string(""),
             }
         });
-        fields.add_field_method_set("Name", |lua, this, name: String| {
-            set_property(lua, &this.ctx()?, &this.id, "Name", json!(name))
+        fields.add_field_method_set("Name", |lua, this, name: Value| {
+            let ctx = this.ctx()?;
+            // Same conversion as any string property: numbers become their text.
+            let name = match assign_declared_type(lua, &ctx, "", "Name", "Primitive", "string", name)? {
+                Value::String(name) => name.to_str()?.to_owned(),
+                other => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "Unable to assign property Name. string expected, got {}",
+                        luau_typeof(lua, &other)
+                    )))
+                }
+            };
+            set_property(lua, &ctx, &this.id, "Name", json!(name))
         });
         fields.add_field_method_get("ClassName", |lua, this| {
             let ctx = this.ctx()?;
@@ -6219,6 +6863,12 @@ impl UserData for InstanceHandle {
         fields.add_field_method_set("Parent", |lua, this, parent: Value| {
             let ctx = this.ctx()?;
             let parent_id = instance_id(&parent);
+            if !parent.is_nil() && luau_typeof(lua, &parent) != "Instance" {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "invalid argument #3 (Instance expected, got {})",
+                    luau_typeof(lua, &parent)
+                )));
+            }
             if !parent.is_nil() && !instance_belongs_to(&parent, &ctx) {
                 return Err(mlua::Error::RuntimeError(
                     "Parent belongs to a different world snapshot".into(),
@@ -6242,11 +6892,28 @@ impl UserData for InstanceHandle {
     }
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_meta_method(MetaMethod::Index, |lua, this, raw_key: mlua::LuaString| {
+            let key_text = raw_key.to_string_lossy().to_string();
+            let result = (|| -> mlua::Result<Value> {
             let raw_key = raw_key.to_str()?;
             let raw_key: &str = &raw_key;
             let ctx = this.ctx()?;
+            // Deprecated spellings (`:clone()`, `:destroy()`, `:getService()`)
+            // resolve exactly like the canonical member, including built-in
+            // methods that are found before this metamethod runs.
+            let alias = {
+                let world = ctx.borrow();
+                let class = world.nodes.class_name(&this.id).unwrap_or("");
+                let canonical = canonical_member(class, raw_key);
+                (canonical != raw_key && !matches!(canonical, "Workspace" | "Character")).then_some(canonical)
+            };
+            if let Some(canonical) = alias {
+                if let Value::UserData(handle) = instance(lua, &ctx, &this.id)? {
+                    // Roblox (checked): `part.clone ~= part.Clone`.
+                    return distinct_alias(lua, handle.get::<Value>(canonical)?, raw_key);
+                }
+            }
             enum IndexStep<'k> {
-                Method(MethodCallback),
+                Method(MethodCallback, String),
                 Workspace(String),
                 ClientService(&'k str),
                 Signal(&'k str),
@@ -6284,12 +6951,18 @@ impl UserData for InstanceHandle {
                 let method = if world.method_names.contains(key) {
                     class_chain(node_class)
                         .iter()
-                        .find_map(|ancestor| world.methods.get(&(ancestor.as_str(), key)).cloned())
+                        .find_map(|ancestor| {
+                            world
+                                .methods
+                                .get(&(ancestor.as_str(), key))
+                                .cloned()
+                                .map(|m| (m, ancestor.to_string()))
+                        })
                 } else {
                     None
                 };
-                if let Some(method) = method {
-                    IndexStep::Method(method)
+                if let Some((method, owner)) = method {
+                    IndexStep::Method(method, owner)
                 } else if let Some(id) = (node_class == "DataModel" && key == "Workspace")
                     .then(|| {
                         world
@@ -6339,7 +7012,7 @@ impl UserData for InstanceHandle {
                                 raw_key,
                                 property_key,
                             ) {
-                                match world.nodes.child_named(&this.id, key, &world.node_order) {
+                                match child_for_index(&world, &this.id, key) {
                                     Some(id) => IndexStep::Child(id),
                                     None => IndexStep::PropertyErr(mlua::Error::RuntimeError(
                                         format!(
@@ -6356,11 +7029,15 @@ impl UserData for InstanceHandle {
                             } else {
                                 match get_property_from_entry(&world, &this.id, property_key, entry)
                                 {
-                                    Ok(json) => IndexStep::PropertyJson(json),
+                                    Ok(json) => IndexStep::PropertyJson(super::reflection::declared(
+                                        &world,
+                                        &this.id,
+                                        node_class,
+                                        property_key,
+                                        json,
+                                    )),
                                     Err(error) => {
-                                        match world
-                                            .nodes
-                                            .child_named(&this.id, key, &world.node_order)
+                                        match child_for_index(&world, &this.id, key)
                                         {
                                             Some(id) => IndexStep::Child(id),
                                             None => IndexStep::PropertyErr(error),
@@ -6371,7 +7048,7 @@ impl UserData for InstanceHandle {
                         } else if needs_scriptability_check(&world, node_class, raw_key, lua) {
                             IndexStep::CheckScriptable { key, property_key }
                         } else {
-                            match world.nodes.child_named(&this.id, key, &world.node_order) {
+                            match child_for_index(&world, &this.id, key) {
                                 Some(id) => IndexStep::Child(id),
                                 None => IndexStep::PropertyErr(mlua::Error::RuntimeError(
                                     "instance is not in this world".into(),
@@ -6383,37 +7060,71 @@ impl UserData for InstanceHandle {
             };
 
             match step {
-                IndexStep::Method(method) => {
-                    let id = this.id.clone();
+                IndexStep::Method(method, owner) => {
+                    // Roblox hands out one function per member: `a.IsA ==
+                    // b.IsA` holds (rawequal) across instances.
+                    let cache: mlua::Table = match lua.named_registry_value::<Option<mlua::Table>>("Rove.InstanceMethods")? {
+                        Some(t) => t,
+                        None => {
+                            let t = lua.create_table()?;
+                            lua.set_named_registry_value("Rove.InstanceMethods", &t)?;
+                            t
+                        }
+                    };
+                    let cache_key = format!("{owner}\0{raw_key}");
+                    if let Some(f) = cache.raw_get::<Option<mlua::Function>>(cache_key.as_str())? {
+                        return Ok(Value::Function(f));
+                    }
                     let ctx2 = ctx.clone();
-                    Ok(Value::Function(lua.create_function(
-                        move |lua, mut args: MultiValue| {
-                            let receiver = args.pop_front().ok_or_else(|| {
-                                mlua::Error::RuntimeError(
-                                    "Instance method requires a receiver".into(),
-                                )
-                            })?;
-                            if instance_id(&receiver).as_deref() != Some(&*id)
-                                || !instance_belongs_to(&receiver, &ctx2)
+                    let method_name: String = raw_key.to_owned();
+                    let f = lua.create_function(move |lua, mut args: MultiValue| {
+                        super::reflection::check_method_capability(lua, &owner, &method_name)?;
+                        // Like Roblox, the method runs on whatever instance
+                        // is passed as self; anything else is a '.' call.
+                        let receiver = args.pop_front().unwrap_or(Value::Nil);
+                        let id = match instance_id(&receiver) {
+                            Some(id)
+                                if instance_belongs_to(&receiver, &ctx2)
+                                    && ctx2
+                                        .borrow()
+                                        .nodes
+                                        .class_name(&id)
+                                        .is_some_and(|class| class_is_a(class, &owner)) =>
                             {
-                                return Err(mlua::Error::RuntimeError(
-                                    "Instance method receiver belongs to a different world or instance"
-                                        .into(),
-                                ));
+                                id
                             }
-                            let result = method(lua, &ctx2, &id, args);
-                            compact_node_if_needed(&ctx2, &id);
-                            result
-                        },
-                    )?))
+                            _ => {
+                                return Err(mlua::Error::RuntimeError(format!(
+                                    "Expected ':' not '.' calling member function {method_name}"
+                                )))
+                            }
+                        };
+                        let result = method(lua, &ctx2, &id, args);
+                        compact_node_if_needed(&ctx2, &id);
+                        result
+                    })?;
+                    // Named like Roblox's own member functions.
+                    super::closures::set_cname(lua, &f, raw_key)?;
+                    cache.raw_set(cache_key.as_str(), &f)?;
+                    Ok(Value::Function(f))
                 }
                 IndexStep::Workspace(id) | IndexStep::Child(id) => instance(lua, &ctx, &id),
                 IndexStep::ClientService(key) => ensure_client_service(lua, &ctx, key),
                 IndexStep::Signal(key) => super::signals::signal(lua, &ctx, &this.id, key),
                 IndexStep::PropertyJson(json) => value_from_json(lua, &ctx, &json),
                 IndexStep::PropertyErr(error) => match default_for_unavailable(&ctx, &this.id, raw_key, &error) {
-                    Some(json) => value_from_json(lua, &ctx, &json),
-                    None => Err(error),
+                    Some(json) => {
+                        // A default for one name of an asset address yields to its twin.
+                        let json = {
+                            let world = ctx.borrow();
+                            match world.nodes.class_name(&this.id) {
+                                Some(class) => super::reflection::declared(&world, &this.id, class, raw_key, json),
+                                None => json,
+                            }
+                        };
+                        value_from_json(lua, &ctx, &json)
+                    }
+                    None => super::reflection::member_fallback(lua, &ctx, &this.id, raw_key, error),
                 },
                 IndexStep::CheckScriptable { key, property_key } => {
                     super::instance_helpers::ensure_property_scriptable(
@@ -6424,11 +7135,13 @@ impl UserData for InstanceHandle {
                         Err(error) => {
                             let child = {
                                 let world = ctx.borrow();
-                                world.nodes.child_named(&this.id, key, &world.node_order)
+                                child_for_index(&world, &this.id, key)
                             };
                             match child {
                                 Some(id) => instance(lua, &ctx, &id),
-                                None => Err(error),
+                                None => super::reflection::member_fallback(
+                                    lua, &ctx, &this.id, raw_key, error,
+                                ),
                             }
                         }
                     }
@@ -6481,7 +7194,7 @@ impl UserData for InstanceHandle {
                                 raw_key,
                                 property_key,
                             ) {
-                                match world.nodes.child_named(&this.id, key, &world.node_order) {
+                                match child_for_index(&world, &this.id, key) {
                                     Some(id) => PostHook::Child(id),
                                     None => PostHook::PropertyErr(mlua::Error::RuntimeError(
                                         format!(
@@ -6498,11 +7211,15 @@ impl UserData for InstanceHandle {
                             } else {
                                 match get_property_from_entry(&world, &this.id, property_key, entry)
                                 {
-                                    Ok(json) => PostHook::PropertyJson(json),
+                                    Ok(json) => PostHook::PropertyJson(super::reflection::declared(
+                                        &world,
+                                        &this.id,
+                                        &class,
+                                        property_key,
+                                        json,
+                                    )),
                                     Err(error) => {
-                                        match world
-                                            .nodes
-                                            .child_named(&this.id, key, &world.node_order)
+                                        match child_for_index(&world, &this.id, key)
                                         {
                                             Some(id) => PostHook::Child(id),
                                             None => PostHook::PropertyErr(error),
@@ -6513,7 +7230,7 @@ impl UserData for InstanceHandle {
                         } else if needs_scriptability_check(&world, &class, raw_key, lua) {
                             PostHook::CheckScriptable
                         } else {
-                            match world.nodes.child_named(&this.id, key, &world.node_order) {
+                            match child_for_index(&world, &this.id, key) {
                                 Some(id) => PostHook::Child(id),
                                 None => PostHook::PropertyErr(mlua::Error::RuntimeError(
                                     "instance is not in this world".into(),
@@ -6525,7 +7242,9 @@ impl UserData for InstanceHandle {
                         PostHook::Signal(key) => super::signals::signal(lua, &ctx, &this.id, key),
                         PostHook::Child(id) => instance(lua, &ctx, &id),
                         PostHook::PropertyJson(json) => value_from_json(lua, &ctx, &json),
-                        PostHook::PropertyErr(error) => Err(error),
+                        PostHook::PropertyErr(error) => {
+                            super::reflection::member_fallback(lua, &ctx, &this.id, raw_key, error)
+                        }
                         PostHook::CheckScriptable => {
                             super::instance_helpers::ensure_property_scriptable(
                                 lua, &ctx, &this.id, raw_key,
@@ -6535,11 +7254,13 @@ impl UserData for InstanceHandle {
                                 Err(error) => {
                                     let child = {
                                         let world = ctx.borrow();
-                                        world.nodes.child_named(&this.id, key, &world.node_order)
+                                        child_for_index(&world, &this.id, key)
                                     };
                                     match child {
                                         Some(id) => instance(lua, &ctx, &id),
-                                        None => Err(error),
+                                        None => super::reflection::member_fallback(
+                                            lua, &ctx, &this.id, raw_key, error,
+                                        ),
                                     }
                                 }
                             }
@@ -6547,6 +7268,9 @@ impl UserData for InstanceHandle {
                     }
                 }
             }
+                    })();
+            let result = result.or_else(|error| lower_case_member_read(lua, this, &key_text, error));
+            result.map_err(|error| roblox_member_error(this, &key_text, error))
         });
         methods.add_meta_method_mut(
             MetaMethod::NewIndex,
@@ -6592,6 +7316,8 @@ impl UserData for InstanceHandle {
                         key,
                     )
                 };
+                let value =
+                    check_roblox_assignment(lua, &ctx, &this.id, &class, raw_key, key, value)?;
                 if need_scriptable {
                     super::instance_helpers::ensure_property_scriptable(
                         lua, &ctx, &this.id, raw_key,
@@ -6925,6 +7651,14 @@ impl UserData for InstanceHandle {
                     return ensure_client_service(lua, &ctx, &name);
                 }
                 let _ = receiver_class;
+                // Roblox's wording for a name that is no class; a class that is no
+                // service gives nil (checked on a Roblox server).
+                if !super::enums::api_class_is_service(&name) {
+                    if service_lookup_names_class(&name) {
+                        return Ok(Value::Nil);
+                    }
+                    return Err(mlua::Error::RuntimeError(format!("'{name}' is not a valid Service name")));
+                }
                 Err(mlua::Error::RuntimeError(format!(
                     "service unavailable in snapshot: {name}"
                 )))
@@ -6975,6 +7709,13 @@ impl UserData for InstanceHandle {
             let id = mapped.or(local_id);
             match id {
                 Some(id) => instance(lua, &ctx, &id),
+                // Roblox looks the name up as a class first: an unknown one fails with
+                // `'Bogus' is not a valid Service name`, while a class that is no service
+                // (`Part`) or one of the legacy lowercase class names gives nil (checked on a
+                // Roblox server).
+                None if super::enums::api_known() && !service_lookup_names_class(&name) => {
+                    Err(mlua::Error::RuntimeError(format!("'{name}' is not a valid Service name")))
+                }
                 None => Ok(Value::Nil),
             }
         });
@@ -7140,7 +7881,19 @@ impl UserData for InstanceHandle {
             Ok(Value::Nil)
         });
         methods.add_method("GetPropertyChangedSignal", |lua, this, property: String| {
-            super::signals::signal(lua, &this.ctx()?, &this.id, &format!("property:{property}"))
+            // Roblox (checked): an unknown property name errors.
+            let ctx = this.ctx()?;
+            let class = ctx.borrow().nodes.class_name(&this.id).map(str::to_owned);
+            if let Some(class) = class {
+                if super::reflection::class(&class).is_some()
+                    && super::reflection::property(&class, &property).is_none()
+                {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "{property} is not a valid property name."
+                    )));
+                }
+            }
+            super::signals::signal(lua, &ctx, &this.id, &format!("property:{property}"))
         });
         methods.add_method(
             "GetAttributeChangedSignal",
@@ -7186,16 +7939,38 @@ impl UserData for InstanceHandle {
         methods.add_method(
             "SetAttribute",
             |lua, this, (name, value): (String, Value)| {
-                if name.is_empty()
-                    || name.len() > 100
-                    || name.starts_with("RBX")
-                    || !name
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || "_./-".contains(c))
-                {
-                    return Err(mlua::Error::RuntimeError(
-                        "invalid or reserved attribute name".into(),
-                    ));
+                // Roblox's own messages (checked on a live server).
+                if name.is_empty() {
+                    return Err(mlua::Error::RuntimeError("Attribute name cannot be empty (\"\")".into()));
+                }
+                if name.len() > 100 {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "Attribute name exceeds 100 character limit (\"{name}\")"
+                    )));
+                }
+                if let Some(bad) = name.chars().find(|c| !(c.is_ascii_alphanumeric() || "_./-".contains(*c))) {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "Attribute name contains illegal character '{bad}' (\"{name}\")"
+                    )));
+                }
+                if name.starts_with("RBX") {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "Attempt to assign attribute {name}. CoreScript permission required"
+                    )));
+                }
+                let unsupported = match &value {
+                    Value::Table(_) => Some(super::arg_cast::cast_source_name(lua, &value)),
+                    Value::Function(_) => Some("Function".to_owned()),
+                    Value::Buffer(_) => Some("buffer".to_owned()),
+                    Value::Thread(_) => Some("thread".to_owned()),
+                    // Roblox (checked): "DateTime is not a supported attribute type".
+                    Value::UserData(_) if luau_typeof(lua, &value) == "DateTime" => Some("DateTime".to_owned()),
+                    _ => None,
+                };
+                if let Some(kind) = unsupported {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "{kind} is not a supported attribute type"
+                    )));
                 }
                 let ctx = this.ctx()?;
                 let mut json = super::values::to_json(lua, &value)?;
@@ -7302,14 +8077,19 @@ fn materialize_snapshot_attributes(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()
 /// True when the class declares this property as an Enum in the schema.
 #[inline]
 fn enum_property(world: &World, class: &str, key: &str) -> bool {
+    // The server's schema can omit properties (Humanoid.RigType,
+    // UIListLayout.SortOrder ...); the API dump still knows their enum type.
+    if class_chain(class).iter().any(|current| super::enums::property_is_enum(current, key)) {
+        return true;
+    }
     let Some(types) = world
         .snapshot
         .get("class_property_types")
         .and_then(Json::as_object)
     else {
-        return false;
+        return super::reflection::is_enum_property(class, key);
     };
-    class_chain(class).iter().any(|current| {
+    super::reflection::is_enum_property(class, key) || class_chain(class).iter().any(|current| {
         types
             .get(current)
             .and_then(|fields| fields.get(key))
@@ -7322,7 +8102,11 @@ fn enum_property(world: &World, class: &str, key: &str) -> bool {
 fn enum_item_for(class: &str, key: &str, value: i64) -> Option<Json> {
     let enum_name = class_chain(class)
         .iter()
-        .find_map(|current| super::enums::property_enum_name(current, key))?;
+        .find_map(|current| super::enums::property_enum_name(current, key));
+    let Some(enum_name) = enum_name else {
+        let coerced = super::reflection::coerce_number(class, key, json!(value));
+        return coerced.get("$enum").is_some().then_some(coerced);
+    };
     let items = super::enums::catalog_items(&enum_name)?;
     let item = items.into_iter().find(|(_, v)| *v as i64 == value)?;
     Some(json!({"$enum":{"type":enum_name,"name":item.0,"value":value}}))
@@ -7330,6 +8114,17 @@ fn enum_item_for(class: &str, key: &str, value: i64) -> Option<Json> {
 
 // Every event a game script may use, from Roblox's API dump.
 include!("api_events.rs");
+
+/// The child `instance[key]` names, unless Roblox's API gives the instance a property of
+/// that name: members are found before children.
+fn child_for_index(world: &World, id: &str, key: &str) -> Option<String> {
+    let child = world.nodes.child_named(id, key, &world.node_order)?;
+    let shadowed = world
+        .nodes
+        .class_name(id)
+        .is_some_and(|class| super::reflection::shadows_child(class, key));
+    (!shadowed).then_some(child)
+}
 
 /// True when `key` is an event of `class` or one of its ancestors. Rove may
 /// not raise all of these yet, but `instance.Event:Connect(...)` must not
@@ -7766,14 +8561,26 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let weak = Rc::downgrade(ctx);
     instance_table.set(
         "new",
-        lua.create_function(move |lua, (class, parent): (String, Option<AnyUserData>)| {
+        lua.create_function(move |lua, args: MultiValue| {
+            let args = args.into_vec();
             let ctx = weak
                 .upgrade()
                 .ok_or_else(|| mlua::Error::RuntimeError("world has been released".into()))?;
+            // Roblox (checked on a server): the class name is luaL_checkstring
+            // (numbers convert) read up to a NUL; an unknown class is reported
+            // before a bad parent, and the parent must be nil or an Instance.
+            let class = super::ctor_args::check_string(lua, &args, 0, "new")?;
+            let class = String::from_utf8_lossy(super::ctor_args::c_str(&class.as_bytes())).into_owned();
+            let parent = match args.get(1) {
+                None | Some(Value::Nil) => None,
+                Some(Value::UserData(ud)) if ud.borrow::<InstanceHandle>().is_ok() => Some(ud.clone()),
+                Some(_) => {
+                    creatable_description(lua, &class)?;
+                    return Err(super::ctor_args::arg_error(lua, &args, 1, "new", "Instance"));
+                }
+            };
             let parent_id = if let Some(parent) = parent {
-                let parent = parent
-                    .borrow::<InstanceHandle>()
-                    .map_err(|_| mlua::Error::RuntimeError("Parent must be an Instance".into()))?;
+                let parent = parent.borrow::<InstanceHandle>()?;
                 let other = parent
                     .world
                     .upgrade()
@@ -7788,6 +8595,47 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
                 None
             };
             create_instance(lua, &ctx, &class, parent_id.as_deref())
+        })?,
+    )?;
+    // Instance.fromExisting(instance): a copy of the instance's properties,
+    // without its children and with no parent.
+    instance_table.set(
+        "fromExisting",
+        lua.create_function(|lua, args: MultiValue| {
+            use mlua::ObjectLike as _;
+            let Some(first) = args.front() else {
+                return Err(mlua::Error::RuntimeError(
+                    "missing argument #1 to 'fromExisting' (Instance expected)".into(),
+                ));
+            };
+            let Value::UserData(ud) = first else {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "invalid argument #1 to 'fromExisting' (Instance expected, got {})",
+                    luau_typeof(lua, first)
+                )));
+            };
+            if ud.borrow::<InstanceHandle>().is_err() {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "invalid argument #1 to 'fromExisting' (Instance expected, got {})",
+                    luau_typeof(lua, first)
+                )));
+            }
+            let archivable: bool = ud.get("Archivable").unwrap_or(true);
+            if !archivable {
+                ud.set("Archivable", true)?;
+            }
+            let copy: Value = ud.call_method("Clone", ())?;
+            let copy = copy;
+            if !archivable {
+                ud.set("Archivable", false)?;
+            }
+            if let Value::UserData(c) = &copy {
+                c.call_method::<()>("ClearAllChildren", ())?;
+                if !archivable {
+                    c.set("Archivable", false)?;
+                }
+            }
+            Ok(copy)
         })?,
     )?;
     globals.set("Instance", instance_table)?;
@@ -8010,3 +8858,298 @@ mod nodemap_fast_path_tests {
         assert_eq!(updated, 0.75);
     }
 }
+
+/// Whether `GetService` / `FindService` treat `name` as a class: any class in the API
+/// dump, plus the legacy lowercase class names Roblox still registers (`part`,
+/// `players`, `lighting`, `workspace` give nil there, while `debris` and `PLAYERS` fail
+/// with `'debris' is not a valid Service name`; checked on a Roblox server).
+fn service_lookup_names_class(name: &str) -> bool {
+    super::enums::api_class_exists(name)
+        || matches!(name, "part" | "players" | "lighting" | "workspace")
+}
+
+/// Roblox (checked): a read of a name that is neither a member nor a child,
+/// starting with a lower-case letter, finds the member spelled with an
+/// upper-case first letter (`textBox.text`, `part.position`,
+/// `part:getMass()`, `part.touched`). Only reads: `part.position = v` still
+/// fails, and children are not matched (`part.thing` misses a child "Thing").
+/// A method found this way is a different function from the canonical one
+/// (`part.getMass ~= part.GetMass`), the same one on every read.
+fn lower_case_member_read(lua: &Lua, this: &InstanceHandle, key: &str, error: mlua::Error) -> mlua::Result<Value> {
+    let text = error.to_string();
+    if !(text.contains("is not a valid member") || text.contains("unavailable in snapshot")) {
+        return Err(error);
+    }
+    let mut chars = key.chars();
+    let Some(first) = chars.next().filter(char::is_ascii_lowercase) else { return Err(error) };
+    let upper = format!("{}{}", first.to_ascii_uppercase(), chars.as_str());
+    let Ok(ctx) = this.ctx() else { return Err(error) };
+    let declared = {
+        let world = ctx.borrow();
+        let class = world.nodes.class_name(&this.id).unwrap_or_default().to_owned();
+        !class.is_empty() && class_chain(&class).iter().any(|c| super::enums::api_declares(c, &upper))
+    };
+    if !declared {
+        return Err(error);
+    }
+    let Ok(Value::UserData(handle)) = instance(lua, &ctx, &this.id) else { return Err(error) };
+    let Ok(value) = handle.get::<Value>(upper.as_str()) else { return Err(error) };
+    distinct_alias(lua, value, key)
+}
+
+/// A method read under another spelling is its own function on Roblox, the
+/// same one on every read; other values pass through.
+fn distinct_alias(lua: &Lua, value: Value, key: &str) -> mlua::Result<Value> {
+    let Value::Function(function) = value else { return Ok(value) };
+    let cache: mlua::Table = match lua.named_registry_value::<Option<mlua::Table>>("Rove.LowerCaseMethods")? {
+        Some(t) => t,
+        None => {
+            let t = lua.create_table()?;
+            lua.set_named_registry_value("Rove.LowerCaseMethods", &t)?;
+            t
+        }
+    };
+    let cache_key = format!("{:p}\0{key}", function.to_pointer());
+    if let Some(alias) = cache.raw_get::<Option<mlua::Function>>(cache_key.as_str())? {
+        return Ok(Value::Function(alias));
+    }
+    // A named C closure like Roblox's own; yielding methods still yield.
+    let alias = super::closures::wrap_builtin(lua, function, key)?;
+    cache.raw_set(cache_key, alias.clone())?;
+    Ok(Value::Function(alias))
+}
+
+/// Roblox's message for a name that is no member of the class:
+/// `Nope is not a valid member of DataModel "Game"`. Detection scripts compare
+/// it; a property Rove merely lacks a value for keeps Rove's own message.
+fn roblox_member_error(this: &InstanceHandle, key: &str, error: mlua::Error) -> mlua::Error {
+    let text = error.to_string();
+    if !text.contains("unavailable in snapshot") {
+        return error;
+    }
+    let Ok(ctx) = this.ctx() else { return error };
+    let world = ctx.borrow();
+    let class = world.nodes.class_name(&this.id).unwrap_or_default().to_owned();
+    if class.is_empty()
+        || class_chain(&class).iter().any(|c| super::enums::api_declares(c, key))
+    {
+        return error;
+    }
+    let name = instance_full_name(&world, &this.id).unwrap_or_else(|_| class.clone());
+    mlua::Error::RuntimeError(format!("{key} is not a valid member of {class} \"{name}\""))
+}
+
+fn next_world_uid() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Roblox's checks on `instance.key = value`: an unknown member fails with
+/// `Nope is not a valid member of Part "Part"`, and a declared property converts the
+/// value by its declared type (`assign_declared_type`). Detection scripts probe both.
+fn check_roblox_assignment(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    class: &str,
+    raw_key: &str,
+    key: &str,
+    value: Value,
+) -> mlua::Result<Value> {
+    if !super::enums::api_known() || key.starts_with("__") {
+        return Ok(value);
+    }
+    let chain = class_chain(class);
+    let declared = chain
+        .iter()
+        .any(|c| super::enums::api_declares(c, raw_key) || super::enums::api_declares(c, key));
+    if !declared {
+        // Rove-registered members (compat setters) count as known.
+        let world = ctx.borrow();
+        if world.setters.contains_key(key) || world.keyed_setters.contains_key(key) {
+            return Ok(value);
+        }
+        let name = instance_full_name(&world, id).unwrap_or_else(|_| class.to_owned());
+        return Err(mlua::Error::RuntimeError(format!(
+            "{raw_key} is not a valid member of {class} \"{name}\""
+        )));
+    }
+    let Some((category, expected)) = chain.iter().find_map(|c| super::enums::api_property_type(c, key)) else {
+        return Ok(value);
+    };
+    assign_declared_type(lua, ctx, class, key, category, expected, value)
+}
+
+/// Converts an assigned value to a property's declared type the way Roblox does, so every
+/// class gets the same rules (all checked on a Roblox server):
+/// - bool: truthiness (`nil` and `false` give false, anything else true).
+/// - float, double, int, int64: numbers and numeric strings (`"0x10"`, `" 3 "`) convert;
+///   anything else becomes 0 with the warning `value of type nil cannot be converted to
+///   a number`. float stores as float32 (2.7 reads 2.700000047683716), int truncates and
+///   int64 rounds half away from zero; NaN and out-of-range values become the type's
+///   minimum. GUI `TextSize` stores as an int clamped to 1..100.
+/// - string: a number becomes its text; anything else fails with
+///   `Unable to assign property Name. string expected, got nil`.
+/// - ContentId takes strings and numbers only, Content only a Content value.
+/// - enums: see `enums::assign_enum_property`.
+/// - Instance references: nil or an instance of the declared class; another class fails
+///   with `Expected BasePart got Folder for Weld.Part0.`, a non-instance with
+///   `Unable to assign property Part0. BasePart expected, got number` (`Parent` instead
+///   reports `invalid argument #3 (Instance expected, got number)`).
+/// - other data types: that exact type (`CFrame` is named `CoordinateFrame` and `Rect`
+///   `Rect2D` in the message); PhysicalProperties also takes nil.
+fn assign_declared_type(
+    lua: &Lua,
+    ctx: &WorldRef,
+    class: &str,
+    key: &str,
+    category: &str,
+    expected: &str,
+    value: Value,
+) -> mlua::Result<Value> {
+    let mismatch = |expected: &str, value: &Value| {
+        mlua::Error::RuntimeError(format!(
+            "Unable to assign property {key}. {expected} expected, got {}",
+            luau_typeof(lua, value)
+        ))
+    };
+    match (category, expected) {
+        ("Primitive", "bool") => Ok(Value::Boolean(!matches!(value, Value::Nil | Value::Boolean(false)))),
+        ("Primitive", "float" | "double" | "int" | "int64") => {
+            let number = match &value {
+                Value::Integer(i) => Some(*i as f64),
+                Value::Number(n) => Some(*n),
+                Value::String(_) => lua.coerce_number(value.clone())?,
+                _ => None,
+            };
+            let number = match number {
+                Some(number) => number,
+                None => {
+                    let text = format!(
+                        "value of type {} cannot be converted to a number",
+                        luau_typeof(lua, &value)
+                    );
+                    super::source_helpers::engine_warning(lua, ctx, &text)?;
+                    0.0
+                }
+            };
+            let gui_text_size = key == "TextSize" && class_is_a(class, "GuiObject");
+            Ok(Value::Number(match expected {
+                _ if gui_text_size => super::enums::roblox_int32(number).clamp(1, 100) as f64,
+                "float" => number as f32 as f64,
+                "int" => super::enums::roblox_int32(number) as f64,
+                "int64" => {
+                    let rounded = number.round();
+                    if rounded >= -9_223_372_036_854_775_808.0 && rounded < 9_223_372_036_854_775_808.0 {
+                        rounded
+                    } else {
+                        i64::MIN as f64
+                    }
+                }
+                _ => number,
+            }))
+        }
+        ("Primitive", "string") | ("DataType", "ContentId" | "ProtectedString") => match &value {
+            Value::String(_) => Ok(value),
+            Value::Integer(_) | Value::Number(_) => Ok(lua
+                .coerce_string(value.clone())?
+                .map(Value::String)
+                .unwrap_or(value)),
+            _ => Err(mismatch(expected, &value)),
+        },
+        ("Enum", enum_name) => Ok(super::enums::assign_enum_property(lua, enum_name, key, &value)?
+            .map(Value::UserData)
+            .unwrap_or(value)),
+        ("Class", expected_class) => {
+            if value.is_nil() {
+                return Ok(value);
+            }
+            if luau_typeof(lua, &value) != "Instance" {
+                if key == "Parent" {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "invalid argument #3 (Instance expected, got {})",
+                        luau_typeof(lua, &value)
+                    )));
+                }
+                return Err(mismatch(expected_class, &value));
+            }
+            let given = instance_id(&value).and_then(|other| {
+                let world = ctx.borrow();
+                world.nodes.class_name(&other).map(ToOwned::to_owned)
+            });
+            match given {
+                Some(given) if !class_is_a(&given, expected_class) => Err(mlua::Error::RuntimeError(format!(
+                    "Expected {expected_class} got {given} for {class}.{key}."
+                ))),
+                _ => Ok(value),
+            }
+        }
+        ("DataType", "PhysicalProperties") if value.is_nil() => Ok(value),
+        (
+            "DataType",
+            "Vector3" | "Vector2" | "CFrame" | "UDim" | "UDim2" | "Color3" | "BrickColor" | "Rect"
+            | "NumberRange" | "NumberSequence" | "ColorSequence" | "Ray" | "Faces" | "Axes" | "Font"
+            | "PhysicalProperties" | "Content",
+        ) => {
+            if luau_typeof(lua, &value) == expected {
+                return Ok(value);
+            }
+            let named = match expected {
+                "CFrame" => "CoordinateFrame",
+                "Rect" => "Rect2D",
+                other => other,
+            };
+            Err(mismatch(named, &value))
+        }
+        _ => Ok(value),
+    }
+}
+
+/// Text and asset properties (string, ContentId, Content) take values as Roblox does: a
+/// number becomes its text, a Content value is taken as is, and anything else fails with
+/// `Unable to assign property Image. ContentId expected, got nil`, leaving the old value.
+/// Storing them instead made later reads return nil, which Roblox never does (MM2 sets a
+/// vote icon's Image to nil, which broke saving the place).
+pub(crate) fn coerce_text_assignment(lua: &Lua, class: &str, key: &str, value: Value) -> mlua::Result<Value> {
+    if !super::enums::api_known() || key.starts_with("__") {
+        return Ok(value);
+    }
+    let chain = class_chain(class);
+    let Some((category, expected)) = chain.iter().find_map(|c| super::enums::api_property_type(c, key)) else {
+        return Ok(value);
+    };
+    let text = matches!((category, expected), ("Primitive", "string") | ("DataType", "ContentId"));
+    if !text && (category, expected) != ("DataType", "Content") {
+        return Ok(value);
+    }
+    let actual = luau_typeof(lua, &value);
+    match &value {
+        Value::String(_) => Ok(value),
+        Value::Integer(_) | Value::Number(_) if text => {
+            let tostring: mlua::Function = lua.globals().get("tostring")?;
+            Ok(Value::String(tostring.call::<mlua::LuaString>(value)?))
+        }
+        Value::UserData(_) if actual == "Content" => Ok(value),
+        _ => Err(mlua::Error::RuntimeError(format!(
+            "Unable to assign property {key}. {expected} expected, got {actual}"
+        ))),
+    }
+}
+
+/// Luau's typeof: the __type of userdata, else the basic type name.
+pub(crate) fn luau_typeof(lua: &Lua, value: &Value) -> String {
+    match value {
+        Value::Vector(_) => "Vector3".into(),
+        Value::Integer(_) => "number".into(),
+        Value::UserData(ud) => ud
+            .metatable()
+            .ok()
+            .and_then(|mt| mt.get::<String>("__type").ok())
+            .unwrap_or_else(|| "userdata".into()),
+        other => {
+            let _ = lua;
+            other.type_name().to_owned()
+        }
+    }
+}
+

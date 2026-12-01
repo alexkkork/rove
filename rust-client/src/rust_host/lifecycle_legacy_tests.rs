@@ -77,8 +77,36 @@ fn legacy_wait_in_engine_environment_yields_and_returns_elapsed_and_runtime_time
     };
     assert!(elapsed1 >= 0.01 && elapsed2 >= 0.01, "{values:?}");
     assert!(runtime1 > 0.0 && runtime2 > runtime1, "{values:?}");
-    assert_eq!(values[4].as_integer(), Some(17));
-    assert_eq!(values[5].as_integer(), Some(23));
+    // Roblox (checked with oc-luau): spawn/delay callbacks receive the
+    // elapsed wait time and the runtime clock, not the extra arguments.
+    assert!(number(&values[4]).is_some_and(|elapsed| elapsed >= 0.0), "{values:?}");
+    assert!(number(&values[5]).is_some_and(|elapsed| elapsed >= 0.01), "{values:?}");
     assert_eq!(values[6].as_boolean(), Some(true));
     assert_eq!(values[7].as_boolean(), Some(true));
+}
+
+#[test]
+fn legacy_spawn_and_delay_check_only_their_argument_count() {
+    // Roblox (checked with oc-luau): native functions without a position
+    // prefix; spawn(nil) and delay("x", "y") are accepted (the non-function
+    // fails later in its own thread); Spawn/Delay are separate functions.
+    let lua = Lua::new();
+    let scheduler: SchedulerRef = Rc::new(RefCell::new(Scheduler::new()));
+    scheduler::install(&lua, &scheduler).expect("scheduler install");
+    let result: (String, String, bool, bool, bool, bool, String) = lua
+        .load(
+            r##"
+            local _, spawn_message = pcall(spawn)
+            local _, delay_message = pcall(delay, 1)
+            return spawn_message, delay_message, pcall(spawn, nil), pcall(delay, "x", "y"),
+                Spawn ~= spawn and Delay ~= delay, select("#", spawn(function() end)) == 0,
+                debug.info(spawn, "s")
+        "##,
+        )
+        .eval()
+        .expect("legacy spawn/delay argument rules");
+    assert_eq!(result.0, "Spawn function requires 1 argument");
+    assert_eq!(result.1, "delay function requires 2 arguments");
+    assert!(result.2 && result.3 && result.4 && result.5);
+    assert_eq!(result.6, "[C]");
 }
