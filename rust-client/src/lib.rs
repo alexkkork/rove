@@ -2,7 +2,9 @@
 extern crate self as headless_luau;
 pub(crate) const EXECUTOR_NAME: &str = "rove";
 pub(crate) const EXECUTOR_VERSION: &str = "1.00";
-pub const EXECUTOR_USER_AGENT: &str = "rove 1.00";
+/// `request()`'s User-Agent, `Name/Version` as Luarmor's executor guide asks
+/// (game:HttpGet sends Roblox's own, `Roblox/WinInet`).
+pub const EXECUTOR_USER_AGENT: &str = "Rove/1.00";
 pub mod account_auth;
 pub mod allocation;
 pub mod client_version;

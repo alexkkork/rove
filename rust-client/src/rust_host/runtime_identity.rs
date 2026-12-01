@@ -44,7 +44,9 @@ mod tests {
         ).eval().unwrap();
         assert_eq!(name, "rove");
         assert_eq!(version, "1.00");
-        assert_eq!(crate::EXECUTOR_USER_AGENT, format!("{name} {version}"));
+        // Luarmor's executor guide: request()'s User-Agent is Name/Version.
+        assert_eq!(crate::EXECUTOR_USER_AGENT, format!("Rove/{version}"));
+        assert_eq!(name, "rove");
         assert!(alias);
     }
 

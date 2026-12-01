@@ -51,26 +51,24 @@ pub fn take_kick() -> Option<String> {
     KICK.lock().unwrap().take()
 }
 
-/// The `Roblox-Session-Id` (the join's SessionId JSON, without its asset
-/// decryption seeds) and `Roblox-Game-Id` (the server's JobId) that
-/// game:HttpGet/HttpPost send, as on a real client.
+/// The `Roblox-Session-Id` and `Roblox-Game-Id` (the server's JobId) that
+/// game:HttpGet/HttpPost and request() send. The session header carries only
+/// GameId and PlaceId: the join's full SessionId JSON also holds the player's
+/// IP address, location and age, which every site a script calls would get.
+/// (Luarmor's executor guide asks for `{"GameId": game.JobId, ...}`.)
 pub fn set_roblox_session(session_json: Option<&str>, game_id: Option<&str>) {
-    let mut session = session_json.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
+    let session = session_json.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
     // The join puts the JobId inside SessionId ("GameId").
     let game_id = game_id
         .map(str::to_owned)
         .or_else(|| session.as_ref()?.get("GameId")?.as_str().map(str::to_owned))
         .filter(|g| !g.is_empty() && header_safe(g));
     let Some(game_id) = game_id else { return };
-    let session = session
-        .as_mut()
-        .and_then(|value| {
-            value.as_object_mut()?.retain(|key, _| !key.starts_with("RandomSeed"));
-            Some(value.to_string())
-        })
-        .filter(|text| header_safe(text))
-        .unwrap_or_else(|| serde_json::json!({ "GameId": game_id }).to_string());
-    *ROBLOX_HEADERS.lock().unwrap() = Some((session, game_id));
+    let mut header = serde_json::json!({ "GameId": game_id });
+    if let Some(place) = session.as_ref().and_then(|s| s.get("PlaceId")).filter(|p| p.is_number()) {
+        header["PlaceId"] = place.clone();
+    }
+    *ROBLOX_HEADERS.lock().unwrap() = Some((header.to_string(), game_id));
 }
 
 pub(crate) fn roblox_headers() -> Option<(String, String)> {
@@ -84,12 +82,12 @@ fn header_safe(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn session_header_drops_seeds_and_falls_back_to_the_game_id() {
-        super::set_roblox_session(Some(r#"{"GameId":"job-1","PlaceId":5,"RandomSeed2":"secret"}"#), Some("job-1"));
+    fn session_header_keeps_only_game_and_place() {
+        super::set_roblox_session(Some(r#"{"GameId":"job-1","PlaceId":5,"RandomSeed2":"secret","ClientIpAddress":"1.2.3.4","Latitude":1.5}"#), Some("job-1"));
         let (session, game) = super::roblox_headers().unwrap();
         assert_eq!(game, "job-1");
-        assert!(session.contains("\"GameId\":\"job-1\"") && session.contains("\"PlaceId\":5") && !session.contains("secret"));
-        super::set_roblox_session(Some(r#"{"GameId":"job-3","RandomSeed2":"x"}"#), None);
+        assert_eq!(session, r#"{"GameId":"job-1","PlaceId":5}"#);
+        super::set_roblox_session(Some(r#"{"GameId":"job-3"}"#), None);
         assert_eq!(super::roblox_headers().unwrap(), (r#"{"GameId":"job-3"}"#.to_owned(), "job-3".to_owned()));
         super::set_roblox_session(Some("not json"), Some("job-2"));
         assert_eq!(super::roblox_headers().unwrap().0, r#"{"GameId":"job-2"}"#);

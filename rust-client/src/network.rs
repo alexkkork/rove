@@ -611,7 +611,16 @@ fn operation_with_ws_timeout(v: Value, websocket_timeout: Duration) -> Result<Va
             });
             let mut request = agent
                 .request(method, url)
-                .set("User-Agent", headless_luau::EXECUTOR_USER_AGENT);
+                // game:HttpGet/HttpPost go through Roblox's HTTP stack on a real
+                // client; `request` names the executor (Luarmor checks both).
+                .set(
+                    "User-Agent",
+                    if v["RobloxHeaders"].as_bool() == Some(true) && v["Identify"].as_bool() != Some(true) {
+                        "Roblox/WinInet"
+                    } else {
+                        headless_luau::EXECUTOR_USER_AGENT
+                    },
+                );
             if let Some(headers) = v["Headers"].as_object() {
                 if headers.len() > 64 {
                     return Err("too many HTTP headers".into());
@@ -635,8 +644,8 @@ fn operation_with_ws_timeout(v: Value, websocket_timeout: Duration) -> Result<Va
                     request = request.set(key, value);
                 }
             }
-            // game:HttpGet/HttpPost carry the session headers a real client
-            // sends (Luarmor and others read Roblox-Game-Id).
+            // game:HttpGet/HttpPost and request() carry Roblox-Game-Id and
+            // Roblox-Session-Id (Luarmor's executor guide asks for both on both).
             if v["RobloxHeaders"].as_bool() == Some(true) {
                 if let Some((session, game)) = crate::session_control::roblox_headers() {
                     request = request.set("Roblox-Session-Id", &session).set("Roblox-Game-Id", &game);

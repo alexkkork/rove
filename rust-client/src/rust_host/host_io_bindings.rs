@@ -864,8 +864,8 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         return source
       end
       -- UNC request: also sends the executor's identification headers
-      -- (game:HttpGet/HttpPost don't).
-      local function publicRequest(options) return sendRequest(options, true) end
+      -- (game:HttpGet/HttpPost don't); both send Roblox-Game-Id/Session-Id.
+      local function publicRequest(options) return sendRequest(options, true, true) end
       request=publicRequest; http_request=publicRequest; http={request=publicRequest}
       WebSocket = {}
       function WebSocket.connect(url)
