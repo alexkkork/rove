@@ -2,6 +2,8 @@
 rem Builds the Rove desktop installer (Rove_..._x64-setup.exe) on this PC.
 rem Double-click it, or run it from a terminal. The first run installs the
 rem build tools it needs (with winget) and then asks you to run it again.
+rem It downloads the engine GitHub already built, so only the app is built
+rem here (about 5-10 minutes); "build-rove-windows.bat full" builds both.
 setlocal EnableExtensions
 title Build Rove for Windows
 cd /d "%~dp0"
@@ -57,10 +59,20 @@ set "CMAKE=cmake"
 echo  [2/4] Rust toolchain...
 rustup toolchain install 1.92.0 --profile minimal || goto fail
 
+if not exist desktop\src-tauri\binaries mkdir desktop\src-tauri\binaries
+set "WORKER=desktop\src-tauri\binaries\rove-session-worker-x86_64-pc-windows-msvc.exe"
+rem The engine GitHub already built for the latest release: downloading it
+rem skips the slow part. Run with "full" (build-rove-windows.bat full) to
+rem build the engine from this source instead.
+if /i not "%~1"=="full" (
+  echo  [3/4] Downloading the prebuilt Rove engine from the latest release...
+  curl -fL --retry 3 -o "%WORKER%" https://github.com/alexkkork/rove/releases/latest/download/rove-session-worker-windows-x64.exe && goto worker_ready
+  echo  No prebuilt engine there; building it instead.
+)
 echo  [3/4] Building the Rove engine (the slow part, 10-30 minutes the first time)...
 cargo +1.92.0 build --locked --release --features embedded-worker --manifest-path terminal\Cargo.toml || goto fail
-if not exist desktop\src-tauri\binaries mkdir desktop\src-tauri\binaries
-copy /y terminal\target\release\rove-terminal.exe desktop\src-tauri\binaries\rove-session-worker-x86_64-pc-windows-msvc.exe >nul || goto fail
+copy /y terminal\target\release\rove-terminal.exe "%WORKER%" >nul || goto fail
+:worker_ready
 
 echo  [4/4] Building the app and its installer (5-10 minutes)...
 cd desktop

@@ -68,6 +68,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'tauri build failed' }
           New-Item -ItemType Directory -Force $env:RUNNER_TEMP/out | Out-Null
           Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe, src-tauri/target/release/bundle/msi/*.msi | Copy-Item -Destination $env:RUNNER_TEMP/out
+          # The prebuilt engine, so scripts/build-rove-windows.bat can skip building it.
+          Copy-Item src-tauri/binaries/rove-session-worker-x86_64-pc-windows-msvc.exe $env:RUNNER_TEMP/out/rove-session-worker-windows-x64.exe
           Get-ChildItem $env:RUNNER_TEMP/out
 
       - uses: actions/upload-artifact@v4
