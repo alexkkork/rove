@@ -80,7 +80,8 @@ jobs:
       - name: Build Rove.app
         working-directory: desktop
         env:
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          # Without the signing secrets, sign ad hoc ("-") as described above.
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY || '-' }}
         run: |
           npm ci
           npx tauri build --bundles app
