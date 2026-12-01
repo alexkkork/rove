@@ -77,6 +77,72 @@ impl Write for DeadlineStream {
 // bound, but allow the multi-megabyte documents its serializer needs.
 const HTTP_RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// When set, each script HTTP request writes one line to stderr, which the
+/// desktop app shows in its console's debug view. Off by default so the
+/// terminal dashboard stays quiet.
+pub const HTTP_LOG_ENV: &str = "ROVE_HTTP_LOG";
+/// Path segments longer than this look like tokens or keys and are shortened.
+const HTTP_LOG_SEGMENT_LIMIT: usize = 24;
+const HTTP_LOG_TEXT_LIMIT: usize = 300;
+
+/// A URL that's safe to log: scheme, host and path only. Query strings,
+/// fragments and logins are dropped (keys travel there), and token-like path
+/// segments keep only their first few characters.
+fn http_log_url(raw: &str) -> String {
+    let Ok(url) = url::Url::parse(raw.trim_end_matches(':')) else {
+        return "(invalid url)".into();
+    };
+    let mut out = format!("{}://{}", url.scheme(), url.host_str().unwrap_or(""));
+    if let Some(port) = url.port() {
+        out.push_str(&format!(":{port}"));
+    }
+    for segment in url.path().split('/').skip(1) {
+        out.push('/');
+        if segment.chars().count() > HTTP_LOG_SEGMENT_LIMIT {
+            out.extend(segment.chars().take(6));
+            out.push('…');
+        } else {
+            out.push_str(segment);
+        }
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        out.push_str("?…");
+    }
+    out.chars().take(HTTP_LOG_TEXT_LIMIT).collect()
+}
+
+/// One line describing a finished script HTTP request.
+fn http_log_line(method: &str, url: &str, outcome: &Result<Value, String>, elapsed: Duration) -> String {
+    let method: String = method.chars().filter(char::is_ascii_alphabetic).take(10).collect();
+    let ms = elapsed.as_millis();
+    let head = format!("http {method} {}", http_log_url(url));
+    match outcome {
+        Ok(reply) => {
+            let status = reply["StatusCode"].as_u64().unwrap_or(0);
+            let message: String = reply["StatusMessage"].as_str().unwrap_or("").chars().take(60).collect();
+            let encoded = reply["BodyBase64"].as_str().unwrap_or("");
+            let padding = encoded.bytes().rev().take_while(|&b| b == b'=').count();
+            let bytes = (encoded.len() / 4 * 3).saturating_sub(padding);
+            let status = format!("{status} {message}");
+            format!("{head} → {} · {bytes} B · {ms} ms", status.trim_end())
+        }
+        Err(error) => {
+            // Errors can quote the request URL; clean every URL in them too.
+            let error: Vec<String> = error
+                .split(' ')
+                .map(|word| {
+                    if word.starts_with("http://") || word.starts_with("https://") {
+                        http_log_url(word) + if word.ends_with(':') { ":" } else { "" }
+                    } else {
+                        word.replace(['\r', '\n'], " ")
+                    }
+                })
+                .collect();
+            let error: String = error.join(" ").chars().take(HTTP_LOG_TEXT_LIMIT).collect();
+            format!("{head} → failed: {error} · {ms} ms")
+        }
+    }
+}
 const WEBSOCKET_CONNECT_TIMEOUT: Duration = HTTP_REQUEST_TIMEOUT;
 const WEBSOCKET_POLL_BUDGET: Duration = Duration::from_millis(2);
 const HTTP_TRACE_LIMIT: u64 = 1024 * 1024;
@@ -374,6 +440,44 @@ fn websocket_url(raw: &str, base: Option<&url::Url>) -> Result<url::Url, String>
     }
     Ok(url)
 }
+/// Dial `url` directly (no proxy configured).
+fn direct_stream(url: &url::Url, port: u16, deadline: Instant) -> Result<TcpStream, String> {
+    // Name resolution is synchronous in std::net::ToSocketAddrs and can
+    // exceed the connection deadline. All resolved-address connection,
+    // TLS, and WebSocket handshake I/O shares the absolute deadline.
+    let addresses = match url.host().ok_or("WebSocket URL requires a host")? {
+        url::Host::Ipv4(address) => vec![std::net::SocketAddr::new(
+            std::net::IpAddr::V4(address),
+            port,
+        )],
+        url::Host::Ipv6(address) => vec![std::net::SocketAddr::new(
+            std::net::IpAddr::V6(address),
+            port,
+        )],
+        url::Host::Domain(host) => (host, port)
+            .to_socket_addrs()
+            .map_err(|e| e.to_string())?
+            .collect::<Vec<_>>(),
+    };
+    let mut last_connect_error = None;
+    for address in addresses {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&address, remaining) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_connect_error = Some(error),
+        }
+    }
+    if Instant::now() >= deadline {
+        return Err("WebSocket connect deadline exceeded".into());
+    }
+    Err(last_connect_error
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "WebSocket URL resolved to no addresses".into()))
+}
+
 #[allow(dead_code)]
 fn connect_socket(raw: &str) -> Result<Socket, String> {
     connect_socket_with_timeout(raw, WEBSOCKET_CONNECT_TIMEOUT)
@@ -395,48 +499,19 @@ fn connect_socket_with_timeout(raw: &str, deadline_budget: Duration) -> Result<S
         let port = url
             .port_or_known_default()
             .ok_or("WebSocket URL requires a port")?;
-        // Name resolution is synchronous in std::net::ToSocketAddrs and can
-        // exceed the connection deadline. All resolved-address connection,
-        // TLS, and WebSocket handshake I/O below shares the absolute deadline.
-        let addresses = match url.host().ok_or("WebSocket URL requires a host")? {
-            url::Host::Ipv4(address) => vec![std::net::SocketAddr::new(
-                std::net::IpAddr::V4(address),
-                port,
-            )],
-            url::Host::Ipv6(address) => vec![std::net::SocketAddr::new(
-                std::net::IpAddr::V6(address),
-                port,
-            )],
-            url::Host::Domain(host) => (host, port)
-                .to_socket_addrs()
-                .map_err(|e| e.to_string())?
-                .collect::<Vec<_>>(),
-        };
-        let mut connected = None;
-        let mut last_connect_error = None;
-        for address in addresses {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            match TcpStream::connect_timeout(&address, remaining) {
-                Ok(stream) => {
-                    connected = Some(stream);
-                    break;
+        let stream = match crate::proxy::upstream()? {
+            // Through the account's proxy; the proxy resolves the name.
+            Some(proxy) => {
+                let host = url.host_str().ok_or("WebSocket URL requires a host")?;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err("WebSocket connect deadline exceeded".into());
                 }
-                Err(error) => last_connect_error = Some(error),
+                let target = rove_client_core::socks5::Target::host(host, port);
+                rove_client_core::socks5::connect(proxy, &target, remaining)
+                    .map_err(|e| format!("WebSocket proxy connection failed: {e}"))?
             }
-        }
-        let stream = match connected {
-            Some(stream) => stream,
-            None if Instant::now() >= deadline => {
-                return Err("WebSocket connect deadline exceeded".into());
-            }
-            None => {
-                return Err(last_connect_error
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "WebSocket URL resolved to no addresses".into()))
-            }
+            None => direct_stream(&url, port, deadline)?,
         };
         stream.set_nodelay(true).map_err(|e| e.to_string())?;
         let stream = DeadlineStream {
@@ -593,99 +668,14 @@ fn operation_with_ws_timeout(v: Value, websocket_timeout: Duration) -> Result<Va
         }
         "decompile" => crate::decompiler::decompile(&v),
         "http" => {
-            let url = text(&v, "Url")?;
-            if !(url.starts_with("https://") || url.starts_with("http://")) {
-                return Err("HTTP(S) URL required".into());
+            let started = Instant::now();
+            let result = http(&v);
+            if std::env::var_os(HTTP_LOG_ENV).is_some() {
+                let url = v["Url"].as_str().unwrap_or("");
+                let method = v["Method"].as_str().unwrap_or("GET");
+                eprintln!("{}", http_log_line(method, url, &result, started.elapsed()));
             }
-            let method = v["Method"].as_str().unwrap_or("GET");
-            if !["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"].contains(&method) {
-                return Err("unsupported HTTP method".into());
-            }
-            static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-            let agent = AGENT.get_or_init(|| {
-                ureq::AgentBuilder::new()
-                    .timeout(HTTP_REQUEST_TIMEOUT)
-                    .redirects(3)
-                    .build()
-            });
-            let mut request = agent
-                .request(method, url)
-                .set("User-Agent", headless_luau::EXECUTOR_USER_AGENT);
-            if let Some(headers) = v["Headers"].as_object() {
-                if headers.len() > 64 {
-                    return Err("too many HTTP headers".into());
-                }
-                for (key, value) in headers {
-                    let value = value.as_str().ok_or("header value must be text")?;
-                    if key.len() + value.len() > 8192
-                        || key.contains(['\r', '\n'])
-                        || value.contains(['\r', '\n'])
-                    {
-                        return Err("invalid HTTP header".into());
-                    }
-                    request = request.set(key, value);
-                }
-            }
-            let trace = if method == "GET" {
-                response_trace_config()
-            } else {
-                None
-            };
-            let request_started = Instant::now();
-            let result = if let Some(body) = v["BodyBase64"].as_str() {
-                request.send_bytes(&STANDARD.decode(body).map_err(|e| e.to_string())?)
-            } else {
-                request.call()
-            };
-            let response = match result {
-                Ok(r) => r,
-                Err(ureq::Error::Status(_, r)) => r,
-                Err(e) => return Err(e.to_string()),
-            };
-            if method != "HEAD"
-                && response
-                    .header("Content-Length")
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .is_some_and(|length| length > HTTP_RESPONSE_LIMIT as u64)
-            {
-                return Err("HTTP body exceeds configured response limit".into());
-            }
-            let status = response.status();
-            let message = response.status_text().to_string();
-            let effective_url = response.get_url().to_string();
-            let content_type = response.header("Content-Type").map(str::to_string);
-            let mut headers = serde_json::Map::new();
-            for name in response.headers_names() {
-                if let Some(value) = response.header(&name) {
-                    headers.insert(name, json!(value));
-                }
-            }
-            let mut body = Vec::new();
-            response
-                .into_reader()
-                .take(HTTP_RESPONSE_LIMIT as u64 + 1)
-                .read_to_end(&mut body)
-                .map_err(|e| e.to_string())?;
-            if body.len() > HTTP_RESPONSE_LIMIT {
-                return Err("HTTP body exceeds configured response limit".into());
-            }
-            if let Some(trace) = trace {
-                if let Some(record) = response_trace_record(
-                    method,
-                    url,
-                    &effective_url,
-                    status,
-                    content_type.as_deref(),
-                    &body,
-                    request_started.elapsed().as_millis(),
-                    &trace.allowed_urls,
-                ) {
-                    append_http_trace(&trace.path, &record);
-                }
-            }
-            Ok(
-                json!({"StatusCode":status,"StatusMessage":message,"Success":(200..300).contains(&status),"Headers":headers,"BodyBase64":STANDARD.encode(body)}),
-            )
+            result
         }
         "connect" => {
             let url = text(&v, "Url")?;
@@ -830,6 +820,103 @@ fn operation_with_ws_timeout(v: Value, websocket_timeout: Duration) -> Result<Va
     }
 }
 
+/// A script's HTTP request (`HttpGet`, `request`, ...), through this process's proxy.
+fn http(v: &Value) -> Result<Value, String> {
+    let url = text(v, "Url")?;
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("HTTP(S) URL required".into());
+    }
+    let method = v["Method"].as_str().unwrap_or("GET");
+    if !["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"].contains(&method) {
+        return Err("unsupported HTTP method".into());
+    }
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    let agent = AGENT.get_or_init(|| {
+        crate::proxy::agent_builder()
+            .timeout(HTTP_REQUEST_TIMEOUT)
+            .redirects(3)
+            .build()
+    });
+    let mut request = agent
+        .request(method, url)
+        .set("User-Agent", headless_luau::EXECUTOR_USER_AGENT);
+    if let Some(headers) = v["Headers"].as_object() {
+        if headers.len() > 64 {
+            return Err("too many HTTP headers".into());
+        }
+        for (key, value) in headers {
+            let value = value.as_str().ok_or("header value must be text")?;
+            if key.len() + value.len() > 8192
+                || key.contains(['\r', '\n'])
+                || value.contains(['\r', '\n'])
+            {
+                return Err("invalid HTTP header".into());
+            }
+            request = request.set(key, value);
+        }
+    }
+    let trace = if method == "GET" {
+        response_trace_config()
+    } else {
+        None
+    };
+    let request_started = Instant::now();
+    let result = if let Some(body) = v["BodyBase64"].as_str() {
+        request.send_bytes(&STANDARD.decode(body).map_err(|e| e.to_string())?)
+    } else {
+        request.call()
+    };
+    let response = match result {
+        Ok(r) => r,
+        Err(ureq::Error::Status(_, r)) => r,
+        Err(e) => return Err(e.to_string()),
+    };
+    if method != "HEAD"
+        && response
+            .header("Content-Length")
+            .and_then(|value| value.parse::<u64>().ok())
+            .is_some_and(|length| length > HTTP_RESPONSE_LIMIT as u64)
+    {
+        return Err("HTTP body exceeds configured response limit".into());
+    }
+    let status = response.status();
+    let message = response.status_text().to_string();
+    let effective_url = response.get_url().to_string();
+    let content_type = response.header("Content-Type").map(str::to_string);
+    let mut headers = serde_json::Map::new();
+    for name in response.headers_names() {
+        if let Some(value) = response.header(&name) {
+            headers.insert(name, json!(value));
+        }
+    }
+    let mut body = Vec::new();
+    response
+        .into_reader()
+        .take(HTTP_RESPONSE_LIMIT as u64 + 1)
+        .read_to_end(&mut body)
+        .map_err(|e| e.to_string())?;
+    if body.len() > HTTP_RESPONSE_LIMIT {
+        return Err("HTTP body exceeds configured response limit".into());
+    }
+    if let Some(trace) = trace {
+        if let Some(record) = response_trace_record(
+            method,
+            url,
+            &effective_url,
+            status,
+            content_type.as_deref(),
+            &body,
+            request_started.elapsed().as_millis(),
+            &trace.allowed_urls,
+        ) {
+            append_http_trace(&trace.path, &record);
+        }
+    }
+    Ok(
+        json!({"StatusCode":status,"StatusMessage":message,"Success":(200..300).contains(&status),"Headers":headers,"BodyBase64":STANDARD.encode(body)}),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -840,6 +927,59 @@ mod tests {
         thread,
         time::Instant,
     };
+
+    fn ok_response(status: u16, body: &[u8]) -> Result<Value, String> {
+        Ok(json!({"StatusCode": status, "StatusMessage": "OK", "BodyBase64": STANDARD.encode(body)}))
+    }
+
+    #[test]
+    fn http_log_shows_status_size_and_time() {
+        let line = http_log_line(
+            "GET",
+            "https://api.example.com/files/loader.lua",
+            &ok_response(200, &[b'x'; 14527]),
+            Duration::from_millis(312),
+        );
+        assert_eq!(line, "http GET https://api.example.com/files/loader.lua → 200 OK · 14527 B · 312 ms");
+    }
+
+    #[test]
+    fn http_log_never_shows_query_strings_or_fragments() {
+        let line = http_log_line(
+            "GET",
+            "https://api.example.com/check?script_key=SECRETKEY123&hwid=abc#frag",
+            &ok_response(403, b"no"),
+            Duration::from_millis(5),
+        );
+        assert!(!line.contains("SECRETKEY123") && !line.contains("hwid") && !line.contains("frag"), "{line}");
+        assert!(line.starts_with("http GET https://api.example.com/check?… → 403"), "{line}");
+    }
+
+    #[test]
+    fn http_log_shortens_token_like_path_segments() {
+        let token = "AbCdEf0123456789XyZ0123456789abcd";
+        let line = http_log_line(
+            "POST",
+            &format!("https://api.example.com/v1/{token}/run"),
+            &ok_response(200, b""),
+            Duration::ZERO,
+        );
+        assert!(!line.contains(token), "{line}");
+        assert!(line.contains("/v1/AbCdEf…/run"), "{line}");
+    }
+
+    #[test]
+    fn http_log_failures_say_why_without_repeating_the_full_url() {
+        let url = "https://api.example.com/check?script_key=SECRETKEY123";
+        let line = http_log_line(
+            "GET",
+            url,
+            &Err(format!("{url}: Connection Failed: tls handshake eof")),
+            Duration::from_millis(1200),
+        );
+        assert!(!line.contains("SECRETKEY123"), "{line}");
+        assert!(line.contains("→ failed: ") && line.contains("tls handshake eof") && line.ends_with("· 1200 ms"), "{line}");
+    }
 
     // Tests using the process-global WebSocket registry must not compare its
     // contents while another test is concurrently opening or closing sockets.

@@ -1,7 +1,8 @@
 //! The account vault. The whole vault file is AES-256-GCM encrypted; its
-//! random 256-bit key lives in the macOS Keychain (never on disk). A copied
-//! `vault.bin` is unreadable without this user's Keychain item. Cookies never
-//! leave the backend except in a one-launch 0600 handoff file for a worker.
+//! random 256-bit key lives in the OS key store (the macOS Keychain, or the
+//! Windows Credential Manager), never on disk. A copied `vault.bin` is
+//! unreadable without this user's key-store item. Cookies never leave the
+//! backend except in a one-launch private handoff file for a worker.
 use crate::util;
 use aes_gcm::{
     aead::{Aead, KeyInit},
@@ -16,6 +17,9 @@ use std::{fs, path::{Path, PathBuf}};
 const KEYCHAIN_SERVICE: &str = "wtf.rove.desktop";
 const KEYCHAIN_ACCOUNT: &str = "vault-key";
 const MAGIC: &[u8; 5] = b"RVLT1";
+
+/// Where the vault key lives, as people know it.
+const KEY_STORE: &str = if cfg!(windows) { "Windows Credential Manager" } else if cfg!(target_os = "macos") { "Keychain" } else { "system key store" };
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Account {
@@ -45,6 +49,23 @@ pub struct Account {
     #[serde(default)]
     pub robux: Option<i64>,
     pub cookie: String,
+    /// SOCKS5 proxy for this account (canonical `socks5h://` URL, may hold a
+    /// password), or empty for a direct connection. Encrypted with the vault.
+    #[serde(default)]
+    pub proxy: String,
+}
+
+impl Account {
+    /// The account's proxy, if it has one. A stored value that no longer
+    /// parses is an error, not "direct", so a launch can't silently go direct.
+    pub fn proxy_config(&self) -> Result<Option<crate::socks5::ProxyConfig>, String> {
+        if self.proxy.is_empty() {
+            return Ok(None);
+        }
+        crate::socks5::ProxyConfig::parse(&self.proxy)
+            .map(Some)
+            .map_err(|e| format!("{}'s proxy is invalid: {e}", self.display_name))
+    }
 }
 
 /// What the interface sees: everything except the cookie.
@@ -64,11 +85,19 @@ pub struct AccountView {
     pub checked_at: u64,
     pub status: String,
     pub robux: Option<i64>,
+    /// `host:port` of the account's proxy (never the password), or empty.
+    pub proxy: String,
+    pub proxy_auth: bool,
 }
 
 impl From<&Account> for AccountView {
     fn from(a: &Account) -> Self {
+        let proxy = a.proxy_config().ok().flatten();
         Self {
+            proxy: proxy.as_ref().map(|p| p.redacted()).unwrap_or_else(|| {
+                if a.proxy.is_empty() { String::new() } else { "invalid proxy".into() }
+            }),
+            proxy_auth: proxy.as_ref().is_some_and(|p| p.has_auth()),
             id: a.id.clone(),
             user_id: a.user_id,
             name: a.name.clone(),
@@ -136,25 +165,25 @@ impl Vault {
 
 fn keychain_key() -> Result<[u8; 32], String> {
     let entry = keyring::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
-        .map_err(|e| format!("Keychain is unavailable: {e}"))?;
+        .map_err(|e| format!("The {KEY_STORE} is unavailable: {e}"))?;
     match entry.get_password() {
         Ok(encoded) => {
             let bytes = B64
                 .decode(encoded.trim())
-                .map_err(|_| "The vault key in the Keychain is damaged".to_owned())?;
+                .map_err(|_| format!("The vault key in the {KEY_STORE} is damaged"))?;
             bytes
                 .try_into()
-                .map_err(|_| "The vault key in the Keychain is damaged".to_owned())
+                .map_err(|_| format!("The vault key in the {KEY_STORE} is damaged"))
         }
         Err(keyring::Error::NoEntry) => {
             let mut key = [0u8; 32];
             rand::rngs::OsRng.fill_bytes(&mut key);
             entry
                 .set_password(&B64.encode(key))
-                .map_err(|e| format!("Could not store the vault key in the Keychain: {e}"))?;
+                .map_err(|e| format!("Could not store the vault key in the {KEY_STORE}: {e}"))?;
             Ok(key)
         }
-        Err(e) => Err(format!("Keychain access was refused: {e}")),
+        Err(e) => Err(format!("{KEY_STORE} access was refused: {e}")),
     }
 }
 
@@ -180,7 +209,25 @@ fn decrypt(key: &[u8; 32], blob: &[u8]) -> Result<Vec<u8>, String> {
     let nonce = &blob[MAGIC.len()..MAGIC.len() + 12];
     cipher
         .decrypt(Nonce::from_slice(nonce), &blob[MAGIC.len() + 12..])
-        .map_err(|_| "The vault could not be unlocked with this Mac's Keychain key".into())
+        .map_err(|_| format!("The vault could not be unlocked with this computer's {KEY_STORE} key"))
+}
+
+/// Proxies for `count` accounts from pasted lines (one proxy per line), in
+/// order, cycling when there are fewer proxies than accounts. No lines means
+/// "direct" for all. Any bad line rejects the whole paste.
+pub fn assign_proxies(count: usize, lines: &[String]) -> Result<Vec<String>, String> {
+    let mut proxies = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let proxy = crate::socks5::ProxyConfig::parse(line).map_err(|e| format!("Line {}: {e}", index + 1))?;
+        proxies.push(proxy.to_url());
+    }
+    if proxies.is_empty() {
+        return Ok(vec![String::new(); count]);
+    }
+    Ok((0..count).map(|i| proxies[i % proxies.len()].clone()).collect())
 }
 
 /// Accept the usual shapes people paste: a bare value, `.ROBLOSECURITY=…`,
@@ -201,6 +248,17 @@ pub fn clean_cookie(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// keyring quietly uses an in-memory mock when no native backend is
+    /// compiled in: the vault would open once and be unreadable after a
+    /// restart. Creating an entry doesn't touch the real key store.
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn the_vault_key_lives_in_the_os_key_store_not_a_mock() {
+        let entry = keyring::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).unwrap();
+        assert!(!entry.get_credential().is::<keyring::mock::MockCredential>());
+    }
+
     #[test]
     fn round_trip_and_tamper() {
         let key = [7u8; 32];
@@ -211,6 +269,38 @@ mod tests {
         assert!(decrypt(&key, &bad).is_err());
         assert!(decrypt(&[8u8; 32], &blob).is_err());
     }
+    #[test]
+    fn views_show_where_the_proxy_is_but_never_its_password() {
+        let mut account = Account { display_name: "Alt".into(), ..Default::default() };
+        let direct = AccountView::from(&account);
+        assert_eq!((direct.proxy.as_str(), direct.proxy_auth), ("", false));
+        account.proxy = "socks5h://alice:hunter2@10.0.0.1:1080".into();
+        let view = AccountView::from(&account);
+        assert_eq!((view.proxy.as_str(), view.proxy_auth), ("10.0.0.1:1080", true));
+        assert!(!serde_json::to_string(&view).unwrap().contains("hunter2"));
+        account.proxy = "http://not-socks:80".into();
+        assert!(account.proxy_config().is_err(), "a broken stored proxy must not mean direct");
+        assert_eq!(AccountView::from(&account).proxy, "invalid proxy");
+    }
+
+    #[test]
+    fn proxies_are_assigned_in_order_and_cycle() {
+        let lines: Vec<String> = ["1.1.1.1:1080", "", "host.example:9050:user:pw"].map(String::from).to_vec();
+        let assigned = assign_proxies(3, &lines).unwrap();
+        assert_eq!(assigned, ["socks5h://1.1.1.1:1080", "socks5h://user:pw@host.example:9050", "socks5h://1.1.1.1:1080"]);
+        assert_eq!(assign_proxies(2, &[]).unwrap(), ["", ""]);
+        assert_eq!(assign_proxies(2, &["  ".into()]).unwrap(), ["", ""]);
+        let error = assign_proxies(1, &["1.1.1.1:1080".into(), "http://x:1".into()]).unwrap_err();
+        assert!(error.starts_with("Line 2:"), "{error}");
+    }
+
+    #[test]
+    fn vaults_saved_before_proxies_still_load() {
+        let old = serde_json::json!({"id": "a", "user_id": 1, "name": "n", "display_name": "d", "cookie": "c"});
+        let account: Account = serde_json::from_value(old).unwrap();
+        assert!(account.proxy.is_empty());
+    }
+
     #[test]
     fn cookie_shapes() {
         let value = format!("_|WARNING:-DO-NOT-SHARE-THIS.--{}", "A".repeat(200));

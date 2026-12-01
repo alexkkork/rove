@@ -96,6 +96,8 @@ pub struct InstanceView {
     pub end_reason: Option<String>,
     pub failed: bool,
     pub rejoin_at: Option<u64>,
+    /// The proxy this client goes through (`host:port`), if any.
+    pub proxy: Option<String>,
     pub generation: u32,
     pub pending: usize,
     pub ram: Vec<u64>,
@@ -105,6 +107,7 @@ struct Instance {
     id: u32,
     spec: LaunchSpec,
     cookie: Option<String>,
+    proxy: Option<String>,
     user_name: Option<String>,
     display_name: Option<String>,
     user_id: Option<u64>,
@@ -191,6 +194,7 @@ impl Instance {
             end_reason: self.end_reason.clone(),
             failed: self.failed,
             rejoin_at: self.rejoin_at,
+            proxy: self.proxy.as_deref().and_then(|p| crate::socks5::ProxyConfig::parse(p).ok()).map(|p| p.redacted()),
             generation: self.generation,
             pending: self.pending.len(),
             ram: self.ram.iter().skip(skip).map(|(_, b)| *b).collect(),
@@ -296,7 +300,10 @@ impl Manager {
         self.autoexec_enabled.store(enabled, Ordering::Relaxed);
     }
 
-    pub fn spawn(self: &Arc<Self>, spec: LaunchSpec, cookie: Option<String>) -> Result<u32, String> {
+    /// Start a client. `proxy` (canonical SOCKS5 URL) reaches the worker in
+    /// `ROVE_PROXY`; the worker sends all of its traffic through it, and
+    /// fails rather than connecting directly.
+    pub fn spawn(self: &Arc<Self>, spec: LaunchSpec, cookie: Option<String>, proxy: Option<String>) -> Result<u32, String> {
         if !self.worker.is_file() {
             return Err(format!("The Rove client worker is missing ({})", self.worker.display()));
         }
@@ -311,6 +318,7 @@ impl Manager {
                 id,
                 spec,
                 cookie,
+                proxy,
                 user_name: None,
                 display_name: None,
                 user_id: None,
@@ -369,6 +377,14 @@ impl Manager {
         // server sent it out of order). Queue it until the object arrives
         // instead of stopping the Luau engine over it.
         command.env("ROVE_TOLERATE_UNKNOWN_SETS", "1");
+        // One stderr line per script HTTP request (no query strings), shown in
+        // the console's debug view.
+        command.env("ROVE_HTTP_LOG", "1");
+        // The account's proxy, or none: never inherit one from this app's environment.
+        match &inst.proxy {
+            Some(proxy) => command.env(crate::socks5::PROXY_ENV, proxy),
+            None => command.env_remove(crate::socks5::PROXY_ENV),
+        };
         command.arg("--worker").args([
             "--seconds",
             &spec.options.seconds().to_string(),
@@ -402,6 +418,14 @@ impl Manager {
             handoff = Some(path);
         }
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        // The worker is a console program; from a GUI app on Windows each one
+        // would otherwise open its own console window.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(e) => {
@@ -955,9 +979,7 @@ mod tests {
     use super::*;
 
     fn worker() -> Option<PathBuf> {
-        let path = std::env::var_os("ROVE_WORKER_BIN")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache/rove-terminal/target/release/rove-session-worker"));
+        let path = crate::worker_path();
         path.is_file().then_some(path)
     }
 
@@ -986,7 +1008,7 @@ mod tests {
         let options = LaunchOptions { lightweight: false, physics: true, lua_memory_mib: 32, minutes: 1, auto_rejoin: false, endless: false };
         let id = manager
             .spawn(LaunchSpec { account_id: None, label: "sandbox".into(), sandbox: true, place_id: None, job_id: None,
-                private_link: None, game_name: Some("Local sandbox".into()), options }, None)
+                private_link: None, game_name: Some("Local sandbox".into()), options }, None, None)
             .unwrap();
         // Queued before Luau is ready, then flushed on readiness.
         let early = manager.execute(&[id], "print('queued early')");
@@ -1011,6 +1033,58 @@ mod tests {
         assert!(!view.failed, "{:?}", view.end_reason);
         assert!(view.rejoin_at.is_none());
         assert!(events.lock().unwrap().iter().any(|e| e == "rove://instances"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A script's HttpGet shows up as one debug line (for the console's debug
+    /// view) and never carries the query string, where loaders put keys.
+    #[test]
+    fn script_http_requests_are_logged_for_the_debug_view_without_keys() {
+        let Some(worker) = worker() else {
+            eprintln!("no rove-session-worker build; skipping");
+            return;
+        };
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let server = thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(_) if std::time::Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+                    Err(_) => return,
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\nprint('loaded')");
+        });
+        let emit: Emit = Arc::new(|_, _| {});
+        let dir = std::env::temp_dir().join(format!("rove-desktop-test-{}", uuid::Uuid::new_v4().simple()));
+        let manager = Manager::new(emit, worker, dir.join("handoff"));
+        let options = LaunchOptions { lightweight: false, physics: true, lua_memory_mib: 32, minutes: 1, auto_rejoin: false, endless: false };
+        let id = manager
+            .spawn(LaunchSpec { account_id: None, label: "sandbox".into(), sandbox: true, place_id: None, job_id: None,
+                private_link: None, game_name: Some("Local sandbox".into()), options }, None, None)
+            .unwrap();
+        wait("Luau readiness", || manager.views().iter().any(|v| v.id == id && v.luau_ready));
+        let url = format!("http://127.0.0.1:{port}/files/AbCdEf0123456789XyZ0123456789abcd/loader.lua?script_key=FAKE_SECRET_KEY");
+        manager.execute(&[id], &format!("local s = game:HttpGet('{url}'); print('got ' .. #s)"));
+        let expected = format!("http GET http://127.0.0.1:{port}/files/AbCdEf…/loader.lua?… → 200 OK · 15 B");
+        wait("the request's debug line", || {
+            manager.logs(Some(id), 500).iter().any(|l| l.level == "debug" && l.text.starts_with(&expected))
+        });
+        wait("the script's print", || manager.logs(Some(id), 500).iter().any(|l| l.text == "got 15"));
+        // The console's echo of the sent script is the user's own text; the
+        // client's own (debug) lines must never repeat a key from a URL.
+        let logs = manager.logs(Some(id), 500);
+        assert!(logs.iter().filter(|l| l.level == "debug").all(|l| !l.text.contains("FAKE_SECRET_KEY")), "a key reached the debug log");
+        manager.stop(&[id]);
+        wait("the client to end", || manager.views().iter().any(|v| v.id == id && v.ended_at.is_some()));
+        server.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 }
