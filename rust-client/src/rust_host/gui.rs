@@ -129,6 +129,16 @@ impl DisplayInfo {
         }
     }
 
+    /// TopbarSafeInsets when the host gives none: the area GuiService.TopbarInset
+    /// reports (right of the menu buttons, as tall as the topbar), as
+    /// left/top/right/bottom insets. HD Admin's and TopbarPlus's icons use it.
+    fn topbar_area_insets(&self) -> [f64; 4] {
+        let [width, height] = self.size.unwrap_or([0., 0.]);
+        let bar = self.core_insets[1];
+        let left = if bar > 0. { TOPBAR_MENU_WIDTH.min(width) } else { 0. };
+        [left, 0., 0., (height - bar).max(0.)]
+    }
+
     fn from_world(world: &world::World) -> Self {
         match world.snapshot.get("display") {
             Some(value) => Self::from_json(value),
@@ -1611,9 +1621,7 @@ fn compute_box_uncached(
                     0 => [0.; 4],
                     1 => display.device_insets,
                     2 => display.core_insets,
-                    3 => display
-                        .topbar_insets
-                        .ok_or_else(|| String::from("TopbarSafeInsets requires host topbar area"))?,
+                    3 => display.topbar_insets.unwrap_or_else(|| display.topbar_area_insets()),
                     _ => return Err("unknown ScreenInsets value".into()),
                 };
                 let c = display.core_insets;

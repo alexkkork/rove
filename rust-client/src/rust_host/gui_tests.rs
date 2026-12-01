@@ -1225,3 +1225,19 @@ fn projected_ui_constraints_and_page_table_layouts_do_not_materialize_node_wrapp
         );
     }
 }
+
+#[test]
+fn topbar_safe_insets_use_the_topbar_area_when_the_host_gives_none() {
+    // HD Admin's topbar icons (TopbarPlus) size a ScreenGui with
+    // ScreenInsets = TopbarSafeInsets; that used to error.
+    let (lua, _ctx, _sched) = setup_lua_gui_world();
+    lua.load(r#"
+        local s = Instance.new("ScreenGui", game:GetService("Players").tester.PlayerGui)
+        s.ScreenInsets = Enum.ScreenInsets.TopbarSafeInsets
+        local p, z = s.AbsolutePosition, s.AbsoluteSize
+        local inset = game:GetService("GuiService").TopbarInset
+        assert(z.X > 0, tostring(z))
+        assert(z.Y == inset.Height, tostring(z) .. " vs " .. tostring(inset))
+        assert(p.X + z.X <= 801, tostring(p)) -- the test display is 800 wide
+    "#).exec().unwrap();
+}
