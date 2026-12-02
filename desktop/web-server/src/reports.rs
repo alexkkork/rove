@@ -126,6 +126,33 @@ impl Reports {
         Ok(json!({"id": id}))
     }
 
+    /// Moves a report (and its status) to the other queue, e.g. a report from
+    /// the public button that the owner wants fixed right away.
+    pub fn set_priority(&self, id: &str, high: bool) -> Result<Value, String> {
+        let valid = id.split_once('-').is_some_and(|(at, tail)| {
+            !at.is_empty() && at.bytes().all(|b| b.is_ascii_digit()) && tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_hexdigit())
+        });
+        if !valid {
+            return Err("Unknown report".into());
+        }
+        let (from, to) = if high { ("low", "high") } else { ("high", "low") };
+        let src = self.dir.join(from).join(format!("{id}.json"));
+        let dst = self.dir.join(to).join(format!("{id}.json"));
+        if !src.exists() {
+            return if dst.exists() { Ok(json!({"id": id, "priority": to})) } else { Err("Unknown report".into()) };
+        }
+        let mut report: Value = std::fs::read(&src).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or("Unreadable report")?;
+        report["priority"] = json!(to);
+        report["promoted_at"] = json!(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0));
+        std::fs::write(&dst, serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?).map_err(|_| "Couldn't move the report".to_owned())?;
+        let _ = std::fs::remove_file(&src);
+        let status = src.with_extension("status.json");
+        if status.exists() {
+            let _ = std::fs::rename(&status, dst.with_extension("status.json"));
+        }
+        Ok(json!({"id": id, "priority": to}))
+    }
+
     /// Every report, newest first, with the status Claude wrote for it.
     pub fn list(&self) -> Value {
         let mut all = Vec::new();

@@ -508,6 +508,18 @@ async fn reports_send(AxState(app): AxState<Arc<App>>, ConnectInfo(peer): Connec
     }
 }
 
+/// POST /api/reports/priority {id, priority: "high"|"low"} (signed in).
+async fn reports_priority(AxState(app): AxState<Arc<App>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !app.reports.token_ok(reports_token(&headers)) {
+        return fail(StatusCode::UNAUTHORIZED, "signed-out");
+    }
+    let high = body["priority"].as_str() == Some("high");
+    match app.reports.set_priority(body["id"].as_str().unwrap_or(""), high) {
+        Ok(v) => ok(v),
+        Err(e) => fail(StatusCode::BAD_REQUEST, e),
+    }
+}
+
 /// GET /api/reports/list: every report and its status (signed in).
 async fn reports_list(AxState(app): AxState<Arc<App>>, headers: HeaderMap) -> Response {
     if !app.reports.token_ok(reports_token(&headers)) {
@@ -1414,6 +1426,7 @@ async fn main() {
         .route("/api/reports/login", post(reports_login))
         .route("/api/reports/send", post(reports_send))
         .route("/api/reports/list", get(reports_list))
+        .route("/api/reports/priority", post(reports_priority))
         .layer(RequestBodyLimitLayer::new(2 * 1024 * 1024))
         .merge(
             Router::new()
