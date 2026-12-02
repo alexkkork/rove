@@ -46,10 +46,13 @@ fn local_humanoid(ctx: &WorldRef, id: &str) -> bool {
 }
 
 /// Server-authoritative games (received Workspace.AuthorityMode Server, e.g.
-/// Crossroads) simulate the character on the server: there the server took
-/// none of these property changes from Rove (2 Dec 2026, real players' inputs
-/// reach other clients through instance-state records instead), so Rove sends
-/// none.
+/// Crossroads) simulate the character on the server from the players'
+/// InputActions (input_sender); the server's property filter
+/// (`sub_10501F460`) refuses these Humanoid properties (category 2) from
+/// clients there, and the Humanoid fields other clients receive as
+/// instance-state records are the server's own simulation (live 2 Dec 2026:
+/// MoveDirectionInternal (0, 0, -1) relayed for Rove while W was held). So
+/// Rove sends none of them.
 fn server_authority(ctx: &WorldRef) -> bool {
     let world = ctx.borrow();
     let Some(workspace) = world.nodes.class_ids("Workspace").into_iter().find(|id| world.nodes.is_live(id)) else {
@@ -102,9 +105,14 @@ pub(super) fn sit(ctx: &WorldRef, humanoid: &str, sit: bool) {
 }
 
 /// The local player moved its own (received) tool between its Backpack and
-/// character; the client replicates the Parent change.
+/// character; the client replicates the Parent change. RobloxPlayer's
+/// Humanoid:EquipTool (`sub_10307F11C`) has no server-authority branch, so this
+/// is sent in AuthorityMode Server places too; there the server's parent
+/// filter (`sub_10501FB98`) refuses client Parent changes (live Crossroads
+/// 2 Dec 2026: not relayed; the same change is relayed in client-authority
+/// Sword Fighting Tournament).
 pub(super) fn tool_parent(ctx: &WorldRef, tool: &str, parent: &str) {
-    if !ctx.borrow().nodes.get(tool).is_some_and(|t| t.server_owned) || server_authority(ctx) {
+    if !ctx.borrow().nodes.get(tool).is_some_and(|t| t.server_owned) {
         return;
     }
     let owned = in_local_character(ctx, tool) || {
@@ -191,7 +199,7 @@ pub(super) fn tool_event(ctx: &WorldRef, tool: &str, name: &str) {
 /// server picks it up (RobloxPlayer `sub_10307F11C`). Returns whether the
 /// request was queued.
 pub(super) fn server_equip_tool(ctx: &WorldRef, humanoid: &str, tool: &str) -> bool {
-    if !local_humanoid(ctx, humanoid) || server_authority(ctx) {
+    if !local_humanoid(ctx, humanoid) {
         return false;
     }
     let Some(types) = signature(ctx, "Humanoid", "ServerEquipTool") else { return false };
@@ -297,12 +305,17 @@ mod tests {
     }
 
     #[test]
-    fn server_authoritative_games_get_no_property_changes() {
+    fn server_authoritative_games_get_no_humanoid_property_changes() {
         let (lua, ctx) = world();
         let workspace = "workspace";
         world::set_engine_property(&ctx, workspace, "AuthorityMode", json!({"$enum":{"type":"AuthorityMode","value":0}}), None).unwrap();
         lua.load("local h = workspace.Mover.Humanoid h:Move(Vector3.new(1,0,0)) h.Sit = true h:EquipTool(game.Players.Mover.Backpack.Sword)").exec().unwrap();
-        assert!(rows(&ctx).is_empty());
+        let queued = rows(&ctx);
+        assert!(queued.iter().all(|r| r["node"] != "hum"), "{queued:?}");
+        // The client's equip itself has no server-authority branch
+        // (sub_10307F11C): the Backpack tool moves locally and its Parent
+        // change is sent as in any game (the server decides).
+        assert!(queued.iter().any(|r| r["node"] == "sword" && r["property"] == "Parent"), "{queued:?}");
     }
 
     #[test]
@@ -355,5 +368,32 @@ mod tests {
         // The equip itself still replicates its Parent changes (Sword in,
         // Held back to the Backpack).
         assert_eq!(rows(&ctx).iter().filter(|r| r["property"] == "Parent").count(), 2);
+    }
+
+    #[test]
+    fn another_players_move_direction_is_its_replicated_move_direction_internal() {
+        // RobloxPlayer reads Humanoid.MoveDirection and MoveDirectionInternal
+        // from the same field (sub_1004E9A44 / sub_1004E9A4C), so a client sees
+        // the direction another player's client (or, under server authority,
+        // the server) replicated. Live Crossroads/NDS 2 Dec 2026: Rove's
+        // observer received MoveDirectionInternal (0, 0, -1) but read zero.
+        let snapshot = json!({
+            "version": 1, "sequence": 0, "local_player": "player",
+            "services": {"Workspace": "workspace", "Players": "players"},
+            "nodes": [
+                {"id":"game","class_name":"DataModel","name":"game"},
+                {"id":"workspace","class_name":"Workspace","name":"Workspace","parent":"game"},
+                {"id":"players","class_name":"Players","name":"Players","parent":"game"},
+                {"id":"player","class_name":"Player","name":"Mover","parent":"players"},
+                {"id":"other","class_name":"Model","name":"Other","parent":"workspace"},
+                {"id":"other_hum","class_name":"Humanoid","name":"Humanoid","parent":"other",
+                 "properties":{"MoveDirectionInternal":{"$vector3":[0.0,0.0,-1.0]}}}
+            ]
+        });
+        let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&snapshot, None).unwrap()));
+        let lua = Lua::new();
+        install_bindings(&lua, &ctx).unwrap();
+        let ok: bool = lua.load("return workspace.Other.Humanoid.MoveDirection == Vector3.new(0, 0, -1)").eval().unwrap();
+        assert!(ok);
     }
 }

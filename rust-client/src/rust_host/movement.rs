@@ -677,8 +677,18 @@ fn queue_intent(lua: &Lua, ctx: &WorldRef, mut value: Json) -> mlua::Result<()> 
         .then(|| value.clone());
     array.push(value);
     drop(world);
-    if let Some(value) = target_control { move_to_target::accepted(lua, ctx, &value, sequence); }
-    if let Some((id, input)) = observation { humanoid_move_observation::apply(lua, ctx, &id, input, sequence)?; }
+    if let Some(value) = target_control {
+        move_to_target::accepted(lua, ctx, &value, sequence);
+        humanoid_move_observation::track_move_to(ctx, &value)?;
+    }
+    if let Some((id, input)) = observation {
+        // The ControlModule's per-frame Move(zero) leaves a MoveTo walking (the
+        // simulation ignores it), so it must not reset MoveDirection either:
+        // the simulation's feedback reports the MoveTo direction.
+        if input != [0.; 3] || !humanoid_move_observation::walking_to(ctx, &id) {
+            humanoid_move_observation::apply(lua, ctx, &id, input, sequence)?;
+        }
+    }
     Ok(())
 }
 

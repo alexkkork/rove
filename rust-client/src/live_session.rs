@@ -948,6 +948,8 @@ struct ReceivedWorld {
     remote_receive_error: Option<String>,
     prediction: LocalPrediction,
     own_character_children: crate::character_children::CharacterChildren,
+    /// The server's session-local network id (Terrain's NetworkOwnerV3).
+    server_network_owner: Option<u64>,
     owned_parts: crate::owned_part_poses::OwnedPartPoses,
     ready_owned_parts: Vec<(u64, Vec<u8>, u32)>,
     ready_physics_contacts: Vec<Vec<u8>>,
@@ -1060,6 +1062,7 @@ impl ReceivedWorld {
             remote_receive_error: None,
             prediction: LocalPrediction::default(),
             own_character_children: crate::character_children::CharacterChildren::default(),
+            server_network_owner: None,
             owned_parts: crate::owned_part_poses::OwnedPartPoses::default(),
             ready_owned_parts: Vec::new(),
             ready_physics_contacts: Vec::new(),
@@ -1753,10 +1756,24 @@ impl ReceivedWorld {
             return Ok(None);
         };
         let stage = Instant::now();
+        // NetworkOwnerV3 is a session-local network id, not the Guid scope:
+        // the server's is Terrain's owner and this client's is the one its own
+        // character root carries once the server grants it (NDS 2 Dec 2026:
+        // own root 129/130, Terrain 2, other players' roots 3). Comparing
+        // owners with the scope rejected every owned part as
+        // "ownership_not_current". u64::MAX (no id yet) matches no owner.
+        let local_owner = local_network_owner(
+            &view,
+            &player,
+            &mut self.own_character_children,
+            &self.rpc_class_parents,
+            &mut self.server_network_owner,
+        )
+        .unwrap_or(u64::MAX);
         let simulated = self.owned_parts.advance(
             &view,
             &self.rpc_class_parents,
-            scope,
+            local_owner,
             self.core.instance_state_report()["legacy_pv_enabled"].as_bool() == Some(true),
             self.prediction_started.elapsed().as_secs_f64(),
         );
@@ -2662,6 +2679,37 @@ fn locate_character_root(
 
 /// Resolve the local player's character, falling back to a Workspace model
 /// whose name matches the player when the reference has not arrived yet.
+/// This client's session-local network id: the owner the server gave its own
+/// character root, unless that is the server itself (Terrain's owner).
+fn local_network_owner(
+    view: &rove_client_core::world::WorldView,
+    player: &str,
+    children: &mut crate::character_children::CharacterChildren,
+    parents: &HashMap<String, String>,
+    server_owner: &mut Option<u64>,
+) -> Option<u64> {
+    let character = locate_character(view, player)?;
+    let kids = children.get(view, &character);
+    let root = locate_character_root(view, &character, kids, Some(parents))?;
+    let owner = network_owner_id(view, &root)?;
+    if server_owner.is_none() {
+        let workspace = view.parent(&character)?;
+        *server_owner = view
+            .child_nodes(workspace)
+            .into_iter()
+            .find(|node| node.class_name() == "Terrain")
+            .and_then(|terrain| network_owner_id(view, terrain.id()));
+    }
+    (server_owner.is_some() && Some(owner) != *server_owner).then_some(owner)
+}
+
+fn network_owner_id(view: &rove_client_core::world::WorldView, id: &str) -> Option<u64> {
+    view.read_only_node(id)?
+        .property_f64("NetworkOwnerV3")
+        .filter(|v| v.is_finite() && *v >= 0.0 && v.fract() == 0.0 && *v <= u32::MAX as f64)
+        .map(|v| v as u64)
+}
+
 fn locate_character(
     view: &rove_client_core::world::WorldView,
     player_id: &str,
@@ -5463,6 +5511,38 @@ mod runtime_tests {
             assert_eq!(report["last_applied_sequence"], 4);
             assert_eq!(report["unapplied_queue_records"], 0);
         }
+    }
+
+    #[test]
+    fn local_network_owner_is_the_id_the_server_gave_the_own_root() {
+        // NetworkOwnerV3 is a session-local id (live NDS 2 Dec 2026: own root
+        // 129, Terrain 2, other players' roots 3), never the Guid scope.
+        let world = |root_owner: u64| {
+            rove_client_core::world::WorldStore::from_snapshot(&json!({
+                "version": 1, "sequence": 1,
+                "nodes": [
+                    {"id": "1:1", "class_name": "Workspace", "parent": null, "properties": {}},
+                    {"id": "1:9", "class_name": "Terrain", "parent": "1:1", "properties": {"NetworkOwnerV3": 2}},
+                    {"id": "1:5", "class_name": "Player", "name": "Mover", "parent": null,
+                     "properties": {"Character": {"$ref": "1:2"}}},
+                    {"id": "1:2", "class_name": "Model", "name": "Mover", "parent": "1:1", "properties": {}},
+                    {"id": "1:3", "class_name": "Humanoid", "parent": "1:2", "properties": {}},
+                    {"id": "1:4", "class_name": "Part", "name": "HumanoidRootPart", "parent": "1:2",
+                     "properties": {"NetworkOwnerV3": root_owner}}
+                ]
+            }))
+            .unwrap()
+        };
+        let parents = HashMap::from([("Part".to_owned(), "BasePart".to_owned())]);
+        let mut children = crate::character_children::CharacterChildren::default();
+        let mut server = None;
+        let owned = world(129);
+        assert_eq!(local_network_owner(&owned.view(), "1:5", &mut children, &parents, &mut server), Some(129));
+        assert_eq!(server, Some(2));
+        // Still server-owned (spawn, anchored): no id of ours yet.
+        let mut children = crate::character_children::CharacterChildren::default();
+        let unowned = world(2);
+        assert_eq!(local_network_owner(&unowned.view(), "1:5", &mut children, &parents, &mut server), None);
     }
 
     #[test]

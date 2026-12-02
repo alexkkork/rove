@@ -208,6 +208,7 @@ fn commit(lua: &Lua, ctx: &WorldRef, o: &Observation<'_>) -> mlua::Result<()> {
             .and_then(Json::as_u64).unwrap_or(0);
         if sequence > cursor {
             world::set_engine_property(ctx, o.id, "__HumanoidMoveToFeedback", json!(sequence), None)?;
+            humanoid_move_observation::end_move_to(ctx, o.id)?;
             signals::fire(lua, ctx, o.id, "MoveToFinished",
                 MultiValue::from_vec(vec![Value::Boolean(reached)]))?;
         }

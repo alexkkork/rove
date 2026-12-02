@@ -768,3 +768,46 @@ fn physics_feedback_replicates_state_and_move_direction_and_takeoff_clears_jump(
     assert_eq!(value("JumpReplicate"), Some(json!(false)));
     assert_eq!(value("MoveDirectionInternal"), Some(json!({"$vector3":[0.0,0.0,-1.0]})));
 }
+
+#[test]
+fn move_to_reports_its_walking_direction_through_the_per_frame_zero_move() {
+    // Roblox: Humanoid.MoveDirection is the MoveTo direction while the MoveTo
+    // walks; the default ControlModule's Move(zero) each frame neither cancels
+    // the MoveTo nor resets MoveDirection (live NDS 2 Dec 2026: Rove's stayed
+    // zero while its MoveTo walked 19 studs, and MoveDirectionInternal zero was
+    // what the server relayed).
+    let (lua, world) = runtime();
+    lua.load("local h=game:GetService('Players'):FindFirstChild('LocalPlayer').Character:FindFirstChildOfClass('Humanoid')
+        h:MoveTo(Vector3.new(0, 0, -50)) h:Move(Vector3.zero) h:Move(Vector3.zero)").exec().unwrap();
+    let cursor = world.borrow().effects["movement_intents"].as_array().unwrap().last().unwrap()["sequence"].as_u64().unwrap();
+    let feedback = |input: [f64; 3], sequence: u64| json!({"humanoid_id":"hum","running_speed":16.0,
+        "move_input":input,"move_sequence":sequence});
+    // The simulation consumed the MoveTo (and one Move(zero)) and walks it.
+    super::apply_physics_feedback(&lua, &world, &feedback([0.0, 0.0, -1.0], cursor - 1)).unwrap();
+    let direction = || world::get_property(&world, "hum", "MoveDirection").unwrap();
+    assert_eq!(direction(), json!({"$vector3":[0.0,0.0,-1.0]}));
+    // Another frame's Move(zero) leaves it walking.
+    lua.load("game:GetService('Players'):FindFirstChild('LocalPlayer').Character.Humanoid:Move(Vector3.zero)").exec().unwrap();
+    assert_eq!(direction(), json!({"$vector3":[0.0,0.0,-1.0]}));
+    let sent: Vec<serde_json::Value> = world.borrow().effects["remote_server_events"].as_array().unwrap()
+        .iter().filter(|r| r["property"] == "MoveDirectionInternal").cloned().collect();
+    assert_eq!(sent.last().unwrap()["value"], json!({"$vector3":[0.0,0.0,-1.0]}));
+    // Arrival: the simulation stops and MoveToFinished fires; zero again.
+    let mut done = feedback([0.0, 0.0, 0.0], cursor + 1);
+    done["move_to_finished"] = json!([{"sequence": cursor - 2, "reached": true}]);
+    super::apply_physics_feedback(&lua, &world, &done).unwrap();
+    assert_eq!(direction(), json!({"$vector3":[0.0,0.0,0.0]}));
+    // Without an active MoveTo a zero Move is the input again.
+    lua.load("local h=game:GetService('Players'):FindFirstChild('LocalPlayer').Character.Humanoid
+        h:Move(Vector3.new(1,0,0)) assert(h.MoveDirection == Vector3.new(1,0,0))
+        h:Move(Vector3.zero) assert(h.MoveDirection == Vector3.zero)").exec().unwrap();
+}
+
+#[test]
+fn real_move_input_ends_a_move_to_for_move_direction() {
+    let (lua, _world) = runtime();
+    lua.load("local h=game:GetService('Players'):FindFirstChild('LocalPlayer').Character.Humanoid
+        h:MoveTo(Vector3.new(0, 0, -50))
+        h:Move(Vector3.new(0, 0, 1)) assert(h.MoveDirection == Vector3.new(0, 0, 1))
+        h:Move(Vector3.zero) assert(h.MoveDirection == Vector3.zero)").exec().unwrap();
+}

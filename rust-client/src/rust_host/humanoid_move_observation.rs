@@ -46,6 +46,53 @@ pub(super) fn apply(lua: &Lua, ctx: &WorldRef, id: &str, input: [f64; 3], sequen
     Ok(())
 }
 
+/// Engine-side marker of a MoveTo the simulation is still walking.
+const MOVE_TO_ACTIVE: &str = "__HumanoidMoveToActive";
+
+/// Roblox's Humanoid.MoveDirection is the direction the Humanoid walks,
+/// MoveTo included (the default ControlModule's Move(zero) each frame does not
+/// cancel a MoveTo). MoveTo marks the Humanoid walking; real Move input, a
+/// cancel (WalkToPoint/WalkToPart edits) or MoveToFinished ends it.
+pub(super) fn track_move_to(ctx: &WorldRef, intent: &Json) -> mlua::Result<()> {
+    let Some(id) = intent["instance_id"].as_str() else { return Ok(()) };
+    match intent["kind"].as_str() {
+        // The live simulation walks only the local character; other
+        // Humanoids' MoveTo runs in the VM's own physics, which sets their
+        // MoveDirection itself.
+        Some("MoveTo") if world::is_a(ctx, id, "Humanoid") && local_character_humanoid(ctx, id) => {
+            world::set_engine_property(ctx, id, MOVE_TO_ACTIVE, json!(true), None)?;
+        }
+        Some("CancelMoveTo") => end_move_to(ctx, id)?,
+        Some("Move") => {
+            if let Some((humanoid, input)) = from_intent(ctx, intent)? {
+                if input != [0.; 3] { end_move_to(ctx, &humanoid)?; }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn local_character_humanoid(ctx: &WorldRef, id: &str) -> bool {
+    let Some(player) = ctx.borrow().snapshot["local_player"].as_str().map(str::to_owned) else { return false };
+    let character = property(ctx, &player, "Character").ok()
+        .and_then(|v| v["$ref"].as_str().map(str::to_owned));
+    character.is_some() && ctx.borrow().nodes.parent(id).flatten() == character
+}
+
+pub(super) fn end_move_to(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
+    if walking_to(ctx, id) {
+        world::set_engine_property(ctx, id, MOVE_TO_ACTIVE, json!(false), None)?;
+    }
+    Ok(())
+}
+
+pub(super) fn walking_to(ctx: &WorldRef, id: &str) -> bool {
+    ctx.borrow().nodes.get(id)
+        .and_then(|node| node.local_overrides.get(MOVE_TO_ACTIVE))
+        .and_then(Json::as_bool) == Some(true)
+}
+
 fn velocity(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     if !args.is_empty() { return Err(err("GetMoveVelocity expects no arguments")); }
     let input = match property(ctx, id, "__HumanoidMoveInput") {

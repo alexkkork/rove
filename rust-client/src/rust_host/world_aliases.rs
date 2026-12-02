@@ -7,6 +7,7 @@ pub(crate) fn from_wire(class: &str, key: &str, value: &Value) -> Result<Option<
             .ok_or_else(|| "received archivable must be a boolean".into()),
         (_, "Color3uint8") if is_part(class) => Ok(Some(color3uint8(value)?)),
         (_, "CollisionGroupReplicate") if is_part(class) => Ok(Some(collision_group(value)?)),
+        ("Humanoid", "MoveDirectionInternal") => Ok(Some(value.clone())),
         _ => Ok(None),
     }
 }
@@ -125,6 +126,7 @@ fn is_part(class: &str) -> bool {
 }
 pub(crate) fn canonical_key(class: &str, wire_key: &str) -> Option<&'static str> {
     if wire_key == "archivable" { return Some("Archivable"); }
+    if class == "Humanoid" && wire_key == "MoveDirectionInternal" { return Some("MoveDirection"); }
     let key = match wire_key {
         "Color3uint8" => "Color",
         "CollisionGroupReplicate" => "CollisionGroup",
@@ -132,8 +134,13 @@ pub(crate) fn canonical_key(class: &str, wire_key: &str) -> Option<&'static str>
     };
     is_part(class).then_some(key)
 }
+/// Humanoid.MoveDirection and the replicated MoveDirectionInternal are one
+/// field in RobloxPlayer (both getters read Humanoid+140: `sub_1004E9A44`,
+/// `sub_1004E9A4C`), so another player's Humanoid reads the direction its
+/// owner (or, in server-authority places, the server) replicated.
 pub(crate) fn wire_key(class: &str, public_key: &str) -> Option<&'static str> {
     if public_key == "Archivable" { return Some("archivable"); }
+    if class == "Humanoid" && public_key == "MoveDirection" { return Some("MoveDirectionInternal"); }
     let key = match public_key {
         "Color" => "Color3uint8",
         "CollisionGroup" => "CollisionGroupReplicate",
