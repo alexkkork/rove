@@ -1089,7 +1089,9 @@ pub fn has_capability(lua: &Lua, capability: &str) -> bool {
         "Plugin" => matches!(identity, 1 | 3 | 4 | 5 | 6 | 7 | 8),
         "LocalUser" => matches!(identity, 1 | 3 | 4 | 6 | 7 | 8),
         "RobloxScript" => matches!(identity, 3 | 6 | 7 | 8),
-        "WritePlayer" | "RobloxEngine" | "NotAccessible" => matches!(identity, 7 | 8),
+        // InternalTest: Roblox's test-only members (RunService.FrameNumber, Stats
+        // memory-category methods); game scripts lack it (checked on a server).
+        "WritePlayer" | "RobloxEngine" | "NotAccessible" | "InternalTest" => matches!(identity, 7 | 8),
         _ => false,
     }
 }

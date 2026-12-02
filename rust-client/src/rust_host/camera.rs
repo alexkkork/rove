@@ -273,10 +273,28 @@ pub(crate) fn refresh_after_delta(
 // Bootstrap it when Workspace first arrives, preserving any explicit camera
 // reference (including references whose target has not arrived yet).
 fn initialize_client_camera(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    create_client_camera(lua, ctx, false)
+}
+
+// Roblox (checked on a server): after `CurrentCamera = nil` or destroying the current
+// camera, CurrentCamera reads nil / the dead camera until the engine assigns a new
+// Camera in the Workspace a frame later. A camera outside the Workspace (unparented,
+// in a Folder or a ViewportFrame) stays current. A reference to a camera that has not
+// arrived yet is left alone.
+fn create_client_camera(lua: &Lua, ctx: &WorldRef, replace_lost: bool) -> mlua::Result<()> {
     let workspace = ctx.borrow().services.get("Workspace").cloned();
     let Some(workspace) = workspace else { return Ok(()); };
-    if world::get_property(ctx, &workspace, "CurrentCamera").is_ok() {
-        return Ok(());
+    if let Ok(current) = world::get_property(ctx, &workspace, "CurrentCamera") {
+        let lost = match current.get("$ref").and_then(Json::as_str) {
+            Some(id) => {
+                let w = ctx.borrow();
+                w.nodes.parent(id).is_some() && !w.nodes.is_live(id)
+            }
+            None => current.is_null(),
+        };
+        if !replace_lost || !lost || !ctx.borrow().nodes.is_live(&workspace) {
+            return Ok(());
+        }
     }
     if !world::is_a(ctx, &workspace, "Workspace") {
         return Ok(());
@@ -295,6 +313,12 @@ fn initialize_client_camera(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     )?;
     let reference = values::to_json(lua, &camera)?;
     world::set_property(lua, ctx, &workspace, "CurrentCamera", reference)
+}
+
+/// Called once a frame (outside Actor VMs): a CurrentCamera set to nil or destroyed is
+/// replaced by a new Workspace camera, as the Roblox engine does a frame later.
+pub(crate) fn ensure_current_camera(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    create_client_camera(lua, ctx, true)
 }
 
 fn update_surface(ctx: &WorldRef, supplied_fov: &[&str]) -> mlua::Result<Vec<(String, String)>> {

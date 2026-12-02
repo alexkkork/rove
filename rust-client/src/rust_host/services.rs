@@ -5362,13 +5362,8 @@ fn user_game_settings(ctx: &WorldRef, id: &str) -> mlua::Result<String> {
     Ok(id.to_owned())
 }
 
-fn game_settings_int(_lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+fn game_settings_int(_lua: &Lua, ctx: &WorldRef, id: &str, _args: MultiValue) -> mlua::Result<MultiValue> {
     let id = user_game_settings(ctx, id)?;
-    if !args.is_empty() {
-        return Err(mlua::Error::RuntimeError(
-            "GetCameraYInvertValue takes no arguments".into(),
-        ));
-    }
     let invert = ctx
         .borrow()
         .nodes
@@ -5376,8 +5371,10 @@ fn game_settings_int(_lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> 
         .and_then(|n| n.properties.get("CameraYInverted"))
         .and_then(Json::as_bool)
         .unwrap_or(false);
-    // 0 = normal, 1 = inverted, 2 = user choice unpinned.
-    Ok(MultiValue::from_vec(vec![Value::Integer(if invert { 1 } else { 0 })]))
+    // A multiplier for the camera's vertical input: 1 normally, -1 inverted
+    // (Roblox's CameraInput builds Vector2.new(1, GetCameraYInvertValue());
+    // a server answers 1). Extra arguments are ignored, as on Roblox.
+    Ok(MultiValue::from_vec(vec![Value::Integer(if invert { -1 } else { 1 })]))
 }
 fn game_settings_cap(_l: &Lua, _c: &WorldRef, _i: &str, _a: MultiValue) -> mlua::Result<MultiValue> {
     // Headless runtime is uncapped; report the engine's default 60 cap.
@@ -5388,6 +5385,15 @@ fn game_settings_true(lua: &Lua, _c: &WorldRef, _i: &str, _a: MultiValue) -> mlu
     Ok(MultiValue::from_vec(vec![Value::Boolean(true)]))
 }
 fn game_settings_false(_l: &Lua, _c: &WorldRef, _i: &str, _a: MultiValue) -> mlua::Result<MultiValue> {
+    Ok(MultiValue::from_vec(vec![Value::Boolean(false)]))
+}
+/// Roblox (checked on a server): false for an onboarding this client never finished
+/// (a desktop client has not done the touch "DynamicThumbstick" one); the id is
+/// required ("Argument 1 missing or nil").
+fn game_settings_onboarding(_l: &Lua, _c: &WorldRef, _i: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    if matches!(args.front(), None | Some(Value::Nil)) {
+        return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()));
+    }
     Ok(MultiValue::from_vec(vec![Value::Boolean(false)]))
 }
 fn game_settings_fullscreen(_l: &Lua, _c: &WorldRef, _i: &str, _a: MultiValue) -> mlua::Result<MultiValue> {
@@ -6599,6 +6605,37 @@ fn teleport_service_readonly_setter(
 fn workspace_is_live(ctx: &WorldRef, id: &str) -> bool {
     let world = ctx.borrow();
     world.nodes.class_name(id) == Some("Workspace") && world.nodes.is_live(id)
+}
+
+/// Stats.InstanceCount and Stats.PrimitivesCount from the world this client holds.
+/// Roblox (checked on a server): InstanceCount counts the instances in memory (4844 in
+/// a baseplate place) and PrimitivesCount the parts in the Workspace (3 there:
+/// Baseplate, SpawnLocation and Terrain); a constant 0 never happens in a game.
+fn stats_count_getter(_lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {
+    let world = ctx.borrow();
+    if world.nodes.class_name(id) != Some("Stats") {
+        return Ok(None);
+    }
+    let count = match key {
+        "InstanceCount" => world
+            .nodes
+            .matching_class_ids(|_| true)
+            .filter(|node| world.nodes.is_live(node))
+            .count(),
+        "PrimitivesCount" => {
+            let Some(workspace) = world.services.get("Workspace").cloned() else {
+                return Ok(Some(Value::Integer(0)));
+            };
+            world
+                .nodes
+                .matching_class_ids(|cls| crate::engine_classes::static_class_is_a(cls, "BasePart"))
+                .take(MAX_AWAKE_SCAN_NODES)
+                .filter(|part| world.nodes.is_live(part) && is_live_descendant_of(&world, part, &workspace))
+                .count()
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(Value::Integer(count as i64)))
 }
 
 fn is_live_descendant_of(world: &world::World, node_id: &str, ancestor_id: &str) -> bool {
@@ -8975,6 +9012,9 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         world::register_method(ctx, "StarterGui", name, method);
     }
     world::register_keyed_getter(ctx, "CoreGuiChangedSignal", starter_gui_signal_getter);
+    for key in ["InstanceCount", "PrimitivesCount"] {
+        world::register_keyed_getter(ctx, key, stats_count_getter);
+    }
     world::register_method(
         ctx,
         "TextService",
@@ -9144,7 +9184,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     for (name, method) in [
         ("GetCameraYInvertValue", game_settings_int as world::Method),
         ("GetDefaultFramerateCap", game_settings_cap),
-        ("GetOnboardingCompleted", game_settings_true),
+        ("GetOnboardingCompleted", game_settings_onboarding),
         ("GetTutorialState", game_settings_true),
         ("InFullScreen", game_settings_fullscreen),
         ("InStudioMode", game_settings_false),
@@ -9175,6 +9215,13 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         lua.globals().set(
             name,
             lua.create_function(move |lua, args: MultiValue| {
+                // Roblox (checked on a server): a game script may call neither:
+                // "The current thread cannot call 'settings' (lacking capability Plugin)".
+                if !super::scheduler::has_capability(lua, "Plugin") {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "The current thread cannot call '{name}' (lacking capability Plugin)"
+                    )));
+                }
                 if !args.is_empty() {
                     return Err(mlua::Error::RuntimeError(format!(
                         "{name} takes no arguments"

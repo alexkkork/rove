@@ -536,6 +536,27 @@ function M.Path2DGetBoundingRect(path, id)
     return Rect.new(f32(minX - pad), f32(minY - pad), f32(maxX + pad), f32(maxY + pad))
 end
 
+-- Client answers a headless client still gives (checked on a Roblox server):
+-- Camera:GetPanSpeed()/GetTiltSpeed() are 0, the inspect menu starts enabled,
+-- the emotes menu closed, the audio listener is the camera, and with no tool
+-- equipped the tool icon is "".
+local inspectMenuEnabled = true
+function M.ZeroSpeed() return 0 end
+function M.GetInspectMenuEnabled() return inspectMenuEnabled end
+function M.SetInspectMenuEnabled(_, enabled)
+    if enabled == nil then
+        error("Argument 1 missing or nil", 0)
+    end
+    inspectMenuEnabled = enabled and true or false
+end
+function M.GetListener() return Enum.ListenerType.Camera, nil end
+function M.GetCurrentLocalToolIcon()
+    local player = game:GetService("Players").LocalPlayer
+    local character = player and player.Character
+    local tool = character and character:FindFirstChildOfClass("Tool")
+    return tool and tool.TextureId or ""
+end
+
 function M.NumPlayers(players)
     return #players:GetPlayers()
 end
@@ -612,6 +633,11 @@ compat_method!(nothing, "Nothing");
 compat_method!(play_emote, "PlayEmote");
 compat_method!(relative_velocity_at_floor, "GetRelativeVelocityAtFloor");
 compat_method!(get_camera_state, "GetCameraState");
+compat_method!(zero_speed, "ZeroSpeed");
+compat_method!(get_inspect_menu_enabled, "GetInspectMenuEnabled");
+compat_method!(set_inspect_menu_enabled, "SetInspectMenuEnabled");
+compat_method!(get_listener, "GetListener");
+compat_method!(get_current_local_tool_icon, "GetCurrentLocalToolIcon");
 
 fn num_players(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value>> {
     if ctx.borrow().nodes.class_name(id) != Some("Players") {
@@ -635,13 +661,17 @@ fn stats_total_memory(_: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::Re
 }
 /// Per-tag memory (Enum.DeveloperMemoryTag): Luau heap for LuaHeap, a share
 /// of the total for the rest.
+/// The tag is a reflection enum cast (checked on a server): an item, its value (2.5
+/// truncates) or its exact name; nil is "Argument 1 missing or nil", anything else
+/// "Unable to cast <type> to DeveloperMemoryTag".
 fn stats_memory_for_tag(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
-    let tag = args.front().cloned().unwrap_or(Value::Nil);
-    let name = match &tag {
-        Value::UserData(ud) => mlua::ObjectLike::get::<String>(ud, "Name").unwrap_or_default(),
-        Value::String(s) => s.to_string_lossy().to_string(),
-        _ => return Err(mlua::Error::RuntimeError("Unable to cast value to Enum.DeveloperMemoryTag".into())),
-    };
+    let value = super::enums::cast_enum_arg(lua, "DeveloperMemoryTag", args.front(), 1)?;
+    let name = super::enums::catalog_items("DeveloperMemoryTag")
+        .unwrap_or_default()
+        .into_iter()
+        .find(|(_, v)| *v == value)
+        .map(|(name, _)| name)
+        .unwrap_or_default();
     let mb = match name.as_str() {
         "LuaHeap" | "Script" => lua.used_memory() as f64 / (1024.0 * 1024.0),
         "Internal" => resident_mb() * 0.4,
@@ -675,6 +705,12 @@ pub(super) fn install(ctx: &WorldRef) {
     }
     world::register_method(ctx, "Humanoid", "GetRelativeVelocityAtFloor", relative_velocity_at_floor);
     world::register_method(ctx, "Player", "GetCameraState", get_camera_state);
+    world::register_method(ctx, "Camera", "GetPanSpeed", zero_speed);
+    world::register_method(ctx, "Camera", "GetTiltSpeed", zero_speed);
+    world::register_method(ctx, "GuiService", "GetInspectMenuEnabled", get_inspect_menu_enabled);
+    world::register_method(ctx, "GuiService", "SetInspectMenuEnabled", set_inspect_menu_enabled);
+    world::register_method(ctx, "SoundService", "GetListener", get_listener);
+    world::register_method(ctx, "ContextActionService", "GetCurrentLocalToolIcon", get_current_local_tool_icon);
     world::register_method(ctx, "Stats", "GetTotalMemoryUsageMb", stats_total_memory);
     world::register_method(ctx, "Stats", "GetMemoryUsageMbForTag", stats_memory_for_tag);
     for (name, method) in [
@@ -721,6 +757,9 @@ pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
         ("UserInputService", "UserHeadCFrame") => identity,
         ("PlayerGui", "SelectionImageObject") => Json::Null,
         ("LocalizationService", "RobloxLocaleId" | "SystemLocaleId") => json!("en-us"),
+        // Measured on a Roblox server (no VR device): input is the head, follow cam on.
+        ("VRService", "GuiInputUserCFrame") => json!({"$enum":{"type":"UserCFrame","name":"Head","value":0}}),
+        ("VRService", "ThirdPersonFollowCamEnabled") => json!(true),
         ("Tool", "TextureId") => json!(""),
         ("Script" | "LocalScript", "RunContext") => json!({"$enum":{"type":"RunContext","name":"Legacy","value":0}}),
         ("LocalizationService", "ForcePlayModeGameLocaleId" | "ForcePlayModeRobloxLocaleId") => json!(""),

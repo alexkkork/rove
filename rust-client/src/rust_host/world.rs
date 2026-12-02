@@ -8712,6 +8712,9 @@ fn register_effect_methods(ctx: &WorldRef) {
     register_method_if_missing(ctx, "UserInputService", "GetGamepadState", empty_list);
     register_method_if_missing(ctx, "UserInputService", "GetGamepadConnected", always_false);
     register_method_if_missing(ctx, "UserInputService", "GamepadSupports", always_false);
+    // Roblox (checked on a server): no gamepad button is down; the emotes menu is closed.
+    register_method_if_missing(ctx, "UserInputService", "IsGamepadButtonDown", always_false);
+    register_method_if_missing(ctx, "GuiService", "GetEmotesMenuOpen", always_false);
     register_method_if_missing(ctx, "UserInputService", "GetImageForKeyCode", empty_string);
     register_method_if_missing(ctx, "UserInputService", "GetStringForKeyCode", uis_string_for_keycode);
     register_method_if_missing(ctx, "Humanoid", "GetLimb", humanoid_get_limb);

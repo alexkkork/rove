@@ -1,7 +1,40 @@
 //! A shared frame order for the root VM and Actor VMs.
 #[path = "local_physics.rs"]
 pub(crate) mod local_physics;
-pub(crate) use local_physics::install_world;
+
+/// The last frame's measured times (seconds), read by Stats.FrameTime, HeartbeatTime
+/// and PhysicsStepTime and their *Ms twins. Roblox measures these every frame (a
+/// server read 0.12 ms then 0.11 ms for HeartbeatTime); constants never happen there.
+#[derive(Clone, Copy, Default)]
+struct FrameStats {
+    frame: f64,
+    heartbeat: f64,
+    physics: f64,
+}
+
+pub(crate) fn install_world(ctx: &world::WorldRef) {
+    local_physics::install_world(ctx);
+    for key in ["FrameTime", "HeartbeatTime", "HeartbeatTimeMs", "PhysicsStepTime", "PhysicsStepTimeMs"] {
+        world::register_keyed_getter(ctx, key, frame_stat);
+    }
+}
+
+fn frame_stat(lua: &Lua, ctx: &world::WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {
+    if ctx.borrow().nodes.class_name(id) != Some("Stats") {
+        return Ok(None);
+    }
+    let Some(stats) = lua.app_data_ref::<FrameStats>().map(|s| *s) else {
+        return Ok(None);
+    };
+    Ok(Some(Value::Number(match key {
+        "FrameTime" => stats.frame,
+        "HeartbeatTime" => stats.heartbeat,
+        "HeartbeatTimeMs" => stats.heartbeat * 1000.0,
+        "PhysicsStepTime" => stats.physics,
+        "PhysicsStepTimeMs" => stats.physics * 1000.0,
+        _ => return Ok(None),
+    })))
+}
 
 use super::{movement, playback, scheduler, signals, world};
 use mlua::{Lua, MultiValue, Thread, Value};
@@ -148,9 +181,13 @@ pub(crate) fn step(
     });
     let callbacks = RefCell::new(Vec::new());
     let stage = Instant::now();
+    let frame_started = stage;
     super::bindables::prune_inactive_callers(lua);
     super::remotes::prune_inactive_callers(lua, ctx)?;
     world::resolve_instance_handle_waiters(lua, ctx)?;
+    if !world::uses_actor_namespace(ctx) {
+        super::camera::ensure_current_camera(lua, ctx)?;
+    }
     let service = ctx.borrow().services.get("RunService").cloned();
     let fire = |events: &[&str]| -> mlua::Result<()> {
         if let Some(id) = &service {
@@ -191,7 +228,9 @@ pub(crate) fn step(
         fire(&["PreSimulation", "Stepped"])
     })?;
     observe(lua, "pre_simulation", stage);
+    let physics_started = Instant::now();
     local_physics::step_auto(lua, ctx, elapsed)?;
+    let physics_time = physics_started.elapsed().as_secs_f64();
     let stage = Instant::now();
     movement::flush_joint_poses(lua, ctx)?;
     observe(lua, "joints", stage);
@@ -217,6 +256,11 @@ pub(crate) fn step(
         result.preempted += phase.preempted;
         result.errors.extend(phase.errors);
     }
+    lua.set_app_data(FrameStats {
+        frame: elapsed,
+        heartbeat: frame_started.elapsed().as_secs_f64(),
+        physics: physics_time,
+    });
     lua.set_app_data(FrameAdmission { callbacks: callbacks.into_inner(), elapsed: 0.0, credit });
     Ok(result)
 }

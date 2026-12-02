@@ -229,6 +229,7 @@ fn level_capability(level: u8) -> Option<&'static str> {
         4 => Some("RobloxEngine"),
         5 => Some("NotAccessible"),
         6 => Some("WritePlayer"),
+        7 => Some("InternalTest"),
         _ => None,
     }
 }
@@ -1078,6 +1079,7 @@ fn permit(lua: &Lua, level: u8) -> mlua::Result<Option<AnyUserData>> {
         3 => SecurityCapabilities::named("RobloxScript"),
         4 => SecurityCapabilities::named("RobloxEngine"),
         6 => SecurityCapabilities::named("WritePlayer"),
+        7 => SecurityCapabilities::named("InternalTest"),
         _ => return Ok(None),
     };
     lua.create_userdata(set).map(Some)

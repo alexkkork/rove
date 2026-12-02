@@ -2212,7 +2212,7 @@ fn refresh_mouse_pick(lua: &Lua, ctx: &WorldRef) {
         return;
     };
     let exclude = vec![];
-    let pick = super::geometry::pick_ray(ctx, &workspace, origin, direction, 5_000., &exclude)
+    let pick = super::geometry::pick_ray(ctx, &workspace, origin, direction, MOUSE_RAY_LENGTH, &exclude)
         .ok()
         .flatten();
     let s = match state(lua) {
@@ -2316,8 +2316,20 @@ fn player_mouse_getter(
             if !enabled {
                 return Ok(Some(super::values::from_json(lua, &mouse_frame([0.; 3]))?));
             }
-            let position = pick.as_ref().map(|p| p.position).unwrap_or([0.; 3]);
-            mouse_frame(position)
+            let ray = super::camera::current_camera(ctx).and_then(|camera| {
+                super::camera::screen_ray(lua, ctx, &camera, [mouse[0] as f64, mouse[1] as f64], false).ok()
+            });
+            match ray {
+                Some((origin, direction)) => {
+                    let position = pick.as_ref().map(|p| p.position).unwrap_or([
+                        origin[0] + direction[0] * MOUSE_RAY_LENGTH,
+                        origin[1] + direction[1] * MOUSE_RAY_LENGTH,
+                        origin[2] + direction[2] * MOUSE_RAY_LENGTH,
+                    ]);
+                    mouse_look_frame(position, direction)
+                }
+                None => mouse_frame(pick.as_ref().map(|p| p.position).unwrap_or([0.; 3])),
+            }
         }
         "Origin" => {
             let Some(camera) = super::camera::current_camera(ctx) else {
@@ -2330,7 +2342,7 @@ fn player_mouse_getter(
                 [mouse[0] as f64, mouse[1] as f64],
                 false,
             ) {
-                Ok((origin, _)) => mouse_frame(origin),
+                Ok((origin, direction)) => mouse_look_frame(origin, direction),
                 Err(_) => mouse_frame([0.; 3]),
             }
         }
@@ -2380,6 +2392,39 @@ fn player_mouse_getter(
 
 fn mouse_frame(position: [f64; 3]) -> Json {
     json!({"$cframe":{"position":position,"rotation":[1.,0.,0., 0.,1.,0., 0.,0.,1.]}})
+}
+
+/// How far the mouse's ray reaches (Roblox docs, Mouse.Hit: "The mouse's internal ray
+/// extends for 1,000 studs"; pointing at the sky, Hit is 1,000 studs from the camera).
+const MOUSE_RAY_LENGTH: f64 = 1_000.;
+
+/// `CFrame.lookAt(position, position + direction)`: Mouse.Hit and Mouse.Origin face along
+/// the mouse's ray (Roblox docs: "The orientation of the Hit CFrame corresponds with the
+/// direction of the Mouse.UnitRay"; Origin is "oriented toward the mouse's 3D position").
+fn mouse_look_frame(position: [f64; 3], direction: [f64; 3]) -> Json {
+    let len = (direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2]).sqrt();
+    if !(len > 1e-9) || !len.is_finite() {
+        return mouse_frame(position);
+    }
+    let look = [direction[0] / len, direction[1] / len, direction[2] / len];
+    // right = look x up; when looking straight up or down use the back axis instead.
+    let mut right = [-look[2], 0., look[0]];
+    let mut rl = (right[0] * right[0] + right[2] * right[2]).sqrt();
+    if rl < 1e-6 {
+        right = [1., 0., 0.];
+        rl = 1.;
+    }
+    let right = [right[0] / rl, right[1] / rl, right[2] / rl];
+    let up = [
+        right[1] * look[2] - right[2] * look[1],
+        right[2] * look[0] - right[0] * look[2],
+        right[0] * look[1] - right[1] * look[0],
+    ];
+    json!({"$cframe":{"position":position,"rotation":[
+        right[0], up[0], -look[0],
+        right[1], up[1], -look[1],
+        right[2], up[2], -look[2],
+    ]}})
 }
 
 fn surface_normal_name(normal: [f64; 3]) -> &'static str {

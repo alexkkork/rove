@@ -899,3 +899,50 @@ fn ancestor_memo_matches_walking_each_start() {
         }
     }
 }
+
+/// Roblox docs: StarterGui, StarterPack and StarterCharacterScripts are copied when the
+/// character spawns (by the server, then replicated); only StarterPlayerScripts is
+/// copied by the client when it joins. A server-sent Player's PlayerGui and Backpack
+/// stay as the server fills them; a local-only Player still gets local copies.
+#[test]
+fn starter_gui_and_pack_are_copied_locally_only_for_a_local_player() {
+    fn snapshot(server_player: bool) -> Json {
+        json!({
+            "initial_replication_complete":true,
+            "local_player":"player",
+            "services":{"StarterGui":"sg","StarterPack":"sp","StarterPlayer":"spl"},
+            "nodes":[
+                {"id":"root","class_name":"DataModel","name":"game","server_owned":true},
+                {"id":"players","class_name":"Players","name":"Players","parent":"root","server_owned":true},
+                {"id":"player","class_name":"Player","name":"Local","parent":"players","server_owned":server_player},
+                {"id":"pgui","class_name":"PlayerGui","name":"PlayerGui","parent":"player","server_owned":server_player},
+                {"id":"bp","class_name":"Backpack","name":"Backpack","parent":"player","server_owned":server_player},
+                {"id":"sg","class_name":"StarterGui","name":"StarterGui","parent":"root","server_owned":true},
+                {"id":"menu","class_name":"ScreenGui","name":"Menu","parent":"sg","server_owned":true},
+                {"id":"sp","class_name":"StarterPack","name":"StarterPack","parent":"root","server_owned":true},
+                {"id":"tool","class_name":"Tool","name":"Sword","parent":"sp","server_owned":true},
+                {"id":"spl","class_name":"StarterPlayer","name":"StarterPlayer","parent":"root","server_owned":true},
+                {"id":"sps","class_name":"StarterPlayerScripts","name":"StarterPlayerScripts","parent":"spl","server_owned":true},
+                {"id":"folder","class_name":"Folder","name":"ClientBits","parent":"sps","server_owned":true}
+            ]
+        })
+    }
+    let names = |world: &WorldRef, id: &str| -> Vec<String> {
+        world::children(world, id)
+            .into_iter()
+            .map(|child| world.borrow().nodes[&child].name.clone())
+            .collect()
+    };
+    for server_player in [true, false] {
+        let (lua, world) = session(&snapshot(server_player));
+        reconcile(&lua, &world).unwrap();
+        let scripts = world::children(&world, "player").into_iter().find(|id| {
+            world.borrow().nodes.get(id).is_some_and(|node| node.class_name == "PlayerScripts")
+        });
+        assert!(names(&world, &scripts.unwrap()).contains(&"ClientBits".to_string()));
+        let expected_gui: Vec<String> = if server_player { vec![] } else { vec!["Menu".into()] };
+        let expected_pack: Vec<String> = if server_player { vec![] } else { vec!["Sword".into()] };
+        assert_eq!(names(&world, "pgui"), expected_gui, "server_player={server_player}");
+        assert_eq!(names(&world, "bp"), expected_pack, "server_player={server_player}");
+    }
+}

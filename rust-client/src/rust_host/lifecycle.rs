@@ -1903,9 +1903,18 @@ fn prepare_templates(lua: &Lua, ctx: &WorldRef, state: &Rc<RefCell<Lifecycle>>) 
         .as_ref()
         .and_then(|id| find_named_child(ctx, id, "StarterCharacterScripts"));
     mirror_children(lua, ctx, state, starter_scripts, player_scripts.clone())?;
-    mirror_children(lua, ctx, state, starter_character, character)?;
-    mirror_children(lua, ctx, state, starter_gui, player_gui)?;
-    mirror_children(lua, ctx, state, starter_pack, backpack)?;
+    // Roblox docs: StarterPlayerScripts is copied into PlayerScripts by the client when
+    // the player joins, but StarterGui, StarterPack and StarterCharacterScripts are
+    // copied when the character spawns, by the server, which replicates the copies.
+    // For a Player the server sent, copying them here too made every ResetOnSpawn
+    // ScreenGui appear twice in PlayerGui (seen live in NDS) and ran its LocalScripts
+    // twice; a real client starts with an empty PlayerGui until the server fills it.
+    let server_player = ctx.borrow().nodes.server_owned(&player) == Some(true);
+    if !server_player {
+        mirror_children(lua, ctx, state, starter_character, character)?;
+        mirror_children(lua, ctx, state, starter_gui, player_gui)?;
+        mirror_children(lua, ctx, state, starter_pack, backpack)?;
+    }
     if let Some(target) = player_scripts {
         install_builtins(lua, ctx, state, &target)?;
     }

@@ -52,6 +52,9 @@ use tokio::{
 };
 
 const QUEUE_BYTES: usize = 8 * 1024 * 1024;
+/// How long a closing session keeps reading frames the server sent before it
+/// closed (its kick or disconnect reason).
+const LATE_FRAME_WAIT: Duration = Duration::from_millis(500);
 const MAX_STREAMS: usize = 256;
 const MAX_CHANNELS: usize = 64;
 const BYTECODE_RANGE_CAPABILITY: u64 = 0x10_0000;
@@ -2910,6 +2913,12 @@ fn worker(
         };
         if stop.load(Ordering::Acquire) {
             discarded += 1;
+            // Still keep why the server ended the session.
+            if world.disconnect_notification.is_none() {
+                if let Some(payload) = disconnect_frame(&message) {
+                    world.observe_disconnect_packet(payload);
+                }
+            }
             continue;
         }
         if physics_enabled && world.engine.as_ref().is_some_and(|engine| engine.update_would_wait()) {
@@ -3029,6 +3038,15 @@ fn worker(
     report
 }
 
+/// A frame carrying the server's disconnect reason (kick, disconnection
+/// notification, protocol mismatch).
+fn disconnect_frame(message: &Incoming) -> Option<&[u8]> {
+    (message.application == 4
+        && message.channel != CONTROL_CHANNEL
+        && matches!(message.payload.first(), Some(21 | 22 | 142 | 152 | 250)))
+    .then_some(&message.payload[..])
+}
+
 /// Reserve memory before pulling a datagram. This future can wait for budget
 /// inside select without stalling clock/reply branches or growing an extra queue.
 async fn receive_budgeted_datagram(
@@ -3111,6 +3129,14 @@ fn start_receivers(
                 }
             }
         }.await;
+        // When the connection is gone, the other channels can still hold the
+        // server's last frames (a game's Kick message precedes its close).
+        // Reads return that buffered data before failing, so let them finish.
+        if result.is_err() && connection.quic_connection().close_reason().is_some() {
+            let _ = tokio::time::timeout(LATE_FRAME_WAIT, async {
+                while readers.join_next().await.is_some() {}
+            }).await;
+        }
         readers.abort_all(); while readers.join_next().await.is_some() {}
         result
     });
@@ -3574,12 +3600,30 @@ pub fn run_with_options(
         // Freeze the observation before our own close wakes reliable readers.
         // Shutdown-induced NotConnected is not a peer failure.
         let observed_receive_failure=receive_failure.lock().ok().and_then(|value|value.clone());
+        // When the server ends the session, its reason (a game's Kick message)
+        // can still be queued here or buffered in another channel's stream.
+        let mut late_disconnect=pending_world.take().filter(|m| disconnect_frame(m).is_some());
+        drop(network_tx);
+        let server_ended=session_result.is_err() || close.is_some() || application_close.is_some();
+        let _=tokio::time::timeout(if server_ended {LATE_FRAME_WAIT+Duration::from_millis(100)} else {Duration::ZERO},async {
+            while let Some(message)=network_rx.recv().await {
+                if late_disconnect.is_none() && disconnect_frame(&message).is_some() {late_disconnect=Some(message);}
+            }
+        }).await;
+        while let Ok(message)=network_rx.try_recv() {
+            if late_disconnect.is_none() && disconnect_frame(&message).is_some() {late_disconnect=Some(message);}
+        }
         crate::memory_diagnostics::heap("transport_before_stop");
         stop.store(true,Ordering::Release);
         connection.close(0u32.into(),b"rust session complete"); endpoint.close(0u32.into(),b"rust session complete");
         readers.abort_all(); while readers.join_next().await.is_some() {}
-        drop(network_tx); drop(network_rx); drop(world_tx);
+        drop(network_rx); drop(world_tx);
         let mut report=owner.await.map_err(|_| "world-owner-join-failed")?;
+        if report["server_disconnect_notification"].is_null() {
+            if let Some(notification)=late_disconnect.as_ref().and_then(|m| decode_disconnect_packet(&m.payload).ok()) {
+                report["server_disconnect_notification"]=notification;
+            }
+        }
         // A worker can finish validating its last frame while shutdown starts.
         // Account for those requests without sending after the socket is closed.
         while let Ok(effect)=effects.try_recv() {
@@ -4130,6 +4174,62 @@ mod tests {
         assert_eq!(summary["destroy_instance_batches_received"], 1);
         assert_eq!(summary["destroyed_instances_received"], 2);
         assert!(world.pending_focus.is_some());
+    }
+
+    #[test]
+    fn worker_keeps_the_kick_reason_queued_behind_a_session_stop() {
+        // Elected Admin kicks a too-new account about 1 s after joining: the
+        // kick (152) and the session close race, and the close can stop the
+        // session while the kick still waits in the world queue.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let trust = PublicTrust::from_files(
+            &root.join("inputs/bytecode-signature-v1-public.bin"),
+            &root.join("inputs/bytecode-signature-v1-public.json"),
+        )
+        .unwrap();
+        let mut issued = crate::allocation::test_issued_allocation();
+        issued.game_id = Some("00000000-0000-0000-0000-000000000001".into());
+        let auth = ProgramAuth::for_allocation(&issued, trust).unwrap();
+        let (tx, rx) = mpsc::channel(8);
+        let (effect_tx, _effect_rx) = mpsc::unbounded_channel();
+        let budget = Arc::new(Semaphore::new(8));
+        let push = |application: u8, channel: u32, payload: Vec<u8>| {
+            let permit = budget.clone().try_acquire_owned().unwrap();
+            tx.try_send(Incoming { application, channel, payload, received_clock_word: 1, _budget: permit })
+                .unwrap();
+        };
+        let message = "Your account must be a week old to play.";
+        let mut kick = vec![152];
+        kick.extend_from_slice(&(message.len() as u32).to_le_bytes());
+        kick.extend_from_slice(message.as_bytes());
+        push(4, 1, vec![131, 0]);
+        push(4, CONTROL_CHANNEL, vec![152, 0, 0, 0, 0]);
+        push(4, 1, kick.clone());
+        drop(tx);
+        let report = worker(
+            auth,
+            issued.user_id,
+            rx,
+            effect_tx,
+            Arc::new(AtomicBool::new(true)),
+            None,
+            PropertyAcknowledgments::new(),
+            false,
+            Arc::new(Mutex::new(PhysicsOutput::default())),
+        );
+        assert_eq!(report["packets_discarded_after_stop"], 3, "{report}");
+        assert_eq!(report["server_disconnect_notification"]["kind"], "server_kick");
+        assert_eq!(report["server_disconnect_notification"]["reason"], message);
+        assert_eq!(report["server_disconnect_notification"]["reason_code"], 267);
+
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let queued = Incoming { application: 4, channel: 1, payload: kick, received_clock_word: 1, _budget: permit };
+        assert!(disconnect_frame(&queued).is_some());
+        for (application, channel) in [(6, 1), (0, 1), (4, CONTROL_CHANNEL)] {
+            let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+            let other = Incoming { application, channel, payload: vec![152], received_clock_word: 1, _budget: permit };
+            assert!(disconnect_frame(&other).is_none());
+        }
     }
 
     #[test]

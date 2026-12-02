@@ -391,3 +391,19 @@ fn window_focus_and_executor_input_helpers_drive_local_vm_state() -> mlua::Resul
         .eval::<bool>()?);
     Ok(())
 }
+
+#[test]
+fn mouse_hit_and_origin_face_along_the_mouse_ray() {
+    // Roblox docs (Mouse.Hit): the orientation follows Mouse.UnitRay; facing +X the
+    // right vector is +Z and the back column is -X, as CFrame.lookAt gives.
+    let frame = super::mouse_look_frame([1., 2., 3.], [2., 0., 0.]);
+    assert_eq!(frame["$cframe"]["position"], json!([1., 2., 3.]));
+    assert_eq!(frame["$cframe"]["rotation"], json!([0., 0., -1., 0., 1., 0., 1., 0., 0.]));
+    let forward = super::mouse_look_frame([0.; 3], [0., 0., -1.]);
+    assert_eq!(forward["$cframe"]["rotation"], json!([1., 0., 0., 0., 1., 0., 0., 0., 1.]));
+    // Straight down has no right vector from the up axis; it stays orthonormal.
+    let down = super::mouse_look_frame([0.; 3], [0., -1., 0.]);
+    let r: Vec<f64> = down["$cframe"]["rotation"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    assert_eq!([r[2], r[5], r[8]], [0., 1., 0.]);
+    assert_eq!(super::MOUSE_RAY_LENGTH, 1000.);
+}

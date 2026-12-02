@@ -2624,7 +2624,10 @@ fn animator_load(
     let reference = animation_content_reference(ctx, &animation)?;
     let mut store = ensure_store(lua);
     prune_tracks(&mut store.tracks);
-    if store.tracks.len() >= 256 {
+    // Roblox puts no limit on loading tracks (300 on one Animator load without a
+    // warning on a live server, 2 Dec 2026); its 256 cap is on tracks playing at
+    // once. This only bounds memory against a runaway loop.
+    if store.tracks.len() >= MAX_LOADED_TRACKS {
         return Err(err("animation track limit exceeded"));
     }
     let clip = store.animation_clips.get(&reference).cloned();
@@ -3401,6 +3404,7 @@ mod tests;
 // GetPlayingAnimationTracks. Rove mirrors them the same way.
 
 const REPLICATED_TRACK_PREFIX: &str = "replicated-track-";
+const MAX_LOADED_TRACKS: usize = 16_384;
 const REPLICATED_SYNC_INTERVAL: f64 = 0.1;
 const REPLICATED_MAX_SLOTS: u32 = 32;
 const REPLICATED_MAX_ANIMATORS: usize = 128;

@@ -735,15 +735,29 @@ pub(super) fn install(
         "time",
         lua.create_function(move |_, ()| Ok(started.elapsed().as_secs_f64()))?,
     )?;
+    // Roblox (checked on a server): only "count" is accepted, and it answers
+    // whole kilobytes like gcinfo(). The option is luaL_checkstring'd, so a
+    // number converts to text and fails the same way as any other option.
     globals.set(
         "collectgarbage",
-        lua.create_function(|lua, option: String| {
-            if option != "count" {
-                return Err(error("collectgarbage only supports the count option"));
+        lua.create_function(|lua, args: mlua::MultiValue| {
+            let option = match args.front() {
+                None => return Err(error("missing argument #1 to 'collectgarbage' (string expected)")),
+                Some(Value::String(s)) => s.as_bytes().to_vec(),
+                Some(Value::Integer(n)) => n.to_string().into_bytes(),
+                Some(Value::Number(_)) => Vec::new(),
+                Some(other) => {
+                    return Err(error(format!(
+                        "invalid argument #1 to 'collectgarbage' (string expected, got {})",
+                        crate::rust_host::world::luau_typeof(lua, other)
+                    )))
+                }
+            };
+            if option != b"count" {
+                return Err(error("collectgarbage must be called with 'count'; use gcinfo() instead"));
             }
             let whole_kib = unsafe { mlua::ffi::lua_gc(lua.state(), mlua::ffi::LUA_GCCOUNT, 0) };
-            let remainder = unsafe { mlua::ffi::lua_gc(lua.state(), mlua::ffi::LUA_GCCOUNTB, 0) };
-            Ok(whole_kib as f64 + remainder as f64 / 1024.0)
+            Ok(f64::from(whole_kib))
         })?,
     )?;
     install_crypt(lua, globals, encode, decode)

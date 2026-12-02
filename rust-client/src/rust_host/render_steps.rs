@@ -8,9 +8,7 @@ use std::{
     rc::Rc,
 };
 
-const MAX_BOUND: usize = 128;
-const MIN_PRIORITY: i64 = 0;
-const MAX_PRIORITY: i64 = 2_000;
+const MAX_BOUND: usize = 1024;
 
 struct Bound {
     name: String,
@@ -37,29 +35,61 @@ fn error(message: &str) -> mlua::Error {
     mlua::Error::RuntimeError(message.into())
 }
 
+/// A reflection-bound `string` argument: numbers convert to their text; any other
+/// value is accepted (Roblox prints "argument #1 expects a string, but table was
+/// passed") and names nothing.
+fn reflect_name(lua: &Lua, value: Option<Value>, index: usize) -> mlua::Result<String> {
+    match value {
+        None | Some(Value::Nil) => Err(error(&format!("Argument {index} missing or nil"))),
+        Some(Value::String(s)) => Ok(s.to_string_lossy().to_string()),
+        Some(v @ (Value::Integer(_) | Value::Number(_))) => Ok(lua
+            .coerce_string(v)?
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default()),
+        Some(_) => Ok(String::new()),
+    }
+}
+
+/// A reflection-bound `int` argument: numbers truncate, booleans are 1 or 0,
+/// strings are read like strtod, anything else is "Unable to cast <type> to int".
+fn reflect_int(lua: &Lua, value: Option<Value>, index: usize) -> mlua::Result<i64> {
+    let number = match value {
+        None | Some(Value::Nil) => return Err(error(&format!("Argument {index} missing or nil"))),
+        Some(Value::Integer(n)) => n as f64,
+        Some(Value::Number(n)) => n,
+        Some(Value::Boolean(b)) => f64::from(u8::from(b)),
+        Some(Value::String(s)) => super::arg_cast::strtod_prefix(&s.as_bytes())
+            .ok_or_else(|| error("Unable to cast string to int"))?,
+        Some(other) => {
+            return Err(error(&format!(
+                "Unable to cast {} to int",
+                super::arg_cast::cast_source_name(lua, &other)
+            )))
+        }
+    };
+    Ok(i64::from(super::arg_cast::int32_trunc(number)))
+}
+
+/// Roblox (checked on a server): the arguments are reflection casts, checked in
+/// order ("Argument 2 missing or nil", "Unable to cast string to int", "Unable to
+/// cast double to Function"); any int priority is accepted, negative, fractional
+/// (truncated) or above Enum.RenderPriority.Last, and names may be empty or long.
 fn bind(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     if ctx.borrow().nodes.class_name(id) != Some("RunService") {
         return Err(error("BindToRenderStep requires RunService"));
     }
     let mut args = args.into_iter();
-    let name = match args.next() {
-        Some(Value::String(s)) => s.to_str()?.to_string(),
-        _ => return Err(error("BindToRenderStep expects a name string")),
-    };
-    if name.len() > 256 || name.is_empty() {
-        return Err(error("BindToRenderStep name must be 1..256 bytes"));
-    }
-    let priority = match args.next() {
-        Some(Value::Integer(v)) => v,
-        Some(Value::Number(v)) if v.fract() == 0. => v as i64,
-        _ => return Err(error("BindToRenderStep expects an integer priority")),
-    };
-    if !(MIN_PRIORITY..=MAX_PRIORITY).contains(&priority) {
-        return Err(error("BindToRenderStep priority must be 0..2000"));
-    }
+    let name = reflect_name(lua, args.next(), 1)?;
+    let priority = reflect_int(lua, args.next(), 2)?;
     let callback = match args.next() {
         Some(Value::Function(f)) => f,
-        _ => return Err(error("BindToRenderStep expects a callback function")),
+        None | Some(Value::Nil) => return Err(error("Argument 3 missing or nil")),
+        Some(other) => {
+            return Err(error(&format!(
+                "Unable to cast {} to Function",
+                super::arg_cast::cast_source_name(lua, &other)
+            )))
+        }
     };
     let steps = state(lua);
     let mut steps = steps.borrow_mut();
@@ -82,18 +112,13 @@ fn unbind(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result
     if ctx.borrow().nodes.class_name(id) != Some("RunService") {
         return Err(error("UnbindFromRenderStep requires RunService"));
     }
-    let mut args = args.into_iter();
-    match args.next() {
-        Some(Value::String(s)) => {
-            let name = s.to_str()?.to_string();
-            let steps = state(lua);
-            let mut steps = steps.borrow_mut();
-            steps.items.retain(|(_, n), _| n != &name);
-            if steps.items.is_empty() {
-                steps.items = BTreeMap::new();
-            }
-        }
-        _ => return Err(error("UnbindFromRenderStep expects a name string")),
+    // Roblox (checked): only a missing name fails; an unknown one does nothing.
+    let name = reflect_name(lua, args.into_iter().next(), 1)?;
+    let steps = state(lua);
+    let mut steps = steps.borrow_mut();
+    steps.items.retain(|(_, n), _| n != &name);
+    if steps.items.is_empty() {
+        steps.items = BTreeMap::new();
     }
     Ok(MultiValue::new())
 }
