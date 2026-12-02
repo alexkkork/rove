@@ -1046,6 +1046,17 @@ fn main() {
         }
         _ => {}
     }
+    // A live game can name an object the client hasn't received yet (the
+    // server sent it out of order, e.g. MM2 rebuilding the map at round start).
+    // The app and rove-web already queue those updates; do the same for a
+    // plain `rove join` instead of stopping the engine. ROVE_TOLERATE_UNKNOWN_SETS=0
+    // keeps the strict behaviour.
+    if arguments.first().map(String::as_str) == Some("join")
+        && env::var_os("ROVE_TOLERATE_UNKNOWN_SETS").is_none()
+    {
+        // Single-threaded here, before any worker thread starts.
+        env::set_var("ROVE_TOLERATE_UNKNOWN_SETS", "1");
+    }
     let result = main_result(arguments);
     let failed = result.as_ref().map_or(true, |value| {
         value.get("ok").and_then(Value::as_bool) == Some(false)
