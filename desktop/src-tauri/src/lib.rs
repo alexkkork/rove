@@ -376,8 +376,8 @@ async fn game_details(state: State<'_, AppState>, place_id: u64) -> Res<roblox::
 }
 
 #[tauri::command]
-async fn servers_list(state: State<'_, AppState>, place_id: u64, cursor: Option<String>) -> Res<Value> {
-    let (servers, next) = state.rbx.servers(place_id, cursor.as_deref()).await?;
+async fn servers_list(state: State<'_, AppState>, place_id: u64, cursor: Option<String>, emptiest: Option<bool>) -> Res<Value> {
+    let (servers, next) = state.rbx.servers_sorted(place_id, cursor.as_deref(), emptiest.unwrap_or(false)).await?;
     Ok(json!({"servers": servers, "next": next}))
 }
 
@@ -591,9 +591,9 @@ fn launch(app: tauri::AppHandle, state: State<'_, AppState>, request: LaunchRequ
                 }
             } else if mode == "spread" && jobs.iter().all(Option::is_none) {
                 emit(0, 0, false, "", "Picking a different server for each account…");
-                if let Ok((mut servers, _)) = tauri::async_runtime::block_on(rbx.servers(place, None)) {
+                // Roblox's own emptiest-first list, not the busiest 100 re-sorted.
+                if let Ok((mut servers, _)) = tauri::async_runtime::block_on(rbx.servers_sorted(place, None, true)) {
                     servers.retain(|s| s.playing < s.max_players);
-                    servers.sort_by_key(|s| s.playing);
                     for (slot, server) in jobs.iter_mut().zip(servers.into_iter()) {
                         *slot = Some(server.id);
                     }

@@ -1761,9 +1761,14 @@ impl ReceivedWorld {
                     contacts.push(touch_request(touch, &view, scope, &self.rpc_class_parents)?);
                 } else if event.get("event").is_some() {
                     let signal = reflected_signal_from_value(&event)?;
-                    let payload =
-                        encode_reflected_signal(schema, &view, &signal, &self.rpc_class_parents)
-                            .map_err(|_| "remote-signal-encode-failed")?;
+                    let encoded =
+                        encode_reflected_signal(schema, &view, &signal, &self.rpc_class_parents);
+                    // Engine-raised updates (animation tracks) whose Instance left
+                    // the world before the flush are dropped, as the engine would.
+                    let payload = match encoded {
+                        Err(_) if event["best_effort"] == true => continue,
+                        other => other.map_err(|_| "remote-signal-encode-failed")?,
+                    };
                     self.ready_rpc_outbound.push(EncodedRpcPacket {
                         channel: 1,
                         kind: RpcOutboundKind::ServerEvent,
@@ -2811,6 +2816,10 @@ fn worker(
     let mut program_requests = 0u64;
     let mut discarded = 0u64;
     let mut failure = None;
+    // A received message that would wait on a busy VM mailbox. It is held (in
+    // order) while the loop keeps producing character frames, instead of blocking
+    // the physics cadence for as long as the VM takes to drain.
+    let mut held: Option<Incoming> = None;
     loop {
         if physics_enabled && !stop.load(Ordering::Acquire) && Instant::now() >= next_physics {
             // A fixed cadence (not "now + interval"), so the rate holds despite the idle
@@ -2875,7 +2884,11 @@ fn worker(
                 world.physics_error = Some("physics-output-unavailable");
             }
         }
-        let message = match incoming.try_recv() {
+        let next = match held.take() {
+            Some(message) => Ok(message),
+            None => incoming.try_recv(),
+        };
+        let message = match next {
             Ok(message) => message,
             Err(mpsc::error::TryRecvError::Empty) => {
                 let result = if stop.load(Ordering::Acquire) {
@@ -2897,6 +2910,11 @@ fn worker(
         };
         if stop.load(Ordering::Acquire) {
             discarded += 1;
+            continue;
+        }
+        if physics_enabled && world.engine.as_ref().is_some_and(|engine| engine.update_would_wait()) {
+            held = Some(message);
+            std::thread::sleep(Duration::from_millis(1));
             continue;
         }
         let result = (|| -> Result<(), &'static str> {
@@ -3373,7 +3391,10 @@ pub fn run_with_options(
                             } else {
                                 physics_sequence=physics_sequence.checked_add(1).ok_or("physics-sequence-overflow")?;
                                 let payload=physics_sender::encode_root_frame_with_rotation(frame.binding.root_part_id,
-                                    clock.physics_milliseconds().map_err(|_| "physics-clock-unavailable")?,
+                                    // Stamped with the frame's own time, as Roblox does, so
+                                    // tick-loop jitter does not shift the pose in time.
+                                    clock.physics_milliseconds_ago(u64::try_from(produced_at.elapsed().as_nanos()).unwrap_or(u64::MAX))
+                                        .map_err(|_| "physics-clock-unavailable")?,
                                     physics_sequence,frame.position,frame.rotation,frame.velocity,frame.grounded)?;
                                 if !physics_announced {
                                     let announcement=control_open(physics_sender::APPLICATION,physics_sender::CHANNEL,physics_sender::WIRE_ID)

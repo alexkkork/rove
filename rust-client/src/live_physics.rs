@@ -22,6 +22,8 @@ pub(crate) const MAX_LOCAL_GRAVITY: f64 = 1_000_000.0;
 mod prediction_gravity;
 #[path = "prediction_move_target.rs"]
 mod prediction_move_target;
+#[path = "prediction_facing.rs"]
+mod prediction_facing;
 const DEFAULT_WORLD_BOUNDS: [f32; 6] = [-1.0e6, -1.0e6, -1.0e6, 1.0e6, 1.0e6, 1.0e6];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,14 +274,15 @@ struct PhysicsJobScheduler {
 }
 
 /// How often the local character's movement is predicted and sent to the server, per
-/// second: 120 by default, so the server sees smooth movement; a Roblox client at its
-/// default 60 FPS uses 60 (`ROVE_PHYSICS_HZ=60`). Clamped to 30..=240.
+/// second. 60 by default: a Roblox client sends its character once per frame at 60 FPS
+/// (PhysicsSenderS2 runs in the per-frame "Allocate Bandwidth and Run Senders" job and
+/// skips a mechanism with no new frame). `ROVE_PHYSICS_HZ` overrides it, clamped to 30..=240.
 pub(crate) fn physics_hz() -> f64 {
     std::env::var("ROVE_PHYSICS_HZ")
         .ok()
         .and_then(|value| value.trim().parse::<f64>().ok())
         .filter(|hz| hz.is_finite())
-        .map_or(120.0, |hz| hz.clamp(30.0, 240.0))
+        .map_or(60.0, |hz| hz.clamp(30.0, 240.0))
 }
 
 impl Default for PhysicsJobScheduler {
@@ -360,6 +363,7 @@ pub struct LivePhysicsSimulator {
     received_at_monotonic: f64,
     state: BodyState,
     rotation: [f64; 9],
+    facing: prediction_facing::Facing,
     free_motion: bool,
     flying: bool,
     active_state: Option<u8>,
@@ -429,6 +433,7 @@ impl LivePhysicsSimulator {
             received_at_monotonic,
             state: body,
             rotation: crate::physics_sender::IDENTITY,
+            facing: prediction_facing::Facing::default(),
             free_motion: false,
             flying: false,
             active_state: None,
@@ -664,6 +669,9 @@ impl LivePhysicsSimulator {
         self.stepper.gravity = saved_gravity;
         let report = step_result.map_err(map_physics_error)?;
         self.state = next_state;
+        // AutoRotate: the Humanoid turns its root toward the move direction.
+        self.rotation = self.facing.turn(self.rotation, intent.direction, capped_delta,
+            self.active_state, self.free_motion);
         if report.fixed_steps > 0 { self.velocity_pending=false; }
         self.job_statistics
             .completed(now_monotonic, self.integrity.as_ref());
@@ -1874,6 +1882,7 @@ pub struct LocalPrediction {
     completed_move_to: u64,
     expired_move_to: u64,
     move_to_result: Option<(u64, bool)>,
+    facing: prediction_facing::Facing,
     humanoid: Option<String>,
     last_received_pose: Option<([f64; 3], Option<[f64; 9]>, u64)>,
     last_received_velocity: Option<([f64; 3], u64)>,
@@ -1921,6 +1930,7 @@ impl Default for LocalPrediction {
             completed_move_to: 0,
             expired_move_to: 0,
             move_to_result: None,
+            facing: prediction_facing::Facing::default(),
             humanoid: None,
             last_received_pose: None,
             last_received_velocity: None,
@@ -2101,6 +2111,7 @@ impl LocalPrediction {
         }
         if self.humanoid.as_deref() != Some(humanoid.as_str()) {
             self.move_to_result = None;
+            self.facing = prediction_facing::Facing::default();
             self.walk_speed_override = None;
             self.last_received_walk_speed = None;
             self.humanoid = Some(humanoid.clone());
@@ -2115,6 +2126,16 @@ impl LocalPrediction {
             if matches!(kind,Some("OwnedPartCFrame"|"OwnedPartStop")) { continue; }
             if kind == Some("Gravity") {
                 controls.push(intent);
+                continue;
+            }
+            if kind == Some("Facing") {
+                if intent["instance_id"].as_str() != Some(humanoid.as_str())
+                    || intent["player_id"].as_str() != Some(player_id)
+                    || intent["character_id"].as_str() != character.as_deref() {
+                    self.rejected_intents += 1;
+                    continue;
+                }
+                self.facing = prediction_facing::Facing::parse(&intent["facing"])?;
                 continue;
             }
             if kind == Some("CancelMoveTo") {
@@ -2232,6 +2253,13 @@ impl LocalPrediction {
                     direction: [0.0; 3],
                 };
                 continue;
+            }
+            // The VM attaches the Humanoid's facing settings to each Move, so the
+            // per-frame ControlModule Move keeps shift lock and AutoRotate current.
+            if let Some(facing) = intent.get("facing") {
+                if facing["humanoid_id"].as_str() == Some(humanoid.as_str()) {
+                    self.facing = prediction_facing::Facing::parse(facing)?;
+                }
             }
             let relative_to_camera = intent
                 .get("relative_to_camera")
@@ -2593,6 +2621,7 @@ impl LocalPrediction {
                 _=>unreachable!(),
             }
         }
+        simulator.facing = self.facing;
         if let Some(target) = self.move_to.as_ref() {
             let sequence = target.sequence;
             if now_monotonic - target.started_at >= 8.0 {
@@ -2815,6 +2844,101 @@ mod tests {
             ]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn predicted_root_turns_like_a_humanoid_and_feedback_matches_the_sent_frame() {
+        let world = received_world(7.0);
+        let view = world.view();
+        let mut prediction = LocalPrediction::default();
+        let mut sequence = 0u64;
+        let mut now = 1.0;
+        let mut run = |prediction: &mut LocalPrediction, intents: Vec<serde_json::Value>, seconds: f64| {
+            let mut intents = intents;
+            let mut frame = None;
+            for step in 0..(seconds * 120.0).round() as usize {
+                let batch: Vec<_> = if step == 0 { std::mem::take(&mut intents) } else { Vec::new() };
+                let batch: Vec<_> = batch.into_iter().map(|mut intent| {
+                    sequence += 1;
+                    intent["sequence"] = serde_json::json!(sequence);
+                    intent
+                }).collect();
+                frame = prediction.advance(&view, &test_parents(), "1:2", 42, 7, true, &batch, now).unwrap();
+                now += 1.0 / 120.0;
+            }
+            frame.unwrap()
+        };
+        let yaw = |frame: &PredictionFrame| prediction_facing::yaw_of(frame.rotation).unwrap().to_degrees();
+        let facing = |extra: serde_json::Value| {
+            let mut value = serde_json::json!({"humanoid_id":"1:5","auto_rotate":true,"sit":false,"platform_stand":false,"state":8,"camera":null});
+            for (key, item) in extra.as_object().unwrap() { value[key] = item.clone(); }
+            value
+        };
+        let walk = |vector: [f64; 3], extra: serde_json::Value| serde_json::json!({"kind":"Move","instance_id":"1:5",
+            "vector":vector,"relative_to_camera":false,"facing":facing(extra)});
+        // Walking +X from facing -Z turns toward yaw -90, fast but not at once.
+        let first = run(&mut prediction, vec![walk([1., 0., 0.], serde_json::json!({}))], 0.1);
+        assert!((-70.0..-30.0).contains(&yaw(&first)), "{}", yaw(&first));
+        let settled = run(&mut prediction, vec![], 0.9);
+        assert!((yaw(&settled) + 90.0).abs() < 0.1, "{}", yaw(&settled));
+        // What Lua sees in HumanoidRootPart.CFrame is the frame that is sent.
+        let feedback = prediction.feedback().unwrap();
+        let pose = &feedback["engine_poses"]["frames"][0]["cframe"]["$cframe"]["rotation"];
+        assert_eq!(pose, &serde_json::json!(settled.rotation));
+        assert_eq!(prediction.report()["frame"]["rotation"], serde_json::json!(settled.rotation));
+        // The sent root frame carries that rotation: packed, and decoded the way Rove
+        // decodes other clients' frames, it is the same turned orientation.
+        let packed = crate::physics_sender::encode_rotation(settled.rotation).unwrap();
+        let payload = crate::physics_sender::encode_root_frame_with_rotation(settled.binding.root_part_id,
+            1, 1, settled.position, settled.rotation, settled.velocity, settled.grounded).unwrap();
+        assert!(payload.windows(6).any(|w| w == packed));
+        let hex: String = packed.iter().map(|b| format!("{b:02x}")).collect();
+        let decoded = unpack_hex_quaternion_matrix(&hex).unwrap();
+        for (a, b) in decoded.iter().zip(settled.rotation) { assert!((a - b).abs() < 1e-3, "{decoded:?}"); }
+        // Standing still keeps the facing.
+        let idle = run(&mut prediction, vec![walk([0.; 3], serde_json::json!({}))], 0.5);
+        assert!((yaw(&idle) + 90.0).abs() < 0.1);
+        // AutoRotate off: walking does not turn the root.
+        let off = run(&mut prediction, vec![walk([-1., 0., 0.], serde_json::json!({"auto_rotate":false}))], 0.5);
+        assert!((yaw(&off) + 90.0).abs() < 0.1 && off.position[0] < settled.position[0]);
+        // Turning it back on through a Facing write resumes the turn (short way round).
+        let on = run(&mut prediction, vec![serde_json::json!({"kind":"Facing","instance_id":"1:5","player_id":"1:2",
+            "character_id":"1:3","facing":facing(serde_json::json!({}))})], 1.0);
+        assert!((yaw(&on).abs() - 90.0).abs() < 0.1, "{}", yaw(&on));
+        // Seated and PlatformStand Humanoids do not turn.
+        let seated = run(&mut prediction, vec![walk([0., 0., 1.], serde_json::json!({"sit":true,"state":13}))], 0.3);
+        assert!((yaw(&seated) - 90.0).abs() < 0.1);
+        let standing = run(&mut prediction, vec![walk([0., 0., 1.], serde_json::json!({"platform_stand":true}))], 0.3);
+        assert!((yaw(&standing) - 90.0).abs() < 0.1);
+        // Shift lock (RotationType CameraRelative): face the camera at once, even idle.
+        let camera = [0., 0., -1., 0., 1., 0., 1., 0., 0.]; // CFrame.Angles(0, -pi/2, 0): looking along +X
+        let locked = run(&mut prediction, vec![walk([0.; 3], serde_json::json!({"camera":camera}))], 1.0 / 120.0);
+        let expected = prediction_facing::yaw_of(camera).unwrap().to_degrees();
+        assert!((yaw(&locked) - expected).abs() < 1e-6, "{} {}", yaw(&locked), expected);
+        // A foreign Facing target is rejected.
+        let before = prediction.report()["rejected_intents"].as_u64().unwrap();
+        run(&mut prediction, vec![serde_json::json!({"kind":"Facing","instance_id":"1:9","player_id":"1:2",
+            "character_id":"1:3","facing":facing(serde_json::json!({"auto_rotate":false}))})], 1.0 / 120.0);
+        assert_eq!(prediction.report()["rejected_intents"].as_u64().unwrap(), before + 1);
+    }
+
+    #[test]
+    fn move_to_turns_the_root_toward_its_target() {
+        let world = received_world(7.0);
+        let view = world.view();
+        let mut prediction = LocalPrediction::default();
+        let mut now = 1.0;
+        let intent = serde_json::json!({"sequence":1,"kind":"MoveTo","instance_id":"1:5","vector":[0,0,30]});
+        let mut frame = prediction.advance(&view, &test_parents(), "1:2", 42, 7, true, &[intent], now).unwrap();
+        for _ in 0..75 {
+            now += 1.0 / 120.0;
+            frame = prediction.advance(&view, &test_parents(), "1:2", 42, 7, true, &[], now).unwrap();
+        }
+        // Target is +Z: yaw 180, reached by turning (0.62 s closes all but ~1.3 degrees).
+        let frame = frame.unwrap();
+        assert!(frame.position[2] > 5.0);
+        let yaw = prediction_facing::yaw_of(frame.rotation).unwrap().to_degrees();
+        assert!(yaw.abs() > 177.5, "{yaw}");
     }
 
     fn test_parents() -> HashMap<String, String> {

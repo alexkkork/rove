@@ -151,15 +151,25 @@ impl<C: MonotonicSource> SessionWireClock<C> {
     }
 
     pub fn physics_milliseconds(&self) -> Result<u64, TimingError> {
+        self.physics_milliseconds_ago(0)
+    }
+
+    /// The physics clock as it read `age_ns` ago: the time a frame produced
+    /// earlier is valid at. Roblox stamps a physics packet with its frame time,
+    /// not with the moment the network job happens to send it.
+    pub fn physics_milliseconds_ago(&self, age_ns: u64) -> Result<u64, TimingError> {
         let offset = self
             .replicator_offset_seconds
             .ok_or(TimingError("replicator wire clock is not initialized"))?;
+        let initialized_ns = self.replicator_elapsed_ns.unwrap_or_default();
         let elapsed_ns = self.elapsed_ns_u128()?;
-        if elapsed_ns < self.replicator_elapsed_ns.unwrap_or_default() {
+        if elapsed_ns < initialized_ns {
             return Err(TimingError(
                 "physics clock sample predates replicator initialization",
             ));
         }
+        // A frame cannot be older than the replicator clock itself.
+        let elapsed_ns = elapsed_ns.saturating_sub(u128::from(age_ns)).max(initialized_ns);
         let seconds = elapsed_ns as f64 / 1_000_000_000.0;
         let result = ((seconds + offset) * 1_000.0).trunc();
         if !result.is_finite() || result < 0.0 || result > u64::MAX as f64 {
@@ -468,6 +478,11 @@ mod tests {
         );
         source.advance(1_111_000_000).unwrap();
         assert_eq!(fractional.physics_milliseconds(), Ok(1_234));
+        // A frame produced 7.4 ms before the send keeps its own frame time (1_226.6 ms).
+        assert_eq!(fractional.physics_milliseconds_ago(7_400_000), Ok(1_226));
+        assert_eq!(fractional.physics_milliseconds_ago(0), Ok(1_234));
+        // Never earlier than the replicator clock's initialization.
+        assert_eq!(fractional.physics_milliseconds_ago(u64::MAX), Ok(123));
     }
 
     #[test]

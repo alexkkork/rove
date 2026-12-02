@@ -285,6 +285,27 @@ impl Mailbox {
         if state.closed || state.failed { return Err("VM owner stopped".into()); }
         Ok(())
     }
+    /// True while the next update would wait for the VM: a large shared frame is
+    /// still being applied, or the queue is at its record or byte bound. The world
+    /// owner polls this so a busy VM does not also stall the character's physics.
+    fn update_would_wait(&self) -> bool {
+        let Ok(state) = self.state.lock() else { return false };
+        if state.closed || state.failed {
+            return false;
+        }
+        if state.large_shared_inflight
+            || state.records.iter().any(|record| record.frame.shared() && record.charge >= LARGE_SHARED_BYTES)
+        {
+            return true;
+        }
+        let record_limit = if state.records.iter().any(|record| record.frame.shared()) {
+            SHARED_QUEUE_RECORDS
+        } else {
+            QUEUE_RECORDS
+        };
+        !state.records.is_empty()
+            && (state.records.len() >= record_limit || state.bytes >= QUEUE_BYTES - QUEUE_BYTES / 8)
+    }
     fn release_batch(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.large_shared_inflight = false;
@@ -934,6 +955,11 @@ impl LiveRuntime {
     /// transactions from overlapping across the world and VM owner threads.
     pub(crate) fn wait_for_update_capacity(&self) -> Result<(), String> {
         self.mailbox.wait_for_large_update()
+    }
+
+    /// Whether the next update would block on the VM; see `Mailbox::update_would_wait`.
+    pub(crate) fn update_would_wait(&self) -> bool {
+        self.mailbox.update_would_wait()
     }
 
     pub fn new(config: RuntimeConfig, job_id: String) -> Result<Self, String> {
@@ -2553,6 +2579,35 @@ mod tests {
             value["local_player"] = json!("player");
         }
         assert!(merge(vec![delta(1), boundary]).is_err());
+    }
+    #[test]
+    fn update_would_wait_reports_exactly_when_a_push_would_block() {
+        let queue = Mailbox::default();
+        assert!(!queue.update_would_wait());
+        let view = fixture_shared_view(&json!({"version":1,"sequence":0,"nodes":[]}));
+        for n in 0..SHARED_QUEUE_RECORDS {
+            assert!(!queue.update_would_wait(), "room for shared record {n}");
+            queue.push(Frame::SharedDelta(json!({"sequence":n+1,"actions":[]}), view.clone())).unwrap();
+        }
+        // The shared bound is reached: the world owner must keep simulating instead.
+        assert!(queue.update_would_wait());
+        queue.next().unwrap();
+        assert!(!queue.update_would_wait());
+        while queue.next().unwrap().is_some_and(|batch| !batch.is_empty()) {}
+        // A large shared frame in flight blocks the next update until released.
+        queue.push(Frame::SharedDelta(json!({"large":"x".repeat(LARGE_SHARED_BYTES)}), view)).unwrap();
+        assert!(queue.update_would_wait());
+        queue.next().unwrap();
+        assert!(queue.update_would_wait());
+        queue.release_batch();
+        assert!(!queue.update_would_wait());
+        // Ordinary records use the larger record bound.
+        for n in 0..8 {
+            queue.push(delta(n + 10)).unwrap();
+        }
+        assert!(!queue.update_would_wait());
+        queue.close();
+        assert!(!queue.update_would_wait(), "a closed queue reports through push");
     }
     #[test]
     fn bounded_queue_closure_wakes_producers_and_preserves_queued_data() {

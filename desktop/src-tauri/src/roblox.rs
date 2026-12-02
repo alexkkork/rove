@@ -346,8 +346,15 @@ impl Rbx {
     }
 
     pub async fn servers(&self, place_id: u64, cursor: Option<&str>) -> Result<(Vec<Server>, Option<String>), String> {
+        self.servers_sorted(place_id, cursor, false).await
+    }
+
+    /// Public servers in Roblox's own order: `emptiest_first` asks Roblox for the
+    /// emptiest servers (sortOrder=Asc, full ones left out) instead of the busiest.
+    pub async fn servers_sorted(&self, place_id: u64, cursor: Option<&str>, emptiest_first: bool) -> Result<(Vec<Server>, Option<String>), String> {
+        let (order, exclude_full) = if emptiest_first { ("Asc", true) } else { ("Desc", false) };
         let mut url = format!(
-            "https://games.roblox.com/v1/games/{place_id}/servers/Public?sortOrder=Desc&excludeFullGames=false&limit=100"
+            "https://games.roblox.com/v1/games/{place_id}/servers/Public?sortOrder={order}&excludeFullGames={exclude_full}&limit=100"
         );
         if let Some(cursor) = cursor.filter(|c| !c.is_empty() && c.len() < 2048) {
             url.push_str("&cursor=");

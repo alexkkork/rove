@@ -234,6 +234,39 @@ impl LocalTextBackend {
         Err("Installed Roblox font face is unavailable".into())
     }
 
+    /// The face to measure with. Roblox downloads cloud fonts (Gotham and
+    /// other rbxassetid faces) on demand; when one isn't installed here, use
+    /// the nearest installed face of the family, then Source Sans, so reading
+    /// TextBounds gives a size instead of an error.
+    fn installed_face_path(
+        &self,
+        family_name: &str,
+        faces: &[FontFace],
+        weight: u16,
+        italic: bool,
+    ) -> Result<PathBuf, String> {
+        if let Some(face) = select_font_face(faces, weight, italic) {
+            if let Ok(path) = self.font_path(family_name, face) {
+                return Ok(path);
+            }
+        }
+        let mut ranked: Vec<&FontFace> = faces.iter().collect();
+        ranked.sort_by_key(|f| (f.italic != italic, f.weight.abs_diff(weight)));
+        for face in ranked {
+            if let Ok(path) = self.font_path(family_name, face) {
+                return Ok(path);
+            }
+        }
+        if family_name != "Source Sans Pro" {
+            if let Ok((name, fallback, _)) =
+                self.family_data("rbxasset://fonts/families/SourceSansPro.json")
+            {
+                return self.installed_face_path(&name, &fallback, weight, italic);
+            }
+        }
+        Err("Installed Roblox font face is unavailable".into())
+    }
+
     fn load_font(&self, path: &Path) -> Result<LoadedFont, String> {
         let metadata =
             fs::metadata(path).map_err(|_| "Installed Roblox font face is unavailable")?;
@@ -602,9 +635,7 @@ impl LocalTextBackend {
                 families.insert(family.to_owned(), self.family_data(family)?);
             }
             let (family_name, faces, _) = &families[family];
-            let face =
-                select_font_face(&faces, weight, italic).ok_or("Font face is unavailable")?;
-            let path = self.font_path(&family_name, face)?;
+            let path = self.installed_face_path(family_name, faces, weight, italic)?;
             let loaded = if let Some(loaded) = loaded_fonts.get(&path) {
                 loaded.clone()
             } else {

@@ -234,6 +234,61 @@ mod tests {
     }
 
     #[test]
+    fn root_frame_header_matches_native_physics_sender_layout() {
+        // PhysicsSenderS2 (sub_104E59D14) opens a packet with ID_TIMESTAMP 0x1b,
+        // the u64 frame time in ms, a u64 per-packet counter, then ID_PHYSICS 0x85.
+        let root = (3u64 << 32) | 0x0102_0304;
+        let frame = encode_root_frame(root, 0x1122_3344_5566, 42, [1.0, 2.0, 3.0], [0.0; 3], true)
+            .unwrap();
+        assert_eq!(frame[0], 0x1b);
+        assert_eq!(u64::from_le_bytes(frame[1..9].try_into().unwrap()), 0x1122_3344_5566);
+        assert_eq!(u64::from_le_bytes(frame[9..17].try_into().unwrap()), 42);
+        assert_eq!(frame[17], 0x85);
+        // Root reference: varuint scope then u32 index.
+        assert_eq!(&frame[18..23], &[3, 4, 3, 2, 1]);
+        // No cached block, current body, Running, no motors, identity selector.
+        assert_eq!(&frame[23..28], &[0, 1, 8, 0, 1]);
+        // Zero linear velocity is one byte; zero angular velocity, null world
+        // reference, end of children, end of roots.
+        assert_eq!(&frame[frame.len() - 5..], &[0, 0, 0, 0, 0]);
+        let airborne = encode_root_frame(root, 1, 1, [1.0, 2.0, 3.0], [0.0; 3], false).unwrap();
+        assert_eq!(airborne[25], 5, "Freefall");
+        assert!(encode_root_frame(root, 1, 0, [0.0; 3], [0.0; 3], true).is_err());
+    }
+
+    #[test]
+    fn root_frame_round_trips_through_the_received_physics_decoder() {
+        let (c, s) = (0.6f64.cos(), 0.6f64.sin());
+        let yaw = [c, 0.0, s, 0.0, 1.0, 0.0, -s, 0.0, c];
+        let root = (1u64 << 32) | 2_683_343;
+        for (position, velocity, rotation) in [
+            ([146.0, 41.4375, 109.5], [-16.0, 0.0, 3.75], yaw),
+            ([-1200.25, 7.5, 980.0], [0.0, -50.0, 0.0], IDENTITY),
+            ([3.0, -2.0, 1.0], [0.0; 3], yaw),
+        ] {
+            let frame =
+                encode_root_frame_with_rotation(root, 5_000, 7, position, rotation, velocity, true)
+                    .unwrap();
+            let decoded = crate::live_session::decode_received_physics_packet(&frame[17..]).unwrap();
+            assert!(!decoded.stopped_at_complex_subtree);
+            assert_eq!(decoded.roots.len(), 1);
+            let got = &decoded.roots[0];
+            assert_eq!(got.guid, (1, 2_683_343));
+            assert_eq!(got.humanoid_state, 8);
+            assert!(got.world_space);
+            for i in 0..3 {
+                assert!((got.position[i] - position[i]).abs() < 0.05, "{position:?} {:?}", got.position);
+                let tolerance = velocity.iter().fold(0.0f64, |m, v| m.max(v.abs())) / 1000.0 + 1e-6;
+                assert!((got.linear_velocity[i] - velocity[i]).abs() <= tolerance, "{velocity:?} {:?}", got.linear_velocity);
+                assert_eq!(got.angular_velocity[i], 0.0);
+            }
+            for i in 0..9 {
+                assert!((got.rotation[i] - rotation[i]).abs() < 1e-3);
+            }
+        }
+    }
+
+    #[test]
     fn caller_buffers_reuse_capacity_across_root_and_isolated_part_frames() {
         let mut root_buf = Vec::with_capacity(64);
         let root_cap = root_buf.capacity();

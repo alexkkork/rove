@@ -979,8 +979,11 @@ mod tests {
             "local h=game:GetService('Workspace').Humanoid; h:Move(Vector3.new(2,0,1),false); h:Move(Vector3.new(0,0,-1),true); game:GetService('Players').LocalPlayer:Move(Vector3.new(1,0,0),false); h.Jump=true; h:MoveTo(Vector3.new(4,0,0))"}))
             .unwrap();
         successful(&result).unwrap();
-        let intents = runtime.take_movement_intents();
+        let mut intents = runtime.take_movement_intents();
         assert_eq!(intents.len(), 5);
+        // Humanoid:Move carries the Humanoid's facing settings for the predictor.
+        let facing = intents[0].as_object_mut().unwrap().remove("facing").unwrap();
+        assert_eq!(facing["humanoid_id"], "scope:humanoid");
         assert_eq!(
             intents[0],
             json!({

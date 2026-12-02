@@ -176,7 +176,8 @@ export const useStore = create<State>((set, get) => ({
     await on<LogLine[]>("rove://logs", (lines) => {
       for (const line of lines) if (line.level === "error") noteError("client", `client ${line.instance}: ${line.text}`);
       set((s) => {
-        const logs = s.logs.length + lines.length > 4000 ? [...s.logs.slice(-3000), ...lines] : [...s.logs, ...lines];
+        // Keep the last ~2000 lines; trim in chunks so most batches are a plain append.
+        const logs = s.logs.length + lines.length > 2500 ? [...s.logs.slice(-2000), ...lines].slice(-2500) : [...s.logs, ...lines];
         return { logs };
       });
     });

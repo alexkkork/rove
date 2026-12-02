@@ -26,7 +26,8 @@ export function Servers() {
     if (!game) return;
     setLoading(true);
     try {
-      const page = await call<{ servers: Server[]; next: string | null }>("servers_list", { placeId: game.place_id, cursor: cursor ?? null });
+      // "emptiest" asks Roblox for its emptiest servers; the other sorts use the busiest list.
+      const page = await call<{ servers: Server[]; next: string | null }>("servers_list", { placeId: game.place_id, cursor: cursor ?? null, emptiest: sort === "empty" });
       setServers((s) => (cursor ? [...s, ...page.servers] : page.servers));
       setNext(page.next);
     } catch (e) {
@@ -34,7 +35,7 @@ export function Servers() {
     } finally {
       setLoading(false);
     }
-  }, [game, toast]);
+  }, [game, toast, sort === "empty"]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => { void load(); }, [load]);
 

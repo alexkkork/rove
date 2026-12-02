@@ -1,5 +1,5 @@
-import { AnimatePresence, motion } from "motion/react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { motion } from "motion/react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { cachedSource, dropModel, Editor } from "../components/Editor";
 import { Check, Segmented, StatusDot } from "../components/Controls";
 import { Icon } from "../components/Icon";
@@ -276,12 +276,12 @@ function Console() {
       if (level === "errors" && !["error", "warn"].includes(l.level)) continue;
       out.push(l);
     }
-    return out.slice(-900);
+    return out.slice(-400);
   }, [logs, consoleFilter, level]);
   useLayoutEffect(() => {
     if (stick.current && box.current) box.current.scrollTop = box.current.scrollHeight;
   }, [lines]);
-  const errors = logs.filter((l) => l.level === "error").length;
+  const errors = useMemo(() => logs.reduce((n, l) => n + (l.level === "error" ? 1 : 0), 0), [logs]);
   return (
     <Window className="w-console" title={<b>output</b>}
       bar={
@@ -305,19 +305,23 @@ function Console() {
         stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
       }}>
         {lines.length === 0 && <div className="console-empty">Output from your clients appears here: prints, warnings, errors and returned values.</div>}
-        <AnimatePresence initial={false}>
-          {lines.map((l) => (
-            <motion.div key={l.seq} className={`cl lv-${l.level}`} initial={{ opacity: 0, x: -6 }} animate={{ opacity: 1, x: 0 }} transition={{ duration: 0.18 }}>
-              <span className="cl-time">{clock(l.ts)}</span>
-              <span className="cl-tag" style={{ color: tagColor(l.instance) }}>{names.get(l.instance) ?? `#${l.instance}`}</span>
-              <span className="cl-glyph">{GLYPH[l.level] ?? "·"}</span>
-              <span className="cl-text">{l.text}</span>
-            </motion.div>
-          ))}
-        </AnimatePresence>
+        {/* Plain rows with a CSS fade: hundreds of animated components per batch froze the app. */}
+        {lines.map((l) => <ConsoleLine key={l.seq} line={l} name={names.get(l.instance)} />)}
       </div>
     </Window>
   );
 }
+
+// Memoised: a new batch only renders its new rows, not every row again.
+const ConsoleLine = memo(function ConsoleLine({ line: l, name }: { line: LogLine; name: string | undefined }) {
+  return (
+    <div className={`cl lv-${l.level}`}>
+      <span className="cl-time">{clock(l.ts)}</span>
+      <span className="cl-tag" style={{ color: tagColor(l.instance) }}>{name ?? `#${l.instance}`}</span>
+      <span className="cl-glyph">{GLYPH[l.level] ?? "·"}</span>
+      <span className="cl-text">{l.text}</span>
+    </div>
+  );
+});
 
 const GLYPH: Record<string, string> = { input: "›", print: " ", warn: "!", error: "×", result: "=", notice: "·", job: "·" };

@@ -809,7 +809,8 @@ async fn run(app: &Arc<App>, s: &Arc<Session>, cmd: &str, args: Value) -> Res<Va
         "game_details" => to_value(app.rbx.game_details(arg(&args, "place_id")?).await?),
         "servers_list" => {
             let cursor: Option<String> = arg(&args, "cursor")?;
-            let (servers, next) = app.rbx.servers(arg(&args, "place_id")?, cursor.as_deref()).await?;
+            let emptiest: Option<bool> = arg(&args, "emptiest")?;
+            let (servers, next) = app.rbx.servers_sorted(arg(&args, "place_id")?, cursor.as_deref(), emptiest.unwrap_or(false)).await?;
             Ok(json!({"servers": servers, "next": next}))
         }
         "user_lookup" => {
@@ -1243,7 +1244,8 @@ fn launch(app: &Arc<App>, s: &Arc<Session>, request: LaunchRequest) -> Res<Value
                 }
             } else if mode == "spread" && jobs.iter().all(Option::is_none) {
                 emit(0, 0, false, "", "Picking a different server for each account…");
-                if let Ok((mut servers, _)) = runtime.block_on(rbx.servers(place, None)) {
+                // Roblox's own emptiest-first list, not the busiest 100 re-sorted.
+                if let Ok((mut servers, _)) = runtime.block_on(rbx.servers_sorted(place, None, true)) {
                     servers.retain(|s| s.playing < s.max_players);
                     servers.sort_by_key(|s| s.playing);
                     for (slot, server) in jobs.iter_mut().zip(servers.into_iter()) {

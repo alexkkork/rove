@@ -3186,6 +3186,77 @@ mod tests {
     }
 
     #[test]
+    fn animator_combined_update_encodes_roblox_event_bytes() {
+        // Animator.OnCombinedUpdate as the live schema declares it (2 Dec 2026):
+        // ContentId, bool, 4 x float, AnimationPriority, bool, int.
+        let mut schema = test_schema();
+        schema.strings = vec!["".into(), "rbxassetid://".into()];
+        schema.classes.push(ClassDesc {
+            id: 5,
+            name: "Animator".into(),
+            properties: vec![],
+            events: vec![6],
+            isr_properties: vec![],
+            unknown_u16: 0,
+        });
+        let types = vec![33u8, 9, 11, 11, 11, 11, 7, 9, 10];
+        while schema.events.len() < 6 {
+            let id = schema.events.len();
+            schema.events.push(EventDesc { id, class: 0, name: format!("Unused{id}"), arguments: vec![] });
+        }
+        schema.events.push(EventDesc {
+            id: 6,
+            class: 5,
+            name: "OnCombinedUpdate".into(),
+            arguments: types.iter().map(|&type_id| EventArgument { type_id, enum_id: 0 }).collect(),
+        });
+        let view = crate::world::WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":[
+            {"id":"1:20","class_name":"Animator","name":"Animator","parent":null,"properties":{}}
+        ]}))
+        .unwrap()
+        .view();
+        let payload = encode_reflected_signal(
+            &schema,
+            &view,
+            &ReflectedSignal {
+                node: "1:20".into(),
+                name: "OnCombinedUpdate".into(),
+                argument_types: types,
+                arguments: vec![
+                    json!("rbxassetid://507766388"),
+                    json!(true),
+                    json!(0.1),
+                    json!(1.0),
+                    json!(1.0),
+                    json!(0.0),
+                    json!(1000),
+                    json!(false),
+                    json!(17),
+                ],
+            },
+            &HashMap::new(),
+        )
+        .unwrap();
+        let mut expected = vec![0x83, 0x07, 1, 20, 0, 0, 0, 6, 0];
+        expected.push(1 << 1);
+        expected.push(9);
+        expected.extend(b"507766388");
+        expected.push(1);
+        for f in [0.1f32, 1.0, 1.0, 0.0] {
+            expected.extend(f.to_le_bytes());
+        }
+        expected.extend([0xe8, 0x07, 0, 34, 0]);
+        assert_eq!(payload, expected);
+        let decoder = crate::replication::ReplicationDecoder::new(schema);
+        let tx = decoder.packet(&payload).unwrap();
+        assert_eq!(tx.events[0]["name"], "OnCombinedUpdate");
+        assert_eq!(
+            tx.events[0]["arguments"],
+            json!(["rbxassetid://507766388", true, 0.10000000149011612, 1.0, 1.0, 0.0, 1000, false, 17])
+        );
+    }
+
+    #[test]
     fn outbound_engine_variants_encode_and_round_trip_cleanly() {
         use crate::wire::Reader;
 

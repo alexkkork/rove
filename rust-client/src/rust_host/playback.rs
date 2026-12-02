@@ -38,6 +38,19 @@ mod animation_registration;
 mod animation_fetch;
 #[path = "animation_tree.rs"]
 mod animation_tree;
+#[path = "animation_replication.rs"]
+mod animation_replication;
+use animation_replication::CombinedUpdate;
+
+/// Another client's track update relayed by the server (`Animator.OnCombinedUpdate`).
+pub(crate) fn receive_combined_update(
+    lua: &Lua,
+    ctx: &WorldRef,
+    animator: &str,
+    args: &[Json],
+) -> mlua::Result<()> {
+    animation_replication::receive(lua, ctx, animator, args)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct TweenInfo {
@@ -2202,6 +2215,7 @@ fn stop_track(lua: &Lua, s: &TrackHandle, fade: Option<f64>) -> mlua::Result<()>
     drop(t);
     if was_playing {
         queue_animation_intent(lua, &snapshot, "Stop", json!({"fade_time":fade}))?;
+        animation_replication::send(&snapshot, CombinedUpdate::stop(&snapshot, fade))?;
         playback_event(lua, &snapshot.world, &snapshot.id, "Stopped", vec![])?;
     }
     if was_playing && fade == 0. {
@@ -2250,21 +2264,30 @@ impl UserData for TrackHandle {
                 return Err(err("invalid AnimationPriority"));
             }
             let mut t = s.state.borrow_mut();
+            let changed = t.priority != n;
             t.priority = n;
             t.priority_override = true;
             let snapshot = t.clone();
             drop(t);
             queue_animation_intent(lua, &snapshot, "Priority", json!({"priority":n}))?;
+            if changed {
+                animation_replication::send(&snapshot, CombinedUpdate::priority(&snapshot, n))?;
+            }
             Ok(())
         });
         f.add_field_method_get("Looped", |_, s| Ok(s.state.borrow().looped));
         f.add_field_method_set("Looped", |lua, s, value: bool| {
             let mut t = s.state.borrow_mut();
+            // Roblox sends the first explicit assignment even when it matches.
+            let changed = !t.loop_override || t.looped != value;
             t.looped = value;
             t.loop_override = true;
             let snapshot = t.clone();
             drop(t);
             queue_animation_intent(lua, &snapshot, "Looped", json!({"looped":value}))?;
+            if changed {
+                animation_replication::send(&snapshot, CombinedUpdate::looped(&snapshot, value))?;
+            }
             Ok(())
         });
         f.add_field_method_set("TimePosition", |lua, s, value: f64| {
@@ -2275,6 +2298,7 @@ impl UserData for TrackHandle {
             if !t.playing {
                 return Err(err("TimePosition requires a playing track"));
             }
+            let before = t.position;
             t.position = t.length.map_or(value, |length| value.min(length));
             t.start_pending = false;
             let snapshot = t.clone();
@@ -2285,6 +2309,9 @@ impl UserData for TrackHandle {
                 "TimePosition",
                 json!({"position":snapshot.position}),
             )?;
+            if snapshot.position != before {
+                animation_replication::send(&snapshot, CombinedUpdate::time_position(&snapshot, value))?;
+            }
             Ok(())
         });
         f.add_field_method_get("Animation", |lua, s| {
@@ -2364,6 +2391,10 @@ impl UserData for TrackHandle {
                     "Play",
                     json!({"fade_time":fade,"weight":weight,"speed":speed}),
                 )?;
+                animation_replication::send(
+                    &snapshot,
+                    CombinedUpdate::play(&snapshot, fade, weight, speed),
+                )?;
                 let track_value = Value::UserData(track_userdata(lua, &s.state)?);
                 playback_event(
                     lua,
@@ -2439,10 +2470,14 @@ impl UserData for TrackHandle {
                 return Err(err("animation speed is out of range"));
             }
             let mut t = s.state.borrow_mut();
+            let changed = t.speed != speed;
             t.speed = speed;
             let snapshot = t.clone();
             drop(t);
             queue_animation_intent(lua, &snapshot, "AdjustSpeed", json!({"speed":speed}))?;
+            if changed {
+                animation_replication::send(&snapshot, CombinedUpdate::speed(&snapshot, speed))?;
+            }
             Ok(())
         });
         m.add_method(
@@ -2459,6 +2494,7 @@ impl UserData for TrackHandle {
                 if !t.playing {
                     return Ok(());
                 }
+                let changed = t.target_weight != weight;
                 t.fade_from = t.weight;
                 t.target_weight = weight;
                 t.fade_duration = fade;
@@ -2474,6 +2510,12 @@ impl UserData for TrackHandle {
                     "AdjustWeight",
                     json!({"weight":weight,"fade_time":fade}),
                 )?;
+                if changed {
+                    animation_replication::send(
+                        &snapshot,
+                        CombinedUpdate::weight(&snapshot, weight, fade),
+                    )?;
+                }
                 Ok(())
             },
         );

@@ -5440,6 +5440,14 @@ fn client_setting_setter(
             "invalid value type for UserGameSettings.{key}"
         )));
     }
+    if key == "RotationType" {
+        // CameraRelative (shift lock, first person) turns the character to the camera.
+        let encoded = values::to_json(lua, &value)?;
+        let camera_relative = encoded["$enum"]["value"].as_u64() == Some(1)
+            || encoded["$enum"]["name"].as_str() == Some("CameraRelative");
+        super::movement::humanoid_facing::queue_local(lua, ctx,
+            super::movement::humanoid_facing::Override { camera_relative: Some(camera_relative), ..Default::default() })?;
+    }
     Ok(false)
 }
 

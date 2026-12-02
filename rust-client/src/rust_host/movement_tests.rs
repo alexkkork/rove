@@ -49,10 +49,15 @@ fn humanoid_move_and_move_to_preserve_local_intent_shapes() {
         .unwrap()
         .len();
     lua.load("local p=game:GetService('Players'):FindFirstChild('LocalPlayer'); local h=p.Character:FindFirstChildOfClass('Humanoid'); h:Move(Vector3.new(1,0,0)); h:MoveTo(Vector3.new(4,0,2))").exec().unwrap();
-    let intents = world.borrow().effects["movement_intents"]
+    let mut intents = world.borrow().effects["movement_intents"]
         .as_array()
         .unwrap()
         .clone();
+    // Each Move carries the Humanoid's facing settings for the predictor.
+    let facing = intents[0].as_object_mut().unwrap().remove("facing").unwrap();
+    assert_eq!(facing["humanoid_id"], "hum");
+    assert_eq!(facing["auto_rotate"], true);
+    assert!(facing["camera"].is_null());
     assert_eq!(
         intents[0],
         json!({"kind":"Move","instance_id":"hum","vector":[1.,0.,0.],"relative_to_camera":false,"sequence":1,"mutation_cursor":mutation_cursor})
@@ -712,4 +717,24 @@ fn basepart_and_model_joints_can_collide_with_and_resize_preserve_fixed_opposite
     )
     .exec()
     .unwrap();
+}
+
+#[test]
+fn local_humanoid_facing_writes_reach_the_predictor() {
+    let (lua, world) = runtime();
+    lua.load("local h=game:GetService('Players'):FindFirstChild('LocalPlayer').Character.Humanoid; h.AutoRotate=false; h.PlatformStand=true; h.AutoRotate=true; h.PlatformStand=false; local o=Instance.new('Humanoid'); o.AutoRotate=false").exec().unwrap();
+    let intents = world.borrow().effects["movement_intents"].as_array().unwrap().clone();
+    let facing: Vec<_> = intents.iter().filter(|i| i["kind"] == "Facing").collect();
+    // Only the local character's Humanoid is forwarded; the stored value still updates.
+    assert_eq!(facing.len(), 4);
+    for intent in &facing {
+        assert_eq!(intent["instance_id"], "hum");
+        assert_eq!(intent["player_id"], "player");
+        assert_eq!(intent["character_id"], "char");
+    }
+    let flags: Vec<_> = facing.iter().map(|i| (i["facing"]["auto_rotate"].as_bool().unwrap(),
+        i["facing"]["platform_stand"].as_bool().unwrap())).collect();
+    assert_eq!(flags, [(false, false), (false, true), (true, true), (true, false)]);
+    let stored: bool = lua.load("return game:GetService('Players'):FindFirstChild('LocalPlayer').Character.Humanoid.AutoRotate").eval().unwrap();
+    assert!(stored);
 }

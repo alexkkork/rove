@@ -42,6 +42,7 @@ pub(crate) fn forward(
                     | "PivotTo"
                     | "AssemblyLinearVelocity"
                     | "WalkSpeed"
+                    | "Facing"
                     | "Gravity"
             )
         ) {

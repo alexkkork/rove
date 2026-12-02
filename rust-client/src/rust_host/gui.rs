@@ -1407,7 +1407,7 @@ fn text_measure_at_size(
     };
     let font = prop(ctx, id, "FontFace", Json::Null)
         .get("$font")
-        .cloned()
+        .map(measure_font)
         .ok_or("text font unavailable")?;
     let base_size = number(&prop(ctx, id, "TextSize", json!(14)), 14.);
     let mut request = json!({"request_id":1,"kind":"bounds","text":text,"font":font,
@@ -1418,6 +1418,26 @@ fn text_measure_at_size(
     }
     let raw = serde_json::to_vec(&request).map_err(|_| "invalid text measure request")?;
     crate::engine_text_measure::measure(&raw)
+}
+
+/// The text engine takes exactly {family, weight, style}. Replicated fonts also
+/// carry `cached_face_id`, and an unset family or weight comes through as ""
+/// or 0, which Roblox draws with the default face.
+pub(crate) fn measure_font(font: &Json) -> Json {
+    let family = font
+        .get("family")
+        .and_then(Json::as_str)
+        .filter(|f| f.starts_with("rbxasset://fonts/families/"))
+        .unwrap_or("rbxasset://fonts/families/SourceSansPro.json");
+    let weight = font
+        .get("weight")
+        .and_then(Json::as_u64)
+        .filter(|w| (100..=900).contains(w))
+        .map(|w| (w + 50) / 100 * 100)
+        .unwrap_or(400)
+        .clamp(100, 900);
+    let style = u64::from(font.get("style").and_then(Json::as_u64) == Some(1));
+    json!({"family": family, "weight": weight, "style": style})
 }
 
 fn is_text_object(ctx: &WorldRef, id: &str) -> bool {
@@ -5596,8 +5616,8 @@ pub fn render(ctx: &WorldRef) -> mlua::Result<Json> {
                     }
                 }
                 let font = prop(ctx, &id, "FontFace", Json::Null);
-                if font.get("$font").is_some() {
-                    gui["fontFace"] = font["$font"].clone();
+                if let Some(face) = font.get("$font") {
+                    gui["fontFace"] = measure_font(face);
                 } else if !font.is_null() {
                     gui["fontFace"] = font;
                 }

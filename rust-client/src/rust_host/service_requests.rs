@@ -122,7 +122,7 @@ fn request_text(
             ));
         }
         let font = json_payload(ctx, &params, "Font")?;
-        let font = font.get("$font").cloned().ok_or_else(|| {
+        let font = font.get("$font").map(super::gui::measure_font).ok_or_else(|| {
             mlua::Error::RuntimeError("Font is unavailable or unsupported".into())
         })?;
         let text = json_payload(ctx, &params, "Text")?

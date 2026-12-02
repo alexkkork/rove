@@ -27,6 +27,8 @@ mod humanoid_walk_speed;
 mod humanoid_walk_target;
 #[path = "humanoid_move_observation.rs"]
 mod humanoid_move_observation;
+#[path = "humanoid_facing.rs"]
+pub(super) mod humanoid_facing;
 #[path = "move_to_target.rs"]
 mod move_to_target;
 pub(crate) use move_to_target::flush as flush_move_to_target;
@@ -730,6 +732,9 @@ fn humanoid_move(
             intent["camera"] = json!({"instance_id":null,"rotation":[1.,0.,0.,0.,1.,0.,0.,0.,1.],"origin":"class_default"});
         }
     }
+    if let Some(humanoid) = humanoid_facing::move_humanoid(ctx, id) {
+        intent["facing"] = humanoid_facing::context(ctx, &humanoid, Default::default());
+    }
     queue_intent(_lua, ctx, intent)?;
     Ok(MultiValue::new())
 }
@@ -922,6 +927,10 @@ fn set_humanoid_pose_bool(
             world::set_engine_property(ctx, id, "__HumanoidStateFeedback", json!(next), None)?;
             super::humanoid_state::emit(lua, ctx, id, old, next)?;
         }
+    }
+    // The predictor stops (or resumes) turning the root with the new pose and state.
+    if was != value {
+        humanoid_facing::queue(lua, ctx, id, Default::default())?;
     }
     Ok(true)
 }
@@ -1921,6 +1930,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_method(ctx, "BasePart", "Resize", basepart_resize);
     super::joint_graph::install(ctx);
     world::register_setter(ctx, "WalkSpeed", humanoid_walk_speed::set);
+    world::register_setter(ctx, "AutoRotate", humanoid_facing::set_auto_rotate);
     world::register_setter(ctx, "WalkToPoint", humanoid_walk_target::point);
     world::register_setter(ctx, "WalkToPart", humanoid_walk_target::target_part);
     humanoid_move_observation::install(ctx);

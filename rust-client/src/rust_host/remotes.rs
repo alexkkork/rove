@@ -1118,6 +1118,9 @@ pub fn process_delta_events(
                     report.rejected_payloads += 1;
                 }
             }
+        } else if class == "Animator" && name == "OnCombinedUpdate" {
+            // Another client's animation track, relayed by the server.
+            super::playback::receive_combined_update(lua, ctx, id, args)?;
         } else if signals::has_receivers(lua, ctx, id, name)? {
             let mut values = MultiValue::new();
             for value in args {

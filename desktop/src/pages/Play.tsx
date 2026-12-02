@@ -64,13 +64,23 @@ export function Play() {
   }));
   const [sandboxes, setSandboxes] = useState(1);
   const input = useRef<HTMLInputElement>(null);
+  // How many accounts to launch: always the first N in the list (the Accounts page order).
+  const [count, setCount] = useState(() => {
+    const n = Number(localStorage.getItem("rove:launch-count"));
+    return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 20;
+  });
+  const firstN = (n: number) => accounts.filter((a) => a.status !== "expired").slice(0, n).map((a) => a.id);
+  const pickFirst = (n: number) => {
+    const total = accounts.filter((a) => a.status !== "expired").length;
+    const v = Math.max(1, Math.min(Math.max(total, 1), Math.floor(n) || 1));
+    setCount(v);
+    localStorage.setItem("rove:launch-count", String(v));
+    setPicked(firstN(v));
+  };
 
   useEffect(() => {
-    if (!picked.length && accounts.length) {
-      const favs = accounts.filter((a) => a.favorite && a.status !== "expired").map((a) => a.id);
-      setPicked(favs.length ? favs : accounts.filter((a) => a.status !== "expired").slice(0, 1).map((a) => a.id));
-    }
-  }, [accounts, picked.length]);
+    if (!picked.length && accounts.length) setPicked(firstN(count));
+  }, [accounts, picked.length]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // React to what was typed.
   useEffect(() => {
@@ -129,8 +139,10 @@ export function Play() {
 
   const doLaunch = async () => {
     if (!ready) return;
+    // launch in list order, whatever order they were ticked in
+    const order = new Map(usable.map((a, i) => [a.id, i]));
     const ok = await launch({
-      accounts: picked,
+      accounts: [...picked].sort((a, b) => (order.get(a) ?? 1e9) - (order.get(b) ?? 1e9)),
       sandbox: 0,
       target: privateLink
         ? { private_link: privateLink, game_name: game?.name ?? "Private server" }
@@ -333,6 +345,17 @@ export function Play() {
                 <button className="link-btn" onClick={() => setPicked([])}>none</button>
               </span>
             </div>
+            {usable.length > 0 && (
+              <div className="opt lp-count">
+                <span>Launch the first<small>{picked.length} of {usable.length} picked</small></span>
+                <div className="stepper sm">
+                  <button onClick={() => pickFirst(count - 1)}>−</button>
+                  <input className="mono" type="number" min={1} max={usable.length} value={count}
+                    onChange={(e) => pickFirst(Number(e.target.value))} onFocus={(e) => e.target.select()} />
+                  <button onClick={() => pickFirst(count + 1)}>+</button>
+                </div>
+              </div>
+            )}
             <div className="lp-accounts">
               {usable.length === 0 && (
                 <div className="faint" style={{ padding: "10px 4px", fontSize: 13 }}>

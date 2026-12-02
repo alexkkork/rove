@@ -21,6 +21,7 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 pub type Emit = Arc<dyn Fn(&'static str, Value) + Send + Sync>;
 
 const MAX_LOGS: usize = 2000;
+const OUTBOX_PER_TICK: usize = 250;
 const RAM_POINTS: usize = 900;
 const SPARK_POINTS: usize = 90;
 const MAX_FRAME: usize = 2 * 1024 * 1024 + 1;
@@ -207,6 +208,8 @@ struct Inner {
     next_seq: u64,
     instances: Vec<Instance>,
     outbox: Vec<LogLine>,
+    /// Lines per client that didn't fit in this tick's outbox (still kept in the client's own log).
+    skipped: std::collections::BTreeMap<u32, u64>,
 }
 
 impl Inner {
@@ -228,8 +231,12 @@ impl Inner {
             }
             inst.logs.push_back(line.clone());
         }
-        if self.outbox.len() < 4000 {
+        // At most OUTBOX_PER_TICK lines reach the window every 250 ms. A client
+        // spamming warnings would otherwise flood the UI until it stops responding.
+        if self.outbox.len() < OUTBOX_PER_TICK {
             self.outbox.push(line);
+        } else {
+            *self.skipped.entry(id).or_default() += 1;
         }
     }
 }
@@ -282,7 +289,7 @@ impl Manager {
             }
         }
         let manager = Arc::new(Self {
-            inner: Mutex::new(Inner { next_id: 1, next_seq: 1, instances: Vec::new(), outbox: Vec::new() }),
+            inner: Mutex::new(Inner { next_id: 1, next_seq: 1, instances: Vec::new(), outbox: Vec::new(), skipped: Default::default() }),
             worker,
             handoff_dir,
             emit,
@@ -622,12 +629,47 @@ impl Manager {
             }
             "finished" => {
                 let report = &frame["report"];
+                // Keep the last report per client on disk for diagnosing disconnects
+                // (reports/<client #>.json). Overwritten each session; never sent anywhere.
+                if let Some(dir) = self.handoff_dir.parent().map(|d| d.join("reports")) {
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = std::fs::write(dir.join(format!("{id}.json")), serde_json::to_vec_pretty(report).unwrap_or_default());
+                }
                 let ok = report["ok"] == true;
                 let stopped = report["stopped_by_user"] == true;
+                // What the server said when it dropped us (a game Kick, Roblox's own
+                // disconnects): far more useful than the stage the session was in.
+                let server_said = find_key(report, "server_disconnect_notification")
+                    .filter(|n| n.is_object())
+                    .map(|n| {
+                        let text = n["reason"].as_str().map(str::trim).filter(|t| !t.is_empty());
+                        let code = n["reason_code"].as_i64().map(|c| format!(" (code {c})")).unwrap_or_default();
+                        match (n["kind"].as_str().unwrap_or(""), text) {
+                            ("server_kick", Some(t)) => format!("Kicked by the game: \"{t}\"{code}"),
+                            ("server_kick", None) => format!("Kicked by the game, no message{code}"),
+                            (kind, Some(t)) => format!("Disconnected by the server ({}): \"{t}\"{code}", kind.replace('_', " ")),
+                            (kind, None) => format!("Disconnected by the server ({}){code}", kind.replace('_', " ")),
+                        }
+                    });
+                // How the connection was closed, when Roblox's server closed it.
+                let closed_by = {
+                    let kind = report["close_kind"].as_str().unwrap_or("");
+                    let app = &report["application_close"];
+                    if app.is_object() {
+                        format!(" · server closed the session (class {}, code {})", app["reason_class"], app["reason_code"])
+                    } else if kind.starts_with("peer") || kind == "transport_timed_out" {
+                        let code = report["close_code"].as_u64().map(|c| format!(" {c}")).unwrap_or_default();
+                        format!(" · {}{code}", kind.replace('_', " "))
+                    } else {
+                        String::new()
+                    }
+                };
                 let reason = if let Some(kick) = report["kick_message"].as_str() {
                     kick.to_owned()
                 } else if stopped {
                     "Left the game".to_owned()
+                } else if let Some(said) = server_said {
+                    said
                 } else if ok {
                     report["stage"].as_str().map(|s| s.replace('_', " ")).unwrap_or_else(|| "Session ended".into())
                 } else {
@@ -643,6 +685,7 @@ impl Manager {
                             .to_owned(),
                     }
                 };
+                let reason = if stopped || report["kick_message"].is_string() || reason.contains(" · ") { reason } else { format!("{reason}{closed_by}") };
                 let inst = &mut inner.instances[index];
                 inst.report_seen = true;
                 inst.failed = !ok;
@@ -728,8 +771,26 @@ impl Manager {
         } else {
             first.chars().take(80).collect()
         };
+        // Scripts learn who they run with: ROVE_TEAM lists the signed-in usernames of every
+        // client this run targets, in launch order, and ROVE_SLOT is this client's place in it.
+        // The prelude shares line 1 with the script, so error line numbers stay right.
+        let mut order: Vec<u32> = ids.to_vec();
+        order.sort_unstable();
+        order.dedup();
+        let team: Vec<(u32, String)> = order
+            .iter()
+            .filter_map(|id| inner.instances.iter().find(|i| i.id == *id && i.alive()))
+            .filter_map(|i| i.user_name.as_ref().map(|n| (i.id, n.clone())))
+            .filter(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            .collect();
+        let team_list = team.iter().map(|(_, n)| format!("\"{n}\"")).collect::<Vec<_>>().join(",");
+        let prelude = |id: u32| {
+            let slot = team.iter().position(|(i, _)| *i == id).map_or(0, |p| p + 1);
+            format!("do local e = (getgenv and getgenv()) or _G; e.ROVE_TEAM = {{{team_list}}}; e.ROVE_SLOT = {slot} end ")
+        };
         let mut results = Vec::new();
         for &id in ids {
+            let source = &format!("{}{source}", prelude(id));
             let Some(index) = inner.instances.iter().position(|i| i.id == id) else {
                 results.push(json!({"id": id, "state": "missing"}));
                 continue;
@@ -921,8 +982,20 @@ impl Manager {
                     }
                 }
                 let any_alive = inner.instances.iter().any(|i| i.alive() || i.rejoin_at.is_some());
-                let logs = std::mem::take(&mut inner.outbox);
-                let views = if now.saturating_sub(last_emit) >= 500 || !logs.is_empty() {
+                let mut logs = std::mem::take(&mut inner.outbox);
+                for (id, count) in std::mem::take(&mut inner.skipped) {
+                    let seq = inner.next_seq;
+                    inner.next_seq += 1;
+                    logs.push(LogLine {
+                        seq,
+                        instance: id,
+                        ts: now,
+                        level: "notice".into(),
+                        text: format!("… {count} more line{} hidden (too much output at once)", if count == 1 { "" } else { "s" }),
+                    });
+                }
+                // Client cards refresh twice a second, not on every batch of log lines.
+                let views = if now.saturating_sub(last_emit) >= 500 {
                     Some(inner.instances.iter().map(Instance::view).collect::<Vec<_>>())
                 } else {
                     None
@@ -1006,6 +1079,18 @@ impl Manager {
         if !note.is_empty() {
             inner.log(id, if schedule { "notice" } else { "error" }, note);
         }
+    }
+}
+
+/// The first value stored under `key` anywhere in `value` (depth-first).
+fn find_key<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    match value {
+        Value::Object(map) => map
+            .get(key)
+            .filter(|v| !v.is_null())
+            .or_else(|| map.values().find_map(|v| find_key(v, key))),
+        Value::Array(items) => items.iter().find_map(|v| find_key(v, key)),
+        _ => None,
     }
 }
 
