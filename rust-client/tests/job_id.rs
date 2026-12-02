@@ -43,7 +43,8 @@ fn job_id_comes_from_each_session_and_is_read_only() {
                 runtime,
                 r#"
             local ok, message = pcall(function() game.JobId = "changed" end)
-            return ok, string.find(message, "read-only", 1, true) ~= nil, game.JobId
+            -- Roblox's text for a ReadOnly property (checked on Part.Mass etc.).
+            return ok, string.find(message, "Property is read only", 1, true) ~= nil, game.JobId
         "#
             ),
             json!([false, true, expected])

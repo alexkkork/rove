@@ -69,7 +69,7 @@ CatalogSortAggregation|Past12Hours=1,PastDay=2,Past3Days=3,PastWeek=4,PastMonth=
 CatalogCategoryFilter|None=1,Featured=2,Collectibles=3,CommunityCreations=4,Premium=5,Recommended=6
 SalesTypeFilter|All=1,Collectibles=2,Premium=3,TimedOptions=4
 BundleType|BodyParts=1,Animations=2,Shoes=3,DynamicHead=4,DynamicHeadAvatar=5
-AvatarAssetType|TShirt=2,Hat=8,Shirt=11,Pants=12,Head=17,Face=18,Gear=19,Torso=27,RightArm=28,LeftArm=29,LeftLeg=30,RightLeg=31,HairAccessory=41,FaceAccessory=42,NeckAccessory=43,ShoulderAccessory=44,FrontAccessory=45,BackAccessory=46,WaistAccessory=47,ClimbAnimation=48,FallAnimation=50,IdleAnimation=51,JumpAnimation=52,RunAnimation=53,SwimAnimation=54,WalkAnimation=55,EmoteAnimation=61,TShirtAccessory=64,ShirtAccessory=65,PantsAccessory=66,JacketAccessory=67,SweaterAccessory=68,ShortsAccessory=69,LeftShoeAccessory=70,RightShoeAccessory=71,DressSkirtAccessory=72,EyebrowAccessory=76,EyelashAccessory=77,MoodAnimation=78,DynamicHead=79,FaceMakeup=88,LipMakeup=89,EyeMakeup=90,AvatarBackground=92
+AvatarAssetType|TShirt=2,Hat=8,Shirt=11,Pants=12,Head=17,Face=18,Gear=19,Torso=27,RightArm=28,LeftArm=29,LeftLeg=30,RightLeg=31,HairAccessory=41,FaceAccessory=42,NeckAccessory=43,ShoulderAccessory=44,FrontAccessory=45,BackAccessory=46,WaistAccessory=47,ClimbAnimation=48,FallAnimation=50,IdleAnimation=51,JumpAnimation=52,RunAnimation=53,SwimAnimation=54,WalkAnimation=55,EmoteAnimation=61,TShirtAccessory=64,ShirtAccessory=65,PantsAccessory=66,JacketAccessory=67,SweaterAccessory=68,ShortsAccessory=69,LeftShoeAccessory=70,RightShoeAccessory=71,DressSkirtAccessory=72,EyebrowAccessory=76,EyelashAccessory=77,MoodAnimation=78,DynamicHead=79,FaceMakeup=88,LipMakeup=89,EyeMakeup=90,AvatarBackground=92,SpawnEffect=97
 CreatorTypeFilter|User=0,Group=1,All=2
 KeyInterpolationMode|Constant=0,Linear=1,Cubic=2
 ContentSourceType|None=0,Uri=1,Object=2,Opaque=3
@@ -79,7 +79,7 @@ CollisionFidelity|Default=0,Hull=1,Box=2,PreciseConvexDecomposition=3,Tunable=4
 MouseBehavior|Default=0,LockCenter=1,LockCurrentPosition=2
 UserInputState|Begin=0,Change=1,End=2,Cancel=3,None=4
 UserInputType|MouseButton1=0,MouseButton2=1,MouseButton3=2,MouseWheel=3,MouseMovement=4,Touch=7,Keyboard=8,Focus=9,Accelerometer=10,Gyro=11,Gamepad1=12,Gamepad2=13,Gamepad3=14,Gamepad4=15,Gamepad5=16,Gamepad6=17,Gamepad7=18,Gamepad8=19,TextInput=20,InputMethod=21,None=22
-KeyCode|None=0,Backspace=8,Tab=9,Clear=12,Return=13,Pause=19,Escape=27,Space=32,QuotedDouble=34,Hash=35,Dollar=36,Percent=37,Ampersand=38,Quote=39,LeftParenthesis=40,RightParenthesis=41,Asterisk=42,Plus=43,Comma=44,Minus=45,Period=46,Slash=47,Zero=48,One=49,Two=50,Three=51,Four=52,Five=53,Six=54,Seven=55,Eight=56,Nine=57,Colon=58,Semicolon=59,LessThan=60,Equals=61,GreaterThan=62,Question=63,At=64,LeftBracket=91,BackSlash=92,RightBracket=93,Caret=94,Underscore=95,Backquote=96,A=97,B=98,C=99,D=100,E=101,F=102,G=103,H=104,I=105,J=106,K=107,L=108,M=109,N=110,O=111,P=112,Q=113,R=114,S=115,T=116,U=117,V=118,W=119,X=120,Y=121,Z=122,LeftCurly=123,Pipe=124,RightCurly=125,Tilde=126,Delete=127,World0=160,World1=161,World2=162,World3=163,World4=164,World5=165,World6=166,World7=167,World8=168,World9=169,World10=170,World11=171,World12=172,World13=173,World14=174,World15=175,World16=176,World17=177,World18=178,World19=179,World20=180,World21=181,World22=182,World23=183,World24=184,World25=185,World26=186,World27=187,World28=188,World29=189,World30=190,World31=191,World32=192,World33=193,World34=194,World35=195,World36=196,World37=197,World38=198,World39=199,World40=200,World41=201,World42=202,World43=203,World44=204,World45=205,World46=206,World47=207,World48=208,World49=209,World50=210,World51=211,World52=212,World53=213,World54=214,World55=215,World56=216,World57=217,World58=218,World59=219,World60=220,World61=221,World62=222,World63=223,World64=224,World65=225,World66=226,World67=227,World68=228,World69=229,World70=230,World71=231,World72=232,World73=233,World74=234,World75=235,World76=236,World77=237,World78=238,World79=239,World80=240,World81=241,World82=242,World83=243,World84=244,World85=245,World86=246,World87=247,World88=248,World89=249,World90=250,World91=251,World92=252,World93=253,World94=254,World95=255,KeypadZero=256,KeypadOne=257,KeypadTwo=258,KeypadThree=259,KeypadFour=260,KeypadFive=261,KeypadSix=262,KeypadSeven=263,KeypadEight=264,KeypadNine=265,KeypadPeriod=266,KeypadDivide=267,KeypadMultiply=268,KeypadMinus=269,KeypadPlus=270,KeypadEnter=271,KeypadEquals=272,Up=273,Down=274,Right=275,Left=276,Insert=277,Home=278,End=279,PageUp=280,PageDown=281,F1=282,F2=283,F3=284,F4=285,F5=286,F6=287,F7=288,F8=289,F9=290,F10=291,F11=292,F12=293,F13=294,F14=295,F15=296,NumLock=300,CapsLock=301,ScrollLock=302,RightShift=303,LeftShift=304,RightControl=305,LeftControl=306,RightAlt=307,LeftAlt=308,RightMeta=309,LeftMeta=310,LeftSuper=311,RightSuper=312,Mode=313,Compose=314,Help=315,Print=316,SysReq=317,Break=318,Menu=319,Power=320,Euro=321,Undo=322,ButtonX=1000,ButtonY=1001,ButtonA=1002,ButtonB=1003,ButtonR1=1004,ButtonL1=1005,ButtonR2=1006,ButtonL2=1007,ButtonR3=1008,ButtonL3=1009,ButtonStart=1010,ButtonSelect=1011,DPadLeft=1012,DPadRight=1013,DPadUp=1014,DPadDown=1015,Thumbstick1=1016,Thumbstick2=1017,Thumbstick1Up=1018,Thumbstick1Down=1019,Thumbstick1Left=1020,Thumbstick1Right=1021,Thumbstick2Up=1022,Thumbstick2Down=1023,Thumbstick2Left=1024,Thumbstick2Right=1025,MouseLeftButton=1026,MouseRightButton=1027,MouseMiddleButton=1028,MouseBackButton=1029,MouseNoButton=1030,MouseX=1031,MouseY=1032,MousePosition=1033,TouchPosition=1034,MouseWheel=1035,TrackpadPan=1040,TrackpadPinch=1045,MouseDelta=1048,TouchDelta=1049,TouchPinch=1050,ButtonCenter=1051,ButtonBack=1052,ButtonUp=1053,ButtonDown=1054,ButtonLeft=1055,ButtonRight=1056
+KeyCode|None=0,Backspace=8,Tab=9,Clear=12,Return=13,Pause=19,Escape=27,Space=32,QuotedDouble=34,Hash=35,Dollar=36,Percent=37,Ampersand=38,Quote=39,LeftParenthesis=40,RightParenthesis=41,Asterisk=42,Plus=43,Comma=44,Minus=45,Period=46,Slash=47,Zero=48,One=49,Two=50,Three=51,Four=52,Five=53,Six=54,Seven=55,Eight=56,Nine=57,Colon=58,Semicolon=59,LessThan=60,Equals=61,GreaterThan=62,Question=63,At=64,LeftBracket=91,BackSlash=92,RightBracket=93,Caret=94,Underscore=95,Backquote=96,A=97,B=98,C=99,D=100,E=101,F=102,G=103,H=104,I=105,J=106,K=107,L=108,M=109,N=110,O=111,P=112,Q=113,R=114,S=115,T=116,U=117,V=118,W=119,X=120,Y=121,Z=122,LeftCurly=123,Pipe=124,RightCurly=125,Tilde=126,Delete=127,World0=160,World1=161,World2=162,World3=163,World4=164,World5=165,World6=166,World7=167,World8=168,World9=169,World10=170,World11=171,World12=172,World13=173,World14=174,World15=175,World16=176,World17=177,World18=178,World19=179,World20=180,World21=181,World22=182,World23=183,World24=184,World25=185,World26=186,World27=187,World28=188,World29=189,World30=190,World31=191,World32=192,World33=193,World34=194,World35=195,World36=196,World37=197,World38=198,World39=199,World40=200,World41=201,World42=202,World43=203,World44=204,World45=205,World46=206,World47=207,World48=208,World49=209,World50=210,World51=211,World52=212,World53=213,World54=214,World55=215,World56=216,World57=217,World58=218,World59=219,World60=220,World61=221,World62=222,World63=223,World64=224,World65=225,World66=226,World67=227,World68=228,World69=229,World70=230,World71=231,World72=232,World73=233,World74=234,World75=235,World76=236,World77=237,World78=238,World79=239,World80=240,World81=241,World82=242,World83=243,World84=244,World85=245,World86=246,World87=247,World88=248,World89=249,World90=250,World91=251,World92=252,World93=253,World94=254,World95=255,KeypadZero=256,KeypadOne=257,KeypadTwo=258,KeypadThree=259,KeypadFour=260,KeypadFive=261,KeypadSix=262,KeypadSeven=263,KeypadEight=264,KeypadNine=265,KeypadPeriod=266,KeypadDivide=267,KeypadMultiply=268,KeypadMinus=269,KeypadPlus=270,KeypadEnter=271,KeypadEquals=272,Up=273,Down=274,Right=275,Left=276,Insert=277,Home=278,End=279,PageUp=280,PageDown=281,F1=282,F2=283,F3=284,F4=285,F5=286,F6=287,F7=288,F8=289,F9=290,F10=291,F11=292,F12=293,F13=294,F14=295,F15=296,NumLock=300,CapsLock=301,ScrollLock=302,RightShift=303,LeftShift=304,RightControl=305,LeftControl=306,RightAlt=307,LeftAlt=308,RightMeta=309,LeftMeta=310,LeftSuper=311,RightSuper=312,Mode=313,Compose=314,Help=315,Print=316,SysReq=317,Break=318,Menu=319,Power=320,Euro=321,Undo=322,ButtonX=1000,ButtonY=1001,ButtonA=1002,ButtonB=1003,ButtonR1=1004,ButtonL1=1005,ButtonR2=1006,ButtonL2=1007,ButtonR3=1008,ButtonL3=1009,ButtonStart=1010,ButtonSelect=1011,DPadLeft=1012,DPadRight=1013,DPadUp=1014,DPadDown=1015,Thumbstick1=1016,Thumbstick2=1017,Thumbstick1Up=1018,Thumbstick1Down=1019,Thumbstick1Left=1020,Thumbstick1Right=1021,Thumbstick2Up=1022,Thumbstick2Down=1023,Thumbstick2Left=1024,Thumbstick2Right=1025,MouseLeftButton=1026,MouseRightButton=1027,MouseMiddleButton=1028,MouseBackButton=1029,MouseNoButton=1030,MouseX=1031,MouseY=1032,MousePosition=1033,TouchPosition=1034,MouseWheel=1035,TrackpadPan=1040,TrackpadPinch=1045,MouseDelta=1048,TouchDelta=1049,TouchPinch=1050,ButtonCenter=1051,ButtonBack=1052,ButtonUp=1053,ButtonDown=1054,ButtonLeft=1055,ButtonRight=1056,RotationRate=1061,PitchRate=1062,YawRate=1063,RollRate=1064,LinearAcceleration=1070,Gravity=1075,PitchTilt=1080,RollTilt=1081,SpatialOrientation=1082
 ContextActionPriority|Low=1000,Medium=2000,High=3000
 ContextActionResult|Sink=0,Pass=1
 PlayerActions|CharacterForward=0,CharacterBackward=1,CharacterLeft=2,CharacterRight=3,CharacterJump=4
@@ -98,11 +98,11 @@ AspectType|FitWithinMaxSize=0,ScaleWithParentSize=1
 DominantAxis|Width=0,Height=1
 Font|Legacy=0,Arial=1,ArialBold=2,SourceSans=3,SourceSansBold=4,SourceSansLight=5,SourceSansItalic=6,Bodoni=7,Garamond=8,Cartoon=9,Code=10,Highway=11,SciFi=12,Arcade=13,Fantasy=14,Antique=15,SourceSansSemibold=16,Gotham=17,GothamMedium=18,GothamBold=19,GothamBlack=20,AmaticSC=21,Bangers=22,Creepster=23,DenkOne=24,Fondamento=25,FredokaOne=26,GrenzeGotisch=27,IndieFlower=28,JosefinSans=29,Jura=30,Kalam=31,LuckiestGuy=32,Merriweather=33,Michroma=34,Nunito=35,Oswald=36,PatrickHand=37,PermanentMarker=38,Roboto=39,RobotoCondensed=40,RobotoMono=41,Sarpanch=42,SpecialElite=43,TitilliumWeb=44,Ubuntu=45,BuilderSans=46,BuilderSansMedium=47,BuilderSansBold=48,BuilderSansExtraBold=49,Arimo=50,ArimoBold=51,Unknown=100
 MessageType|MessageOutput=0,MessageInfo=1,MessageWarning=2,MessageError=3
-EasingStyle|Linear=0,Sine=1,Back=2,Quad=3,Quart=4,Quint=5,Bounce=6,Elastic=7,Exponential=8,Circular=9,Cubic=10
+EasingStyle|Linear=0,Sine=1,Back=2,Quad=3,Quart=4,Quint=5,Bounce=6,Elastic=7,Exponential=8,Circular=9,Cubic=10,Bezier=11,Spring=12
 EasingDirection|In=0,Out=1,InOut=2
 PlaybackState|Begin=0,Delayed=1,Playing=2,Paused=3,Completed=4,Cancelled=5
 RenderPriority|First=0,Input=100,Camera=200,Character=300,Last=2000
-PartType|Ball=0,Block=1,Cylinder=2,Wedge=3,CornerWedge=4
+PartType|Ball=0,Block=1,Cylinder=2,Wedge=3,CornerWedge=4,Capsule=5
 ActuatorRelativeTo|Attachment0=0,Attachment1=1,World=2
 VelocityConstraintMode|Line=0,Plane=1,Vector=2
 ForceLimitMode|Magnitude=0,PerAxis=1
@@ -177,7 +177,7 @@ AnimationNodeTransitionType|CrossFade=0,InertialBlend=1,DeadBlend=2
 AnimationNodeTransitionWhen|Finished=0,BeforeFinished=1
 AnimationNodeType|InvalidNode=0,AddNode=1,OverNode=2,Blend1DNode=3,Blend2DNode=4,ClipNode=5,GraphOutput=6,MaskNode=7,PrioritySelectNode=8,RandomSequenceNode=9,SelectNode=10,SequenceNode=11,SpeedNode=12,SubtractNode=13,OneShotNode=14,StateMachineNode=16
 AnimationNodeWaitFor|Finished=0,Trigger=1
-AnimationValueNodeType|Invalid=0,Expression=1
+AnimationValueNodeType|Invalid=0,Expression=1,FeatureMatching=2
 AnimatorRetargetingMode|Default=0,Disabled=1,Enabled=2
 AnnotationChannelContentPreference|None=0,All=1,Unknown=2
 AnnotationEditingMode|None=0,PlacingNew=1,WritingNew=2
@@ -186,14 +186,14 @@ AnnotationRequestStatus|Success=0,Loading=1,ErrorInternalFailure=2,ErrorNotFound
 AnnotationRequestType|Unknown=0,Create=1,Resolve=2,Delete=3,Edit=4
 AntiAliasing|Disabled=0,Enabled=1
 AppLifecycleManagerState|Detached=0,Active=1,Inactive=2,Hidden=3
-AppShellActionType|None=0,OpenApp=1,TapChatTab=2,TapConversationEntry=3,TapAvatarTab=4,ReadConversation=5,TapGamePageTab=6,TapHomePageTab=7,GamePageLoaded=8,HomePageLoaded=9,AvatarEditorPageLoaded=10,HomePageInteractive=11
+AppShellActionType|None=0,OpenApp=1,TapChatTab=2,TapConversationEntry=3,TapAvatarTab=4,ReadConversation=5,TapGamePageTab=6,TapHomePageTab=7,GamePageLoaded=8,HomePageLoaded=9,AvatarEditorPageLoaded=10,HomePageInteractive=11,TapCampaignPageTab=12,CampaignPageLoaded=13
 AppShellFeature|None=0,Chat=1,AvatarEditor=2,GamePage=3,HomePage=4,More=5,Landing=6,WatchPage=7
 AppUpdateStatus|Unknown=0,NotSupported=1,Failed=2,NotAvailable=3,Available=4,AvailableBoundChannel=5,AvailableBetaProgram=6
 ApplyShadowMode|Shape=0,Text=1
 AssetCreatorType|User=0,Group=1
 AssetFetchStatus|Success=0,Failure=1,None=2,Loading=3,TimedOut=4
 AssetRepresentation|FullLength=0,ShortPreview=1
-AssetType|Image=1,TShirt=2,Audio=3,Mesh=4,Lua=5,Hat=8,Place=9,Model=10,Shirt=11,Pants=12,Decal=13,Head=17,Face=18,Gear=19,Badge=21,Animation=24,Torso=27,RightArm=28,LeftArm=29,LeftLeg=30,RightLeg=31,Package=32,GamePass=34,Plugin=38,MeshPart=40,HairAccessory=41,FaceAccessory=42,NeckAccessory=43,ShoulderAccessory=44,FrontAccessory=45,BackAccessory=46,WaistAccessory=47,ClimbAnimation=48,DeathAnimation=49,FallAnimation=50,IdleAnimation=51,JumpAnimation=52,RunAnimation=53,SwimAnimation=54,WalkAnimation=55,PoseAnimation=56,EarAccessory=57,EyeAccessory=58,EmoteAnimation=61,Video=62,TShirtAccessory=64,ShirtAccessory=65,PantsAccessory=66,JacketAccessory=67,SweaterAccessory=68,ShortsAccessory=69,LeftShoeAccessory=70,RightShoeAccessory=71,DressSkirtAccessory=72,FontFamily=73,EyebrowAccessory=76,EyelashAccessory=77,MoodAnimation=78,DynamicHead=79,FaceMakeup=88,LipMakeup=89,EyeMakeup=90,AvatarBackground=92,TextDocument=93,AnimatedImage=95
+AssetType|Image=1,TShirt=2,Audio=3,Mesh=4,Lua=5,Hat=8,Place=9,Model=10,Shirt=11,Pants=12,Decal=13,Head=17,Face=18,Gear=19,Badge=21,Animation=24,Torso=27,RightArm=28,LeftArm=29,LeftLeg=30,RightLeg=31,Package=32,GamePass=34,Plugin=38,MeshPart=40,HairAccessory=41,FaceAccessory=42,NeckAccessory=43,ShoulderAccessory=44,FrontAccessory=45,BackAccessory=46,WaistAccessory=47,ClimbAnimation=48,DeathAnimation=49,FallAnimation=50,IdleAnimation=51,JumpAnimation=52,RunAnimation=53,SwimAnimation=54,WalkAnimation=55,PoseAnimation=56,EarAccessory=57,EyeAccessory=58,EmoteAnimation=61,Video=62,TShirtAccessory=64,ShirtAccessory=65,PantsAccessory=66,JacketAccessory=67,SweaterAccessory=68,ShortsAccessory=69,LeftShoeAccessory=70,RightShoeAccessory=71,DressSkirtAccessory=72,FontFamily=73,EyebrowAccessory=76,EyelashAccessory=77,MoodAnimation=78,DynamicHead=79,FaceMakeup=88,LipMakeup=89,EyeMakeup=90,AvatarBackground=92,TextDocument=93,AnimatedImage=95,ComputeFunction=96,SpawnEffect=97
 AssetTypeVerification|Default=1,ClientOnly=2,Always=3
 AudioApiRollout|Disabled=0,Automatic=1,Enabled=2
 AudioChannelLayout|Mono=0,Stereo=1,Quad=2,Surround_5=3,Surround_5_1=4,Surround_7_1=5,Surround_7_1_4=6
@@ -223,7 +223,7 @@ AvatarSettingsCollisionMode|Default=0,SingleCollider=1,Legacy=2
 AvatarSettingsCustomAccessoryMode|PlayerChoice=0,CustomAccessories=1
 AvatarSettingsCustomBodyType|AvatarReference=0,BundleId=1
 AvatarSettingsCustomClothingMode|PlayerChoice=0,CustomClothing=1
-AvatarSettingsHitAndTouchDetectionMode|UseParts=0,UseCollider=1
+AvatarSettingsHitAndTouchDetectionMode|UseParts=0,UseCollider=1,UseHitbox=2
 AvatarSettingsJumpMode|JumpHeight=0,JumpPower=1
 AvatarSettingsLegacyCollisionMode|R6Colliders=0,InnerBoxColliders=1
 AvatarSettingsScaleMode|PlayerChoice=0,CustomScale=1
@@ -303,7 +303,7 @@ DiscountType|Uncategorized=0
 DisplayScalingMode|Default=0,Legacy=1,Responsive=2
 DisplaySize|Small=0,Medium=1,Large=2
 DistanceAttenuationMode|Custom=0,InverseTapered=1,Linear=2,LinearSquared=3,Inverse=4
-DomainType|EXPERIENCE=1,OAUTH=3
+DomainType|Experience=1,Group=2,OAuth=3,Global=4
 DraftStatusCode|OK=0,DraftOutdated=1,ScriptRemoved=2,DraftCommitted=3
 DragDetectorDragStyle|TranslateLine=0,TranslatePlane=1,TranslatePlaneOrLine=2,TranslateLineOrPlane=3,TranslateViewPlane=4,RotateAxis=5,RotateTrackball=6,Scriptable=7,BestForDevice=8
 DragDetectorPermissionPolicy|Nobody=0,Everybody=1,Scriptable=2
@@ -315,7 +315,7 @@ EditableStatus|Unknown=0,Allowed=1,Disallowed=2
 ElasticBehavior|WhenScrollable=0,Always=1,Never=2
 EmitterPositionType|Parent=0,Instance=1
 EngagementLevel|Unknown=0,Inactive=1,Low=2,Medium=3,High=4
-EngineFolder|Screenshots=0,Videos=1,Logs=2
+EngineFolder|Screenshots=0,Videos=1,Logs=2,ClientSettings=3
 EnviromentalPhysicsThrottle|DefaultAuto=0,Disabled=1,Always=2,Skip2=3,Skip4=4,Skip8=5,Skip16=6
 ExperienceActivationStatus|Unknown=0,New=1,Active=2,Lapsed=3,Reactivated=4
 ExperienceAuthScope|DefaultScope=0,CreatorAssetsCreate=1
@@ -380,16 +380,16 @@ IKControlConstraintSupport|Default=0,Disabled=1,Enabled=2
 IKControlType|Transform=0,Position=1,Rotation=2,LookAt=3
 IXPLoadingStatus|None=0,Pending=1,Initialized=2,ErrorInvalidUser=3,ErrorConnection=4,ErrorJsonParse=5,ErrorTimedOut=6
 ImageAlphaType|Default=1,LockCanvasAlpha=2,LockCanvasColor=3
-ImageCombineType|BlendSourceOver=1,Overwrite=2,Add=3,Multiply=4,AlphaBlend=5,NormalMapBlend=6,Subtract=7
+ImageCombineType|BlendSourceOver=1,Overwrite=2,Add=3,Multiply=4,AlphaBlend=5,NormalMapBlend=6,Subtract=7,Darken=8,Lighten=9,Screen=10,Overlay=11,SoftLight=12,HardLight=13,Difference=14
 InOut|Edge=0,Inset=1,Center=2
 InfoType|Asset=0,Product=1,GamePass=2,Subscription=3,Bundle=4
-InputActionType|Bool=0,Direction1D=1,Direction2D=2,Direction3D=3,ViewportPosition=4
+InputActionType|Bool=0,Direction1D=1,Direction2D=2,Direction3D=3,ViewportPosition=4,CFrame=5
 InputBindingType|Automatic=0,Scriptable=1
 InputSink|None=0,Activate=1,All=100
 InputType|NoInput=0,Constant=12,Sin=13
 InstanceFileSyncStatus|NotSynced=0,Errored=1,SyncedAsRoot=2,SyncedAsDescendant=3,AncestorErrored=4
 IntermediateMeshGenerationResult|HighQualityMesh=0
-InternalVideoUsage|Default=0,WatchPage=1,HomeCarousel=2,FeatureTileAd=3
+InternalVideoUsage|Default=0,WatchPage=1,HomeCarousel=2,FeatureTileAd=3,InterstitialAd=4
 InterpolationThrottlingMode|Default=0,Disabled=1,Enabled=2
 InviteState|Placed=0,Accepted=1,Declined=2,Missed=3
 JoinSource|CreatedItemAttribution=1
@@ -430,7 +430,7 @@ ModelLevelOfDetail|Automatic=0,StreamingMesh=1,Disabled=2,SLIM=4
 ModelStreamingBehavior|Default=0,Legacy=1,Improved=2
 ModelStreamingMode|Default=0,Atomic=1,Persistent=2,PersistentPerPlayer=3,Nonatomic=4
 ModerationResultCategory|ViolationDetected=0,Borderline=1,NoViolationDetected=2
-ModerationResultLabel|ChildExploitation=0,SuicideSelfInjuryAndHarmfulBehavior=1,ThreatsBullyingAndHarassment=2,TerrorismAndViolentExtremism=3,DiscriminationSlursAndHateSpeech=4,RealWorldSensitiveEvents=5,ViolentContentAndGore=6,RomanticAndSexualContent=7,IllegalAndRegulatedGoodsAndActivities=8,Profanity=9,Other=100
+ModerationResultLabel|Profanity=9,HighSeverity=10,Bullying=11,Discrimination=12,Violence=13,RomanticOrSexual=14,Other=100
 ModerationStatus|ReviewedApproved=1,ReviewedRejected=2,NotReviewed=3,NotApplicable=4,Invalid=5
 ModifierKey|Shift=0,Ctrl=1,Alt=2,Meta=3
 MoveState|Stopped=0,Coasting=1,Pushing=2,Stopping=3,AirFree=4
@@ -472,8 +472,6 @@ PlacePublishType|None=0,Publish=1,Save=2
 Platform|Windows=0,OSX=1,IOS=2,Android=3,XBoxOne=4,PS4=5,PS3=6,XBox360=7,WiiU=8,NX=9,Ouya=10,AndroidTV=11,Chromecast=12,Linux=13,SteamOS=14,WebOS=15,DOS=16,BeOS=17,UWP=18,PS5=19,MetaOS=20,Web=21,None=22
 PlayerCharacterDestroyBehavior|Default=0,Disabled=1,Enabled=2
 PlayerChatType|All=0,Team=1,Whisper=2
-PlayerDataErrorState|LoadFailed=0,FlushFailed=1,ReleaseFailed=2,None=3
-PlayerDataLoadFailureBehavior|Failure=0,FallbackToDefault=1,Kick=2
 PlayerDeviceTrustDecision|Accept=0,Reject=1
 PlayerDeviceTrustLevel|Pending=0,Unknown=1,None=2,Standard=3,Full=4
 PlayerPlatformActivationStatus|Unknown=0,New=1,Active=2,Lapsed=3,Reactivated=4
@@ -484,7 +482,6 @@ PredictionStatus|Authoritative=0,Predicted=1,None=2
 PredictiveStreamingMode|Default=0,Enabled=1,Disabled=2
 PreferredTextSize|Medium=1,Large=2,Larger=3,Largest=4
 PrefetchDownloadStatus|NotStarted=0,InProgress=1,Completed=2,Failed=3
-PrimalPhysicsSolver|Default=0,Experimental=1,Disabled=2
 PrimitiveType|Null=0,Ball=1,Cylinder=2,Block=3,Wedge=4,CornerWedge=5
 PrivilegeType|Banned=0,Visitor=10,Member=128,Admin=240,Owner=255
 ProductLocationRestriction|AvatarShop=0,AllowedGames=1,AllGames=2
@@ -691,7 +688,6 @@ WrapLayerDebugMode|None=0,BoundCage=1,LayerCage=2,BoundCageAndLinks=3,Reference=
 WrapTargetDebugMode|None=0,TargetCageOriginal=1,TargetCageCompressed=2,TargetCageInterface=3,TargetLayerCageOriginal=4,TargetLayerCageCompressed=5,TargetLayerInterface=6,Rbf=7,OuterCageDetail=8,PreWrapDeformerCage=9
 AvatarEffectType|None=0,Spawn=1
 AvatarSettingsTouchAndQueryDetectionMode|UseParts=0,UseCollider=1,UseHitbox=2
-CameraRotateCursorLock|Never=0,FpsOnly=1,BothModes=2
 ExperienceRatingResult|Completed=1,Dismissed=2,NotAllowed=3,Failed=4
 FeatureMatchingSource|Input=0,Continuity=1,Ignore=2
 FeatureSelectionMode|Nearest=0,WeightedRandom=1
@@ -702,6 +698,11 @@ GameDownloadStartResult|Started=0,AlreadyDownloading=1,GameDownloadInProgress=2,
 GuiNavigationDirection|None=0,Up=1,Down=2,Left=3,Right=4,Forward=5,Backward=6
 LightAttenuationMode|Legacy=0,Realistic=1
 SerializationFormat|Binary=0,Json=1,Luau=2
+AudioCaptureMode|
+IntentReplicability|
+TextChatCommandMatchMode|StartsWith=0,Exact=1,WholeWord=2
+UIInteractionMode|AllowUserChoice=0,FocusSelection=1,VirtualCursor=2
+WindowFullscreenMethod|OsWindowControl=0,KeyboardShortcut=1,InGameMenu=2,TitleBar=3,Programmatic=4
 "#;
 
 /// `(name, value)` pairs for one enum, if the catalog knows it.
@@ -747,10 +748,18 @@ pub(crate) fn property_enum_name(class: &str, key: &str) -> Option<String> {
 /// Whether the API dump declares any member (property, function, event,
 /// callback) named `key` directly on `class`.
 pub(crate) fn api_declares(class: &str, key: &str) -> bool {
-    static MEMBERS: OnceLock<std::collections::HashMap<String, std::collections::HashSet<String>>> = OnceLock::new();
+    api_member_kind(class, key).is_some()
+}
+
+/// The API dump's MemberType ("Property", "Function", "Event", "Callback")
+/// of a member declared directly on `class`; a property tagged ReadOnly is
+/// "ReadOnly".
+pub(crate) fn api_member_kind(class: &str, key: &str) -> Option<&'static str> {
+    type Members = std::collections::HashMap<String, std::collections::HashMap<String, &'static str>>;
+    static MEMBERS: OnceLock<Members> = OnceLock::new();
     MEMBERS
         .get_or_init(|| {
-            let mut map: std::collections::HashMap<String, std::collections::HashSet<String>> = Default::default();
+            let mut map: Members = Default::default();
             let Ok(text) = std::fs::read_to_string(
                 crate::runtime_sources::data_root().join("vendor/roblox-player-scripts-745/API-Dump.json"),
             ) else {
@@ -761,17 +770,28 @@ pub(crate) fn api_declares(class: &str, key: &str) -> bool {
             };
             for class in dump["Classes"].as_array().into_iter().flatten() {
                 let Some(name) = class["Name"].as_str() else { continue };
-                let set = map.entry(name.to_owned()).or_default();
+                let members = map.entry(name.to_owned()).or_default();
                 for member in class["Members"].as_array().into_iter().flatten() {
-                    if let Some(member) = member["Name"].as_str() {
-                        set.insert(member.to_owned());
+                    if let Some(member_name) = member["Name"].as_str() {
+                        let read_only = member["Tags"]
+                            .as_array()
+                            .is_some_and(|tags| tags.iter().any(|tag| tag == "ReadOnly"));
+                        let kind = match member["MemberType"].as_str() {
+                            Some("Function") => "Function",
+                            Some("Event") => "Event",
+                            Some("Callback") => "Callback",
+                            _ if read_only => "ReadOnly",
+                            _ => "Property",
+                        };
+                        members.insert(member_name.to_owned(), kind);
                     }
                 }
             }
             map
         })
         .get(class)
-        .is_some_and(|set| set.contains(key))
+        .and_then(|members| members.get(key))
+        .copied()
 }
 
 /// The API dump's declared ValueType (category, name) of `class.key`.
@@ -926,7 +946,8 @@ fn catalog() -> &'static BTreeMap<&'static str, Vec<Item>> {
                 let (en, rest) = line.split_once('|')?;
                 let cap = rest.bytes().filter(|&b| b == b',').count() + 1;
                 let mut items = Vec::with_capacity(cap);
-                for part in rest.split(',') {
+                // Some enums have no items (AudioCaptureMode on Roblox).
+                for part in rest.split(',').filter(|part| !part.is_empty()) {
                     let (name, val) = part.split_once('=')?;
                     items.push(Item {
                         name,
@@ -1533,10 +1554,10 @@ pub fn install(lua: &Lua) -> Result<()> {
     lua.set_named_registry_value(ENUM_ITEMS_REGISTRY_KEY, lua.create_table()?)?;
 
     let enums = lua.create_table_with_capacity(0, 1)?;
-    enums.raw_set(
-        "GetEnums",
-        lua.create_function(|lua, _: MultiValue| all_enum_types(lua))?,
-    )?;
+    let get_enums = lua.create_function(|lua, _: MultiValue| all_enum_types(lua))?;
+    // debug.info(Enum.GetEnums, "n") is "GetEnums" on Roblox.
+    super::closures::set_cname(lua, &get_enums, "GetEnums")?;
+    enums.raw_set("GetEnums", get_enums)?;
     let mt = lua.create_table_with_capacity(0, 2)?;
     mt.raw_set("__metatable", "The metatable is locked")?;
     mt.raw_set(

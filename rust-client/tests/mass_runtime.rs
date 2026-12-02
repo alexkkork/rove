@@ -1572,7 +1572,8 @@ fn derived_mass_and_center_properties_reject_script_assignment() {
             for _,key in {'Mass','CenterOfMass','AssemblyMass','AssemblyCenterOfMass'} do
                 local before=p[key]
                 local ok,message=pcall(function() p[key]=if string.find(key,'Center') then Vector3.new(1,2,3) else 123 end)
-                assert(not ok and string.find(message,'read%-only'))
+                -- Roblox (checked): "Unable to assign property Mass. Property is read only".
+                assert(not ok and string.find(message,'Property is read only',1,true))
                 assert(p[key]==before)
             end
             return true

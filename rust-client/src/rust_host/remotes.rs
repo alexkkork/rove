@@ -890,7 +890,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
 
 fn on_client_invoke_getter(_lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value>> {
     if node_info(ctx, id)?.0 == "RemoteFunction" {
-        return Err(error("OnClientInvoke is a write-only callback"));
+        return Err(error("OnClientInvoke is a callback member of RemoteFunction; you can only set the callback value, get is not available"));
     }
     Ok(None)
 }

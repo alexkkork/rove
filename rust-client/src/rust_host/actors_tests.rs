@@ -115,7 +115,8 @@ fn actor_message_copies_arguments_between_isolated_vms() {
         .unwrap();
     assert_eq!(actor["actor_id"], "worker");
     assert!(
-        actor["output"].as_str().unwrap().contains("42\tok\t11\t12"),
+        // print joins values with spaces, as on Roblox (checked).
+        actor["output"].as_str().unwrap().contains("42 ok 11 12"),
         "{actor}"
     );
     assert_eq!(actor["vm_instantiated"], true);

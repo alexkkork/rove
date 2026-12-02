@@ -1144,9 +1144,14 @@ impl UserData for SignalHandle {
         });
         methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
             let name: &str = &this.key.2;
-            Ok(match name.strip_prefix("property:") {
-                Some(property) => format!("Signal {property}Changed"),
-                None => format!("Signal {name}"),
+            // Roblox (checked): GetAttributeChangedSignal("a b") is
+            // "Signal a bAttributeChanged".
+            Ok(if let Some(property) = name.strip_prefix("property:") {
+                format!("Signal {property}Changed")
+            } else if let Some(attribute) = name.strip_prefix("attribute:") {
+                format!("Signal {attribute}AttributeChanged")
+            } else {
+                format!("Signal {name}")
             })
         });
         // A new signal object comes back on every access, but two of them are

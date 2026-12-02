@@ -5105,9 +5105,16 @@ fn set_property_value_watched(
             let mut overflow_seen: Option<std::collections::HashSet<String>> = None;
             while let Some(current) = cursor {
                 if current.as_ref() == id {
-                    return Err(mlua::Error::RuntimeError(
-                        "attempt to set Parent would create a cycle".into(),
-                    ));
+                    // Roblox's messages (checked).
+                    let own = instance_full_name(&world, id).unwrap_or_default();
+                    return Err(mlua::Error::RuntimeError(if parent == id {
+                        format!("Attempt to set {own} as its own parent")
+                    } else {
+                        format!(
+                            "Attempt to set parent of {own} to {} would result in circular reference",
+                            instance_full_name(&world, parent).unwrap_or_default()
+                        )
+                    }));
                 }
                 if let Some(ref mut set) = overflow_seen {
                     if !set.insert(current.as_ref().to_owned()) {
@@ -5865,7 +5872,7 @@ pub fn create_internal_node(
         let node = Node {
             id: id.clone(),
             class_name: class.to_owned(),
-            name: class.to_owned(),
+            name: service_default_name(class).to_owned(),
             parent: parent.map(ToOwned::to_owned),
             destroyed: false,
             server_owned: false,
@@ -5935,7 +5942,7 @@ pub fn ensure_engine_global_node(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua
                 Node {
                     id: id.to_owned(),
                     class_name: class.to_owned(),
-                    name: class.to_owned(),
+                    name: service_default_name(class).to_owned(),
                     parent: None,
                     destroyed: false,
                     server_owned: false,
@@ -6109,7 +6116,7 @@ pub fn ensure_client_service(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Re
         let node = Node {
             id: id.clone(),
             class_name: class.to_owned(),
-            name: class.to_owned(),
+            name: service_default_name(class).to_owned(),
             parent: Some(game_id.clone()),
             destroyed: false,
             server_owned: false,
@@ -6136,7 +6143,7 @@ pub fn ensure_client_service(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Re
         ctx,
         "mutations",
         json!({"kind":"create","node":{
-            "id":id,"class_name":class,"name":class,"parent":game_id,
+            "id":id,"class_name":class,"name":service_default_name(class),"parent":game_id,
             "properties":{"Archivable":true},"attributes":{},"attributes_known":true,
             "collection_tags":[],"collection_tags_known":true,"destroyed":false,
             "server_owned":false,"property_revisions":{}
@@ -7034,6 +7041,17 @@ impl UserData for InstanceHandle {
             let ctx = this.ctx()?;
             // Same conversion as any string property: numbers become their text.
             let name = match assign_declared_type(lua, &ctx, "", "Name", "Primitive", "string", name)? {
+                // Roblox (checked): 200000 bytes or more fail, more than 100
+                // are cut to 100.
+                Value::String(name) if name.as_bytes().len() >= 200_000 => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "Unable to assign property Name. Provided string length ({}) is greater than or equal to max length (200000)",
+                        name.as_bytes().len()
+                    )))
+                }
+                Value::String(name) if name.as_bytes().len() > 100 => {
+                    String::from_utf8_lossy(&name.as_bytes()[..100]).into_owned()
+                }
                 Value::String(name) => name.to_str()?.to_owned(),
                 other => {
                     return Err(mlua::Error::RuntimeError(format!(
@@ -7066,6 +7084,19 @@ impl UserData for InstanceHandle {
                     luau_typeof(lua, &parent)
                 )));
             }
+            // `p.Parent = p`: the value is this very handle, which the setter
+            // holds borrowed, so its id cannot be read. Roblox's message (a
+            // service's locked Parent is reported first).
+            if parent_id.is_none() && matches!(&parent, Value::UserData(ud) if ud.borrow::<Self>().is_err()) {
+                if let Some(message) =
+                    locked_instance_error(&ctx, &this.id, LockedAction::Parent(Some(&this.id)))
+                {
+                    return Err(mlua::Error::RuntimeError(message));
+                }
+                let world = ctx.borrow();
+                let own = instance_full_name(&world, &this.id).unwrap_or_default();
+                return Err(mlua::Error::RuntimeError(format!("Attempt to set {own} as its own parent")));
+            }
             if !parent.is_nil() && !instance_belongs_to(&parent, &ctx) {
                 return Err(mlua::Error::RuntimeError(
                     "Parent belongs to a different world snapshot".into(),
@@ -7077,6 +7108,11 @@ impl UserData for InstanceHandle {
                         "Parent belongs to a different world snapshot".into(),
                     ));
                 }
+            }
+            if let Some(message) =
+                locked_instance_error(&ctx, &this.id, LockedAction::Parent(parent_id.as_deref()))
+            {
+                return Err(mlua::Error::RuntimeError(message));
             }
             set_property(
                 lua,
@@ -7477,7 +7513,31 @@ impl UserData for InstanceHandle {
             }
                     })();
             let result = result.or_else(|error| lower_case_member_read(lua, this, &key_text, error));
-            result.map_err(|error| roblox_member_error(this, &key_text, error))
+            // obj:Key() on a member that cannot be read (OnInvoke) is still
+            // "not a valid member" on Roblox.
+            if result.is_err() && indexed_by_namecall(lua, &key_text) {
+                let ctx = this.ctx()?;
+                let world = ctx.borrow();
+                let class = world.nodes.class_name(&this.id).unwrap_or_default().to_owned();
+                let name = instance_full_name(&world, &this.id).unwrap_or_else(|_| class.clone());
+                return Err(mlua::Error::RuntimeError(format!(
+                    "{key_text} is not a valid member of {class} \"{name}\""
+                )));
+            }
+            let value = result.map_err(|error| roblox_member_error(this, &key_text, error))?;
+            // Roblox (checked): obj:Key() only finds methods. A property,
+            // child or event called that way is "Name is not a valid member
+            // of DataModel \"Game\"", not "attempt to call a string value".
+            if !matches!(value, Value::Function(_)) && indexed_by_namecall(lua, &key_text) {
+                let ctx = this.ctx()?;
+                let world = ctx.borrow();
+                let class = world.nodes.class_name(&this.id).unwrap_or_default().to_owned();
+                let name = instance_full_name(&world, &this.id).unwrap_or_else(|_| class.clone());
+                return Err(mlua::Error::RuntimeError(format!(
+                    "{key_text} is not a valid member of {class} \"{name}\""
+                )));
+            }
+            Ok(value)
         });
         methods.add_meta_method_mut(
             MetaMethod::NewIndex,
@@ -7493,7 +7553,9 @@ impl UserData for InstanceHandle {
                         canonical_member(node_class, raw_key),
                     );
                     if key == "ClassName" {
-                        return Err(mlua::Error::RuntimeError("ClassName is read-only".into()));
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "Unable to assign property {raw_key}. Property is read only"
+                        )));
                     }
                     if node_class == "Player" {
                         if key == "GameplayPaused"
@@ -7842,9 +7904,7 @@ impl UserData for InstanceHandle {
                     return instance(lua, &ctx, &id);
                 }
                 if !receiver_is_game {
-                    return Err(mlua::Error::RuntimeError(
-                        "GetService requires ServiceProvider".into(),
-                    ));
+                    return Err(not_service_provider(lua, &ctx, &this.id, "GetService"));
                 }
                 if let Some(id) = mapped {
                     if !ctx.borrow().nodes.contains_key(&id) {
@@ -7909,9 +7969,7 @@ impl UserData for InstanceHandle {
                 };
             }
             if !receiver_is_game {
-                return Err(mlua::Error::RuntimeError(
-                    "FindService requires ServiceProvider".into(),
-                ));
+                return Err(not_service_provider(lua, &ctx, &this.id, "FindService"));
             }
             let id = mapped.or(local_id);
             match id {
@@ -7988,20 +8046,54 @@ impl UserData for InstanceHandle {
             Ok(false)
         });
         methods.add_method("Destroy", |lua, this, ()| {
-            destroy_instance(lua, &this.ctx()?, &this.id)
+            let ctx = this.ctx()?;
+            if let Some(message) = locked_instance_error(&ctx, &this.id, LockedAction::Destroy) {
+                return Err(mlua::Error::RuntimeError(message));
+            }
+            destroy_instance(lua, &ctx, &this.id)
         });
         methods.add_method("ClearAllChildren", |lua, this, ()| {
             let ctx = this.ctx()?;
-            for child in children(&ctx, &this.id) {
+            // Roblox (checked): last child first, stopping at the first one
+            // that cannot be destroyed (workspace: "Cannot Destroy() Terrain"
+            // after the parts after Terrain are gone; game: a service).
+            for child in children(&ctx, &this.id).into_iter().rev() {
+                if let Some(message) = locked_instance_error(&ctx, &child, LockedAction::Destroy) {
+                    return Err(mlua::Error::RuntimeError(message));
+                }
                 destroy_instance(lua, &ctx, &child)?;
             }
             Ok(())
         });
         methods.add_method("Clone", |lua, this, ()| {
-            clone_instance(lua, &this.ctx()?, &this.id)
+            let ctx = this.ctx()?;
+            // Roblox (checked): these two services clone to nil.
+            if matches!(ctx.borrow().nodes.class_name(&this.id), Some("RunService" | "LogService")) {
+                return Ok(Value::Nil);
+            }
+            if let Some(message) = locked_instance_error(&ctx, &this.id, LockedAction::Clone) {
+                return Err(mlua::Error::RuntimeError(message));
+            }
+            clone_instance(lua, &ctx, &this.id)
         });
-        methods.add_method("Remove", |lua, this, ()| {
-            set_property(lua, &this.ctx()?, &this.id, "Parent", Json::Null)
+        methods.add_method("Remove", |lua, this, args: MultiValue| {
+            let ctx = this.ctx()?;
+            // A class's own Remove (Selection:Remove(list)) is that method.
+            let own = {
+                let world = ctx.borrow();
+                let class = world.nodes.class_name(&this.id).unwrap_or_default();
+                class_chain(class).iter().filter(|ancestor| ancestor.as_str() != "Instance").find_map(|ancestor| {
+                    world.methods.get(&(ancestor.as_str(), "Remove")).cloned()
+                })
+            };
+            if let Some(method) = own {
+                return method(lua, &ctx, &this.id, args);
+            }
+            if let Some(message) = locked_instance_error(&ctx, &this.id, LockedAction::Remove) {
+                return Err(mlua::Error::RuntimeError(message));
+            }
+            set_property(lua, &ctx, &this.id, "Parent", Json::Null)?;
+            Ok(MultiValue::new())
         });
         methods.add_method("IsA", |_, this, class: String| {
             Ok(is_a(&this.ctx()?, &this.id, &class))
@@ -8165,13 +8257,31 @@ impl UserData for InstanceHandle {
                         "Attempt to assign attribute {name}. CoreScript permission required"
                     )));
                 }
+                // Roblox (checked on a server, every datatype): these types
+                // are stored; a thread, the Enum/Enums objects and a newproxy
+                // clear the attribute like nil; anything else is "<T> is not a
+                // supported attribute type".
+                let mut value = value;
                 let unsupported = match &value {
                     Value::Table(_) => Some(super::arg_cast::cast_source_name(lua, &value)),
                     Value::Function(_) => Some("Function".to_owned()),
                     Value::Buffer(_) => Some("buffer".to_owned()),
-                    Value::Thread(_) => Some("thread".to_owned()),
-                    // Roblox (checked): "DateTime is not a supported attribute type".
-                    Value::UserData(_) if luau_typeof(lua, &value) == "DateTime" => Some("DateTime".to_owned()),
+                    Value::Thread(_) => {
+                        value = Value::Nil;
+                        None
+                    }
+                    Value::UserData(_) | Value::LightUserData(_) => match luau_typeof(lua, &value).as_str() {
+                        "Instance" | "Vector3" | "Vector2" | "CFrame" | "Color3" | "BrickColor" | "UDim"
+                        | "UDim2" | "Rect" | "NumberRange" | "NumberSequence" | "ColorSequence" | "Font"
+                        | "EnumItem" | "TweenInfo" => None,
+                        "Enum" | "Enums" | "userdata" => {
+                            value = Value::Nil;
+                            None
+                        }
+                        "RBXScriptSignal" => Some("EventInstance".to_owned()),
+                        "RBXScriptConnection" => Some("Connection".to_owned()),
+                        other => Some(other.to_owned()),
+                    },
                     _ => None,
                 };
                 if let Some(kind) = unsupported {
@@ -9168,6 +9278,123 @@ fn next_world_uid() -> u64 {
 /// Roblox's checks on `instance.key = value`: an unknown member fails with
 /// `Nope is not a valid member of Part "Part"`, and a declared property converts the
 /// value by its declared type (`assign_declared_type`). Detection scripts probe both.
+/// The Name Roblox gives a service whose Name is not its class (checked:
+/// game:GetService("RunService").Name is "Run Service").
+pub(crate) fn service_default_name(class: &str) -> &str {
+    match class {
+        "RunService" => "Run Service",
+        "ScriptContext" => "Script Context",
+        "TeleportService" => "Teleport Service",
+        "PathfindingService" => "Instance",
+        other => other,
+    }
+}
+
+/// What a script is doing to an instance whose Parent Roblox locks.
+#[derive(Clone, Copy)]
+enum LockedAction<'a> {
+    Parent(Option<&'a str>),
+    Destroy,
+    Remove,
+    Clone,
+}
+
+/// Services whose Parent assignment reads "Cannot change Parent of type X"
+/// (the others report the locked Parent with both parents).
+const FIXED_PARENT_SERVICES: &[&str] = &[
+    "Lighting", "ReplicatedStorage", "ReplicatedFirst", "SoundService", "Chat", "Teams",
+    "HttpService", "LogService",
+];
+
+/// Roblox's error when a script reparents, destroys, removes or clones the
+/// DataModel, a service or Terrain (all checked on a Roblox server):
+/// "The Parent property of Workspace is locked", "Workspace cannot be
+/// cloned", "Cannot Destroy() Terrain", "Cannot change Parent of type
+/// Lighting", "The Parent property of Players is locked, current parent:
+/// Game, new parent NULL". Setting the same parent again is no change.
+fn locked_instance_error(ctx: &WorldRef, id: &str, action: LockedAction<'_>) -> Option<String> {
+    let world = ctx.borrow();
+    let class = world.nodes.class_name(id)?;
+    let parent = world.nodes.parent(id).flatten();
+    if let LockedAction::Parent(target) = action {
+        if target == parent.as_deref() {
+            return None;
+        }
+    }
+    let name_of = |node: Option<&str>| {
+        node.and_then(|node| world.nodes.header_name(node).map(|name| name.into_owned()))
+            .unwrap_or_else(|| "NULL".to_owned())
+    };
+    if class == "Terrain" {
+        return Some(match action {
+            LockedAction::Clone => "Cannot Clone() Terrain".to_owned(),
+            LockedAction::Destroy => "Cannot Destroy() Terrain".to_owned(),
+            LockedAction::Parent(_) | LockedAction::Remove => "Cannot change Parent of type Terrain".to_owned(),
+        });
+    }
+    let root = class == "DataModel";
+    let service = !root
+        && parent.as_deref().is_some_and(|p| world.nodes.class_name(p) == Some("DataModel"))
+        && super::enums::api_class_is_service(class);
+    if !root && !service {
+        return None;
+    }
+    let name = name_of(Some(id));
+    match action {
+        LockedAction::Clone => Some(format!("{name} cannot be cloned")),
+        LockedAction::Destroy if root => {
+            // Destroying the DataModel stops at its first locked child.
+            let first = world.children_of(id).into_iter().find(|child| {
+                world.nodes.class_name(child).is_some_and(super::enums::api_class_is_service)
+            })?;
+            Some(format!("The Parent property of {} is locked", name_of(Some(&first))))
+        }
+        LockedAction::Destroy => Some(format!("The Parent property of {name} is locked")),
+        LockedAction::Parent(_) if FIXED_PARENT_SERVICES.contains(&class) => {
+            Some(format!("Cannot change Parent of type {class}"))
+        }
+        LockedAction::Parent(target) => Some(format!(
+            "The Parent property of {name} is locked, current parent: {}, new parent {}",
+            name_of(parent.as_deref()),
+            name_of(target)
+        )),
+        LockedAction::Remove => Some(format!(
+            "The Parent property of {name} is locked, current parent: {}, new parent NULL",
+            name_of(parent.as_deref())
+        )),
+    }
+}
+
+/// A ServiceProvider method called on another instance (checked on Roblox):
+/// `workspace:GetService(...)` is "GetService is not a valid member of
+/// Workspace \"Workspace\"", `game.GetService(part, ...)` is "Expected ':'
+/// not '.' calling member function GetService".
+fn not_service_provider(lua: &Lua, ctx: &WorldRef, id: &str, method: &str) -> mlua::Error {
+    unsafe extern "C" {
+        fn rove_vm_called_by_namecall(state: *mut mlua::ffi::lua_State) -> std::os::raw::c_int;
+    }
+    if unsafe { rove_vm_called_by_namecall(lua.current_state_ptr()) } == 0 {
+        return mlua::Error::RuntimeError(format!("Expected ':' not '.' calling member function {method}"));
+    }
+    let world = ctx.borrow();
+    let class = world.nodes.class_name(id).unwrap_or_default().to_owned();
+    let name = instance_full_name(&world, id).unwrap_or_else(|_| class.clone());
+    mlua::Error::RuntimeError(format!("{method} is not a valid member of {class} \"{name}\""))
+}
+
+/// Whether the running `__index` lookup was made by `obj:key(...)`.
+fn indexed_by_namecall(lua: &Lua, key: &str) -> bool {
+    unsafe extern "C" {
+        fn rove_vm_index_by_namecall(
+            state: *mut mlua::ffi::lua_State,
+            key: *const std::os::raw::c_char,
+            key_len: usize,
+        ) -> std::os::raw::c_int;
+    }
+    // Only reads the call stack of the thread running this callback.
+    unsafe { rove_vm_index_by_namecall(lua.current_state_ptr(), key.as_ptr().cast(), key.len()) != 0 }
+}
+
 fn check_roblox_assignment(
     lua: &Lua,
     ctx: &WorldRef,
@@ -9196,7 +9423,28 @@ fn check_roblox_assignment(
             "{raw_key} is not a valid member of {class} \"{name}\""
         )));
     }
+    // Roblox (checked): a method or event is no member a script can assign
+    // (`part.Destroy = f` is "Destroy is not a valid member of Part \"Part\"").
+    let assignable = chain.iter().any(|c| {
+        [raw_key, key].iter().any(|k| {
+            matches!(super::enums::api_member_kind(c, k), Some("Property" | "ReadOnly" | "Callback"))
+        })
+    });
+    if declared && !assignable {
+        let world = ctx.borrow();
+        let name = instance_full_name(&world, id).unwrap_or_else(|_| class.to_owned());
+        return Err(mlua::Error::RuntimeError(format!(
+            "{raw_key} is not a valid member of {class} \"{name}\""
+        )));
+    }
     super::reflection::check_property_write(lua, class, key)?;
+    // Roblox (checked): `part.Mass = 1` is "Unable to assign property Mass.
+    // Property is read only", named as the script wrote it.
+    if chain.iter().any(|c| [raw_key, key].iter().any(|k| super::enums::api_member_kind(c, k) == Some("ReadOnly"))) {
+        return Err(mlua::Error::RuntimeError(format!(
+            "Unable to assign property {raw_key}. Property is read only"
+        )));
+    }
     if !declared {
         // Rove-registered members (compat setters) count as known.
         let world = ctx.borrow();

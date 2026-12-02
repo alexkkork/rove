@@ -242,3 +242,18 @@ fn enum_unknown_member_rejected_and_tag_round_trip_preserves_identity() {
     };
     assert!(enum_item_matches(&item, "PathWaypointAction").expect("item type"));
 }
+
+#[test]
+fn enum_catalog_matches_the_live_roblox_listing() {
+    // Roblox (checked with Enum:GetEnums() on a server, Dec 2026).
+    let easing: Vec<_> = catalog()["EasingStyle"].iter().map(|item| (item.name, item.value)).collect();
+    assert_eq!(easing.last(), Some(&("Spring", 12)));
+    assert!(easing.contains(&("Bezier", 11)));
+    assert!(catalog()["AudioCaptureMode"].is_empty());
+    assert_eq!(catalog()["DomainType"].iter().map(|item| item.name).collect::<Vec<_>>(), ["Experience", "Group", "OAuth", "Global"]);
+    assert!(!catalog().contains_key("PrimalPhysicsSolver"));
+    let lua = runtime();
+    lua.load("assert(#Enum.AudioCaptureMode:GetEnumItems() == 0 and Enum.EasingStyle.Bezier.Value == 11)")
+        .exec()
+        .unwrap();
+}

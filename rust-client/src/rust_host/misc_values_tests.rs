@@ -102,7 +102,8 @@ fn plugin_content_directions_and_dock_info_keep_typed_values() {
         assert(dock.InitialDockState==Enum.InitialDockState.Float)
         assert(not pcall(function() DockWidgetPluginGuiInfo.new(Enum.Axis.X,true,false,100,90,40,30) end))
         assert(not pcall(function() DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float,1,false,100,90,40,30) end))
-        assert(not pcall(function() DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float,true,nil,100,90,40,30) end))
+        -- Roblox (checked): every argument is optional.
+        assert(tostring(DockWidgetPluginGuiInfo.new()) == "InitialDockState:Right InitialEnabled:0 InitialEnabledShouldOverrideRestore:0 FloatingXSize:0 FloatingYSize:0 MinWidth:0 MinHeight:0")
         dock_fixture=dock
         plugin_value=d; content_value=c; direction_value=axes
         return true
@@ -207,7 +208,8 @@ fn raycast_and_overlap_params_support_add_to_filter_fields_eq_tostring_and_bound
         assert(r1.IncludeInstances == nil and r1.ExcludeInstances == nil)
         assert(r1.RespectCanCollide == false and r1.BruteForceAllSlow == false and r1.IgnoreWater == false)
         assert(r1.CollisionGroup == "Default" and r1.Margin == 0 and r1.SizeGradient == 0)
-        assert(tostring(r1) == "RaycastParams{IgnoreWater=false, BruteForceAllSlow=false, RespectCanCollide=false, CollisionGroup=Default, FilterDescendantsInstances={}}")
+        -- Roblox's text (checked on a server).
+        assert(tostring(r1) == "RaycastParams{IgnoreWater=false, Margin=0, SizeGradient=0, BruteForceAllSlow=false, RespectCanCollide=false, CollisionGroup=Default, FilterDescendantsInstances={}}")
 
         r1:AddToFilter(p1)
         r1:AddToFilter({p2, p3})
@@ -220,7 +222,7 @@ fn raycast_and_overlap_params_support_add_to_filter_fields_eq_tostring_and_bound
         r1.RespectCanCollide = true
         r1.CollisionGroup = "Ghost"
         r1.FilterType = Enum.RaycastFilterType.Include
-        assert(tostring(r1) == "RaycastParams{IgnoreWater=true, BruteForceAllSlow=true, RespectCanCollide=true, CollisionGroup=Ghost, FilterDescendantsInstances={Alpha, Beta, Gamma}}")
+        assert(tostring(r1) == "RaycastParams{IgnoreWater=true, Margin=0, SizeGradient=0, BruteForceAllSlow=true, RespectCanCollide=true, CollisionGroup=Ghost, FilterDescendantsInstances={Alpha, Beta, Gamma}}")
 
         r2.FilterDescendantsInstances = {p1, p2, p3}
         r2.IgnoreWater = true
@@ -245,7 +247,7 @@ fn raycast_and_overlap_params_support_add_to_filter_fields_eq_tostring_and_bound
         o1.Tolerance = 0.04
         assert(math.abs(o1.Tolerance - 0.04) < 1e-9)
         o1.RespectCanCollide = true
-        assert(tostring(o1) == "OverlapParams{MaxParts=25, BruteForceAllSlow=false, RespectCanCollide=true, CollisionGroup=Default, FilterDescendantsInstances={Alpha, Beta}}")
+        assert(tostring(o1) == "OverlapParams{MaxParts=25, Tolerance=0.04, BruteForceAllSlow=false, RespectCanCollide=true, CollisionGroup=Default, FilterDescendantsInstances={Alpha, Beta}}")
 
         -- Disjoint member sets between RaycastParams and OverlapParams
         assert(not pcall(function() return r1.MaxParts end))
@@ -256,16 +258,24 @@ fn raycast_and_overlap_params_support_add_to_filter_fields_eq_tostring_and_bound
         -- Strict validation & 4096 filter cap
         assert(not pcall(function() RaycastParams.new(1) end))
         assert(not pcall(function() OverlapParams.new(1) end))
-        assert(not pcall(function() r1.IgnoreWater = 1 end))
-        assert(not pcall(function() r1.RespectCanCollide = "true" end))
-        assert(not pcall(function() r1.BruteForceAllSlow = nil end))
-        assert(not pcall(function() r1.CollisionGroup = 123 end))
+        -- Roblox (checked): the flags take any value by truthiness, a number
+        -- CollisionGroup is its text, MaxParts is an int conversion that
+        -- keeps negatives; FilterType wants the enum item itself.
+        local flags = RaycastParams.new()
+        flags.IgnoreWater = "x"
+        flags.BruteForceAllSlow = nil
+        assert(flags.IgnoreWater == true and flags.BruteForceAllSlow == false)
+        flags.CollisionGroup = 5
+        assert(flags.CollisionGroup == "5")
         assert(not pcall(function() r1.CollisionGroup = "" end))
         assert(not pcall(function() r1.CollisionGroup = string.rep("a", 101) end))
-        assert(not pcall(function() o1.MaxParts = -1 end))
-        assert(not pcall(function() o1.MaxParts = 1.5 end))
-        assert(not pcall(function() o1.MaxParts = 2147483648 end))
-        assert(not pcall(function() o1.MaxParts = "5" end))
+        local parts = OverlapParams.new()
+        parts.MaxParts = -1 assert(parts.MaxParts == -1)
+        parts.MaxParts = 2.7 assert(parts.MaxParts == 2)
+        parts.MaxParts = "7" assert(parts.MaxParts == 7)
+        parts.MaxParts = "x" assert(parts.MaxParts == 0)
+        assert(select(2, pcall(function() flags.FilterType = 1 end)):find("Invalid value for enum 'RaycastFilterType'", 1, true))
+        assert(select(2, pcall(function() return flags.Bogus end)):find("Bogus is not a valid member of RaycastParams", 1, true))
         assert(not pcall(function() r1:AddToFilter("not_instance") end))
         assert(not pcall(function() r1:AddToFilter(p1, p2) end))
         assert(not pcall(function() r1:AddToFilter({["1"] = p1}) end))

@@ -213,6 +213,8 @@ pub struct Scheduler {
     marker: Option<Table>,
     preempt_marker: Option<Table>,
     errors: VecDeque<String>,
+    /// Uncaught errors from this step, reported once the step is over.
+    error_reports: Vec<(Thread, ScriptError)>,
     total_resumes: u64,
     total_preemptions: u64,
     active_policy: Option<TaskPolicy>,
@@ -1324,8 +1326,16 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
         match target {
             Value::Function(function) => enqueue(lua, function, args),
             Value::Thread(thread) => {
+                // Roblox (checked): task.spawn of a dead coroutine returns it
+                // and logs nothing.
+                if matches!(thread.status(), ThreadStatus::Finished | ThreadStatus::Error) {
+                    return Ok(thread);
+                }
                 if !thread.is_resumable() {
-                    return Err(mlua::Error::RuntimeError("cannot resume dead coroutine".into()));
+                    // Roblox's text (checked), even without arguments.
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "cannot {name} non-suspended coroutine with arguments"
+                    )));
                 }
                 resume(lua, thread.clone(), args)?;
                 Ok(thread)
@@ -1463,7 +1473,19 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
         // scheduler state. A suspended stack can otherwise be resumed manually
         // and keep its locals alive after cancellation. A running/normal thread
         // is rejected here with its scheduler state untouched.
-        close_thread.call::<()>(thread.clone())?;
+        // Roblox (checked): cancelling the running thread (or one that
+        // resumed it) is "cannot cancel thread", with the script position.
+        if thread.status() == ThreadStatus::Running {
+            return Err(mlua::Error::RuntimeError("cannot cancel thread".into()));
+        }
+        close_thread.call::<()>(thread.clone()).map_err(|error| {
+            // A thread that resumed this one ("normal"): same Roblox text.
+            if error.to_string().contains("cannot close") {
+                mlua::Error::RuntimeError("cannot cancel thread".into())
+            } else {
+                error
+            }
+        })?;
         if let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() {
             let scheduler = scheduler.clone();
             let key = thread_key(&thread);
@@ -1503,15 +1525,22 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
     // Keep the wrappers in Lua so wait can yield through task.wait.
     let started = Instant::now();
     let runtime_clock = lua.create_function(move |_, ()| Ok(started.elapsed().as_secs_f64()))?;
+    // Roblox (checked): wait("x") and wait({}) wait the default time like
+    // wait(); a numeric string is its number.
     let legacy_wait_factory: Function = lua
         .load(
-            "return function(task_wait, clock) return function(seconds)\n\
-                local elapsed = task_wait(seconds)\n\
+            "return function(task_wait, clock, tonumber) return function(seconds)\n\
+                local elapsed = task_wait(tonumber(seconds))\n\
                 return elapsed, clock()\n\
             end end",
         )
+        .set_name("=[C]")
         .eval()?;
-    let legacy_wait: Function = legacy_wait_factory.call((task.get::<Function>("wait")?, runtime_clock.clone()))?;
+    let legacy_wait: Function = legacy_wait_factory.call((
+        task.get::<Function>("wait")?,
+        runtime_clock.clone(),
+        lua.globals().get::<Function>("tonumber")?,
+    ))?;
     lua.globals().set("wait", legacy_wait)?;
 
     // Roblox (checked): spawn/delay are native functions that only check
@@ -1647,6 +1676,104 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
 
 /// Execute at most one host budget of VM work. Per-task slices can preempt at
 /// 5ms and resume on a later call when their policy permits it.
+/// Uncaught errors reported per step at most; the rest only reach `errors`.
+const MAX_ERROR_REPORTS: usize = 256;
+
+/// An uncaught error as the VM saw it when the thread died.
+pub(crate) struct ScriptError {
+    /// The message Roblox shows: the error string, or Roblox's text for a
+    /// value that is not a string.
+    pub message: Vec<u8>,
+    /// Lua frames, innermost first: (source, line, function name).
+    pub frames: Vec<(String, i64, String)>,
+}
+
+fn captured_script_error(thread: &Thread) -> Option<ScriptError> {
+    unsafe extern "C" {
+        fn rove_resume_error(
+            co: *mut mlua::ffi::lua_State,
+            message: *mut *const std::os::raw::c_char,
+            message_len: *mut usize,
+            is_string: *mut std::os::raw::c_int,
+            frames: *mut *const std::os::raw::c_char,
+            frames_len: *mut usize,
+        ) -> std::os::raw::c_int;
+    }
+    let (mut message, mut message_len, mut is_string) = (std::ptr::null(), 0usize, 0);
+    let (mut frames, mut frames_len) = (std::ptr::null(), 0usize);
+    // A thread's pointer is its lua_State.
+    let co = thread.to_pointer() as *mut mlua::ffi::lua_State;
+    let found = unsafe {
+        rove_resume_error(co, &mut message, &mut message_len, &mut is_string, &mut frames, &mut frames_len)
+    };
+    if found == 0 {
+        return None;
+    }
+    let (message, frames) = unsafe {
+        (
+            std::slice::from_raw_parts(message as *const u8, message_len).to_vec(),
+            std::slice::from_raw_parts(frames as *const u8, frames_len).to_vec(),
+        )
+    };
+    let message = if is_string != 0 {
+        message
+    } else {
+        // Checked on Roblox: error({}), error(nil), error(Vector3.one) and
+        // tables with __tostring all log this.
+        b"Error occurred, no output from Luau.".to_vec()
+    };
+    let frames = String::from_utf8_lossy(&frames)
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\x1f');
+            let source = parts.next()?.to_owned();
+            let line = parts.next()?.parse().ok()?;
+            let name = parts.next().unwrap_or("").to_owned();
+            // mlua's member helpers and Rove's own glue chunks ("=[C]") are
+            // not frames a Roblox script sees.
+            (!source.starts_with("__mlua_") && source != "[C]").then_some((source, line, name))
+        })
+        .collect();
+    Some(ScriptError { message, frames })
+}
+
+/// Queue an error a host callback caught for reporting after this step, as
+/// if its thread had died with it.
+pub(crate) fn queue_error_report(lua: &Lua, thread: Thread, error: ScriptError) {
+    let Some(scheduler) = lua.app_data_ref::<SchedulerRef>().map(|s| s.clone()) else {
+        return;
+    };
+    let Ok(mut state) = scheduler.try_borrow_mut() else {
+        return;
+    };
+    if state.error_reports.len() < MAX_ERROR_REPORTS {
+        state.error_reports.push((thread, error));
+    }
+}
+
+/// Report this step's uncaught errors from game scripts the way Roblox does.
+/// Executor threads are left alone (they have no owning script).
+pub(crate) fn flush_error_reports(lua: &Lua, scheduler: &SchedulerRef) {
+    let reports = {
+        let Ok(mut state) = scheduler.try_borrow_mut() else {
+            return;
+        };
+        if state.error_reports.is_empty() {
+            return;
+        }
+        std::mem::take(&mut state.error_reports)
+    };
+    for (thread, error) in reports {
+        let Some(script) = super::script_threads::script_for_thread(lua, &thread) else {
+            continue;
+        };
+        let result = super::source_helpers::report_script_error(lua, &error, script);
+        if let Err(error) = result {
+            scheduler.borrow_mut().record_error(error.to_string());
+        }
+    }
+}
+
 pub fn step(lua: &Lua, scheduler: &SchedulerRef, now: Instant, budget: Duration) -> StepReport {
     step_with_limits(lua, scheduler, now, budget)
 }
@@ -2025,6 +2152,11 @@ fn step_with_limits_for(
             Err(error) => {
                 let message = error.to_string();
                 state.record_error(message.clone());
+                if let Some(captured) = captured_script_error(&item.thread) {
+                    if state.error_reports.len() < MAX_ERROR_REPORTS {
+                        state.error_reports.push((item.thread.clone(), captured));
+                    }
+                }
                 state.diagnostics.entry(key).or_default().execution_ms +=
                     elapsed.as_secs_f64() * 1000.0;
                 state.set_diagnostic_state(key, TaskStateKind::Error);
@@ -2167,6 +2299,7 @@ fn step_with_limits_for(
             scheduler.borrow_mut().record_error(error.to_string());
         });
     }
+    flush_error_reports(lua, scheduler);
     let mut state = scheduler.borrow_mut();
     state.maybe_shrink_buffers();
     report.ready = state.ready.len();
@@ -2178,6 +2311,31 @@ fn step_with_limits_for(
 #[cfg(test)]
 mod queue_diagnostic_tests {
     use super::*;
+
+    #[test]
+    fn failed_resume_keeps_the_error_value_and_lua_frames() {
+        let lua = Lua::new();
+        let body = lua
+            .load("local function inner() error('boom') end\nreturn function() inner() end")
+            .set_name("=Workspace.Script")
+            .eval::<Function>()
+            .unwrap();
+        let thread = lua.create_thread(body).unwrap();
+        assert!(thread.resume::<()>(()).is_err());
+        let error = captured_script_error(&thread).expect("captured");
+        assert_eq!(error.message, b"Workspace.Script:1: boom");
+        assert_eq!(error.frames[0], ("Workspace.Script".to_owned(), 1, "inner".to_owned()));
+        assert_eq!(error.frames[1].1, 2);
+        // Roblox (checked): a value that is no string logs this text.
+        let table_error = lua.create_thread(lua.load("error({})").into_function().unwrap()).unwrap();
+        assert!(table_error.resume::<()>(()).is_err());
+        assert_eq!(
+            captured_script_error(&table_error).expect("captured").message,
+            b"Error occurred, no output from Luau."
+        );
+        // Only the most recent failure is kept.
+        assert!(captured_script_error(&thread).is_none());
+    }
 
     fn callback_thread(lua: &Lua) -> Thread {
         let function = lua.load("return function() end").eval::<Function>().unwrap();

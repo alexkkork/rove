@@ -1086,7 +1086,8 @@ fn log_service_tracks_message_out_in_bounded_ring_buffer_and_clears_output() {
             warn("careful")
             local hist = log:GetLogHistory()
             assert(#hist == 2)
-            assert(hist[1].message == "first\t42")
+            -- Roblox (checked): print joins with spaces.
+            assert(hist[1].message == "first 42")
             assert(hist[1].messageType == Enum.MessageType.MessageOutput)
             assert(type(hist[1].timestamp) == "number" and hist[1].timestamp > 0)
             assert(hist[2].message == "careful")
@@ -1125,10 +1126,11 @@ fn log_service_tracks_message_out_in_bounded_ring_buffer_and_clears_output() {
     lua.load(
         r#"
         local log = game:GetService("LogService")
-        local bin = string.char(255, 0, 128)
+        -- Roblox (checked): print joins with spaces and drops NUL bytes.
+        local bin = string.char(255, 128)
         local hist = log:GetLogHistory()
         assert(#hist == 4, "expected 4 log entries, got " .. tostring(#hist))
-        assert(hist[1].message == "alpha\t10" and hist[1].messageType == Enum.MessageType.MessageOutput)
+        assert(hist[1].message == "alpha 10" and hist[1].messageType == Enum.MessageType.MessageOutput)
         assert(hist[2].message == "beta" and hist[2].messageType == Enum.MessageType.MessageWarning)
         assert(hist[3].message == bin and hist[3].messageType == Enum.MessageType.MessageOutput)
         assert(hist[4].message == "err_msg" and hist[4].messageType == Enum.MessageType.MessageError)

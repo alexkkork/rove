@@ -25,7 +25,7 @@ value was never received. Its line format (tab separated): Class, Superclass, cl
   m|<name>                                                      a method
 
 <read>/<write> are security levels (0 none, 1 plugin, 2 local user, 3 Roblox script, 4 Roblox,
-5 not accessible, 6 write player). <flags>: l Studio loads it, s Studio saves it, n not
+5 not accessible, 6 write player, 7 InternalTest capability). <flags>: l Studio loads it, s Studio saves it, n not
 scriptable, h hidden, r read only, d deprecated, x not replicated. <category>: P primitive,
 D datatype, E enum, C class. <default> is Roblox's default as the dump prints it, kept for saved properties
 (gethiddenproperty and ordinary reads answer with it when an instance never
@@ -125,6 +125,15 @@ for cls in sorted(dump["Classes"], key=lambda c: c["Name"]):
             flags = ("l" if serial.get("CanLoad") else "") + ("s" if serial.get("CanSave") else "")
             flags += "".join(letter for tag, letter in TAG_FLAGS.items() if tag in member_tags)
             levels = SECURITY.get(security.get("Read"), "5") + SECURITY.get(security.get("Write"), "5")
+            # 7: open to every security level but needing the InternalTest capability
+            # (RunService.FrameNumber, VideoFrame.MaximumResolution: "lacking capability
+            # InternalTest", checked on a server). PhysicsActivitySensor's are readable.
+            caps = member.get("Capabilities")
+            if isinstance(caps, dict) and cls["Name"] != "PhysicsActivitySensor":
+                if levels[0] == "0" and "InternalTest" in caps.get("Read", []):
+                    levels = "7" + levels[1]
+                if levels[1] == "0" and "InternalTest" in caps.get("Write", []):
+                    levels = levels[0] + "7"
             field = f"p{levels}{flags}|{CATEGORY[vt['Category']]}{vt['Name']}|{name}"
             if name in twin_of:
                 field += "|~" + twin_of[name]

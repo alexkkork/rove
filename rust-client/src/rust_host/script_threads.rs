@@ -94,7 +94,7 @@ pub(crate) fn cleanup_finished(lua: &Lua) -> mlua::Result<()> {
     Ok(())
 }
 
-fn script_for_thread(lua: &Lua, thread: &Thread) -> Option<Value> {
+pub(crate) fn script_for_thread(lua: &Lua, thread: &Thread) -> Option<Value> {
     scheduler::script_for_thread(lua, thread).or_else(|| {
         lua.app_data_ref::<CoroutineOwners>()
             .and_then(|owners| owners.owners.get::<Value>(thread.clone()).ok())

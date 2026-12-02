@@ -412,3 +412,27 @@ fn destroying_a_bindable_wakes_invoke_with_a_local_error() {
     step(&lua, &sched, Instant::now() + Duration::from_secs(6));
     assert_eq!(lua.globals().get::<bool>("invoke_error").unwrap(), true);
 }
+
+#[test]
+fn bindable_values_cross_as_roblox_copies() {
+    // Roblox (checked): tables are copied (array part only when #t > 0,
+    // dictionary keys as strings), threads become nil, functions pass
+    // through, cycles and boolean keys fail in Fire.
+    let (lua, _world, sched) = fixture();
+    lua.load(r#"
+        event = Instance.new("BindableEvent")
+        sent = {1, 2, {}, x = 3}
+        event.Event:Connect(function(t, d, th, f) got, dict, thread, fn = t, d, th, f end)
+        event:Fire(sent, {[1.5] = 1, [game] = 2, y = 3, [math.huge] = 4}, coroutine.running(), print)
+        ok_cycle, cycle_error = pcall(function() local c = {} c.c = c event:Fire(c) end)
+        ok_bool, bool_error = pcall(function() event:Fire({[true] = 1}) end)
+    "#).exec().unwrap();
+    step(&lua, &sched, Instant::now());
+    lua.load(r#"
+        assert(got ~= sent and #got == 3 and got[1] == 1 and got.x == nil and got[3] ~= sent[3])
+        assert(dict["1"] == 1 and dict.y == 3 and dict["<Instance> (game)"] == 2 and dict["-9223372036854775808"] == 4)
+        assert(thread == nil and fn == print)
+        assert(not ok_cycle and string.find(cycle_error, "tables cannot be cyclic", 1, true))
+        assert(not ok_bool and string.find(bool_error, "Invalid table key type used", 1, true))
+    "#).exec().unwrap();
+}

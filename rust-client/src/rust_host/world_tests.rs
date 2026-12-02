@@ -1230,7 +1230,8 @@ fn clear_all_children_destroys_subtrees_but_keeps_the_container_usable() {
     "#).exec().unwrap();
     let report = super::scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(100));
     assert!(report.errors.is_empty(), "{:?}", report.errors);
-    lua.load("assert(destroyed==3 and table.concat(removed,',')=='first,nested,second'); assert(container.Parent==workspace and #container:GetChildren()==0 and keep.Connected); for _,item in ipairs({first,nested,second}) do assert(item.Parent==nil and not pcall(function() item.Parent=container end) and pcall(function() item.Parent=nil end)) end; container:ClearAllChildren(); fresh=Instance.new('Part',container)").exec().unwrap();
+    // Roblox (checked) clears the last child first.
+    lua.load("assert(destroyed==3 and table.concat(removed,',')=='second,first,nested'); assert(container.Parent==workspace and #container:GetChildren()==0 and keep.Connected); for _,item in ipairs({first,nested,second}) do assert(item.Parent==nil and not pcall(function() item.Parent=container end) and pcall(function() item.Parent=nil end)) end; container:ClearAllChildren(); fresh=Instance.new('Part',container)").exec().unwrap();
     assert!(
         super::scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(100))
             .errors
@@ -2186,7 +2187,9 @@ fn get_service_creates_common_client_services_on_demand() {
         } do
             assert(game:FindService(name) == nil or game:FindService(name).ClassName == name, name)
             local s = game:GetService(name)
-            assert(s ~= nil and s.ClassName == name and s.Name == name, name .. " class")
+            -- Roblox (checked) names a few services differently from their class.
+            local expected_name = ({TeleportService = "Teleport Service", ScriptContext = "Script Context"})[name] or name
+            assert(s ~= nil and s.ClassName == name and s.Name == expected_name, name .. " class")
             assert(s.Parent == game, name .. " parent")
             assert(game:GetService(name) == s, name .. " is one stable service")
             assert(game:FindService(name) == s, name .. " is findable once created")
@@ -2500,5 +2503,32 @@ fn lower_case_reads_find_upper_case_members_like_roblox() {
         local g = Instance.new("Folder") g.Name = "text" g.Parent = tb
         assert(tb.text == g)
         assert(tb.clone ~= tb.Clone and tb.clone == tb.clone)
+    "#).exec().unwrap();
+}
+
+#[test]
+fn script_member_errors_match_roblox() {
+    // Roblox (all checked on a server): namecall finds methods only, methods
+    // and events cannot be assigned, read-only properties name themselves,
+    // services keep their Parent and long names are cut.
+    let lua = Lua::new();
+    let ctx = fixture();
+    super::world::install(&lua, &ctx).unwrap();
+    lua.load(r#"
+        local function err(f) local ok, e = pcall(f) assert(not ok) return e end
+        local part = workspace.Part
+        assert(err(function() return part:Name() end) == 'Name is not a valid member of Part "Workspace.Part"')
+        assert(err(function() return workspace:Part() end) == 'Part is not a valid member of Workspace "Workspace"')
+        assert(err(function() part.Destroy = 1 end) == 'Destroy is not a valid member of Part "Workspace.Part"')
+        assert(err(function() part.Mass = 1 end) == 'Unable to assign property Mass. Property is read only')
+        assert(err(function() part.ClassName = 'x' end) == 'Unable to assign property ClassName. Property is read only')
+        assert(err(function() part.Parent = part end) == 'Attempt to set Workspace.Part as its own parent')
+        assert(err(function() workspace:Destroy() end) == 'The Parent property of Workspace is locked')
+        assert(err(function() workspace:Clone() end) == 'Workspace cannot be cloned')
+        assert(string.find(err(function() return game[nil] end), 'invalid argument #2 (string expected, got nil)', 1, true))
+        part.Name = string.rep('x', 150)
+        assert(#part.Name == 100)
+        assert(err(function() part.Name = string.rep('x', 200000) end)
+            == 'Unable to assign property Name. Provided string length (200000) is greater than or equal to max length (200000)')
     "#).exec().unwrap();
 }

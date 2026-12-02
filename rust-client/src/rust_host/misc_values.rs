@@ -1009,29 +1009,44 @@ impl UserData for Catalog {
         f.add_field_method_get("Limit", |_, v| Ok(v.limit));
     }
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
-        m.add_meta_method(MetaMethod::Index, |_, _, _: Value| -> Result<Value> {
-            Err(err("unknown CatalogSearchParams member"))
+        m.add_meta_method(MetaMethod::Index, |_, _, key: Value| -> Result<Value> {
+            // Roblox's message (checked): "'Bogus' is not a valid member of CatalogSearchParams".
+            let key = match key {
+                Value::String(key) => key.to_string_lossy().to_string(),
+                Value::Integer(n) => n.to_string(),
+                Value::Number(n) => n.to_string(),
+                _ => return Err(err("unknown CatalogSearchParams member")),
+            };
+            Err(err(format!("'{key}' is not a valid member of CatalogSearchParams")))
         });
         m.add_meta_method(MetaMethod::Eq, |_, a, b: AnyUserData| {
             Ok(b.borrow::<Self>().map(|b| a == &*b).unwrap_or(false))
         });
+        // Roblox's text (checked on a server for the defaults): enum names,
+        // no prices or creator id.
         m.add_meta_method(MetaMethod::ToString, |_, v, ()| {
+            let name = |kind: &str, value: i32| {
+                super::enums::catalog_items(kind)
+                    .and_then(|items| items.into_iter().find(|(_, n)| *n == value))
+                    .map(|(name, _)| name)
+                    .unwrap_or_else(|| value.to_string())
+            };
+            let names = |kind: &str, values: &[i32]| {
+                values.iter().map(|value| name(kind, *value)).collect::<Vec<_>>().join(", ")
+            };
             Ok(format!(
-                "CatalogSearchParams{{SearchKeyword={}, MinPrice={}, MaxPrice={}, SortType={}, SortAggregation={}, CategoryFilter={}, SalesTypeFilter={}, BundleTypes={:?}, AssetTypes={:?}, IncludeOffSale={}, CreatorName={}, CreatorType={}, CreatorId={}, Limit={}}}",
+                "CatalogSearchParams{{SearchKeyword={}, CategoryFilter={}, SortType={}, SortAggregation={}, SalesTypeFilter={}, CreatorName={}, Limit={}, CreatorType={}, BundleTypes={}, AssetTypes={}, IncludeOffSale={}}}",
                 String::from_utf8_lossy(&v.search_keyword),
-                v.min_price,
-                v.max_price,
-                v.sort_type,
-                v.sort_aggregation,
-                v.category_filter,
-                v.sales_type_filter,
-                v.bundle_types,
-                v.asset_types,
-                v.include_off_sale,
+                name("CatalogCategoryFilter", v.category_filter),
+                name("CatalogSortType", v.sort_type),
+                name("CatalogSortAggregation", v.sort_aggregation),
+                name("SalesTypeFilter", v.sales_type_filter),
                 String::from_utf8_lossy(&v.creator_name),
-                v.creator_type,
-                v.creator_id,
                 v.limit,
+                name("CreatorTypeFilter", v.creator_type),
+                names("BundleType", &v.bundle_types),
+                names("AvatarAssetType", &v.asset_types),
+                v.include_off_sale,
             ))
         });
         m.add_meta_method_mut(
@@ -1207,7 +1222,8 @@ struct QueryParams {
     ignore_water: bool,
     margin: f64,
     size_gradient: f64,
-    max_parts: u32,
+    /// As scripts set it (Roblox keeps negative values); queries use max(0).
+    max_parts: i32,
     tolerance: f64,
 }
 impl PartialEq for QueryParams {
@@ -1292,7 +1308,7 @@ pub fn query_config(value: &Value) -> Option<QueryConfig> {
         ignore_water: p.ignore_water,
         margin: p.margin,
         size_gradient: p.size_gradient,
-        max_parts: p.max_parts,
+        max_parts: p.max_parts.max(0) as u32,
         tolerance: p.tolerance,
     })
 }
@@ -1318,13 +1334,33 @@ fn format_filter_names(world: &Weak<RefCell<World>>, ids: &[String]) -> String {
         .collect::<Vec<_>>()
         .join(", ")
 }
-fn strict_bool(value: Value, name: &str) -> Result<bool> {
-    match value {
-        Value::Boolean(b) => Ok(b),
-        _ => Err(err(format!("{name} requires a boolean"))),
+/// Roblox (checked: IgnoreWater = "x" reads true): these flags take any
+/// value by truthiness.
+fn strict_bool(value: Value, _name: &str) -> Result<bool> {
+    Ok(!matches!(value, Value::Nil | Value::Boolean(false)))
+}
+/// C "%g" text, as Roblox prints these datatypes' numbers.
+pub(crate) fn format_g(n: f64) -> String {
+    let mut buffer = [0u8; 64];
+    let len = unsafe { libc::snprintf(buffer.as_mut_ptr().cast(), buffer.len(), c"%g".as_ptr(), n) };
+    String::from_utf8_lossy(&buffer[..(len.max(0) as usize).min(buffer.len() - 1)]).into_owned()
+}
+
+/// "%g"-style text for the params' number fields in tostring.
+fn short_number(n: f64) -> String {
+    if n.fract() == 0.0 && n.abs() < 1e15 {
+        format!("{}", n as i64)
+    } else {
+        format!("{n}")
     }
 }
 fn strict_collision_group(value: Value) -> Result<String> {
+    // Roblox (checked): CollisionGroup = 5 reads "5".
+    let value = match value {
+        Value::Integer(n) => return Ok(n.to_string()),
+        Value::Number(n) => return Ok(if n.fract() == 0.0 && n.abs() < 1e15 { (n as i64).to_string() } else { n.to_string() }),
+        other => other,
+    };
     let Value::String(s) = value else {
         return Err(err("CollisionGroup requires a string"));
     };
@@ -1358,7 +1394,18 @@ macro_rules! add_common_query_fields {
             enum_value(lua, "RaycastFilterType", v.filter_type)
         });
         $f.add_field_method_set("FilterType", |lua, v, x: Value| {
-            v.filter_type = read_enum(lua, x, "RaycastFilterType")?;
+            // Roblox (checked): only the enum item itself; a number or name is
+            // "Invalid value for enum 'RaycastFilterType'", another enum's item
+            // "Invalid type 'Material' for enum 'RaycastFilterType'".
+            if let Value::UserData(item) = &x {
+                if let Some(other) = super::enums::enum_item_type(item) {
+                    if other != "RaycastFilterType" {
+                        return Err(err(format!("Invalid type '{other}' for enum 'RaycastFilterType'")));
+                    }
+                }
+            }
+            v.filter_type = read_enum(lua, x, "RaycastFilterType")
+                .map_err(|_| err("Invalid value for enum 'RaycastFilterType'"))?;
             Ok(())
         });
         $f.add_field_method_get("FilterDescendantsInstances", |lua, v| {
@@ -1366,7 +1413,16 @@ macro_rules! add_common_query_fields {
             id_array(lua, &w, &v.legacy)
         });
         $f.add_field_method_set("FilterDescendantsInstances", |_, v, x: Value| {
-            v.legacy = parse_ids(x, &v.world)?;
+            // Roblox's messages (checked).
+            if !matches!(x, Value::Table(_)) {
+                return Err(err("Invalid value type; expected a table"));
+            }
+            v.legacy = parse_ids(x, &v.world).map_err(|error| match &error {
+                mlua::Error::RuntimeError(message) if message == "filter requires Instances" => {
+                    err("Invalid value type; table must only contain Instances and other tables")
+                }
+                _ => error,
+            })?;
             Ok(())
         });
         $f.add_field_method_get("IncludeInstances", |lua, v| {
@@ -1412,8 +1468,20 @@ macro_rules! add_common_query_fields {
 
 macro_rules! add_common_query_methods {
     ($m:ident, $type_name:literal) => {
-        $m.add_meta_method(MetaMethod::Index, |_, _, _: Value| -> Result<Value> {
-            Err(err(concat!("unknown ", $type_name, " member")))
+        // Roblox's messages (checked): rp.Bogus is "Bogus is not a valid
+        // member of RaycastParams", rp[1] an argument error.
+        $m.add_meta_method(MetaMethod::Index, |lua, _, key: Value| -> Result<Value> {
+            match key {
+                Value::String(key) => Err(err(format!(
+                    "{} is not a valid member of {}",
+                    key.to_string_lossy(),
+                    $type_name
+                ))),
+                other => Err(err(format!(
+                    "invalid argument #2 (string expected, got {})",
+                    world::luau_typeof(lua, &other)
+                ))),
+            }
         });
         $m.add_meta_method(MetaMethod::Eq, |_, a, b: AnyUserData| {
             Ok(b.borrow::<Self>().map(|b| a == &*b).unwrap_or(false))
@@ -1466,8 +1534,10 @@ impl UserData for RaycastParamsValue {
         add_common_query_methods!(m, "RaycastParams");
         m.add_meta_method(MetaMethod::ToString, |_, v, ()| {
             Ok(format!(
-                "RaycastParams{{IgnoreWater={}, BruteForceAllSlow={}, RespectCanCollide={}, CollisionGroup={}, FilterDescendantsInstances={{{}}}}}",
+                "RaycastParams{{IgnoreWater={}, Margin={}, SizeGradient={}, BruteForceAllSlow={}, RespectCanCollide={}, CollisionGroup={}, FilterDescendantsInstances={{{}}}}}",
                 v.ignore_water,
+                short_number(v.margin),
+                short_number(v.size_gradient),
                 v.brute,
                 v.respect,
                 v.group,
@@ -1482,19 +1552,15 @@ impl UserData for OverlapParamsValue {
         f.add_meta_field("__type", "OverlapParams");
         add_common_query_fields!(f);
         f.add_field_method_get("MaxParts", |_, v| Ok(v.max_parts));
-        f.add_field_method_set("MaxParts", |_, v, x: Value| {
+        // Roblox (checked): an int conversion; "7" is 7, "x" 0, 2.7 is 2 and
+        // negative values are kept.
+        f.add_field_method_set("MaxParts", |lua, v, x: Value| {
             let n = match x {
-                Value::Integer(n) if (0..=i32::MAX as i64).contains(&n) => n as u32,
-                Value::Number(n)
-                    if n.is_finite()
-                        && n.fract() == 0.0
-                        && (0.0..=i32::MAX as f64).contains(&n) =>
-                {
-                    n as u32
-                }
-                _ => return Err(err("MaxParts requires an integer from 0 to 2147483647")),
+                Value::Integer(n) => n as f64,
+                Value::Number(n) => n,
+                other => lua.coerce_number(other).ok().flatten().unwrap_or(0.0),
             };
-            v.max_parts = n;
+            v.max_parts = if n.is_nan() { 0 } else { n.trunc().clamp(i32::MIN as f64, i32::MAX as f64) as i32 };
             Ok(())
         });
         f.add_field_method_get("Tolerance", |_, v| Ok(v.tolerance));
@@ -1508,8 +1574,9 @@ impl UserData for OverlapParamsValue {
         add_common_query_methods!(m, "OverlapParams");
         m.add_meta_method(MetaMethod::ToString, |_, v, ()| {
             Ok(format!(
-                "OverlapParams{{MaxParts={}, BruteForceAllSlow={}, RespectCanCollide={}, CollisionGroup={}, FilterDescendantsInstances={{{}}}}}",
+                "OverlapParams{{MaxParts={}, Tolerance={}, BruteForceAllSlow={}, RespectCanCollide={}, CollisionGroup={}, FilterDescendantsInstances={{{}}}}}",
                 v.max_parts,
+                short_number(v.tolerance),
                 v.brute,
                 v.respect,
                 v.group,
@@ -1531,6 +1598,9 @@ fn parse_ids(v: Value, w: &Weak<RefCell<World>>) -> Result<Vec<String>> {
         let idx = parse_dense_index(k, 4096, "filter requires dense array")?;
         if ids.len() >= 4096 {
             return Err(err("spatial query filter limit exceeded"));
+        }
+        if world::instance_id(&x).is_none() {
+            return Err(err("filter requires Instances"));
         }
         if !world::instance_belongs_to(&x, &owner) {
             return Err(err("filter Instance belongs to another world"));
@@ -1713,9 +1783,9 @@ fn dec_query(lua: &Lua, j: &Json) -> Result<Value> {
         margin: parse("margin")?.as_f64().unwrap_or(0.),
         size_gradient: parse("size_gradient")?.as_f64().unwrap_or(0.),
         max_parts: parse("max_parts")?
-            .as_u64()
+            .as_i64()
             .unwrap_or(0)
-            .min(u32::MAX as u64) as u32,
+            .clamp(i32::MIN as i64, i32::MAX as i64) as i32,
         tolerance: parse("tolerance")?.as_f64().unwrap_or(0.),
     };
     if j.get("$overlap_params").is_some() {
@@ -1751,6 +1821,22 @@ impl UserData for DockInfo {
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         m.add_meta_method(MetaMethod::NewIndex, |_, _, _: (Value, Value)| {
             Err::<(), _>(err("DockWidgetPluginGuiInfo is immutable"))
+        });
+        // Roblox's text (checked): "InitialDockState:Right InitialEnabled:0 ...".
+        m.add_meta_method(MetaMethod::ToString, |_, v, ()| {
+            let state = super::enums::catalog_items("InitialDockState")
+                .and_then(|items| items.into_iter().find(|(_, value)| *value == v.state))
+                .map(|(name, _)| name)
+                .unwrap_or_default();
+            Ok(format!(
+                "InitialDockState:{state} InitialEnabled:{} InitialEnabledShouldOverrideRestore:{} FloatingXSize:{} FloatingYSize:{} MinWidth:{} MinHeight:{}",
+                v.enabled as i32,
+                v.override_enabled as i32,
+                format_g(v.width),
+                format_g(v.height),
+                format_g(v.min_width),
+                format_g(v.min_height)
+            ))
         });
     }
 }
@@ -2028,18 +2114,26 @@ fn install_catalog(lua: &Lua) -> Result<()> {
                 Value,
                 Value,
                 Value,
-                f64,
-                f64,
-                f64,
-                f64,
+                Option<f64>,
+                Option<f64>,
+                Option<f64>,
+                Option<f64>,
             )| {
-                let state = read_enum(lua, state, "InitialDockState")?;
-                let Value::Boolean(enabled) = enabled else {
-                    return Err(err("InitialEnabled must be a boolean"));
+                // Roblox (checked): every argument is optional; the default
+                // is Right, disabled, no override and zero sizes.
+                let state = if state.is_nil() { 3 } else { read_enum(lua, state, "InitialDockState")? };
+                let enabled = match enabled {
+                    Value::Nil => false,
+                    Value::Boolean(enabled) => enabled,
+                    _ => return Err(err("InitialEnabled must be a boolean")),
                 };
-                let Value::Boolean(over) = over else {
-                    return Err(err("InitialEnabledShouldOverrideRestore must be a boolean"));
+                let over = match over {
+                    Value::Nil => false,
+                    Value::Boolean(over) => over,
+                    _ => return Err(err("InitialEnabledShouldOverrideRestore must be a boolean")),
                 };
+                let [width, height, min_width, min_height] =
+                    [width, height, min_width, min_height].map(|n| n.unwrap_or(0.0));
                 for n in [width, height, min_width, min_height] {
                     if !n.is_finite() {
                         return Err(err("DockWidget sizes must be finite"));

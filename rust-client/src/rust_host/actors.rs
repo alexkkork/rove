@@ -599,6 +599,8 @@ fn bindable_or_comm_fire(
         .app_data_ref::<ActorContext>()
         .and_then(|ctx| ctx.local_comm.borrow().by_instance.get(id).copied());
     let Some(channel_id) = channel_id else {
+        // Roblox copies bindable arguments (see bindables::copy_bindable_values).
+        let args = super::bindables::copy_bindable_values(lua, args)?;
         signals::fire(lua, world, id, "Event", args)?;
         return Ok(MultiValue::new());
     };

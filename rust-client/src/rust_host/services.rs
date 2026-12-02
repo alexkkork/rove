@@ -703,28 +703,67 @@ fn expected(class: &str, method: &str) -> mlua::Error {
     mlua::Error::RuntimeError(format!("{method} requires {class}"))
 }
 
-fn tag_arg(value: &Value) -> mlua::Result<String> {
-    // Roblox (checked) accepts a number as its text: AddTag(5) adds "5".
-    let owned;
-    let value = match value {
-        Value::String(value) => value,
-        Value::Integer(i) => {
-            owned = i.to_string();
-            return Ok(owned);
+/// A tag argument the way Roblox reads one (checked on a server): strings
+/// as they are (even ""), numbers as their text ("5", "1.5", "1e+20", "-0",
+/// "NAN"), nil is "Argument N missing or nil", and any other value becomes
+/// its text with a warning "argument #N expects a string, but T was passed"
+/// (true -> "true", {} -> "{}", an Instance -> "Instance", an EnumItem -> its
+/// Name, a function -> "function", a thread -> "nil", datatypes -> tostring).
+fn tag_arg(lua: &Lua, value: &Value, position: usize, nil_position: usize) -> mlua::Result<String> {
+    let text = match value {
+        Value::Nil => {
+            return Err(mlua::Error::RuntimeError(format!(
+                "Argument {nil_position} missing or nil"
+            )))
+        }
+        Value::String(value) => {
+            let bytes = value.as_bytes();
+            if bytes.len() > 65_536 || bytes.contains(&0) {
+                return Err(mlua::Error::RuntimeError(
+                    "tag must be UTF-8 without NUL and at most 65536 bytes".into(),
+                ));
+            }
+            return Ok(value.to_str()?.to_string());
+        }
+        Value::Integer(i) => return Ok(i.to_string()),
+        // printf "%.20g" with upper-case specials (checked: 0.1 is
+        // "0.10000000000000000555", 1e20 "1e+20", inf "INF").
+        Value::Number(n) if n.is_nan() => return Ok("NAN".to_owned()),
+        Value::Number(n) if n.is_infinite() => {
+            return Ok(if *n > 0.0 { "INF" } else { "-INF" }.to_owned())
         }
         Value::Number(n) => {
-            owned = if n.fract() == 0.0 && n.abs() < 1e15 { format!("{}", *n as i64) } else { n.to_string() };
-            return Ok(owned);
+            let mut buffer = [0u8; 64];
+            let len = unsafe {
+                libc::snprintf(buffer.as_mut_ptr().cast(), buffer.len(), c"%.20g".as_ptr(), *n)
+            };
+            return Ok(String::from_utf8_lossy(&buffer[..(len.max(0) as usize).min(buffer.len() - 1)]).into_owned());
         }
-        _ => return Err(mlua::Error::RuntimeError("tag must be a string".into())),
+        Value::Boolean(b) => b.to_string(),
+        Value::Table(_) => "{}".to_owned(),
+        Value::Function(_) => "function".to_owned(),
+        Value::Thread(_) => "nil".to_owned(),
+        Value::Buffer(buffer) => format!("buffer {{ Size = {} }}", buffer.len()),
+        Value::UserData(item) if world::instance_id(value).is_some() => {
+            let _ = item;
+            "Instance".to_owned()
+        }
+        Value::UserData(item) if super::enums::enum_item_type(item).is_some() => {
+            super::enums::enum_item_name(item)?
+        }
+        other => {
+            let stringify: mlua::Function = lua.globals().get("tostring")?;
+            stringify.call::<mlua::LuaString>(other.clone())?.to_string_lossy().to_string()
+        }
     };
-    let bytes = value.as_bytes();
-    if bytes.is_empty() || bytes.len() > 65_536 || bytes.contains(&0) {
-        return Err(mlua::Error::RuntimeError(
-            "tag must be non-empty UTF-8 without NUL and at most 65536 bytes".into(),
-        ));
-    }
-    Ok(value.to_str()?.to_string())
+    super::source_helpers::engine_warning_with_stack(
+        lua,
+        &format!(
+            "argument #{position} expects a string, but {} was passed",
+            world::luau_typeof(lua, value)
+        ),
+    )?;
+    Ok(text)
 }
 
 fn is_in_datamodel_with_root(world: &world::World, id: &str, root: &str) -> bool {
@@ -932,7 +971,8 @@ fn collection_method(
                             "{method} expects an Instance and tag"
                         )));
                     }
-                    let tag = tag_arg(&values[1])?;
+                    // Roblox (checked): HasTag(x, nil) is "Argument 3 missing or nil".
+                    let tag = tag_arg(lua, &values[1], 2, 3)?;
                     match method {
                         "AddTag" => change_tag(lua, ctx, &target, &tag, true)?,
                         "RemoveTag" => change_tag(lua, ctx, &target, &tag, false)?,
@@ -948,7 +988,7 @@ fn collection_method(
             if values.len() != 1 {
                 return Err(mlua::Error::RuntimeError("GetTagged expects a tag".into()));
             }
-            let tag = tag_arg(&values[0])?;
+            let tag = tag_arg(lua, &values[0], 1, 1)?;
             let tagged: Vec<String> = {
                 let world = ctx.borrow();
                 if let Some(root) = world.nodes.first_live_id_of_class("DataModel") {
@@ -1034,7 +1074,7 @@ fn collection_method(
                     "{method} expects one tag"
                 )));
             }
-            let tag = tag_arg(&values[0])?;
+            let tag = tag_arg(lua, &values[0], 1, 1)?;
             let event = format!(
                 "tag-{}:{tag}",
                 if method == "GetInstanceAddedSignal" {
@@ -1079,7 +1119,7 @@ fn instance_tag_method(
                     "{method} expects one tag"
                 )));
             }
-            let tag = tag_arg(&values[0])?;
+            let tag = tag_arg(lua, &values[0], 1, 1)?;
             match method {
                 "AddTag" => change_tag(lua, ctx, id, &tag, true)?,
                 "RemoveTag" => change_tag(lua, ctx, id, &tag, false)?,
@@ -3142,7 +3182,7 @@ fn ensure_local_service_node(ctx: &WorldRef, class: &str) -> Option<String> {
     let node = world::Node {
         id: id.clone(),
         class_name: class.to_owned(),
-        name: class.to_owned(),
+        name: world::service_default_name(class).to_owned(),
         parent: Some(game_id),
         destroyed: false,
         server_owned: false,
@@ -8673,11 +8713,13 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
                 let mut text = Vec::new();
                 for (index, value) in args.into_iter().enumerate() {
                     if index != 0 {
-                        text.push(b'\t');
+                        text.push(b' ');
                     }
                     let rendered = stringify.call::<mlua::LuaString>(value)?;
                     text.extend_from_slice(&rendered.as_bytes());
                 }
+                // Roblox (checked): spaces between values, NUL bytes dropped.
+                text.retain(|&byte| byte != 0);
                 if let Some(ctx) = weak.upgrade() {
                     let msg_type = if warning {
                         "MessageWarning"

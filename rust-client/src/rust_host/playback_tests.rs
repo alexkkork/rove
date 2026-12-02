@@ -403,6 +403,11 @@ fn tween_service_get_value_evaluates_real_curves_and_validates_inputs() {
         assert(ts:GetValue(0.25, Enum.EasingStyle.Back, Enum.EasingDirection.In) < 0)
 
         for _, style in ipairs(Enum.EasingStyle:GetEnumItems()) do
+            -- Roblox (checked): Bezier and Spring are not GetValue styles.
+            if style == Enum.EasingStyle.Bezier or style == Enum.EasingStyle.Spring then
+                assert(select(2, pcall(ts.GetValue, ts, 0.5, style, Enum.EasingDirection.In)):find("does not support", 1, true))
+                continue
+            end
             for _, dir in ipairs(Enum.EasingDirection:GetEnumItems()) do
                 local v0 = ts:GetValue(0, style, dir)
                 local vm = ts:GetValue(0.5, style, dir)

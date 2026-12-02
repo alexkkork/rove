@@ -169,7 +169,7 @@ fn message_out_delivers_real_output_once_with_message_types() {
     assert_eq!(result["ok"], true, "{result}");
     session.vm.as_ref().unwrap().lua.load(r#"
         assert(#rows==3)
-        assert(rows[1][1]=='hello\t5' and rows[1][2]=='MessageOutput')
+        assert(rows[1][1]=='hello 5' and rows[1][2]=='MessageOutput')
         assert(rows[2][1]=='careful' and rows[2][2]=='MessageWarning')
         assert(string.sub(rows[3][1],1,9)=='identity ' and rows[3][2]=='MessageOutput')
     "#).set_environment(session.vm.as_ref().unwrap().authored_environment.clone()).exec().unwrap();
@@ -206,8 +206,9 @@ fn message_out_preserves_binary_strings_while_console_uses_valid_text() {
     for _ in 0..3 { command(&mut session, json!({"op":"poll","timeout_ms":25})); }
     session.vm.as_ref().unwrap().lua.load(r#"
         assert(#binary_rows==4)
-        local bytes=string.char(255,0,128)
-        assert(binary_rows[1][1]==bytes..'\thello' and binary_rows[1][2]=='MessageOutput')
+        -- Roblox (checked): print/warn drop NUL bytes and join with spaces.
+        local bytes=string.char(255,128)
+        assert(binary_rows[1][1]==bytes..' hello' and binary_rows[1][2]=='MessageOutput')
         assert(binary_rows[2][1]==bytes and binary_rows[2][2]=='MessageWarning')
         assert(binary_rows[3][1]=='')
         assert(binary_rows[4][1]=='caf\195\169')

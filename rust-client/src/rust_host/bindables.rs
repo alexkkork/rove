@@ -102,7 +102,8 @@ fn invoke_getter(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<Option<Value>> {
 fn on_invoke_getter(_lua: &Lua, ctx: &WorldRef, id: &str) -> Result<Option<Value>> {
     if live_class(ctx, id, "BindableFunction") {
         return Err(mlua::Error::RuntimeError(
-            "OnInvoke is a write-only callback".into(),
+            // Roblox's message (checked).
+            "OnInvoke is a callback member of BindableFunction; you can only set the callback value, get is not available".into(),
         ));
     }
     Ok(None)
@@ -160,6 +161,96 @@ pub fn get_on_invoke(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<Option<Funct
     Ok(callback)
 }
 
+/// Bindable arguments and results cross the engine as Roblox values, so
+/// tables arrive as copies (all checked on a Roblox server):
+/// - a table with `#t > 0` is an array of t[1..#t] (other keys dropped);
+///   otherwise a dictionary whose keys become strings: numbers as int64
+///   ("1.5" -> "1", inf -> "-9223372036854775808"), other values as
+///   "<Instance> (Workspace)", "<Vector3> (1, 1, 1)", "<token> (Enum...)",
+///   "<Table> (table: ...)", "<Function> (function: ...)"; a boolean key is
+///   "Invalid table key type used";
+/// - metatables are dropped, nested tables are copied (shared ones twice),
+///   a cycle is "tables cannot be cyclic";
+/// - threads and other non-Roblox values (newproxy, the Enum objects)
+///   become nil; functions, buffers and datatypes pass through, except
+///   buffers, which are copied.
+pub(super) fn copy_bindable_values(lua: &Lua, values: MultiValue) -> Result<MultiValue> {
+    let mut out = MultiValue::with_capacity(values.len());
+    let mut path = Vec::new();
+    for value in values {
+        out.push_back(copy_bindable_value(lua, value, &mut path)?);
+    }
+    Ok(out)
+}
+
+fn copy_bindable_value(lua: &Lua, value: Value, path: &mut Vec<*const std::ffi::c_void>) -> Result<Value> {
+    match value {
+        Value::Table(table) => {
+            let pointer = table.to_pointer();
+            if path.contains(&pointer) {
+                return Err(mlua::Error::RuntimeError("tables cannot be cyclic".into()));
+            }
+            if path.len() >= 256 {
+                return Err(mlua::Error::RuntimeError("tables cannot be cyclic".into()));
+            }
+            path.push(pointer);
+            let result = copy_bindable_table(lua, &table, path);
+            path.pop();
+            result
+        }
+        Value::Thread(_) => Ok(Value::Nil),
+        Value::Buffer(buffer) => Ok(Value::Buffer(lua.create_buffer(buffer.to_vec())?)),
+        Value::UserData(_) | Value::LightUserData(_) => {
+            match world::luau_typeof(lua, &value).as_str() {
+                "userdata" | "Enum" | "Enums" => Ok(Value::Nil),
+                _ => Ok(value),
+            }
+        }
+        other => Ok(other),
+    }
+}
+
+fn copy_bindable_table(lua: &Lua, table: &mlua::Table, path: &mut Vec<*const std::ffi::c_void>) -> Result<Value> {
+    let len = table.raw_len();
+    if len > 0 {
+        let copy = lua.create_table_with_capacity(len, 0)?;
+        for index in 1..=len {
+            let value = table.raw_get::<Value>(index)?;
+            copy.raw_set(index, copy_bindable_value(lua, value, path)?)?;
+        }
+        return Ok(Value::Table(copy));
+    }
+    let copy = lua.create_table()?;
+    let stringify: Function = lua.globals().get("tostring")?;
+    for pair in table.clone().pairs::<Value, Value>() {
+        let (key, value) = pair?;
+        let key = match &key {
+            Value::String(_) => key.clone(),
+            Value::Integer(n) => Value::String(lua.create_string(n.to_string())?),
+            Value::Number(n) if n.is_nan() => continue,
+            Value::Number(n) => {
+                let int = if n.is_finite() && n.abs() < 9.2e18 { n.trunc() as i64 } else { i64::MIN };
+                Value::String(lua.create_string(int.to_string())?)
+            }
+            Value::Boolean(_) => {
+                return Err(mlua::Error::RuntimeError("Invalid table key type used".into()))
+            }
+            other => {
+                let kind = match world::luau_typeof(lua, other).as_str() {
+                    "EnumItem" => "token".to_owned(),
+                    "table" => "Table".to_owned(),
+                    "function" => "Function".to_owned(),
+                    name => name.to_owned(),
+                };
+                let text = stringify.call::<mlua::LuaString>(other.clone())?;
+                Value::String(lua.create_string(format!("<{kind}> ({})", text.to_string_lossy()))?)
+            }
+        };
+        copy.raw_set(key, copy_bindable_value(lua, value, path)?)?;
+    }
+    Ok(Value::Table(copy))
+}
+
 fn fire_event(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Result<MultiValue> {
     if !live_class(ctx, id, "BindableEvent") {
         return Err(mlua::Error::RuntimeError(
@@ -171,6 +262,7 @@ fn fire_event(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Result<M
             "BindableEvent argument limit exceeded".into(),
         ));
     }
+    let args = copy_bindable_values(lua, args)?;
     signals::fire(lua, ctx, id, "Event", args)?;
     Ok(MultiValue::new())
 }
@@ -186,6 +278,7 @@ fn begin_invoke(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Result
             "BindableFunction argument limit exceeded".into(),
         ));
     }
+    let args = copy_bindable_values(lua, args)?;
     let state = state(lua)?;
     let (callback, caller, invocation_id) = {
         prune_inactive_callers(lua);
@@ -225,15 +318,39 @@ fn callback_runner(lua: &Lua, state: &BindableStateRef) -> Result<Function> {
     if let Some(runner) = state.borrow().runner.clone() {
         return Ok(runner);
     }
+    // Roblox reports an error in OnInvoke like any script error (LogService,
+    // ScriptContext.Error) and also hands it to the invoker. The handler
+    // runs where the error was raised, so the report has its frames.
+    let report = lua.create_function(|lua, error: Value| {
+        let message = match &error {
+            Value::String(text) => text.as_bytes().to_vec(),
+            Value::Integer(n) => n.to_string().into_bytes(),
+            Value::Number(n) => lua
+                .coerce_string(Value::Number(*n))?
+                .map(|text| text.as_bytes().to_vec())
+                .unwrap_or_default(),
+            _ => b"Error occurred, no output from Luau.".to_vec(),
+        };
+        let frames = super::source_helpers::current_frames(lua);
+        scheduler::queue_error_report(
+            lua,
+            lua.current_thread(),
+            scheduler::ScriptError { message, frames },
+        );
+        Ok(error)
+    })?;
     let runner: Function = lua
         .load(
-            "return function(callback, done, ...)\n\
-        local result = table.pack(pcall(callback, ...))\n\
+            "return function(report)\n\
+        return function(callback, done, ...)\n\
+        local result = table.pack(xpcall(callback, report, ...))\n\
         if not result[1] then result[2] = tostring(result[2]) end\n\
         done(table.unpack(result, 1, result.n))\n\
-        end",
+        end end",
         )
-        .eval()?;
+        .set_name("=[C]")
+        .eval::<Function>()?
+        .call(report)?;
     state.borrow_mut().runner = Some(runner.clone());
     Ok(runner)
 }
@@ -262,8 +379,38 @@ fn dispatch_pending(
                 .borrow_mut()
                 .pending_invokes
                 .remove(&invocation_id);
+            // An error in OnInvoke is logged before the invoker sees it
+            // (Roblox order, checked).
+            if let Some(scheduler) = lua.app_data_ref::<scheduler::SchedulerRef>().map(|s| s.clone()) {
+                scheduler::flush_error_reports(lua, &scheduler);
+            }
             if let Some(pending) = pending {
                 if scheduler::is_waiting(lua, &pending.caller) {
+                    // Returned values are copied like arguments.
+                    let mut values = results.into_iter();
+                    let ok = values.next().unwrap_or(Value::Nil);
+                    let results = if matches!(ok, Value::Boolean(true)) {
+                        match copy_bindable_values(lua, values.collect()) {
+                            Ok(copied) => {
+                                let mut out = MultiValue::with_capacity(copied.len() + 1);
+                                out.push_back(ok);
+                                out.extend(copied);
+                                out
+                            }
+                            Err(error) => MultiValue::from_vec(vec![
+                                Value::Boolean(false),
+                                Value::String(lua.create_string(match &error {
+                                    mlua::Error::RuntimeError(message) => message.clone(),
+                                    other => other.to_string(),
+                                })?),
+                            ]),
+                        }
+                    } else {
+                        let mut out = MultiValue::new();
+                        out.push_back(ok);
+                        out.extend(values);
+                        out
+                    };
                     scheduler::resume(lua, pending.caller, results)?;
                 }
             }

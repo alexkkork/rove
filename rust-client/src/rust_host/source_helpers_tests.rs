@@ -73,7 +73,8 @@ fn local_print_and_clipboard_are_captured_without_os_side_effects() {
             .unwrap()
             .get::<String>("text")
             .unwrap(),
-        "hello\t5"
+        // Roblox (checked): print joins with spaces.
+        "hello 5"
     );
     assert_eq!(
         messages

@@ -310,6 +310,40 @@ impl ContentLocales {
     }
 }
 
+/// The configs Roblox ships in `content/configs/DateTimeLocaleConfigs`, used
+/// to tell which names load when the content folder is not installed.
+const ROBLOX_LOCALE_NAMES: [&str; 25] = [
+    "ar-001", "de-de", "en-150", "en-au", "en-ca", "en-gb", "en-nz", "en-us", "es-es", "es-mx",
+    "fr-ca", "fr-fr", "it-it", "ja-jp", "ko-kr", "nl-nl", "pt-br", "pt-pt", "ru-ru", "zh-cjv",
+    "zh-cn", "zh-hans", "zh-hant", "zh-hk", "zh-tw",
+];
+
+/// When `locale` (already cut at NUL) has no config, the name Roblox puts in
+/// its "Error in loading DateTimeLocaleConfig file of <name>" log line: the
+/// bytes with ASCII letters lowercased and '_' read as '-' (checked on a
+/// Roblox server: "QQ_qq" is "qq-qq", "" and " " are reported as they are).
+/// `None` when the locale loads.
+pub fn missing_locale_name(locale: &[u8]) -> Option<Vec<u8>> {
+    let name: Vec<u8> = locale
+        .iter()
+        .map(|&byte| match byte.to_ascii_lowercase() {
+            b'_' => b'-',
+            byte => byte,
+        })
+        .collect();
+    let loads = std::str::from_utf8(&name)
+        .ok()
+        .filter(|name| {
+            name.len() <= MAX_LOCALE_BYTES
+                && name.bytes().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+        })
+        .is_some_and(|name| match ContentLocales::get() {
+            Some(content) => content.available.contains(name),
+            None => ROBLOX_LOCALE_NAMES.contains(&name),
+        });
+    (!loads).then_some(name)
+}
+
 /// The config `FormatUniversalTime`/`FormatLocalTime` use for `locale`: Roblox
 /// lowercases the name, reads '_' as '-' and loads
 /// `configs/DateTimeLocaleConfigs/<name>.json`; a name without a config
@@ -842,5 +876,16 @@ mod tests {
         );
         let long = format!("{:4096}", "x");
         assert!(format_datetime(parts(), long.as_bytes(), b"en").is_ok());
+    }
+
+    #[test]
+    fn missing_locale_names_follow_roblox_normalisation() {
+        // Roblox (checked): lowercased, '_' read as '-', other bytes kept.
+        assert_eq!(missing_locale_name(b"en-US"), None);
+        assert_eq!(missing_locale_name(b"de_DE"), None);
+        assert_eq!(missing_locale_name(b"QQ_qq").as_deref(), Some(&b"qq-qq"[..]));
+        assert_eq!(missing_locale_name(b"de").as_deref(), Some(&b"de"[..]));
+        assert_eq!(missing_locale_name(b"").as_deref(), Some(&b""[..]));
+        assert_eq!(missing_locale_name(b"A b/../x").as_deref(), Some(&b"a b/../x"[..]));
     }
 }

@@ -53,13 +53,13 @@ pub(crate) fn receive_combined_update(
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct TweenInfo {
-    time: f64,
-    style: i32,
-    direction: i32,
-    repeats: i32,
-    reverses: bool,
-    delay: f64,
+pub(crate) struct TweenInfo {
+    pub(crate) time: f64,
+    pub(crate) style: i32,
+    pub(crate) direction: i32,
+    pub(crate) repeats: i32,
+    pub(crate) reverses: bool,
+    pub(crate) delay: f64,
 }
 
 impl UserData for TweenInfo {
@@ -512,6 +512,16 @@ fn tween_get_value(
         ));
     }
     let alpha = number_value(a.first().ok_or_else(|| err("alpha is missing"))?)?;
+    // Roblox (checked): the two newer styles have their own message.
+    if let Value::UserData(item) = &a[1] {
+        if super::enums::enum_item_matches(item, "EasingStyle")?
+            && matches!(super::enums::enum_item_value(item)?, 11 | 12)
+        {
+            return Err(err(
+                "TweenService:GetValue does not support Enum.EasingStyle.Spring or Enum.EasingStyle.Bezier",
+            ));
+        }
+    }
     let style = enum_id(
         &a[1],
         "EasingStyle",

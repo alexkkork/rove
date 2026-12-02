@@ -279,6 +279,30 @@ pub(crate) fn engine_warning(lua: &Lua, world: &WorldRef, text: &str) -> mlua::R
     message_out(lua, world, text.as_bytes(), true)
 }
 
+/// Emit an engine-authored LogService message of any `MessageType` (Roblox
+/// logs some engine failures as `MessageError` lines that scripts can see in
+/// `MessageOut` and `GetLogHistory`). Like `engine_warning`, it never calls a
+/// script-replaceable global and drops the line when the console is full.
+pub(crate) fn engine_log(lua: &Lua, world: &WorldRef, text: &[u8], message_type: &'static str) -> mlua::Result<()> {
+    let Some(state) = lua
+        .app_data_ref::<Rc<RefCell<LocalState>>>()
+        .map(|state| state.clone())
+    else {
+        return Ok(());
+    };
+    {
+        let Ok(mut state) = state.try_borrow_mut() else {
+            return Ok(());
+        };
+        if state.console.len() >= 4096 {
+            return Ok(());
+        }
+        let kind = if message_type == "MessageWarning" { "warn" } else { "info" };
+        state.console.push((kind.to_owned(), String::from_utf8_lossy(text).into_owned()));
+    }
+    message_out_typed(lua, world, text, message_type)
+}
+
 /// Returns the VM-local clipboard value; it never reads the OS clipboard.
 pub fn clipboard_text(lua: &Lua) -> Option<String> {
     lua.app_data_ref::<Rc<RefCell<LocalState>>>()
@@ -287,7 +311,108 @@ pub fn clipboard_text(lua: &Lua) -> Option<String> {
 
 // Notify listeners when output is produced, not when the UI drains it. Signal
 // callbacks use the scheduler, so a listener can log without a RefCell reentry.
+/// The running thread's Lua frames, innermost first, as Roblox lists them
+/// under "Stack Begin": (source, line, function name). Native frames and
+/// mlua's own member helpers are left out.
+pub(crate) fn current_frames(lua: &Lua) -> Vec<(String, i64, String)> {
+    let state = lua.current_state_ptr();
+    let mut frames = Vec::new();
+    let text = |ptr: *const std::os::raw::c_char| {
+        if ptr.is_null() {
+            String::new()
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+        }
+    };
+    for level in 0..64 {
+        let mut ar: mlua::ffi::lua_Debug = unsafe { std::mem::zeroed() };
+        if unsafe { mlua::ffi::lua_getinfo(state, level, c"sln".as_ptr(), &mut ar) } == 0 {
+            break;
+        }
+        if text(ar.what) == "C" {
+            continue;
+        }
+        let source = text(ar.short_src);
+        // mlua's member helpers and Rove's own glue chunks ("=[C]") are no
+        // frames a Roblox script sees.
+        if source.starts_with("__mlua_") || source == "[C]" {
+            continue;
+        }
+        frames.push((source, ar.currentline as i64, text(ar.name)));
+    }
+    frames
+}
+
+/// The " Stack Begin ... Stack End" block Roblox appends to logged errors
+/// and warnings.
+fn stack_block(frames: &[(String, i64, String)]) -> String {
+    let mut text = String::from("\n    Stack Begin");
+    for (source, line, name) in frames {
+        text.push_str(&format!("\n    Script '{source}', Line {line}"));
+        if !name.is_empty() {
+            text.push_str(&format!(" - function {name}"));
+        }
+    }
+    text.push_str("\n    Stack End");
+    text
+}
+
+/// An engine warning with the calling script's stack, as Roblox logs a
+/// coerced argument ("argument #1 expects a string, but table was passed").
+pub(crate) fn engine_warning_with_stack(lua: &Lua, text: &str) -> mlua::Result<()> {
+    let Some(world) = lua.app_data_ref::<WorldRef>().map(|world| world.clone()) else {
+        return Ok(());
+    };
+    let text = format!("{text}{}", stack_block(&current_frames(lua)));
+    engine_warning(lua, &world, &text)
+}
+
+/// Report a game script's uncaught error the way a Roblox server does
+/// (checked with task.spawn/defer/delay, event handlers and coroutines):
+/// LogService gets one `MessageError` line
+/// ("msg\n    Stack Begin\n    Script 'X', Line 5 - function f\n    Stack End")
+/// and `ScriptContext.Error` fires with (msg, "X, line 5 - function f\n", script).
+/// A thread that died in a native function alone (task.spawn(error, "x"))
+/// has no frames and no script.
+pub(crate) fn report_script_error(
+    lua: &Lua,
+    error: &super::scheduler::ScriptError,
+    script: Value,
+) -> mlua::Result<()> {
+    let Some(world) = lua.app_data_ref::<WorldRef>().map(|world| world.clone()) else {
+        return Ok(());
+    };
+    let mut text = error.message.clone();
+    text.extend_from_slice(stack_block(&error.frames).as_bytes());
+    let mut trace = String::new();
+    for (source, line, name) in &error.frames {
+        let function = if name.is_empty() { String::new() } else { format!(" - function {name}") };
+        trace.push_str(&format!("{source}, line {line}{function}\n"));
+    }
+    message_out_typed(lua, &world, &text, "MessageError")?;
+    let ids = {
+        let world = world.borrow();
+        let mut ids = world.nodes.class_ids("ScriptContext");
+        ids.retain(|id| world.nodes.is_live(id));
+        ids
+    };
+    let script = if error.frames.is_empty() { Value::Nil } else { script };
+    let args = MultiValue::from_vec(vec![
+        Value::String(lua.create_string(&error.message)?),
+        Value::String(lua.create_string(&trace)?),
+        script,
+    ]);
+    for id in ids {
+        super::signals::fire(lua, &world, &id, "Error", args.clone())?;
+    }
+    Ok(())
+}
+
 fn message_out(lua: &Lua, world: &WorldRef, text: &[u8], warning: bool) -> mlua::Result<()> {
+    message_out_typed(lua, world, text, if warning { "MessageWarning" } else { "MessageOutput" })
+}
+
+fn message_out_typed(lua: &Lua, world: &WorldRef, text: &[u8], message_type: &'static str) -> mlua::Result<()> {
     let ids = {
         let world = world.borrow();
         let mut ids = world.nodes.class_ids("LogService");
@@ -295,8 +420,7 @@ fn message_out(lua: &Lua, world: &WorldRef, text: &[u8], warning: bool) -> mlua:
         ids
     };
     if ids.is_empty() { return Ok(()); }
-    let kind = super::enums::enum_item(lua, "MessageType",
-        if warning { "MessageWarning" } else { "MessageOutput" })?;
+    let kind = super::enums::enum_item(lua, "MessageType", message_type)?;
     let args = MultiValue::from_vec(vec![Value::String(lua.create_string(text)?),
         Value::UserData(kind), Value::Nil]);
     for id in ids { super::signals::fire(lua, world, &id, "MessageOut", args.clone())?; }
@@ -2682,10 +2806,13 @@ fn tostring_all(lua: &Lua, args: Variadic<Value>) -> mlua::Result<Vec<u8>> {
     let stringify: Function = lua.globals().get("tostring")?;
     let mut out = Vec::new();
     for (index, value) in args.into_iter().enumerate() {
-        if index != 0 { out.push(b'\t'); }
+        if index != 0 { out.push(b' '); }
         let text = stringify.call::<mlua::LuaString>(value)?;
         out.extend_from_slice(&text.as_bytes());
     }
+    // Roblox (checked): print joins with spaces and drops NUL bytes
+    // (print("a\0b") logs "ab").
+    out.retain(|&byte| byte != 0);
     Ok(out)
 }
 

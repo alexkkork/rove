@@ -348,10 +348,12 @@ impl UserData for DateTimeValue {
                 };
                 // The engine reads both as C strings.
                 let c_str = |s: &[u8]| s[..s.iter().position(|&b| b == 0).unwrap_or(s.len())].to_vec();
+                let locale = c_str(&locale.as_bytes());
+                log_missing_locale(lua, &locale)?;
                 let out = crate::engine_datetime::format_roblox(
                     parts,
                     &c_str(&fmt.as_bytes()),
-                    &c_str(&locale.as_bytes()),
+                    &locale,
                 )
                 .map_err(|e| error(format!("DateTime format error: {e:?}")))?;
                 lua.create_string(out)
@@ -359,6 +361,49 @@ impl UserData for DateTimeValue {
         }
     }
 }
+/// Locale names already reported in this VM.
+#[derive(Default)]
+struct LoggedLocales(std::cell::RefCell<std::collections::HashSet<Vec<u8>>>);
+
+/// Names remembered per VM; past this a missing name is reported every time.
+const MAX_LOGGED_LOCALES: usize = 1024;
+
+/// Roblox logs a `MessageError` the first time a locale without a config is
+/// used (once per normalised name; "qq-qq" and "QQ_qq" log once), then
+/// formats with en-us: "Error in loading DateTimeLocaleConfig file of qq-qq
+/// (Unable to load rbxasset://configs/DateTimeLocaleConfigs/qq-qq.json)".
+fn log_missing_locale(lua: &Lua, locale: &[u8]) -> Result<()> {
+    let Some(name) = crate::engine_datetime::missing_locale_name(locale) else {
+        return Ok(());
+    };
+    let Some(world) = lua.app_data_ref::<super::world::WorldRef>().map(|world| world.clone()) else {
+        return Ok(());
+    };
+    if lua.app_data_ref::<LoggedLocales>().is_none() {
+        lua.set_app_data(LoggedLocales::default());
+    }
+    let first = lua.app_data_ref::<LoggedLocales>().is_some_and(|logged| {
+        let mut logged = logged.0.borrow_mut();
+        if logged.contains(&name) {
+            false
+        } else {
+            if logged.len() < MAX_LOGGED_LOCALES {
+                logged.insert(name.clone());
+            }
+            true
+        }
+    });
+    if !first {
+        return Ok(());
+    }
+    let mut text = b"Error in loading DateTimeLocaleConfig file of ".to_vec();
+    text.extend_from_slice(&name);
+    text.extend_from_slice(b" (Unable to load rbxasset://configs/DateTimeLocaleConfigs/");
+    text.extend_from_slice(&name);
+    text.extend_from_slice(b".json)");
+    super::source_helpers::engine_log(lua, &world, &text, "MessageError")
+}
+
 /// Self of a DateTime conversion method, cast the way Roblox's reflection
 /// casts it: a string is read as an integer count of milliseconds
 /// (DateTime.ToIsoDate("1000") is "1970-01-01T00:00:01Z", "x" is the epoch).

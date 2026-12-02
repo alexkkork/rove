@@ -399,6 +399,14 @@ impl UserData for TweenInfo {
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         m.add_meta_method(MetaMethod::ToString, |_, v, ()| Ok(tween_info_text(v)));
         m.add_meta_method(MetaMethod::Eq, |_, a, b: AnyUserData| {
+            if let Ok(b) = b.borrow::<super::playback::TweenInfo>() {
+                return Ok(a.time == b.time
+                    && a.style == b.style
+                    && a.direction == b.direction
+                    && a.repeats == b.repeats
+                    && a.reverses == b.reverses
+                    && a.delay == b.delay);
+            }
             Ok(b.borrow::<Self>().map(|b| a == &*b).unwrap_or(false))
         });
         m.add_meta_method(
@@ -588,10 +596,6 @@ impl UserData for BrickColor {
                 Err(err("BrickColor values are immutable"))
             },
         );
-        m.add_method("Color3", |lua, v, ()| {
-            let [r, g, b] = brick_channels(v.number);
-            lua.create_userdata(Color3 { r, g, b })
-        });
     }
 }
 /// Palette channels the way the engine stores them: byte * (1.0f / 255).
@@ -761,6 +765,20 @@ impl UserData for FloatCurveKey {
             Ok(())
         });
     }
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        // Roblox's text (checked): "{Linear, 0, 1, nil, nil}".
+        m.add_meta_method(MetaMethod::ToString, |_, v, ()| {
+            let tangent = |t: Option<f64>| t.map(super::misc_values::format_g).unwrap_or_else(|| "nil".into());
+            Ok(format!(
+                "{{{}, {}, {}, {}, {}}}",
+                ["Constant", "Linear", "Cubic"][v.interpolation.clamp(0, 2) as usize],
+                super::misc_values::format_g(v.time),
+                super::misc_values::format_g(v.value),
+                tangent(v.left),
+                tangent(v.right)
+            ))
+        });
+    }
 }
 fn float_key_new(lua: &Lua, args: mlua::Variadic<Value>) -> Result<AnyUserData> {
     if !(2..=3).contains(&args.len()) {
@@ -839,9 +857,24 @@ impl UserData for RotationCurveKey {
             Ok(())
         });
     }
-    fn add_methods<M: UserDataMethods<Self>>(_m: &mut M) {
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         // mlua builds __newindex from the field setters above. Unknown fields
         // remain rejected by that generated handler.
+        // Roblox's text (checked): the rotation only (position reads 0, 0,
+        // 0) and tangents as 0 when unset:
+        // "{Constant, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0}".
+        m.add_meta_method(MetaMethod::ToString, |_, v, ()| {
+            let g = super::misc_values::format_g;
+            let r = v.frame.clone().to_f32().rotation;
+            let rotation = r.iter().map(|c| g(*c)).collect::<Vec<_>>().join(", ");
+            Ok(format!(
+                "{{{}, {}, 0, 0, 0, {rotation}, {}, {}}}",
+                ["Constant", "Linear", "Cubic"][v.interpolation.clamp(0, 2) as usize],
+                g(v.time),
+                g(v.left.unwrap_or(0.0)),
+                g(v.right.unwrap_or(0.0))
+            ))
+        });
     }
 }
 fn rotation_key_new(lua: &Lua, args: mlua::Variadic<Value>) -> Result<AnyUserData> {
@@ -899,6 +932,18 @@ impl UserData for PathWaypoint {
                 Err(err("PathWaypoint values are immutable"))
             },
         );
+        // Roblox's text (checked): "{1, 2, 3}, Jump, lbl".
+        m.add_meta_method(MetaMethod::ToString, |_, v, ()| {
+            let g = super::misc_values::format_g;
+            let action = ["Walk", "Jump", "Custom"][v.action.clamp(0, 2) as usize];
+            Ok(format!(
+                "{{{}, {}, {}}}, {action}, {}",
+                g(v.position.x() as f64),
+                g(v.position.y() as f64),
+                g(v.position.z() as f64),
+                String::from_utf8_lossy(&v.label)
+            ))
+        });
     }
 }
 fn waypoint_new(
@@ -1027,6 +1072,12 @@ fn encode_codec(u: &AnyUserData) -> Result<Option<Json>> {
             json!({"$tween_info":[v.time,v.style,v.direction,v.repeats,v.reverses,v.delay]}),
         ));
     }
+    // TweenInfo.new's values (TweenService's type); attributes store them.
+    if let Ok(v) = u.borrow::<super::playback::TweenInfo>() {
+        return Ok(Some(
+            json!({"$tween_info":[v.time,v.style,v.direction,v.repeats,v.reverses,v.delay]}),
+        ));
+    }
     if let Ok(v) = u.borrow::<BrickColor>() {
         return Ok(Some(json!({"$brickcolor":v.number})));
     }
@@ -1097,7 +1148,9 @@ fn decode_tween(lua: &Lua, j: &Json) -> Result<Value> {
     {
         return Err(err("invalid TweenInfo component range"));
     }
-    Ok(Value::UserData(lua.create_userdata(TweenInfo {
+    // The same type TweenInfo.new makes, so a stored TweenInfo compares
+    // equal to the original (Luau only calls __eq for a shared metamethod).
+    Ok(Value::UserData(lua.create_userdata(super::playback::TweenInfo {
         time,
         style,
         direction,

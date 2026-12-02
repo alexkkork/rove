@@ -1755,6 +1755,21 @@ impl PacketParser<'_> {
                 self.materialize_shared(value)?;
             }
         }
+        // OnClientEvent's only schema parameter is a Tuple (type 29): the
+        // values FireClient passed. Receipts carry that tuple as the argument
+        // list itself, so FireClient(p, {"a", true}) reaches the callback as
+        // one table {"a", true}, not as a table wrapping it.
+        if event.name == "OnClientEvent"
+            && event.arguments.len() == 1
+            && event.arguments[0].type_id == 29
+            && arguments.len() == 1
+        {
+            if let Some(Value::Array(tuple)) = arguments.pop() {
+                arguments = tuple;
+            } else {
+                return Err(WireError::new("Invalid OnClientEvent tuple"));
+            }
+        }
         let mut ev = Map::with_capacity(4);
         ev.insert("key".to_owned(), Value::String(key.clone()));
         ev.insert("event".to_owned(), Value::from(event_id));
@@ -3866,6 +3881,47 @@ mod tests {
                 json!({"$bytes_hex":binary.iter().map(|byte| format!("{byte:02x}")).collect::<String>()})
             )
         );
+    }
+
+    #[test]
+    fn on_client_event_tuple_becomes_the_argument_list() {
+        use crate::schema::EventArgument;
+
+        let mut event_schema = schema(false);
+        event_schema.classes[0].events.push(0);
+        event_schema.events.push(crate::schema::EventDesc {
+            id: 0,
+            class: 0,
+            name: "OnClientEvent".into(),
+            arguments: vec![EventArgument { type_id: 29, enum_id: 0 }],
+        });
+        let decoder = ReplicationDecoder::new(event_schema);
+        let packet = |tuple: &[u8]| {
+            let mut wire = vec![131, 7];
+            append_instance_key(7, &mut wire);
+            wire.extend_from_slice(&0u16.to_le_bytes());
+            wire.extend_from_slice(tuple);
+            wire.push(0);
+            decoder.packet(&wire).unwrap()
+        };
+        let variant = |kind: u8, value: Value| json!({"$remote_variant":{"type":kind,"value":value}});
+
+        // Captured from HD Admin: FireClient(player, {"SetupData", true}) is a
+        // one-value tuple holding an array (type 30).
+        let one_table = packet(&[1, 30, 2, 2, 9, b'S', b'e', b't', b'u', b'p', b'D', b'a', b't', b'a', 9, 1]);
+        let expected = json!([variant(30, json!([variant(2, json!("SetupData")), variant(9, json!(true))]))]);
+        assert_eq!(one_table.events[0]["arguments"], expected);
+        assert_eq!(one_table.world_delta["actions"][0]["arguments"], expected);
+
+        // FireClient(player, "7604570354", false): two values.
+        let two = packet(&[2, 2, 1, b'7', 9, 0]);
+        assert_eq!(
+            two.events[0]["arguments"],
+            json!([variant(2, json!("7")), variant(9, json!(false))])
+        );
+
+        // FireClient(player): an empty tuple.
+        assert_eq!(packet(&[0]).events[0]["arguments"], json!([]));
     }
 
     #[test]

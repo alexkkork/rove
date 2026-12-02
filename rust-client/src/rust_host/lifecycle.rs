@@ -441,7 +441,7 @@ fn is_engine_global(name: &str) -> bool {
         | "require" | "task" | "time" | "tick" | "elapsedTime" | "wait" | "spawn" | "delay"
         // Roblox's script globals also include these; libraries like Janitor
         // call newproxy(true) + getmetatable at load time.
-        | "getmetatable" | "newproxy" | "version" | "stats" | "ypcall"
+        | "getmetatable" | "newproxy" | "version" | "stats" | "ypcall" | "printidentity"
         | "CatalogSearchParams" | "Content" | "ValueCurveKey" | "SecurityCapabilities" | "DockWidgetPluginGuiInfo"
         | "Game" | "Workspace" | "Wait" | "Spawn" | "Delay" | "Version" | "ElapsedTime")
 }
@@ -1346,14 +1346,25 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
                 let (function, environment) = match compile_for_instance(lua, &ctx, &id, module.clone(), &require_state) {
                     Ok(compiled) => compiled,
                     Err(error) => {
+                        let mut message = match &error {
+                            mlua::Error::RuntimeError(message) => message.clone(),
+                            other => other.to_string(),
+                        };
+                        // A ModuleScript a script made has empty Source, which
+                        // returns nothing (Roblox's message, checked).
+                        if message == "code_unavailable"
+                            && ctx.borrow().nodes.server_owned(&id) == Some(false)
+                        {
+                            message = "Module code did not return exactly one value".to_owned();
+                        }
                         let mut guard = require_state.borrow_mut();
                         if let Some(entry) = guard.modules.get_mut(&id) {
                             entry.state = ModuleState::Failed;
-                            entry.error = Some(error.to_string());
+                            entry.error = Some(message.clone());
                             entry.waiters.clear();
                         }
                         guard.invalidate_status();
-                        return Ok((true, Value::Nil, Some(error.to_string())));
+                        return Ok((true, Value::Nil, Some(message)));
                     }
                 };
                 let environment_key = lua.create_registry_value(environment)?;
@@ -1383,7 +1394,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
                                 response.push_back(value);
                             } else {
                                 let message = if succeeded {
-                                    "Module code must return exactly one value".to_owned()
+                                    "Module code did not return exactly one value".to_owned()
                                 } else {
                                     returned.first().map(value_error_text).unwrap_or_else(|| "module failed".into())
                                 };

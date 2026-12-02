@@ -113,7 +113,8 @@ fn enumeration_preserves_world_order_and_filters_nil_scripts_and_dead_nodes() {
             "NilScript",
             "NilFolder",
             "UserInputService",
-            "RunService",
+            // Roblox's Name for RunService (checked).
+            "Run Service",
             "CorePackages"
         ]
     );
