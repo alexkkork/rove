@@ -10,13 +10,32 @@ pub(super) fn prepare(
     let normalized = normalized_frame(frame);
     let target_frame = normalized.as_ref().unwrap_or(frame);
     let Some((player, character)) = character_velocity::binding(ctx, id) else {
-        let intent = owned_part_transform::prepare(ctx, id, target_frame)?;
-        if intent.is_some() {
-            validate_intent_queue(lua, ctx)?;
-        }
-        return Ok(intent);
+        let Some(intent) = owned_part_transform::prepare(ctx, id, target_frame)? else {
+            return Ok(None);
+        };
+        // A received part's pose supersedes the one queued before it (the
+        // sender keeps only the latest per part), and a full queue drops it:
+        // the local move stands and no script sees an error (a real client
+        // never fails a CFrame write over its send queue).
+        supersede_owned_part_pose(lua, ctx, id);
+        return Ok(validate_intent_queue(lua, ctx).is_ok().then_some(intent));
     };
     prepare_bound(lua, ctx, id, target_frame, player, character).map(Some)
+}
+
+fn supersede_owned_part_pose(lua: &Lua, ctx: &WorldRef, id: &str) {
+    if replaying_intents(lua) {
+        return;
+    }
+    let mut world = ctx.borrow_mut();
+    if let Some(rows) = world.effects.get_mut("movement_intents").and_then(Json::as_array_mut) {
+        if let Some(index) = rows
+            .iter()
+            .rposition(|row| row["kind"] == "OwnedPartCFrame" && row["instance_id"] == id)
+        {
+            rows.remove(index);
+        }
+    }
 }
 
 pub(super) fn prepare_batch(
@@ -45,6 +64,18 @@ pub(super) fn prepare_batch(
             .get("movement_intents")
             .and_then(Json::as_array)
             .map_or(0, Vec::len);
+        // Received parts' poses that don't fit are dropped, as above.
+        let room = counter.1.get().saturating_sub(existing);
+        if intents.len() > room {
+            let mut owned_over = intents.len() - room;
+            intents.retain(|intent| {
+                if owned_over > 0 && intent["kind"] == "OwnedPartCFrame" {
+                    owned_over -= 1;
+                    return false;
+                }
+                true
+            });
+        }
         if existing.saturating_add(intents.len()) > counter.1.get()
             || counter.0.get().checked_add(intents.len() as u64).is_none()
         {

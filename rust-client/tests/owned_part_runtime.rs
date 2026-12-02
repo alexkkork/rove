@@ -52,7 +52,10 @@ fn owned_part_cframe_and_position_writes_preserve_receipt_evidence() {
     let result=vm.execute_control("workspace.Loose.CFrame=CFrame.new(20,420,67); workspace.Loose.Position=Vector3.new(67,350,67); assert(workspace.Loose.Position==Vector3.new(67,350,67)); return true".into(),2000).unwrap();
     successful(&result).unwrap();
     let intents = vm.take_movement_intents();
-    assert_eq!(intents.len(), 2, "{result}");
+    // A later pose of the same part supersedes the queued one (the sender
+    // keeps only the latest per part anyway), so a script moving many parts
+    // every frame can't fill the queue.
+    assert_eq!(intents.len(), 1, "{result}");
     for intent in &intents {
         assert_eq!(intent["kind"], "OwnedPartCFrame");
         assert_eq!(intent["received_owner"], 9);
@@ -60,7 +63,7 @@ fn owned_part_cframe_and_position_writes_preserve_receipt_evidence() {
         assert_eq!(intent["received_sequence"], 10);
     }
     assert_eq!(
-        intents[1]["cframe"]["$cframe"]["position"],
+        intents[0]["cframe"]["$cframe"]["position"],
         json!([67., 350., 67.])
     );
     assert_eq!(

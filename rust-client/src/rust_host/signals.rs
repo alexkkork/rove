@@ -13,7 +13,7 @@ use mlua::{
     UserDataMethods, Value,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{hash_map::RandomState, HashMap, HashSet, VecDeque},
     hash::{Hash, Hasher},
     rc::{Rc, Weak},
@@ -128,11 +128,20 @@ struct ConnectionRecord {
     once: bool,
     owner: Option<Box<str>>,
     native: bool,
+    /// Cleared on Disconnect, so deliveries already queued for this
+    /// connection don't start (made on the first fire).
+    gate: Option<Rc<Cell<bool>>>,
 }
 
 enum Delivery {
-    Callback(Function, Option<Thread>),
+    Callback(Function, Option<Thread>, Rc<Cell<bool>>),
     Waiter(Thread),
+}
+
+impl ConnectionRecord {
+    fn delivery_gate(&mut self) -> Rc<Cell<bool>> {
+        self.gate.get_or_insert_with(|| Rc::new(Cell::new(true))).clone()
+    }
 }
 
 struct SignalHandle {
@@ -146,6 +155,9 @@ struct ConnectionHandle {
     id: u64,
     hub: Weak<RefCell<SignalHub>>,
     foreign: Option<ForeignConnection>,
+    /// The record's delivery gate, kept here too so disconnecting a Once
+    /// connection whose record is already gone still drops its delivery.
+    gate: Option<Rc<Cell<bool>>>,
 }
 
 #[derive(Clone)]
@@ -535,6 +547,7 @@ pub fn connect_owned(
         once,
         owner: Some(owner_str.into_boxed_str()),
         native: false,
+        gate: None,
     });
     Ok(conn_id)
 }
@@ -588,6 +601,7 @@ pub fn connect_native(
         once: false,
         owner: Some(owner_str.into_boxed_str()),
         native: true,
+        gate: None,
     });
     Ok(conn_id)
 }
@@ -750,7 +764,9 @@ pub fn fire(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, args: MultiValue) ->
         let mut state = hub.borrow_mut();
         let remove_key = if let Some(records) = state.signals.get_mut(&key_ref) {
             records.retain(|record| record.is_live(lua));
-            for record in records.iter_mut() {
+            // Roblox (checked) runs an event's handlers newest connection
+            // first, :Wait() callers in that same order among them.
+            for record in records.iter_mut().rev() {
                 if !record.connected || !record.enabled || record.native {
                     continue;
                 }
@@ -759,7 +775,8 @@ pub fn fire(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, args: MultiValue) ->
                     record.connected = false;
                 }
                 if let Some(callback) = record.callback.clone() {
-                    deliveries.push(Delivery::Callback(callback, record.creator_thread.clone()));
+                    let gate = record.delivery_gate();
+                    deliveries.push(Delivery::Callback(callback, record.creator_thread.clone(), gate));
                 } else if let Some(thread) = record.waiter.take() {
                     record.connected = false;
                     deliveries.push(Delivery::Waiter(thread));
@@ -782,7 +799,7 @@ pub fn fire(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, args: MultiValue) ->
     let mut warned = false;
     for delivery in deliveries {
         match delivery {
-            Delivery::Callback(callback, creator_thread) => {
+            Delivery::Callback(callback, creator_thread, gate) => {
                 if depth > MAX_EVENT_REENTRY {
                     if !warned {
                         warned = true;
@@ -795,8 +812,13 @@ pub fn fire(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, args: MultiValue) ->
                     }
                     continue;
                 }
-                let thread =
-                    scheduler::enqueue_from(lua, callback, args.clone(), creator_thread.as_ref())?;
+                let thread = scheduler::enqueue_gated(
+                    lua,
+                    callback,
+                    args.clone(),
+                    creator_thread.as_ref(),
+                    gate,
+                )?;
                 scheduler::set_event_depth(lua, &thread, depth);
             }
             Delivery::Waiter(thread) => {
@@ -875,6 +897,7 @@ fn firesignal(lua: &Lua, args: MultiValue) -> Result<()> {
             .get(&kref)
             .into_iter()
             .flatten()
+            .rev()
             .filter(|record| record.connected && record.enabled && !record.native)
             .map(|record| record.id)
             .collect::<Vec<_>>();
@@ -890,7 +913,8 @@ fn firesignal(lua: &Lua, args: MultiValue) -> Result<()> {
                     record.connected = false;
                 }
                 if let Some(callback) = record.callback.clone() {
-                    deliveries.push(Delivery::Callback(callback, record.creator_thread.clone()));
+                    let gate = record.delivery_gate();
+                    deliveries.push(Delivery::Callback(callback, record.creator_thread.clone(), gate));
                 } else if let Some(thread) = record.waiter.take() {
                     record.connected = false;
                     deliveries.push(Delivery::Waiter(thread));
@@ -909,8 +933,8 @@ fn firesignal(lua: &Lua, args: MultiValue) -> Result<()> {
     }
     for delivery in deliveries {
         match delivery {
-            Delivery::Callback(callback, creator_thread) => {
-                scheduler::enqueue_from(lua, callback, args.clone(), creator_thread.as_ref())?;
+            Delivery::Callback(callback, creator_thread, gate) => {
+                scheduler::enqueue_gated(lua, callback, args.clone(), creator_thread.as_ref(), gate)?;
             }
             Delivery::Waiter(thread) => {
                 if scheduler::is_waiting(lua, &thread) {
@@ -943,7 +967,7 @@ fn getconnections(lua: &Lua, signal_value: Value) -> Result<mlua::Table> {
     for id in ids {
         index += 1;
         result.raw_set(index, lua.create_userdata(ConnectionHandle {
-            key: handle.key.clone(), id, hub: Rc::downgrade(&hub), foreign: None,
+            key: handle.key.clone(), id, hub: Rc::downgrade(&hub), foreign: None, gate: None,
         })?)?;
     }
     let Some(root_world) = handle.world.upgrade() else { return Ok(result) };
@@ -966,7 +990,7 @@ fn getconnections(lua: &Lua, signal_value: Value) -> Result<mlua::Table> {
         )? {
             index += 1;
             result.raw_set(index, lua.create_userdata(ConnectionHandle {
-                key: handle.key.clone(), id: descriptor.id, hub: Rc::downgrade(&hub),
+                key: handle.key.clone(), id: descriptor.id, hub: Rc::downgrade(&hub), gate: None,
                 foreign: Some(ForeignConnection {
                     actor_id, generation, root_world: Rc::downgrade(&root_world),
                     instance_class: root_class.clone(), instance_id: handle.key.1.clone(),
@@ -1007,6 +1031,7 @@ fn register_waiter(lua: &Lua, key: SignalKey, hub: Weak<RefCell<SignalHub>>) -> 
             once: false,
             owner: None,
             native: false,
+            gate: None,
         });
     }
     scheduler::park(lua, &thread)?;
@@ -1129,7 +1154,7 @@ impl UserData for SignalHandle {
                                 lua.create_userdata(ConnectionHandle {
                                     key: key.clone(),
                                     id: *id,
-                                    hub: Rc::downgrade(&hub), foreign: None,
+                                    hub: Rc::downgrade(&hub), foreign: None, gate: None,
                                 })?,
                             )?;
                         }
@@ -1198,6 +1223,7 @@ fn connect_to(
     }
     state.next_id = state.next_id.wrapping_add(1).max(1);
     let id = state.next_id;
+    let gate = Rc::new(Cell::new(true));
     state.records_mut(key).push(ConnectionRecord {
         id,
         callback,
@@ -1208,11 +1234,12 @@ fn connect_to(
         once,
         owner: None,
         native: false,
+        gate: Some(gate.clone()),
     });
     Ok(ConnectionHandle {
         key: key.clone(),
         id,
-        hub: Rc::downgrade(hub), foreign: None,
+        hub: Rc::downgrade(hub), foreign: None, gate: Some(gate),
     })
 }
 
@@ -1235,7 +1262,7 @@ impl UserData for ConnectionHandle {
                     let first = args.front().cloned().unwrap_or(Value::Nil);
                     let conn = match &first {
                         Value::UserData(ud) => ud.borrow::<ConnectionHandle>().ok().map(|c| ConnectionHandle {
-                            key: c.key.clone(), id: c.id, hub: c.hub.clone(), foreign: c.foreign.clone(),
+                            key: c.key.clone(), id: c.id, hub: c.hub.clone(), foreign: c.foreign.clone(), gate: c.gate.clone(),
                         }),
                         _ => None,
                     };
@@ -1426,11 +1453,22 @@ fn fire_connection(lua: &Lua, this: &ConnectionHandle, args: MultiValue, defer: 
 
 fn disconnect(lua: &Lua, this: &ConnectionHandle) -> Result<()> {
     if let Some(foreign) = &this.foreign { return disconnect_foreign(lua, foreign); }
+    if let Some(gate) = &this.gate {
+        gate.set(false);
+    }
     let Some(hub) = this.hub.upgrade() else { return Ok(()) };
     let mut state = hub.borrow_mut();
     let kref = key_ref(&this.key);
     let remove_key = if let Some(records) = state.signals.get_mut(&kref) {
-        records.retain(|record| record.id != this.id);
+        records.retain(|record| {
+            if record.id != this.id {
+                return true;
+            }
+            if let Some(gate) = &record.gate {
+                gate.set(false);
+            }
+            false
+        });
         maybe_shrink_records(records);
         records.is_empty()
     } else {

@@ -90,15 +90,12 @@ impl Change {
                 &[Some(&self.id)],
             )?;
         }
-        world::emit_property_changed_direct(lua, ctx, &self.id, "Parent")?;
-        for receiver in &self.ancestry {
-            fire(
-                lua,
-                ctx,
-                receiver,
-                "AncestryChanged",
-                &[Some(&self.id), self.new.as_deref()],
-            )?;
+        // Roblox (checked on a server): DescendantAdded, then ChildAdded,
+        // then AncestryChanged, then the Parent property change.
+        for id in &self.descendants {
+            for ancestor in &self.added_to {
+                fire(lua, ctx, ancestor, "DescendantAdded", &[Some(id)])?;
+            }
         }
         if self.child_added {
             fire(
@@ -109,11 +106,16 @@ impl Change {
                 &[Some(&self.id)],
             )?;
         }
-        for id in &self.descendants {
-            for ancestor in &self.added_to {
-                fire(lua, ctx, ancestor, "DescendantAdded", &[Some(id)])?;
-            }
+        for receiver in &self.ancestry {
+            fire(
+                lua,
+                ctx,
+                receiver,
+                "AncestryChanged",
+                &[Some(&self.id), self.new.as_deref()],
+            )?;
         }
+        world::emit_property_changed_direct(lua, ctx, &self.id, "Parent")?;
         Ok(())
     }
 }
@@ -202,6 +204,15 @@ impl<'a> Graph<'a> {
         answer
     }
     fn subtree(&mut self, root: &str) -> mlua::Result<Vec<String>> {
+        self.walk(root, false)
+    }
+    /// Children before their parent, siblings in order (a post-order walk).
+    fn post_order(&mut self, root: &str) -> mlua::Result<Vec<String>> {
+        let mut order = self.walk(root, true)?;
+        order.reverse();
+        Ok(order)
+    }
+    fn walk(&mut self, root: &str, last_child_first: bool) -> mlua::Result<Vec<String>> {
         let mut pending = vec![root.to_owned()];
         let mut selected = Vec::new();
         let mut seen = HashSet::new();
@@ -228,7 +239,11 @@ impl<'a> Graph<'a> {
                     children.push(child.clone());
                 }
             }
-            pending.extend(children.into_iter().rev());
+            if last_child_first {
+                pending.extend(children);
+            } else {
+                pending.extend(children.into_iter().rev());
+            }
             selected.push(id);
             if selected.len() > 100_000 {
                 return Err(mlua::Error::RuntimeError(
@@ -277,7 +292,14 @@ impl<'a> Graph<'a> {
             .filter(|candidate| self.live(candidate) && self.under_memo(candidate, id, &mut memo))
             .cloned()
             .collect::<Vec<_>>();
-        ancestry.sort();
+        // Roblox (checked) fires AncestryChanged children first, then the
+        // moved instance: t s1 s2 c for c{s1{t}, s2}.
+        if ancestry.len() > 1 {
+            let order = self.post_order(id)?;
+            let rank: HashMap<&str, usize> =
+                order.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
+            ancestry.sort_by_key(|id| rank.get(id.as_str()).copied().unwrap_or(usize::MAX));
+        }
         let change = Change {
             id: id.to_owned(),
             child_removed: old

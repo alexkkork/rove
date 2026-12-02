@@ -9142,13 +9142,20 @@ mod nodemap_fast_path_tests {
     }
 }
 
-/// Whether `GetService` / `FindService` treat `name` as a class: any class in the API
-/// dump, plus the legacy lowercase class names Roblox still registers (`part`,
-/// `players`, `lighting`, `workspace` give nil there, while `debris` and `PLAYERS` fail
-/// with `'debris' is not a valid Service name`; checked on a Roblox server).
+/// Whether `GetService` / `FindService` know `name`. Roblox looks the text up among
+/// the names its reflection knows (classes, members, enums and their items, value
+/// types, a few legacy lowercase names): a known name that is no service gives nil,
+/// an unknown one fails with `'X' is not a valid Service name` (checked on a Roblox
+/// server: `Part`, `Position`, `Plastic`, `int`, `part`, `nil`, `function` give nil;
+/// `Nope`, `PLAYERS`, `debris`, `game`, `print`, `true` fail).
 fn service_lookup_names_class(name: &str) -> bool {
-    super::enums::api_class_exists(name)
-        || matches!(name, "part" | "players" | "lighting" | "workspace")
+    // Enum items Roblox's name table lacks (checked: "Enum", "Test" fail).
+    (super::enums::api_name_known(name) && !matches!(name, "Enum" | "Test"))
+        || matches!(
+            name,
+            "part" | "players" | "lighting" | "workspace" | "model" | "tool" | "sound" | "script"
+                | "new" | "number" | "table" | "value" | "name" | "parent" | "x" | "function" | "nil"
+        )
 }
 
 /// Roblox (checked): a read of a name that is neither a member nor a child,
@@ -9481,17 +9488,10 @@ fn service_provider_member(lua: &Lua, this: &InstanceHandle, name: &'static str)
             None | Some(Value::Nil) => {
                 return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()))
             }
-            Some(Value::String(text)) => text.to_str()?.to_string(),
-            Some(value @ (Value::Integer(_) | Value::Number(_))) => lua
-                .coerce_string(value.clone())?
-                .map(|text| text.to_string_lossy().to_string())
-                .unwrap_or_default(),
-            Some(other) => {
-                return Err(mlua::Error::RuntimeError(format!(
-                    "invalid argument #2 to '{name}' (string expected, got {})",
-                    luau_typeof(lua, other)
-                )))
-            }
+            // Roblox reads the name as a reflection string (checked on a server):
+            // text up to a NUL, numbers as "%.20g" text, any other value as its
+            // reflection text with a warning (`{}` is "'{}' is not a valid Service name").
+            Some(value) => super::services::reflected_string_arg(lua, value, 1)?,
         };
         let receiver = receiver_ud.borrow::<InstanceHandle>()?;
         if name == "FindService" {

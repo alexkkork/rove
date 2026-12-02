@@ -137,6 +137,12 @@ pub(super) fn prepare(ctx: &WorldRef, id: &str, frame: &CFrameValue) -> mlua::Re
             return None;
         }
         let raw = node.projected.as_ref()?.raw();
+        // The sender only moves parts the server knows as unanchored
+        // ("part_not_known_unanchored"); a local move of an anchored map part
+        // (a game's door animation) is local only, like on a real client.
+        if raw.property_bool("Anchored") != Some(false) {
+            return None;
+        }
         let created = raw.created_sequence()?;
         let owner = raw.property("NetworkOwnerV3")?;
         // Local reparenting or anchoring must never manufacture send authority.

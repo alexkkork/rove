@@ -73,8 +73,9 @@ fn cancelled_signal_waiters_release_slots_without_losing_connected_callbacks() {
     assert_eq!(lua.globals().get::<i64>("callbacks").unwrap(), 1);
 }
 
+// Roblox (checked): an event's handlers run newest connection first.
 #[test]
-fn callbacks_are_queued_in_registration_order_and_receive_the_exact_tuple() {
+fn callbacks_are_queued_newest_first_and_receive_the_exact_tuple() {
     let (lua, world, sched) = fixture();
     let signal = signals::signal(&lua, &world, "local:source", "event").unwrap();
     lua.globals().set("event", signal).unwrap();
@@ -91,8 +92,8 @@ fn callbacks_are_queued_in_registration_order_and_receive_the_exact_tuple() {
             .eval::<(String, String, String, mlua::Value, i64)>()
             .unwrap(),
         (
-            "first".into(),
             "second".into(),
+            "first".into(),
             "x".into(),
             mlua::Value::Nil,
             7
@@ -292,9 +293,10 @@ fn compatibility_globals_preserve_order_args_and_native_only_connections() {
         lua.load(r#"return calls[1], calls[2], first_args.a, first_args.b, first_args.c"#)
             .eval::<(String, String, String, Value, i64)>()
             .unwrap(),
+        // Roblox (checked): newest connection first.
         (
-            "first".into(),
             "second".into(),
+            "first".into(),
             "payload".into(),
             Value::Nil,
             7
@@ -848,4 +850,45 @@ fn periodic_diagnostics_reuse_a_pass_for_a_second() {
     let fresh = signals::periodic_diagnostics(&lua, start + std::time::Duration::from_millis(1000)).unwrap();
     assert_eq!(fresh.destroyed_instances, 1);
     assert_eq!(fresh, signals::diagnostics(&lua).unwrap());
+}
+
+// Roblox (checked on a server): handlers and :Wait() callers run newest
+// connection first; a connection disconnected after the fire but before its
+// deferred handler starts (by the firing script or by an earlier handler)
+// does not run, a Once included; connections made during delivery wait for
+// the next fire.
+#[test]
+fn handlers_run_newest_first_and_disconnected_ones_are_dropped_before_they_start() {
+    let (lua, world, sched) = fixture();
+    let signal = signals::signal(&lua, &world, "local:order", "event").unwrap();
+    lua.globals().set("event", signal).unwrap();
+    lua.load(r##"
+        log = {}
+        task.spawn(function() event:Wait() table.insert(log, "W1") end)
+        c2 = event:Connect(function() table.insert(log, "c2") end)
+        task.spawn(function() event:Wait() table.insert(log, "W3") end)
+        c4 = event:Connect(function()
+            table.insert(log, "c4")
+            c2:Disconnect()
+            event:Connect(function() table.insert(log, "late") end)
+        end)
+        o5 = event:Once(function() table.insert(log, "o5") end)
+        c6 = event:Connect(function() table.insert(log, "c6") end)
+    "##).exec().unwrap();
+    tick(&lua, &sched);
+    signals::fire(&lua, &world, "local:order", "event", MultiValue::new()).unwrap();
+    lua.load("c6:Disconnect()").exec().unwrap();
+    tick(&lua, &sched);
+    assert_eq!(
+        lua.load("return table.concat(log, ' ')").eval::<String>().unwrap(),
+        "o5 c4 W3 W1"
+    );
+    lua.load("log = {}; o = event:Once(function() table.insert(log, 'once') end)").exec().unwrap();
+    signals::fire(&lua, &world, "local:order", "event", MultiValue::new()).unwrap();
+    lua.load("o:Disconnect()").exec().unwrap();
+    tick(&lua, &sched);
+    assert_eq!(
+        lua.load("return table.concat(log, ' ')").eval::<String>().unwrap(),
+        "late c4"
+    );
 }

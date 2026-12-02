@@ -737,6 +737,7 @@ pub(crate) fn warm_api_tables() {
     let _ = api_property_type("Instance", "Name");
     let _ = api_class_exists("Instance");
     let _ = api_class_is_service("Workspace");
+    let _ = api_name_known("Workspace");
     let _ = property_enum_ref("Part", "Material");
 }
 
@@ -884,6 +885,49 @@ pub(crate) fn api_class_is_service(class: &str) -> bool {
             set
         })
         .contains(class)
+}
+
+/// Whether `name` is one of the names Roblox's reflection knows: a class, member,
+/// enum, enum item or value type in the API dump. `GetService`/`FindService` look
+/// the name up this way: one it does not know fails with "'X' is not a valid
+/// Service name", a known one that is no service gives nil (checked on a Roblox
+/// server: "Part", "Position", "Plastic", "int" give nil, "Nope", "PLAYERS" fail).
+pub(crate) fn api_name_known(name: &str) -> bool {
+    static NAMES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    NAMES
+        .get_or_init(|| {
+            let mut set = std::collections::HashSet::new();
+            let Ok(text) = std::fs::read_to_string(
+                crate::runtime_sources::data_root().join("vendor/roblox-player-scripts-745/API-Dump.json"),
+            ) else {
+                return set;
+            };
+            let Ok(dump) = serde_json::from_str::<Json>(&text) else { return set };
+            let mut add = |value: &Json| {
+                if let Some(text) = value.as_str() {
+                    set.insert(text.to_owned());
+                }
+            };
+            for class in dump["Classes"].as_array().into_iter().flatten() {
+                add(&class["Name"]);
+                for member in class["Members"].as_array().into_iter().flatten() {
+                    add(&member["Name"]);
+                    add(&member["ValueType"]["Name"]);
+                    add(&member["ReturnType"]["Name"]);
+                    for parameter in member["Parameters"].as_array().into_iter().flatten() {
+                        add(&parameter["Type"]["Name"]);
+                    }
+                }
+            }
+            for item in dump["Enums"].as_array().into_iter().flatten() {
+                add(&item["Name"]);
+                for entry in item["Items"].as_array().into_iter().flatten() {
+                    add(&entry["Name"]);
+                }
+            }
+            set
+        })
+        .contains(name)
 }
 
 /// Whether the API dump declares `class.key` an Enum property.

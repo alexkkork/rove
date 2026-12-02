@@ -706,18 +706,13 @@ fn expected(class: &str, method: &str) -> mlua::Error {
 }
 
 /// A tag argument the way Roblox reads one (checked on a server): strings
-/// as they are (even ""), numbers as their text ("5", "1.5", "1e+20", "-0",
-/// "NAN"), nil is "Argument N missing or nil", and any other value becomes
-/// its text with a warning "argument #N expects a string, but T was passed"
-/// (true -> "true", {} -> "{}", an Instance -> "Instance", an EnumItem -> its
-/// Name, a function -> "function", a thread -> "nil", datatypes -> tostring).
+/// as they are (even ""), nil is "Argument N missing or nil", and anything else
+/// is read as `reflected_string_arg` does.
 fn tag_arg(lua: &Lua, value: &Value, position: usize, nil_position: usize) -> mlua::Result<String> {
-    let text = match value {
-        Value::Nil => {
-            return Err(mlua::Error::RuntimeError(format!(
-                "Argument {nil_position} missing or nil"
-            )))
-        }
+    match value {
+        Value::Nil => Err(mlua::Error::RuntimeError(format!(
+            "Argument {nil_position} missing or nil"
+        ))),
         Value::String(value) => {
             let bytes = value.as_bytes();
             if bytes.len() > 65_536 || bytes.contains(&0) {
@@ -725,7 +720,27 @@ fn tag_arg(lua: &Lua, value: &Value, position: usize, nil_position: usize) -> ml
                     "tag must be UTF-8 without NUL and at most 65536 bytes".into(),
                 ));
             }
-            return Ok(value.to_str()?.to_string());
+            Ok(value.to_str()?.to_string())
+        }
+        other => reflected_string_arg(lua, other, position),
+    }
+}
+
+/// A non-nil value passed where Roblox's reflection expects a string (checked
+/// on a server with tags and GetService): a string up to its first NUL, a
+/// number as its "%.20g" text ("5", "0.10000000000000000555", "1e+20", "-0",
+/// "NAN", "INF"); any other value becomes text with a warning "argument #N
+/// expects a string, but T was passed": true -> "true", any table -> "{}",
+/// an Instance -> "Instance", an EnumItem -> its Name, a function ->
+/// "function", a thread, Enum, Enums or plain userdata -> "nil", datatypes
+/// and buffers -> tostring.
+pub(crate) fn reflected_string_arg(lua: &Lua, value: &Value, position: usize) -> mlua::Result<String> {
+    let text = match value {
+        Value::Nil => return Ok("nil".to_owned()),
+        Value::String(value) => {
+            let bytes = value.as_bytes();
+            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            return Ok(String::from_utf8_lossy(&bytes[..end]).into_owned());
         }
         Value::Integer(i) => return Ok(i.to_string()),
         // printf "%.20g" with upper-case specials (checked: 0.1 is
@@ -746,13 +761,14 @@ fn tag_arg(lua: &Lua, value: &Value, position: usize, nil_position: usize) -> ml
         Value::Function(_) => "function".to_owned(),
         Value::Thread(_) => "nil".to_owned(),
         Value::Buffer(buffer) => format!("buffer {{ Size = {} }}", buffer.len()),
-        Value::UserData(item) if world::instance_id(value).is_some() => {
-            let _ = item;
-            "Instance".to_owned()
-        }
+        Value::UserData(_) if world::instance_id(value).is_some() => "Instance".to_owned(),
         Value::UserData(item) if super::enums::enum_item_type(item).is_some() => {
             super::enums::enum_item_name(item)?
         }
+        other if matches!(
+            world::luau_typeof(lua, other).as_str(),
+            "Enum" | "Enums" | "userdata" | "RBXScriptSignal"
+        ) => "nil".to_owned(),
         other => {
             let stringify: mlua::Function = lua.globals().get("tostring")?;
             stringify.call::<mlua::LuaString>(other.clone())?.to_string_lossy().to_string()

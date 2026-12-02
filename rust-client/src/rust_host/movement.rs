@@ -581,6 +581,15 @@ fn set_part_transform(
         }
         _ => unreachable!(),
     }
+    // Roblox (checked): Terrain stays at the origin; moving it is no error.
+    if world::is_a(ctx, id, "Terrain") {
+        return Ok(true);
+    }
+    // A destroyed part keeps taking writes on Roblox (checked); it moves
+    // nothing else and sends nothing, so it takes the plain property path.
+    if !ctx.borrow().nodes.is_live(id) {
+        return Ok(false);
+    }
     if let Some(ortho) = orthonormalize_rotation(frame.rotation) {
         frame.rotation = ortho;
     }

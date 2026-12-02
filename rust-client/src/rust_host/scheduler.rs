@@ -1,7 +1,7 @@
 //! Runs Luau tasks in small slices so one busy script doesn't hog the VM.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     rc::Rc,
     sync::{Arc, OnceLock},
@@ -232,6 +232,10 @@ struct Pending {
     due: Option<Instant>,
     wake: Option<Wake>,
     sequence: u64,
+    /// An event handler's delivery: it is dropped unstarted once its
+    /// connection is disconnected (Roblox checks the connection when the
+    /// deferred handler is about to run, not when the event fires).
+    gate: Option<Rc<Cell<bool>>>,
 }
 
 enum Wake {
@@ -493,6 +497,7 @@ impl Scheduler {
             due,
             wake: None,
             sequence: self.next_sequence,
+            gate: None,
         };
         self.next_sequence = self.next_sequence.wrapping_add(1);
         if due.is_some() {
@@ -773,6 +778,26 @@ pub fn enqueue_from(
         None,
         creator,
     )
+}
+
+/// Queue an event handler like `enqueue_from`; it only starts if `gate` is
+/// still set when its turn comes (a disconnected connection's queued
+/// deliveries are dropped, checked on Roblox).
+pub(crate) fn enqueue_gated(
+    lua: &Lua,
+    function: Function,
+    args: MultiValue,
+    creator: Option<&Thread>,
+    gate: Rc<Cell<bool>>,
+) -> Result<Thread> {
+    let thread = enqueue_from(lua, function, args, creator)?;
+    if let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() {
+        let mut state = scheduler.borrow_mut();
+        if let Some(item) = state.ready.back_mut().filter(|item| item.thread == thread) {
+            item.gate = Some(gate);
+        }
+    }
+    Ok(thread)
 }
 
 /// Invoke a connection callback immediately, like RBXScriptConnection:Fire.
@@ -2117,6 +2142,7 @@ fn step_with_limits_for(
             break;
         };
         let key = thread_key(&item.thread);
+        let disconnected = item.gate.take().is_some_and(|gate| !gate.get());
         let (policy, cpu_elapsed, uninterrupted, cancelled) = {
             let mut state = scheduler.borrow_mut();
             if only_thread.is_none() {
@@ -2142,7 +2168,7 @@ fn step_with_limits_for(
                 })
                 .unwrap_or((TaskPolicy::default(), Duration::ZERO, Duration::ZERO, false))
         };
-        if cancelled {
+        if cancelled || disconnected {
             let mut state = scheduler.borrow_mut();
             state.set_diagnostic_state(key, TaskStateKind::Cancelled);
             state.publish_outcome(key, TaskOutcome::Cancelled);
@@ -2773,6 +2799,7 @@ mod queue_diagnostic_tests {
             due: None,
             wake: None,
             sequence: 0,
+            gate: None,
         });
         scheduler.sleeping.push(Pending {
             thread: sleeping,
@@ -2780,6 +2807,7 @@ mod queue_diagnostic_tests {
             due: Some(Instant::now() + Duration::from_secs(30)),
             wake: None,
             sequence: 1,
+            gate: None,
         });
         scheduler.running.insert(running_key);
         scheduler.diagnostics.insert(ready_key, TaskDiagnostics {

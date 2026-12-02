@@ -2552,3 +2552,31 @@ fn service_provider_members_exist_only_on_the_data_model() {
         assert(type(workspace.FindFirstChild) == "function")
     "#).exec().unwrap();
 }
+
+#[test]
+fn service_names_are_read_as_reflection_strings() {
+    // Roblox (checked on a server): GetService/FindService/service read the
+    // name as a reflection string. Any table is "{}", numbers are "%.20g"
+    // text, a known reflection name that is no service gives nil, an
+    // unknown one fails; Instances and functions read as known names
+    // ("Instance", "function") and give nil.
+    let lua = Lua::new();
+    let ctx = fixture();
+    super::world::install(&lua, &ctx).unwrap();
+    lua.load(r#"
+        local function err(f) local ok, e = pcall(f) assert(not ok, "expected an error") return e end
+        for _, m in {"GetService", "FindService", "service"} do
+            assert(err(function() return game[m](game, {}) end) == "'{}' is not a valid Service name")
+            assert(err(function() return game[m](game, {a = 1}) end) == "'{}' is not a valid Service name")
+            assert(err(function() return game[m](game, true) end) == "'true' is not a valid Service name")
+            assert(err(function() return game[m](game, 0.1) end) == "'0.10000000000000000555' is not a valid Service name")
+            assert(err(function() return game[m](game, 0/0) end) == "'NAN' is not a valid Service name")
+            assert(err(function() return game[m](game, "a\0b") end) == "'a' is not a valid Service name")
+            assert(err(function() return game[m](game, "PLAYERS") end) == "'PLAYERS' is not a valid Service name")
+            assert(err(function() return game[m](game) end) == "Argument 1 missing or nil")
+            assert(game[m](game, "Part") == nil and game[m](game, "Position") == nil)
+            assert(game[m](game, "Plastic") == nil and game[m](game, "int") == nil)
+            assert(game[m](game, workspace) == nil and game[m](game, print) == nil)
+        end
+    "#).exec().unwrap();
+}
