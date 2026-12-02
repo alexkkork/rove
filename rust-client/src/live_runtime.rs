@@ -1008,6 +1008,7 @@ pub struct LiveRuntime {
     remote_client_replies: Arc<Mutex<Vec<Value>>>,
     remote_server_events: Arc<Mutex<Vec<Value>>>,
     movement_intents: Arc<Mutex<Vec<Value>>>,
+    input_actions: Arc<Mutex<Option<Value>>>,
     physics_feedback: Arc<Mutex<PhysicsFeedbackQueue>>,
     remote_server: Arc<Mutex<RemoteServerState>>,
     integrity: Arc<Mutex<Option<SessionIntegrityObserver>>>,
@@ -1055,6 +1056,8 @@ impl LiveRuntime {
         let events_for_vm = remote_server_events.clone();
         let movement_intents = Arc::new(Mutex::new(Vec::new()));
         let movement_for_vm = movement_intents.clone();
+        let input_actions = Arc::new(Mutex::new(None));
+        let input_actions_for_vm = input_actions.clone();
         let physics_feedback = Arc::new(Mutex::new(PhysicsFeedbackQueue::default()));
         let physics_for_vm = physics_feedback.clone();
         let remote_server = Arc::new(Mutex::new(RemoteServerState::default()));
@@ -1070,6 +1073,7 @@ impl LiveRuntime {
                         &replies_for_vm,
                         &events_for_vm,
                         &movement_for_vm,
+                        &input_actions_for_vm,
                         &physics_for_vm,
                         &server_for_vm,
                     )
@@ -1101,6 +1105,7 @@ impl LiveRuntime {
             remote_client_replies,
             remote_server_events,
             movement_intents,
+            input_actions,
             physics_feedback,
             remote_server,
             integrity,
@@ -1164,6 +1169,10 @@ impl LiveRuntime {
         Ok(())
     }
 
+    /// The VM's newest replicated InputAction states (server-authority places).
+    pub fn latest_input_actions(&self) -> Option<Value> {
+        self.input_actions.lock().ok().and_then(|state| state.clone())
+    }
     pub fn take_movement_intents(&mut self) -> Result<Vec<Value>, String> {
         self.movement_intents
             .lock()
@@ -1454,11 +1463,15 @@ fn forward_remote_io(
     remote_client_replies: &Arc<Mutex<Vec<Value>>>,
     remote_server_events: &Arc<Mutex<Vec<Value>>>,
     movement_intents: &Arc<Mutex<Vec<Value>>>,
+    input_actions: &Arc<Mutex<Option<Value>>>,
     remote_server: &Arc<Mutex<RemoteServerState>>,
 ) -> Result<(), String> {
     forward_remote_client_replies(vm, remote_client_replies)?;
     forward_remote_server_events(vm, remote_server_events)?;
     forward_movement_intents(vm, movement_intents)?;
+    if let Some(actions) = vm.take_input_actions() {
+        *input_actions.lock().map_err(|_| "Input action state poisoned")? = Some(actions);
+    }
     forward_remote_server_calls(vm, remote_server)
 }
 
@@ -2077,6 +2090,7 @@ fn vm_loop(
     remote_client_replies: &Arc<Mutex<Vec<Value>>>,
     remote_server_events: &Arc<Mutex<Vec<Value>>>,
     movement_intents: &Arc<Mutex<Vec<Value>>>,
+    input_actions: &Arc<Mutex<Option<Value>>>,
     physics_feedback: &Arc<Mutex<PhysicsFeedbackQueue>>,
     remote_server: &Arc<Mutex<RemoteServerState>>,
 ) -> Value {
@@ -2126,6 +2140,7 @@ fn vm_loop(
                         remote_client_replies,
                         remote_server_events,
                         movement_intents,
+                        input_actions,
                         remote_server,
                     )?;
                     successful(&response)?;
@@ -2145,6 +2160,7 @@ fn vm_loop(
                         remote_client_replies,
                         remote_server_events,
                         movement_intents,
+                        input_actions,
                         remote_server,
                     )?;
                     successful(&response)?;
@@ -2233,6 +2249,7 @@ fn vm_loop(
                     remote_client_replies,
                     remote_server_events,
                     movement_intents,
+                    input_actions,
                     remote_server,
                 )?;
                 successful(&response)?;
@@ -2259,6 +2276,7 @@ fn vm_loop(
                         remote_client_replies,
                         remote_server_events,
                         movement_intents,
+                        input_actions,
                         remote_server,
                     )?;
                     job = response["job_id"].as_u64();
@@ -2292,7 +2310,7 @@ fn vm_loop(
                 successful(&response)?;
                 observe_integrity_response(integrity, &response);
                 forward_remote_io(vm, remote_client_replies, remote_server_events,
-                    movement_intents, remote_server)?;
+                    movement_intents, input_actions, remote_server)?;
             }
         }
         Ok(())

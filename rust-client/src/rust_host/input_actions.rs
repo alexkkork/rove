@@ -355,3 +355,119 @@ pub fn install(_lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     Ok(())
 }
 
+/// Workspace.AuthorityMode is Server (enum value 0).
+fn server_authority(ctx: &WorldRef) -> bool {
+    let Some(workspace) = ctx.borrow().services.get("Workspace").cloned() else {
+        return false;
+    };
+    let Some(mode) = world::stored_property(ctx, &workspace, "AuthorityMode") else {
+        return false;
+    };
+    let mode = mode
+        .as_i64()
+        .or_else(|| mode.get("$enum").and_then(|e| e.get("value")).and_then(Json::as_i64));
+    mode == Some(0)
+}
+
+fn local_player(ctx: &WorldRef) -> Option<String> {
+    let world = ctx.borrow();
+    let id = world.snapshot.get("local_player").and_then(Json::as_str)?;
+    world.nodes.is_live(id).then(|| id.to_owned())
+}
+
+/// The input a server-authority client replicates each simulation step.
+///
+/// In `Workspace.AuthorityMode = Server` places the server simulates the
+/// character from the client's InputAction states (Roblox's
+/// `InputReplicator::sendInputs`, packet 166): every enabled InputAction of an
+/// enabled InputContext under the local Player whose state differs from its
+/// type's default (`InputReplicatorOmitDefaultActions`; the server resets
+/// actions missing from a frame). Actions are named by the index of their
+/// server Guid, so only server-created actions qualify. Also reports the
+/// CurrentCamera CFrame. Returns `None` outside server-authority places.
+pub fn replicated_state(ctx: &WorldRef) -> Option<Json> {
+    if !server_authority(ctx) {
+        return None;
+    }
+    let player = local_player(ctx)?;
+    let mut rows = Vec::new();
+    for child in world::children(ctx, &player) {
+        let skip = matches!(
+            ctx.borrow().nodes.class_name(&child),
+            Some("PlayerGui" | "PlayerScripts" | "Backpack" | "StarterGear")
+        );
+        if skip {
+            continue;
+        }
+        let mut ids = vec![child.clone()];
+        ids.extend(world::descendants(ctx, &child));
+        for id in ids {
+            if rows.len() >= 64 {
+                break;
+            }
+            if !world::is_a(ctx, &id, "InputAction") || !enabled(ctx, &id) {
+                continue;
+            }
+            let Some(context) = ctx.borrow().nodes.live_parent(&id) else {
+                continue;
+            };
+            if !world::is_a(ctx, &context, "InputContext") || !enabled(ctx, &context) {
+                continue;
+            }
+            if ctx.borrow().nodes.server_owned(&id) != Some(true) {
+                continue;
+            }
+            let Some(index) = id.split_once(':').and_then(|(_, i)| i.parse::<u32>().ok()) else {
+                continue;
+            };
+            let kind = action_type(ctx, &id).unwrap_or(0);
+            let Ok(state) = read_state(ctx, &id) else { continue };
+            let value = match kind {
+                0 => match state.as_bool() {
+                    Some(true) => json!(true),
+                    _ => continue,
+                },
+                1 => match state.as_f64() {
+                    Some(v) if v != 0.0 => json!(v),
+                    _ => continue,
+                },
+                2 | 4 => {
+                    let Some(v) = state.get("$vector2").and_then(Json::as_array) else { continue };
+                    let x = v.first().and_then(Json::as_f64).unwrap_or(0.0);
+                    let y = v.get(1).and_then(Json::as_f64).unwrap_or(0.0);
+                    // The server's default ViewportPosition is (-1, -1); an
+                    // action this runtime never drove still reads (0, 0).
+                    let unset = (x == 0.0 && y == 0.0) || (kind == 4 && x == -1.0 && y == -1.0);
+                    if unset {
+                        continue;
+                    }
+                    json!([x, y])
+                }
+                3 => {
+                    let Some(v) = state.get("$vector3").and_then(Json::as_array) else { continue };
+                    let c: Vec<f64> = (0..3).map(|i| v.get(i).and_then(Json::as_f64).unwrap_or(0.0)).collect();
+                    if c.iter().all(|n| *n == 0.0) {
+                        continue;
+                    }
+                    json!(c)
+                }
+                _ => continue,
+            };
+            rows.push(json!({"index": index, "type": kind, "value": value}));
+        }
+    }
+    // The camera the input is relative to (Player:GetCameraState on the
+    // server reads what the input frames carry).
+    let camera = super::camera::current_camera(ctx)
+        .and_then(|camera| world::get_property(ctx, &camera, "CFrame").ok())
+        .filter(|cframe| cframe.get("$cframe").is_some())
+        .unwrap_or(Json::Null);
+    Some(json!({"actions": rows, "camera": camera}))
+}
+
+fn enabled(ctx: &WorldRef, id: &str) -> bool {
+    world::get_property(ctx, id, "Enabled")
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}

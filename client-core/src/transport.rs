@@ -127,9 +127,9 @@ impl IssuedAllocation {
             || endpoint_ipv4.is_multicast()
             || self.backend.is_unspecified()
             || self.backend.is_multicast()
-            || self.capabilities != 0 && self.capabilities != 0x10_0000
+            || !matches!(self.capabilities, 0 | 0x10_0000 | 0x1_0000_0010_0000)
         {
-            return if self.capabilities != 0 && self.capabilities != 0x10_0000 {
+            return if !matches!(self.capabilities, 0 | 0x10_0000 | 0x1_0000_0010_0000) {
                 Err(TransportError::InvalidCapabilities)
             } else {
                 Err(TransportError::InvalidEndpoint)

@@ -46,7 +46,8 @@ impl SessionPingTelemetry {
     pub(crate) fn new(clock: PingClock, negotiated: u64, integrity: SessionIntegrity) -> Self {
         Self {
             clock,
-            supported_profile: matches!(negotiated, 0 | 0x10_0000),
+            // Bit 48 only changes InputReplicator packets (input_sender), not pings.
+            supported_profile: matches!(negotiated & !crate::input_sender::CAMERA_CAPABILITY, 0 | 0x10_0000),
             extended_family_seen: false,
             integrity,
         }

@@ -118,6 +118,20 @@ impl OwnCharacterEvidence {
     }
 }
 
+fn authority_mode_is_server(value: &serde_json::Value) -> Option<bool> {
+    if let Some(name) = value.as_str() {
+        return Some(name == "Server");
+    }
+    if let Some(number) = value.as_i64() {
+        return Some(number == 0);
+    }
+    let item = value.get("$enum")?;
+    item.get("value")
+        .and_then(serde_json::Value::as_i64)
+        .map(|n| n == 0)
+        .or_else(|| item.get("name").and_then(serde_json::Value::as_str).map(|n| n == "Server"))
+}
+
 /// Physics values and collision geometry detached from the received world.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReceivedPhysicsSnapshot {
@@ -1322,11 +1336,16 @@ fn resolve_snapshot_parts(
         .metadata_u64("property_revisions", "WalkSpeed")
         .unwrap_or(0);
     let network_owner_scope = read_node_owner_id(&root_node);
+    // Workspace.AuthorityMode (Enum.AuthorityMode.Server = 0): the server
+    // simulates every character from the players' InputActions
+    // (input_sender) and ignores client physics frames, so the own character
+    // follows the received pose.
+    // (There is no replicated "ServerAuthorityMode" property.)
     let server_authority = view
-        .get_property(&workspace, "ServerAuthorityMode")
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .map(|mode| ReceivedFlag {
-            value: mode == "Server",
+        .get_property(&workspace, "AuthorityMode")
+        .and_then(|value| authority_mode_is_server(&value))
+        .map(|value| ReceivedFlag {
+            value,
             source: EvidenceSource::ServerReplication,
         });
     let explicit_anchored = root_node.property("Anchored");
@@ -2853,6 +2872,22 @@ mod tests {
             ]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn workspace_authority_mode_server_is_enum_value_zero() {
+        // Enum.AuthorityMode: Server = 0, Automatic = 1 (API dump). There is no
+        // replicated "ServerAuthorityMode" property.
+        let enum_item = |value: i64, name: &str| serde_json::json!({"$enum":{"enum":"AuthorityMode","value":value,"name":name}});
+        assert_eq!(authority_mode_is_server(&enum_item(0, "Server")), Some(true));
+        assert_eq!(authority_mode_is_server(&enum_item(1, "Automatic")), Some(false));
+        assert_eq!(authority_mode_is_server(&serde_json::json!(0)), Some(true));
+        assert_eq!(authority_mode_is_server(&serde_json::json!("Automatic")), Some(false));
+        assert_eq!(authority_mode_is_server(&serde_json::json!(true)), None);
+        let mut evidence = evidence();
+        assert!(evidence.eligible());
+        evidence.server_authority_mode = Some(ReceivedFlag { value: true, source: EvidenceSource::ServerReplication });
+        assert!(!evidence.eligible(), "the server simulates the character; its received pose is shown");
     }
 
     #[test]

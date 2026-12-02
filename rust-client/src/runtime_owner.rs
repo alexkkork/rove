@@ -30,6 +30,8 @@ pub struct Runtime {
     local_errors: VecDeque<Value>,
     remote_client_replies: VecDeque<Value>,
     remote_server_events: VecDeque<Value>,
+    /// Latest replicated InputAction states (server-authority places only).
+    input_actions: Option<Value>,
     remote_server_calls: VecDeque<Value>,
     remote_server_active: BTreeSet<u64>,
     movement_intents: VecDeque<Value>,
@@ -115,6 +117,7 @@ impl Runtime {
             local_errors: VecDeque::new(),
             remote_client_replies: VecDeque::new(),
             remote_server_events: VecDeque::new(),
+            input_actions: None,
             remote_server_calls: VecDeque::new(),
             remote_server_active: BTreeSet::new(),
             movement_intents: VecDeque::new(),
@@ -520,6 +523,9 @@ impl Runtime {
         {
             self.remote_server_events.extend(items.iter().cloned());
         }
+        if let Some(actions) = response.get("input_actions").filter(|v| v.is_object()) {
+            self.input_actions = Some(actions.clone());
+        }
         if self.networked {
             if let Some(calls) = response
                 .get("remote_server_calls")
@@ -566,6 +572,11 @@ impl Runtime {
 
     pub fn take_remote_server_events(&mut self) -> Vec<Value> {
         self.remote_server_events.drain(..).collect()
+    }
+
+    /// The newest replicated InputAction states, if any arrived since the last call.
+    pub fn take_input_actions(&mut self) -> Option<Value> {
+        self.input_actions.take()
     }
 
     pub fn take_remote_server_calls(&mut self) -> Vec<Value> {

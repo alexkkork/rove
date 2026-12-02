@@ -75,7 +75,7 @@ fn live_transport_allocation(
     // Capabilities are a local offer, not an issued credential. The allocation
     // probe defaults to zero; this owner actually sends/handles the 13..14
     // bytecode range and must offer that implemented capability explicitly.
-    allocation.capabilities = BYTECODE_RANGE_CAPABILITY;
+    allocation.capabilities = BYTECODE_RANGE_CAPABILITY | crate::input_sender::CAMERA_CAPABILITY;
     allocation.validate().map_err(|error| error.to_string())?;
     Ok(allocation)
 }
@@ -129,6 +129,14 @@ enum Effect {
         contacts: Vec<Vec<u8>>,
         prepared_at: Instant,
         _budget: OwnedSemaphorePermit,
+    },
+    /// This tick's InputAction states and camera (server-authority places);
+    /// the send loop stamps them with steps and encodes them with the
+    /// negotiated capabilities.
+    Input {
+        actions: Vec<crate::input_sender::ActionState>,
+        camera: Option<crate::input_sender::Camera>,
+        clock: crate::input_sender::StepClockSnapshot,
     },
     Failed(&'static str),
 }
@@ -934,6 +942,10 @@ struct ReceivedWorld {
     ready_physics_contacts: Vec<Vec<u8>>,
     owned_part_clock: SimulationStepClock,
     prediction_started: Instant,
+    /// The server's world step, from the replicated `server_step` items
+    /// (server-authority input frames are scheduled from it).
+    input_clock: crate::input_sender::ServerStepClock,
+    input_packets_built: u64,
     physics_enabled: bool,
     physics_error: Option<&'static str>,
     last_physics_warning: Option<&'static str>,
@@ -1035,6 +1047,8 @@ impl ReceivedWorld {
             ready_physics_contacts: Vec::new(),
             owned_part_clock: SimulationStepClock::new(),
             prediction_started: Instant::now(),
+            input_clock: Default::default(),
+            input_packets_built: 0,
             physics_enabled: false,
             physics_error: None,
             last_physics_warning: None,
@@ -1625,6 +1639,26 @@ impl ReceivedWorld {
         self.flush_rpc_outbound()
     }
 
+    /// The InputAction states to replicate this simulation tick (only in
+    /// `Workspace.AuthorityMode = Server` places, once the server has
+    /// reported a step); the send loop stamps them with steps.
+    fn next_input(
+        &mut self,
+    ) -> Option<(
+        Vec<crate::input_sender::ActionState>,
+        Option<crate::input_sender::Camera>,
+        crate::input_sender::StepClockSnapshot,
+    )> {
+        use crate::input_sender::{parse_actions, parse_camera};
+        let state = self.engine.as_ref()?.latest_input_actions()?;
+        if self.local_player().ok().flatten().is_none() {
+            return None;
+        }
+        let clock = self.input_clock.snapshot()?;
+        self.input_packets_built += 1;
+        Some((parse_actions(&state["actions"]), parse_camera(&state["camera"]), clock))
+    }
+
     fn advance_prediction(&mut self) -> Result<Option<PredictionFrame>, &'static str> {
         // Session still handshaking (before schema, globals scope, or initial world):
         // return cleanly without draining movement intents or bricking physics_error.
@@ -1980,6 +2014,7 @@ impl ReceivedWorld {
                         {
                             self.last_isr_timestamp_step = Some(step);
                         }
+                        self.input_clock.observe(step, Instant::now());
                     }
                 }
                 Some("stream_pin") => {
@@ -2186,6 +2221,8 @@ impl ReceivedWorld {
             "remote_rpc_pending":self.rpc.as_ref().map_or(0,RpcSession::pending_len),
             "unconsumed_receipts":{"remote_events":self.events,"streaming_regions":self.regions,
                 "property_acknowledgements":self.property_acks.report()["pending"],"metadata":self.metadata}});
+        report["input_packets_built"] = json!(self.input_packets_built);
+        report["input_server_step_rate"] = json!(self.input_clock.snapshot().map(|clock| clock.rate()));
         report["last_physics_warning"] = json!(self.last_physics_warning);
         report["client_property_changes_sent"] = json!(self.client_properties_sent);
         report["physics_warnings"] = json!(self.physics_warnings);
@@ -2932,6 +2969,9 @@ fn worker(
             } else {
                 world.physics_error = Some("physics-output-unavailable");
             }
+            if let Some((actions, camera, clock)) = world.next_input() {
+                let _ = outgoing.send(Effect::Input { actions, camera, clock });
+            }
         }
         let next = match held.take() {
             Some(message) => Ok(message),
@@ -3357,6 +3397,7 @@ pub fn run_with_options(
         .transpose()?;
         let runtime_rtt = engine.as_ref().map(LiveRuntime::session_rtt);
         let negotiated=caps.negotiated();
+        let server_capabilities=caps.server_advertised();
         let accepted_at=Instant::now();
         let ping_clock=PingClock::new(accepted_at);
         let mut ping_telemetry=SessionPingTelemetry::new(ping_clock,negotiated,integrity.clone());
@@ -3406,6 +3447,11 @@ pub fn run_with_options(
         let mut sync_sequence=0;
         let mut physics_sequence=0u64;
         let mut physics_announced=false;
+        let mut input_announced=false;
+        let mut input_sequence=0u64;
+        let mut input_packets_sent=0u64;
+        let mut input_schedule=crate::input_sender::InputSchedule::default();
+        let mut input_last_steps:Option<(u32,u32,f64)>=None;
         let mut physics_send_attempts=0u64;
         let mut physics_send_returns=0u64;
         let mut owned_part_records_sent=0u64;
@@ -3523,6 +3569,24 @@ pub fn run_with_options(
                             let written=sender.send(4,1,prepared.payload()).await.is_ok();
                             property_acks.commit(prepared.id(),written).map_err(|_| "property-acknowledgement-accounting-invalid")?;
                             if !written {return Err("property-acknowledgement-send-failed");}
+                        }
+                        Effect::Input { actions, camera, clock } => {
+                            let camera=camera.filter(|_| negotiated & crate::input_sender::CAMERA_CAPABILITY != 0);
+                            let frames=input_schedule.stamp(actions,clock.estimate(Instant::now()),connection.rtt());
+                            if let Some(f)=frames.first() { input_last_steps=Some((f.client_step,f.server_step,connection.rtt().as_secs_f64()*1000.0)); }
+                            if let Some(payload)=crate::input_sender::packet_with_camera(&frames,camera.as_ref()) {
+                            if !input_announced {
+                                let announcement=control_open(crate::input_sender::APPLICATION,crate::input_sender::CHANNEL,crate::input_sender::WIRE_ID)
+                                    .map_err(|_| "input-channel-invalid")?;
+                                sender.send(crate::input_sender::APPLICATION,CONTROL_CHANNEL,&announcement).await
+                                    .map_err(|_| "input-channel-announcement-failed")?;
+                                input_announced=true;
+                            }
+                            input_sequence=input_sequence.checked_add(1).ok_or("input-sequence-overflow")?;
+                            send_unreliable(&connection,crate::input_sender::WIRE_ID,input_sequence,&payload)
+                                .map_err(|_| "input-send-failed")?;
+                            input_packets_sent+=1;
+                            }
                         }
                         Effect::Focus { payload } => {
                             sender.send(4,1,&payload).await.map_err(|_| "focus-send-failed")?;
@@ -3732,6 +3796,9 @@ pub fn run_with_options(
         physics["warnings"]=report["physics_warnings"].clone();
         physics["network_send_attempt_count"]=json!(physics_send_attempts);
         physics["client_send_return_count"]=json!(physics_send_returns);
+        report["input_packets_sent"]=json!(input_packets_sent);
+        report["input_lead_steps"]=json!(input_schedule.lead());
+        report["input_last_steps"]=json!(input_last_steps);
         physics["stale_frames_dropped"]=json!(physics_stale_frames);
         physics["application"]=json!(physics_sender::APPLICATION);
         physics["channel"]=json!(physics_sender::CHANNEL);
@@ -3769,6 +3836,7 @@ pub fn run_with_options(
         let mut time_sync_report=sync.public_report();
         time_sync_report["channel_frames_received"]=json!(time_sync_channel_frames);
         report["time_sync"]=time_sync_report; report["negotiated_capabilities"]=json!(format!("{negotiated:016x}"));
+        report["server_capabilities"]=json!(format!("{server_capabilities:016x}"));
         report["udp_datagrams_sent"]=json!(stats.datagrams_sent);report["udp_datagrams_received"]=json!(stats.datagrams_received);
         report["unreliable_packets_received"]=json!(unreliable_packets_received);
         report["quic_datagram_frames_received"]=json!(connection.quic_connection().stats().frame_rx.datagram);
@@ -3928,7 +3996,10 @@ mod tests {
     fn live_owner_offers_implemented_range_without_changing_issued_credentials() {
         let issued = crate::allocation::test_issued_allocation();
         let transport = live_transport_allocation(&issued).unwrap();
-        assert_eq!(transport.capabilities, BYTECODE_RANGE_CAPABILITY);
+        assert_eq!(
+            transport.capabilities,
+            BYTECODE_RANGE_CAPABILITY | crate::input_sender::CAMERA_CAPABILITY
+        );
         assert_eq!(issued.capabilities, 0);
         assert_eq!(Some(transport.endpoint), issued.endpoint);
         assert_eq!(Some(transport.backend), issued.backend);

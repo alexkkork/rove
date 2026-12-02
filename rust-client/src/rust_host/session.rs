@@ -946,6 +946,9 @@ impl Vm {
         if let Some(fields) = active_services.as_object() {
             response.as_object_mut().unwrap().extend(fields.clone());
         }
+        if let Some(actions) = super::input_actions::replicated_state(&self.world) {
+            response["input_actions"] = actions;
+        }
         response["actor_runtime"] = actor_status;
         response["actor_message_drops"] =
             json!(super::actors::dropped_messages(&self.lua).map_err(|e| e.to_string())?);
