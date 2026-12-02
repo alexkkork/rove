@@ -1801,7 +1801,19 @@ fn install_builtins(
     target: &str,
 ) -> Result<()> {
     let entries = state.borrow().builtins.clone();
-    let overridden: HashSet<String> = world::children(ctx, target)
+    // Places on Roblox's newer PlayerScripts layout (content PlayerScripts.rbxp)
+    // carry the PlayerModule in StarterPlayer, started by its own RunContext
+    // Client PlayerScriptsLoader; the server then installs no PlayerModule or
+    // PlayerScriptsLoader into StarterPlayerScripts (InstallDefaultScripts).
+    // Adding the classic pair as well ran two ControlModules and two cameras.
+    let starter_player_module = {
+        let starter_player = ctx.borrow().services.get("StarterPlayer").cloned();
+        starter_player.is_some_and(|id| {
+            find_named_child(ctx, &id, "PlayerModule")
+                .is_some_and(|module| world::is_a(ctx, &module, "ModuleScript"))
+        })
+    };
+    let mut overridden: HashSet<String> = world::children(ctx, target)
         .into_iter()
         .filter_map(|id| {
             ctx.borrow()
@@ -1810,6 +1822,10 @@ fn install_builtins(
                 .map(std::borrow::Cow::into_owned)
         })
         .collect();
+    if starter_player_module {
+        overridden.insert("PlayerModule".to_owned());
+        overridden.insert("PlayerScriptsLoader".to_owned());
+    }
     let mut created: HashMap<String, String> = HashMap::new();
     for entry in entries {
         let path: Vec<String> = entry["path"]

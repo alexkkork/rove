@@ -788,26 +788,36 @@ fn action_with_origin(
         }
         if input_type == "Keyboard" {
             // Drive the new InputAction API (Pressed/Released/StateChanged).
-            for action in
-                super::input_actions::dispatch_key(ctx, &key, state_name == "Begin", false)
-            {
-                let pressed = world::get_property(ctx, &action, "BoolState")
-                    .ok()
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                super::signals::fire(
-                    lua,
-                    ctx,
-                    &action,
-                    if pressed { "Pressed" } else { "Released" },
-                    MultiValue::new(),
-                )?;
+            let held_keys: std::collections::HashSet<String> = state(lua)?
+                .borrow()
+                .contacts
+                .values()
+                .filter(|c| c.input_type == "Keyboard")
+                .map(|c| c.key.clone())
+                .collect();
+            for (action, value) in super::input_actions::dispatch_key(
+                ctx,
+                &key,
+                state_name == "Begin",
+                false,
+                &|k| held_keys.contains(k),
+            ) {
+                if let Some(pressed) = value.as_bool() {
+                    super::signals::fire(
+                        lua,
+                        ctx,
+                        &action,
+                        if pressed { "Pressed" } else { "Released" },
+                        MultiValue::new(),
+                    )?;
+                }
+                let state_value = super::values::from_json(lua, &value)?;
                 super::signals::fire(
                     lua,
                     ctx,
                     &action,
                     "StateChanged",
-                    MultiValue::from_vec(vec![Value::Boolean(pressed)]),
+                    MultiValue::from_vec(vec![state_value]),
                 )?;
             }
         }

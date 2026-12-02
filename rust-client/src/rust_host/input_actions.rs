@@ -187,9 +187,25 @@ fn action_name(name: &str) -> &str {
     name
 }
 
+/// Composite directional bindings (Up/Down/Left/Right) of a Direction2D action.
+const DIRECTIONS: [(&str, [f64; 2]); 4] = [
+    ("Up", [0., 1.]),
+    ("Down", [0., -1.]),
+    ("Left", [-1., 0.]),
+    ("Right", [1., 0.]),
+];
+
 /// Drive every enabled InputAction whose bindings cover `key` in `ctx`. Called
-/// from the input bridge for real and synthetic key events.
-pub fn dispatch_key(ctx: &WorldRef, key: &str, down: bool, repeat: bool) -> Vec<String> {
+/// from the input bridge for real and synthetic key events, after the key's
+/// own contact was recorded, so `held` reports every key currently down.
+/// Returns each changed action with its new state.
+pub fn dispatch_key(
+    ctx: &WorldRef,
+    key: &str,
+    down: bool,
+    repeat: bool,
+    held: &dyn Fn(&str) -> bool,
+) -> Vec<(String, Json)> {
     let ids = world::ordered_matching_ids(ctx, |class| class == "InputAction");
     let mut fired = Vec::new();
     for id in ids {
@@ -203,16 +219,50 @@ pub fn dispatch_key(ctx: &WorldRef, key: &str, down: bool, repeat: bool) -> Vec<
         if !enabled {
             continue;
         }
-        let matched = bindings(ctx, &id).into_iter().any(|b| {
-            ["KeyCode", "Up", "Down", "Left", "Right", "Forward", "Backward"]
-                .iter()
-                .any(|prop| {
-                    world::get_property(ctx, &b, prop)
-                        .ok()
-                        .and_then(|v| key_name(&v))
-                        .is_some_and(|k| k == key)
-                })
-        });
+        let key_of = |binding: &str, prop: &str| {
+            world::get_property(ctx, binding, prop)
+                .ok()
+                .and_then(|v| key_name(&v))
+        };
+        let kind = action_type(ctx, &id).unwrap_or(0);
+        let action_bindings = bindings(ctx, &id);
+        if kind == 2 {
+            // A Direction2D action with composite key bindings takes the sum
+            // of its held directions (W+D is (1, 1)).
+            let covers = action_bindings.iter().any(|b| {
+                DIRECTIONS
+                    .iter()
+                    .any(|(prop, _)| key_of(b, prop).is_some_and(|k| k == key))
+            });
+            if !covers {
+                continue;
+            }
+            let mut vector = [0f64; 2];
+            for (prop, unit) in DIRECTIONS {
+                let pressed = action_bindings
+                    .iter()
+                    .any(|b| key_of(b, prop).is_some_and(|k| held(&k)));
+                if pressed {
+                    vector[0] += unit[0];
+                    vector[1] += unit[1];
+                }
+            }
+            let value = json!({"$vector2": vector});
+            let previous = read_state(ctx, &id).ok();
+            if previous.as_ref() == Some(&value) && !repeat {
+                continue;
+            }
+            if write_state(ctx, &id, 2, value.clone()).is_ok() {
+                fired.push((id, value));
+            }
+            continue;
+        }
+        if kind != 0 {
+            continue;
+        }
+        let matched = action_bindings
+            .iter()
+            .any(|b| key_of(b, "KeyCode").is_some_and(|k| k == key));
         if !matched {
             continue;
         }
@@ -221,7 +271,7 @@ pub fn dispatch_key(ctx: &WorldRef, key: &str, down: bool, repeat: bool) -> Vec<
             continue;
         }
         let _ = write_state(ctx, &id, 0, json!(down));
-        fired.push(id);
+        fired.push((id, json!(down)));
     }
     fired
 }
@@ -304,3 +354,4 @@ pub fn install(_lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let _ = enums::install;
     Ok(())
 }
+

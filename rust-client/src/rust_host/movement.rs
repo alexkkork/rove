@@ -2045,8 +2045,12 @@ pub fn apply_engine_poses(ctx: &WorldRef, batch: &Json) -> Result<Json, String> 
     // HumanoidRootPart, but games with custom colliders (Crossroads'
     // cylinder colliders) root the assembly in another part of the model.
     let _ = (&primary, &char_root);
+    // The predictor's binding can outlive its root by one batch: on death or
+    // respawn the server destroys or replaces the root (Crossroads does this
+    // while Player.Character still names the model). Roblox just stops
+    // simulating a removed part, so the batch is stale, not a session error.
     if root_node.as_ref().is_none_or(|n| n.destroyed || !is_basepart(ctx, root)) {
-        return Err("engine pose root is not HumanoidRootPart or Model.PrimaryPart".into());
+        return Ok(json!({"status":"stale_character","frames_applied":0}));
     }
     // A root outside the character model (custom collider rigs weld one in
     // from elsewhere) is not ours to pose: skip the frame without an error.
@@ -2066,14 +2070,11 @@ pub fn apply_engine_poses(ctx: &WorldRef, batch: &Json) -> Result<Json, String> 
             return Err(invalid());
         }
         let decoded = cframe_from_json_lenient(cf).map_err(|e| e.to_string())?;
-        let node = ctx
-            .borrow()
-            .nodes
-            .get(id)
-            .cloned()
-            .ok_or_else(|| "engine pose frame target is unavailable".to_owned())?;
-        if node.destroyed || !is_descendant_by_parent(ctx, id, character) || !is_basepart(ctx, id) {
-            return Err("engine pose frame target is not a live Character BasePart".into());
+        // A limb removed (or moved out of the model) since the frame was made
+        // makes the whole batch stale; nothing is committed.
+        let live = ctx.borrow().nodes.get(id).is_some_and(|node| !node.destroyed);
+        if !live || !is_descendant_by_parent(ctx, id, character) || !is_basepart(ctx, id) {
+            return Ok(json!({"status":"stale_character","frames_applied":0}));
         }
         root_included |= id == root;
         writes.push((id.to_owned(), decoded));

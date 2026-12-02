@@ -200,8 +200,13 @@ fn invalid_or_stale_character_poses_do_not_write_or_notify_either_vm() {
         json!({"op":"physics_feedback","feedback":{},"engine_poses":{"character_id":"old-character","root_id":"root","frames":[{"id":"root","cframe":frame(10,false)}]}}),
     );
     assert_eq!(stale["engine_pose_result"]["status"], "stale_character");
-    let rejected=vm.call(json!({"op":"physics_feedback","feedback":{},"engine_poses":{"character_id":"char","root_id":"root","frames":[{"id":"root","cframe":frame(10,false)},{"id":"missing","cframe":frame(20,false)}]}}));
-    assert!(rejected.is_err() || !rejected.unwrap()["ok"].as_bool().unwrap_or(true));
+    // A frame for a part that no longer exists (death/respawn race) leaves the
+    // whole batch stale: nothing is written and the session keeps running.
+    let missing = call(
+        &mut vm,
+        json!({"op":"physics_feedback","feedback":{},"engine_poses":{"character_id":"char","root_id":"root","frames":[{"id":"root","cframe":frame(10,false)},{"id":"missing","cframe":frame(20,false)}]}}),
+    );
+    assert_eq!(missing["engine_pose_result"]["status"], "stale_character");
     settle(&mut vm);
     assert_eq!(
         counts(&mut vm, "HumanoidRootPart"),

@@ -328,7 +328,19 @@ fn engine_pose_requires_current_character_and_all_writes_validate_before_commit(
         apply_engine_poses(&world, &stale).unwrap(),
         json!({"status":"stale_character","frames_applied":0})
     );
-    let malformed = json!({"character_id":"char","root_id":"root","frames":[{"id":"root","cframe":frame.clone()},{"id":"missing","cframe":frame.clone()}]});
+    // A part removed since the frame was made (respawn/death races) makes the
+    // batch stale instead of ending the session; nothing is committed.
+    let missing = json!({"character_id":"char","root_id":"root","frames":[{"id":"root","cframe":frame.clone()},{"id":"missing","cframe":frame.clone()}]});
+    assert_eq!(
+        apply_engine_poses(&world, &missing).unwrap(),
+        json!({"status":"stale_character","frames_applied":0})
+    );
+    let gone_root = json!({"character_id":"char","root_id":"missing","frames":[{"id":"missing","cframe":frame.clone()}]});
+    assert_eq!(
+        apply_engine_poses(&world, &gone_root).unwrap(),
+        json!({"status":"stale_character","frames_applied":0})
+    );
+    let malformed = json!({"character_id":"char","root_id":"root","frames":[{"id":"root","cframe":frame.clone()},{"id":"root","cframe":frame.clone()}]});
     assert!(apply_engine_poses(&world, &malformed).is_err());
     assert_eq!(
         world::get_property(&world, "root", "CFrame").unwrap()["$cframe"]["position"],
