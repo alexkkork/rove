@@ -31,7 +31,9 @@ use std::{
     rc::{Rc, Weak},
 };
 
-const MAX_CANDIDATES: usize = 100_000;
+// Compared with the whole world's instance count: large games have well over
+// 100k instances, and the per-query work limits still bound each query.
+const MAX_CANDIDATES: usize = 4_000_000;
 const MAX_DISTANCE: f64 = 15_000.0;
 
 #[derive(Clone)]

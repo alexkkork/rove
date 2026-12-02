@@ -373,17 +373,27 @@ fn euler_angles(rotation: [f64; 9], yxz: bool) -> [f64; 3] {
     };
     [x.to_degrees(), y.to_degrees(), z.to_degrees()]
 }
+
+/// A part's Orientation or Rotation. Roblox (checked) reports these to a thousandth of a
+/// degree, as float32, in (-180, 180] and never as -0: CFrame.Angles(0.3, 0, 0) reads
+/// 17.188999176025391, a half turn 180. Attachments keep the exact angles.
+pub(crate) fn part_euler_angles(rotation: [f64; 9], yxz: bool) -> [f64; 3] {
+    euler_angles(rotation, yxz).map(|a| {
+        let a = (a * 1000.0).round() / 1000.0 + 0.0;
+        f64::from((if a == -180.0 { 180.0 } else { a }) as f32)
+    })
+}
 fn part_fields(cf: &CFrameValue) -> [(&'static str, Json); 4] {
     [
         ("CFrame", encode_frame(cf)),
         ("Position", json!({"$vector3":cf.position})),
         (
             "Orientation",
-            json!({"$vector3":euler_angles(cf.rotation,true)}),
+            json!({"$vector3":part_euler_angles(cf.rotation,true)}),
         ),
         (
             "Rotation",
-            json!({"$vector3":euler_angles(cf.rotation,false)}),
+            json!({"$vector3":part_euler_angles(cf.rotation,false)}),
         ),
     ]
 }
@@ -1112,6 +1122,10 @@ fn get_humanoid_floor_material(
 ) -> mlua::Result<Option<Value>> {
     if class(ctx, id)? != "Humanoid" {
         return Ok(None);
+    }
+    // Roblox (checked): a Humanoid in no model stands on nothing.
+    if ctx.borrow().nodes.parent(id) == Some(None) {
+        return Ok(Some(Value::UserData(super::enums::enum_item(lua, "Material", "Air")?)));
     }
     let observed_state = super::humanoid_state::observed(ctx, id)?.or_else(|| {
         ctx.borrow()

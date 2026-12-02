@@ -424,23 +424,31 @@ fn stub_fast_paths_preserve_hidden_property_scriptability_and_projected_metadata
         assert!(world.borrow().nodes.peek(id).is_none());
     }
 
-    // Schema-hidden (`SecretBlob`, type 8 in `class_property_types`) and reflected-hidden
-    // (`DefinesCapabilities`, `formFactorRaw`, `isPlayerScript`) properties on fresh
-    // unmaterialized stubs must still raise "property is not scriptable", never falling
-    // through to same-named decoy children.
+    // A schema-hidden property (`SecretBlob`, type 8 in `class_property_types`) on a fresh
+    // unmaterialized stub still raises "property is not scriptable", never falling through
+    // to a same-named decoy child. Properties Roblox's API marks not scriptable
+    // (`DefinesCapabilities`, `formFactorRaw`, `isPlayerScript`) are no members for a
+    // script: Roblox (checked with oc-luau) returns a child of that name, and without one
+    // fails with "X is not a valid member of ...".
     lua.load(
         r#"
+        local ok, err = pcall(function() return workspace.SchemaStub.SecretBlob end)
+        assert(not ok and string.find(tostring(err), "not scriptable", 1, true),
+            "expected not-scriptable error for SecretBlob, got: " .. tostring(err))
         local cases = {
-            {workspace.SchemaStub, "SecretBlob"},
             {workspace.CapStub, "DefinesCapabilities"},
             {workspace.FormFactorStub, "formFactorRaw"},
             {workspace.ScriptStub, "isPlayerScript"},
         }
         for _, pair in ipairs(cases) do
             local inst, prop = pair[1], pair[2]
+            local child = inst[prop]
+            assert(typeof(child) == "Instance" and child.Name == prop and child.Parent == inst,
+                "expected the child named " .. prop)
+            child.Parent = nil
             local ok, err = pcall(function() return inst[prop] end)
-            assert(not ok and string.find(tostring(err), "not scriptable", 1, true),
-                "expected not-scriptable error for " .. prop .. ", got: " .. tostring(err))
+            assert(not ok and string.find(tostring(err), prop .. " is not a valid member", 1, true),
+                "expected not-a-member error for " .. prop .. ", got: " .. tostring(err))
         end
     "#,
     )

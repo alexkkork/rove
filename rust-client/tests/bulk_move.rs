@@ -276,8 +276,11 @@ local targets={CFrame.new(10,20,30)*CFrame.Angles(.2,.3,.4),CFrame.new(-4,5,6)*C
 local parts={a,b};workspace:BulkMoveTo(parts,targets)
 for i,p in parts do
  frame(p.CFrame,targets[i]);vec(p.Position,targets[i].Position)
- local x,y,z=targets[i]:ToOrientation();vec(p.Orientation,Vector3.new(math.deg(x),math.deg(y),math.deg(z)))
- x,y,z=targets[i]:ToEulerAnglesXYZ();vec(p.Rotation,Vector3.new(math.deg(x),math.deg(y),math.deg(z)))
+ -- Roblox (checked) reports Orientation and Rotation rounded to 0.001 degrees.
+ local x,y,z=targets[i]:ToOrientation();local o=p.Orientation
+ for _,pair in {{o.X,math.deg(x)},{o.Y,math.deg(y)},{o.Z,math.deg(z)}} do assert(math.abs(pair[1]-pair[2])<=0.0006,`{pair[1]} != {pair[2]}`) end
+ x,y,z=targets[i]:ToEulerAnglesXYZ();local r=p.Rotation
+ for _,pair in {{r.X,math.deg(x)},{r.Y,math.deg(y)},{r.Z,math.deg(z)}} do assert(math.abs(pair[1]-pair[2])<=0.0006,`{pair[1]} != {pair[2]}`) end
 end
 assert(parts[1]==a and targets[1].Position==Vector3.new(10,20,30))
 "###].concat());

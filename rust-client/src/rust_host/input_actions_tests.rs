@@ -37,7 +37,10 @@ fn bool_action_state_fires_and_reports_typed_value() -> mlua::Result<()> {
     lua.globals().set("act", world::instance(&lua, &ctx, "act")?)?;
 
     assert!(!lua.load("return act:GetState()").eval::<bool>()?);
-    assert!(!lua.load("return act.BoolState").eval::<bool>()?);
+    // Roblox (checked with oc-luau): BoolState is not scriptable, so a script's read
+    // fails; the state itself is checked through GetState and the world below.
+    let hidden = lua.load("return act.BoolState").eval::<bool>().unwrap_err().to_string();
+    assert!(hidden.contains("BoolState is not a valid member of InputAction"), "{hidden}");
     lua.load(
             r#"
             act.Pressed:Connect(function() shared_seen = (shared_seen or 0) + 1 end)
@@ -49,7 +52,7 @@ fn bool_action_state_fires_and_reports_typed_value() -> mlua::Result<()> {
             r#"
             shared_seen = 0
             act:Fire(true)
-            return act:GetState(), act.BoolState
+            return act:GetState(), act:GetState()
         "#,
         )
         .eval::<(bool, bool)>()?;

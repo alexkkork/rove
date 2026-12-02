@@ -26,8 +26,8 @@ const MAX_SOURCE: usize = crate::bytecode_format::MAX_BYTES;
 const MAX_BUNDLE_ENTRIES: usize = 256;
 const MAX_BUNDLE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LOCAL_SOURCES_BYTES: usize = 4 * 1024 * 1024;
-const MAX_COMPILED_SCRIPT_CLOSURES: usize = 512;
-const MAX_COMPILED_SCRIPT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_COMPILED_SCRIPT_CLOSURES: usize = 4096;
+const MAX_COMPILED_SCRIPT_BYTES: usize = 64 * 1024 * 1024;
 const BUILTIN_PROVENANCE: &str = "pinned_builtin_luau_0_705";
 const BUILTIN_COMMIT: &str = "93c83a46d7c6c1b040e58e82ef167340a7db1aef";
 
@@ -812,8 +812,33 @@ fn compile_for_instance(
     };
     let new_count = current_count + usize::from(cached_bytes == 0);
     let new_bytes = current_bytes.saturating_sub(cached_bytes).saturating_add(admitted_data.len());
-    if new_count > MAX_COMPILED_SCRIPT_CLOSURES || new_bytes > MAX_COMPILED_SCRIPT_BYTES {
+    if admitted_data.len() > MAX_COMPILED_SCRIPT_BYTES {
         return Err(err("compiled script closure cache limit exceeded"));
+    }
+    if new_count > MAX_COMPILED_SCRIPT_CLOSURES || new_bytes > MAX_COMPILED_SCRIPT_BYTES {
+        // Big games have thousands of scripts: drop other cached closures
+        // (they compile again if asked for) instead of refusing this one.
+        let mut lifecycle = state.borrow_mut();
+        let mut count = new_count;
+        let mut bytes = new_bytes;
+        let victims: Vec<String> = lifecycle
+            .compiled_script_closures
+            .iter()
+            .filter(|(key, _)| key.as_str() != id)
+            .map(|(key, entry)| (key.clone(), entry.admitted_bytes))
+            .take_while(|(_, size)| {
+                let over = count > MAX_COMPILED_SCRIPT_CLOSURES || bytes > MAX_COMPILED_SCRIPT_BYTES;
+                if over {
+                    count -= 1;
+                    bytes = bytes.saturating_sub(*size);
+                }
+                over
+            })
+            .map(|(key, _)| key)
+            .collect();
+        for key in victims {
+            lifecycle.compiled_script_closures.remove(&key);
+        }
     }
 
     let env = script_environment(lua, instance)?;

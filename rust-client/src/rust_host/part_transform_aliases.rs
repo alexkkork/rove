@@ -59,7 +59,7 @@ pub(crate) fn from_frame(cf: &Json, key: &str) -> mlua::Result<Json> {
         }
     } else {
         cframe_from_json(cf)
-            .map(|frame| json!({"$vector3":euler_angles(frame.rotation,key=="Orientation")}))
+            .map(|frame| json!({"$vector3":part_euler_angles(frame.rotation,key=="Orientation")}))
     }
 }
 

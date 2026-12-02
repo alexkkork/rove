@@ -742,6 +742,28 @@ impl UserData for Content {
         m.add_meta_method(MetaMethod::NewIndex, |_, _, _: (Value, Value)| {
             Err::<(), _>(err("Content values are immutable"))
         });
+        // Roblox (checked): `Content{SourceType=None}`, `Content{SourceType=Uri,
+        // Uri=rbxassetid://1}`, `Content{SourceType=Object, Object=EditableImage}`.
+        m.add_meta_method(MetaMethod::ToString, |lua, v, ()| {
+            let mut text = b"Content{SourceType=".to_vec();
+            match v.kind {
+                1 => {
+                    text.extend_from_slice(b"Uri, Uri=");
+                    text.extend_from_slice(&v.uri);
+                }
+                2 => {
+                    text.extend_from_slice(b"Object, Object=");
+                    let name = match (v.world.upgrade(), v.object.as_ref()) {
+                        (Some(w), Some(id)) => w.borrow().nodes.get(id).map(|node| node.name.clone()),
+                        _ => None,
+                    };
+                    text.extend_from_slice(name.unwrap_or_default().as_bytes());
+                }
+                _ => text.extend_from_slice(b"None"),
+            }
+            text.push(b'}');
+            lua.create_string(&text)
+        });
         m.add_meta_method(MetaMethod::Eq, |_, a, b: AnyUserData| {
             Ok(b.borrow::<Self>()
                 .map(|b| {

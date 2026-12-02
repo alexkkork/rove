@@ -8,7 +8,10 @@ use std::{
 };
 
 const MARKER: &str = "__RoveWorldPivotSet";
-const MAX_NODES: usize = 100_000;
+/// One model's descendants; the whole world may be far larger (big games have
+/// several hundred thousand instances), so that isn't the limit.
+const MAX_NODES: usize = 500_000;
+const MAX_WORLD_NODES: usize = 4_000_000;
 const MAX_CACHE_BYTES: usize = 4 * 1024 * 1024;
 #[path = "character_pivot_intents.rs"]
 mod character_pivot_intents;
@@ -176,7 +179,7 @@ fn prepare_character_pivot(
 fn descendants(ctx: &WorldRef, root: &str) -> mlua::Result<Vec<String>> {
     live(ctx, root)?;
     let w = ctx.borrow();
-    if w.nodes.len() > MAX_NODES {
+    if w.nodes.len() > MAX_WORLD_NODES {
         return Err(err("model traversal node limit exceeded"));
     }
     let mut children: HashMap<&str, Vec<&str>> = HashMap::new();

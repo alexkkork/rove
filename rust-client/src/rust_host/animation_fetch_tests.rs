@@ -151,12 +151,16 @@ fn auxiliary_facial_and_binary_rig_data_survive_retrieval_and_registration() {
         local p=game:GetService("AnimationClipProvider")
         local s=p:GetAnimationClipAsync("asset")
         local b=s.RigBytes
-        assert(b.name==string.char(0,255,127) and b.transform==string.char(1,0,2))
+        -- Roblox (checked with oc-luau): AnimationRigData's fields are not scriptable,
+        -- so a script reads them through gethiddenproperty; `b.name` is b.Name and
+        -- `b.transform` is no member.
+        assert(b.name=="RigBytes" and not pcall(function() return b.transform end))
+        assert(gethiddenproperty(b,"name")==string.char(0,255,127) and gethiddenproperty(b,"transform")==string.char(1,0,2))
         local n=s:GetKeyframes()[1].Head.FaceControls.Smile
         assert(n:IsA("NumberPose") and n.Value==0.75 and n.Weight==0.5)
         n.Value=0.25
         local copy=p:GetAnimationClipAsync(p:RegisterActiveAnimationClip(s))
-        assert(copy.RigBytes.name==b.name)
+        assert(gethiddenproperty(copy.RigBytes,"name")==gethiddenproperty(b,"name"))
         assert(copy:GetKeyframes()[1].Head.FaceControls.Smile.Value==0.25)
         completed=true
     "#,

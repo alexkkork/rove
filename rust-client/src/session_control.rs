@@ -40,6 +40,12 @@ pub fn take_clipboard() -> Vec<String> {
     std::mem::take(&mut *CLIPS.lock().unwrap())
 }
 static ROBLOX_HEADERS: Mutex<Option<(String, String)>> = Mutex::new(None);
+/// (PlaceId, UniverseId) of the joined server, for game.PlaceId / game.GameId.
+static PLACE: Mutex<Option<(i64, i64)>> = Mutex::new(None);
+
+pub(crate) fn place_ids() -> Option<(i64, i64)> {
+    *PLACE.lock().unwrap()
+}
 
 /// `LocalPlayer:Kick(message)`: the session ends at its next tick.
 pub fn request_kick(message: String) {
@@ -58,6 +64,13 @@ pub fn take_kick() -> Option<String> {
 /// (Luarmor's executor guide asks for `{"GameId": game.JobId, ...}`.)
 pub fn set_roblox_session(session_json: Option<&str>, game_id: Option<&str>) {
     let session = session_json.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
+    if let Some(s) = &session {
+        let place = s.get("PlaceId").and_then(serde_json::Value::as_i64);
+        let universe = s.get("UniverseId").and_then(serde_json::Value::as_i64);
+        if let Some(place) = place {
+            *PLACE.lock().unwrap() = Some((place, universe.unwrap_or(0)));
+        }
+    }
     // The join puts the JobId inside SessionId ("GameId").
     let game_id = game_id
         .map(str::to_owned)

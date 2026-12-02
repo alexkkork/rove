@@ -148,6 +148,13 @@ fn scriptability_store(lua: &Lua) -> ScriptabilityStore {
         .clone()
 }
 
+/// Whether `setscriptable` opened this property of this instance to scripts.
+pub(super) fn made_scriptable(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> bool {
+    lua.app_data_ref::<ScriptabilityStore>().is_some_and(|store| {
+        store.borrow().get(&(world_key(ctx), id.to_owned(), key.to_owned())) == Some(&true)
+    })
+}
+
 fn scriptable(ctx: &WorldRef, id: &str, class: &str, key: &str, lua: &Lua) -> Option<bool> {
     let canonical = canonical_hidden_property(class, key);
     if !property_is_known(ctx, id, class, key) && !property_is_known(ctx, id, class, &canonical) {

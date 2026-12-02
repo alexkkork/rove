@@ -665,6 +665,14 @@ pub(super) fn install(ctx: &WorldRef) {
         world::register_method(ctx, class, "RecenterUserHeadCFrame", nothing);
     }
     world::register_method(ctx, "Humanoid", "PlayEmote", play_emote);
+    world::register_method(ctx, "Humanoid", "GetAppliedDescription", applied_description);
+    world::register_method(ctx, "TextChannel", "DisplaySystemMessage", display_system_message);
+    world::register_method(ctx, "UserSettings", "IsUserFeatureEnabled", user_feature_enabled);
+    // Older analytics calls only send telemetry; a headless client has none
+    // to send, so they do nothing instead of erroring in game scripts.
+    for name in ["FireLogEvent", "FireCustomEvent", "FireEvent", "FireInGameEconomyEvent", "FirePlayerProgressionEvent"] {
+        world::register_method(ctx, "AnalyticsService", name, analytics_noop);
+    }
     world::register_method(ctx, "Humanoid", "GetRelativeVelocityAtFloor", relative_velocity_at_floor);
     world::register_method(ctx, "Player", "GetCameraState", get_camera_state);
     world::register_method(ctx, "Stats", "GetTotalMemoryUsageMb", stats_total_memory);
@@ -720,3 +728,44 @@ pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
         _ => return None,
     })
 }
+
+/// `Humanoid:GetAppliedDescription()`: a copy of the HumanoidDescription the
+/// character wears (the engine keeps it as a child of the Humanoid), or a
+/// default one. Each call returns a new copy, as on Roblox. Emote menus read
+/// its emote list.
+fn applied_description(lua: &Lua, ctx: &WorldRef, id: &str, _args: MultiValue) -> mlua::Result<MultiValue> {
+    let humanoid = world::instance(lua, ctx, id)?;
+    let copy: Value = lua
+        .load("local h = ... local d = h:FindFirstChildOfClass('HumanoidDescription') return d and d:Clone() or Instance.new('HumanoidDescription')")
+        .call(humanoid)?;
+    Ok(MultiValue::from_vec(vec![copy]))
+}
+
+/// `TextChannel:DisplaySystemMessage(text)`: a system line in the local chat
+/// window. A headless client has no window, so the line goes to the client's
+/// output instead of failing the game's chat script.
+fn display_system_message(lua: &Lua, _ctx: &WorldRef, _id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    let text = match args.into_iter().next() {
+        Some(Value::String(s)) => s.to_string_lossy().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Integer(n)) => n.to_string(),
+        _ => return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into())),
+    };
+    let print: mlua::Function = lua.globals().get("print")?;
+    print.call::<()>(format!("[system message] {text}"))?;
+    Ok(MultiValue::new())
+}
+
+/// `UserSettings():IsUserFeatureEnabled(name)`: Roblox's per-user feature
+/// flags. A client that hasn't been enrolled in any reads false for each.
+fn user_feature_enabled(_lua: &Lua, _ctx: &WorldRef, _id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    match args.into_iter().next() {
+        Some(Value::String(_)) => Ok(MultiValue::from_vec(vec![Value::Boolean(false)])),
+        _ => Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into())),
+    }
+}
+
+fn analytics_noop(_lua: &Lua, _ctx: &WorldRef, _id: &str, _args: MultiValue) -> mlua::Result<MultiValue> {
+    Ok(MultiValue::new())
+}
+

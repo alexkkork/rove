@@ -270,8 +270,11 @@ fn camera_properties_provide_non_intrusive_fallbacks_and_validate_writes() {
         c.VRTiltAndRollEnabled = nil
         assert(c.VRTiltAndRollEnabled == false)
 
+        -- Roblox (checked with oc-luau): a new Camera is Fixed, focused at (0, 0, -5);
+        -- only the client's own camera starts in Custom.
         local fresh = Instance.new("Camera")
-        assert(fresh.CameraType == Enum.CameraType.Custom)
+        assert(fresh.CameraType == Enum.CameraType.Fixed)
+        assert(fresh.Focus == CFrame.new(0, 0, -5))
         assert(fresh.HeadScale == 1.0)
         assert(fresh.HeadLocked == true)
         assert(fresh.VRTiltAndRollEnabled == false)

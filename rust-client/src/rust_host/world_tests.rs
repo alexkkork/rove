@@ -2198,7 +2198,8 @@ fn get_service_creates_common_client_services_on_demand() {
 }
 
 // Objects a script creates with Instance.new start with Roblox's defaults
-// (from rbx_reflection_database) instead of "property unavailable" errors.
+// (measured on a Roblox server, see docs/property-defaults.md) instead of
+// "property unavailable" errors.
 #[test]
 fn instance_new_objects_answer_roblox_defaults() {
     let world = fixture();
@@ -2208,7 +2209,12 @@ fn instance_new_objects_answer_roblox_defaults() {
     super::install_bindings(&lua, &world).unwrap();
     lua.load(r#"
         local label = Instance.new("TextLabel")
-        assert(label.TextColor3 == Color3.fromRGB(27, 42, 53), "TextColor3")
+        -- Roblox (checked with oc-luau) stores this default as 27, 42, 53 times the
+        -- float 1/255, a hair above Color3.fromRGB(27, 42, 53).
+        assert(string.format("%.17g", label.TextColor3.R) == "0.10588236153125763", "TextColor3")
+        assert(label.TextColor3 ~= Color3.fromRGB(27, 42, 53), "TextColor3 bits")
+        assert(label.BackgroundColor3 == Color3.fromRGB(163, 162, 165), "BackgroundColor3")
+        assert(label.Font == Enum.Font.Legacy and label.FontSize == Enum.FontSize.Size8, "Font")
         assert(label.TextXAlignment == Enum.TextXAlignment.Center, "TextXAlignment")
         assert(label.TextYAlignment == Enum.TextYAlignment.Center, "TextYAlignment")
         assert(label.TextStrokeColor3 == Color3.new(0, 0, 0), "TextStrokeColor3")

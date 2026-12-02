@@ -322,7 +322,8 @@ fn local_registration_validates_enum_types_and_does_not_request_network_assets()
         local pose=Instance.new("Pose",key);pose.Name="Root"
         assert(pose.EasingStyle==Enum.PoseEasingStyle.Linear)
         assert(pose.EasingDirection==Enum.PoseEasingDirection.In)
-        assert(sequence.Priority==Enum.AnimationPriority.Core)
+        -- Roblox (checked with oc-luau): a new KeyframeSequence's Priority is Action.
+        assert(sequence.Priority==Enum.AnimationPriority.Action)
         assert(not pcall(function() pose.EasingStyle=Enum.EasingStyle.Linear end))
         assert(not pcall(function() sequence.Priority=Enum.Material.Plastic end))
         local hash=provider:RegisterKeyframeSequence(sequence)

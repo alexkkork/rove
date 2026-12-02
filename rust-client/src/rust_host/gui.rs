@@ -1483,6 +1483,11 @@ fn text_bounds(lua: &mlua::Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option
     if !is_text_object(ctx, id) {
         return Ok(None);
     }
+    // Roblox (checked): text with no parent is laid out nowhere (TextBounds 0, 0,
+    // TextFits false).
+    if parent(ctx, id).is_none() {
+        return display_vector(lua, 0., 0.).map(Some);
+    }
     let (bounds, _) = measured_text_box(ctx, id).map_err(err)?;
     super::values::from_json(lua, &json!({"$vector2":bounds})).map(Some)
 }
@@ -1490,6 +1495,9 @@ fn text_bounds(lua: &mlua::Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option
 fn text_fits(_: &mlua::Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<mlua::Value>> {
     if !is_text_object(ctx, id) {
         return Ok(None);
+    }
+    if parent(ctx, id).is_none() {
+        return Ok(Some(mlua::Value::Boolean(false)));
     }
     let (bounds, available) = measured_text_box(ctx, id).map_err(err)?;
     Ok(Some(mlua::Value::Boolean(
@@ -1637,7 +1645,10 @@ fn compute_box_uncached(
             }
         }
     } else if fast_is_gui_object(ctx, id) {
-        let p = parent(ctx, id).ok_or("GUI object has no parent")?;
+        // Roblox (checked): an unparented GUI object measures nothing (TextBounds 0, 0).
+        let Some(p) = parent(ctx, id) else {
+            return Ok(b);
+        };
         let mut pb = box_for_scratch(
             ctx,
             &p,
@@ -5264,6 +5275,10 @@ fn absolute_canvas_size(
     if !class_is(ctx, id, "ScrollingFrame") {
         return Ok(None);
     }
+    // Roblox (checked): a ScrollingFrame with no parent measures 0, 0.
+    if parent(ctx, id).is_none() {
+        return display_vector(lua, 0., 0.).map(Some);
+    }
     let disp = DisplayInfo::from_world(&ctx.borrow());
     let canvas = with_layout_scratch(|scratch| -> Result<[f64; 2], String> {
         let box_ = box_for_scratch(ctx, id, disp, scratch, None, 0)?;
@@ -5283,6 +5298,9 @@ fn absolute_window_size(
 ) -> mlua::Result<Option<mlua::Value>> {
     if !class_is(ctx, id, "ScrollingFrame") {
         return Ok(None);
+    }
+    if parent(ctx, id).is_none() {
+        return display_vector(lua, 0., 0.).map(Some);
     }
     let disp = DisplayInfo::from_world(&ctx.borrow());
     let (box_, canvas) = with_layout_scratch(|scratch| -> Result<(Box2, [f64; 2]), String> {
@@ -5336,7 +5354,10 @@ fn absolute_content_size(
         return Ok(None);
     }
     let is_page = cls == "UIPageLayout";
-    let container = parent(ctx, id).ok_or_else(|| err("layout has no parent"))?;
+    // Roblox (checked): a layout with no parent lays out nothing.
+    let Some(container) = parent(ctx, id) else {
+        return display_vector(lua, 0., 0.).map(Some);
+    };
     let disp = DisplayInfo::from_world(&ctx.borrow());
     let (width, height) = with_layout_scratch(|scratch| -> Result<(f64, f64), String> {
         let area = box_for_scratch(ctx, &container, disp, scratch, None, 0)?;
@@ -5394,10 +5415,13 @@ fn absolute_cell_size(
     if !class_is(ctx, id, "UIGridLayout") {
         return Ok(None);
     }
-    let container = parent(ctx, id).ok_or_else(|| err("grid has no parent"))?;
     let disp = DisplayInfo::from_world(&ctx.borrow());
-    let area = with_layout_scratch(|scratch| box_for_scratch(ctx, &container, disp, scratch, None, 0))
-        .map_err(err)?;
+    // Roblox (checked): with no parent the cells are sized against an empty area.
+    let area = match parent(ctx, id) {
+        Some(container) => with_layout_scratch(|scratch| box_for_scratch(ctx, &container, disp, scratch, None, 0))
+            .map_err(err)?,
+        None => Box2 { scale: 1.0, ..Box2::default() },
+    };
     let (cw, ch) = absolute_cell_size_json(ctx, id, area);
     display_vector(lua, cw, ch).map(Some)
 }
@@ -5409,7 +5433,9 @@ fn absolute_cell_count(
     if !class_is(ctx, id, "UIGridLayout") {
         return Ok(None);
     }
-    let container = parent(ctx, id).ok_or_else(|| err("grid has no parent"))?;
+    let Some(container) = parent(ctx, id) else {
+        return display_vector(lua, 0., 0.).map(Some);
+    };
     let disp = DisplayInfo::from_world(&ctx.borrow());
     let (area, mut count) = with_layout_scratch(|scratch| -> Result<(Box2, usize), String> {
         let area = box_for_scratch(ctx, &container, disp, scratch, None, 0)?;

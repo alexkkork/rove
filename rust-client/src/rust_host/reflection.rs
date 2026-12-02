@@ -219,6 +219,136 @@ pub(super) fn property(class_name: &str, key: &str) -> Option<(Class, Property)>
     })
 }
 
+/// The capability Roblox names when a thread may not read or write a property of this
+/// security level ("lacking capability RobloxScript"; checked on a server).
+fn level_capability(level: u8) -> Option<&'static str> {
+    match level {
+        1 => Some("Plugin"),
+        2 => Some("LocalUser"),
+        3 => Some("RobloxScript"),
+        4 => Some("RobloxEngine"),
+        5 => Some("NotAccessible"),
+        6 => Some("WritePlayer"),
+        _ => None,
+    }
+}
+
+type ByName<T> = std::collections::HashMap<&'static str, Vec<(&'static str, T)>>;
+
+/// Properties scripts may not simply use, by name, with their declaring classes: those
+/// the API marks not scriptable and those that need a capability to read or write. Keyed
+/// by name so the common read (a name not in it) costs one lookup.
+fn guarded_properties() -> &'static ByName<Property> {
+    static GUARDED: OnceLock<ByName<Property>> = OnceLock::new();
+    GUARDED.get_or_init(|| {
+        let mut map = ByName::new();
+        for class in classes() {
+            for property in class.properties() {
+                if !property.scriptable()
+                    || level_capability(property.read).is_some()
+                    || level_capability(property.write).is_some()
+                {
+                    map.entry(property.name).or_insert_with(Vec::new).push((class.name, property));
+                }
+            }
+        }
+        map
+    })
+}
+
+fn in_lineage<T: Copy>(table: &ByName<T>, class_name: &str, key: &str) -> Option<T> {
+    let declared = table.get(key)?;
+    lineage(class_name).find_map(|class| {
+        declared.iter().find(|(owner, _)| *owner == class.name).map(|(_, value)| *value)
+    })
+}
+
+fn guarded(class_name: &str, key: &str) -> Option<Property> {
+    in_lineage(guarded_properties(), class_name, key)
+}
+
+/// Roblox (checked on a server): reading a property that needs a capability the thread
+/// lacks fails with `The current thread cannot read 'RobloxLocked' (lacking capability
+/// Plugin)`, even when a child has that name, and a lower-case first letter
+/// (`robloxLocked`) names the same property.
+pub(super) fn check_property_read(lua: &Lua, class_name: &str, key: &str) -> mlua::Result<()> {
+    let mut found = guarded(class_name, key);
+    if found.is_none() && key.starts_with(|c: char| c.is_ascii_lowercase()) {
+        let upper = format!("{}{}", key[..1].to_ascii_uppercase(), &key[1..]);
+        if guarded_properties().contains_key(upper.as_str()) && property(class_name, key).is_none() {
+            found = guarded(class_name, &upper);
+        }
+    }
+    let Some(property) = found.filter(Property::scriptable) else {
+        return Ok(());
+    };
+    match level_capability(property.read) {
+        Some(capability) if !super::scheduler::has_capability(lua, capability) => Err(error(format!(
+            "The current thread cannot read '{}' (lacking capability {capability})",
+            property.name
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Roblox (checked): writing a property that needs a capability the thread lacks fails
+/// with `The current thread cannot write 'RobloxLocked' (lacking capability Plugin)`.
+pub(super) fn check_property_write(lua: &Lua, class_name: &str, key: &str) -> mlua::Result<()> {
+    let Some(property) = guarded(class_name, key).filter(Property::scriptable) else {
+        return Ok(());
+    };
+    match level_capability(property.write) {
+        Some(capability) if !super::scheduler::has_capability(lua, capability) => Err(error(format!(
+            "The current thread cannot write '{}' (lacking capability {capability})",
+            property.name
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Whether Roblox's API marks this property not scriptable: a script's read of it finds a
+/// child of that name or fails with `X is not a valid member of ...` (checked).
+pub(super) fn not_scriptable(class_name: &str, key: &str) -> bool {
+    guarded(class_name, key).is_some_and(|property| !property.scriptable())
+}
+
+/// The Color3 property a BrickColor property is another view of (`BackgroundColor` of
+/// `BackgroundColor3`, `HeadColor` of `HeadColor3`): Roblox stores only the colour, and
+/// the BrickColor reads as the closest brick colour to it.
+pub(super) fn brick_color_twin(class_name: &str, key: &str) -> Option<&'static str> {
+    static TWINS: OnceLock<ByName<&'static str>> = OnceLock::new();
+    let twins = TWINS.get_or_init(|| {
+        let mut map = ByName::new();
+        for class in classes() {
+            for own in class.properties().filter(|p| p.type_name == "BrickColor") {
+                let twin = format!("{}3", own.name);
+                if let Some(twin) = class.properties().find(|p| p.name == twin && p.type_name == "Color3") {
+                    map.entry(own.name).or_insert_with(Vec::new).push((class.name, twin.name));
+                }
+            }
+        }
+        map
+    });
+    in_lineage(twins, class_name, key)
+}
+
+/// Whether the class has the legacy `Font` enum and `FontSize` beside `FontFace` and
+/// `TextSize` (TextLabel, TextButton, TextBox), which Roblox computes from those two.
+pub(super) fn derives_font(class_name: &str) -> bool {
+    static OWNERS: OnceLock<Vec<&'static str>> = OnceLock::new();
+    let owners = OWNERS.get_or_init(|| {
+        classes()
+            .iter()
+            .filter(|class| {
+                class.properties().any(|p| p.name == "Font" && p.category == Category::Enum && p.type_name == "Font")
+                    && class.properties().any(|p| p.name == "FontFace")
+            })
+            .map(|class| class.name)
+            .collect()
+    });
+    lineage(class_name).any(|class| owners.contains(&class.name))
+}
+
 /// The capability Roblox requires to call `class_name`'s method `key`, with
 /// the method name its error uses (`getDebugId` reports `GetDebugId`).
 pub(super) fn method_capability(class_name: &str, key: &str) -> Option<(&'static str, &'static str)> {

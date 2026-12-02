@@ -861,7 +861,15 @@ fn parse_camera_type(value: &Json) -> mlua::Result<i32> {
 }
 
 fn focus_frame(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<CFrameValue> {
-    match world::get_property(ctx, id, "Focus") {
+    // The client's own camera keeps Rove's starting focus until one is set; any other
+    // Camera has the class default (Roblox, checked: Instance.new("Camera").Focus is
+    // CFrame.new(0, 0, -5)).
+    let focus = match world::stored_property(ctx, id, "Focus") {
+        Some(value) => Ok(value),
+        None if current_camera(ctx).as_deref() == Some(id) => Ok(Json::Null),
+        None => world::get_property(ctx, id, "Focus"),
+    };
+    match focus {
         Ok(raw) if !raw.is_null() => {
             let val = values::from_json(lua, &raw)?;
             let Value::UserData(ud) = val else {
@@ -2375,10 +2383,18 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             return Ok(None);
         }
         camera(ctx, id)?;
-        let code = world::get_property(ctx, id, "CameraType")
-            .ok()
-            .and_then(|v| parse_camera_type(&v).ok())
-            .unwrap_or(5);
+        // The client's own camera starts in Custom; any other Camera has the class
+        // default (Roblox, checked: Instance.new("Camera").CameraType is Fixed).
+        let stored = world::stored_property(ctx, id, "CameraType");
+        let current = current_camera(ctx).as_deref() == Some(id);
+        let code = match stored {
+            Some(value) => parse_camera_type(&value).ok(),
+            None if current => Some(5),
+            None => world::get_property(ctx, id, "CameraType")
+                .ok()
+                .and_then(|v| parse_camera_type(&v).ok()),
+        }
+        .unwrap_or(5);
         values::from_json(lua, &camera_type_json(code)).map(Some)
     });
     world::register_setter(ctx, "CameraType", |lua, ctx, id, value| {

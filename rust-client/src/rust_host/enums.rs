@@ -726,6 +726,19 @@ impl EnumNameRef {
     }
 }
 
+/// Build the tables read from the pinned API dump now, while the VM is being set up.
+/// Each is parsed from disk on first use (~30 ms in all); left lazy, the first script to
+/// assign a number property paid for it mid-run, long enough to be preempted, and a frame
+/// (physics included) then ran between two halves of a script that never yields.
+pub(crate) fn warm_api_tables() {
+    let _ = catalog();
+    let _ = api_declares("Instance", "Name");
+    let _ = api_property_type("Instance", "Name");
+    let _ = api_class_exists("Instance");
+    let _ = api_class_is_service("Workspace");
+    let _ = property_enum_ref("Part", "Material");
+}
+
 /// Canonical enum name for a class property from the pinned API dump.
 pub(crate) fn property_enum_name(class: &str, key: &str) -> Option<String> {
     property_enum_ref(class, key).map(str::to_owned)

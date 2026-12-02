@@ -274,7 +274,8 @@ fn read_shape(class: &str, value: Option<&Json>) -> mlua::Result<i64> {
         "CornerWedgePart" => Ok(4),
         // A TrussPart's physical mass is its box (Roblox: volume x density).
         "Seat" | "VehicleSeat" | "TrussPart" => Ok(1),
-        "Part" | "SpawnLocation" => value
+        // Part's subclasses (SpawnLocation, FlagStand, SkateboardPlatform) take its Shape.
+        _ if world::class_chain(class).iter().any(|c| c == "Part") => value
             .and_then(|v| v.get("$enum"))
             .filter(|e| e["type"] == "PartType")
             .and_then(|e| e["value"].as_i64())

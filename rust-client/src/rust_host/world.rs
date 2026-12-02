@@ -3821,6 +3821,9 @@ fn get_property_from_entry(
             return super::sequences::closest_brick_json(&color);
         }
     }
+    if let Some(value) = derived_view(world, id, class_name, key, entry) {
+        return Ok(value);
+    }
     if let Some(node) = entry.full_node() {
         return get_property_from_node(world, id, key, node);
     }
@@ -4053,6 +4056,13 @@ fn get_property_from_node(world: &World, id: &str, key: &str, node: &Node) -> ml
             return Ok(default);
         }
     }
+    // An object made here holds Roblox's constructor default for whatever it was not given
+    // (measured on a server, see docs/property-defaults.md).
+    if !node.server_owned {
+        if let Some(value) = instance_new_default(&node.class_name, canonical_hidden_property_str(&node.class_name, key)) {
+            return Ok(value);
+        }
+    }
     if let Some(default) = client_omitted_default(
         &node.class_name,
         key,
@@ -4114,6 +4124,91 @@ fn font_enum_from_face(face: &Json) -> Option<Json> {
     enum_item_json("Font", value as i64)
 }
 
+/// A property Roblox does not store but computes from another one (checked on a
+/// server): a BrickColor twin of a Color3 (`BackgroundColor`, `TextColor`, `HeadColor`)
+/// is the closest brick colour, `Font` is the legacy font of `FontFace`, and `FontSize`
+/// is the smallest legacy size that holds `TextSize`.
+fn derived_view(
+    world: &World,
+    id: &str,
+    class: &str,
+    key: &str,
+    entry: &world_nodes::NodeEntry,
+) -> Option<Json> {
+    if let Some(twin) = super::reflection::brick_color_twin(class, key) {
+        let color = get_property_from_entry(world, id, twin, entry).ok()?;
+        return super::sequences::closest_brick_json(&color).ok();
+    }
+    match key {
+        "Font" if super::reflection::derives_font(class) => {
+            let face = get_property_from_entry(world, id, "FontFace", entry).ok()?;
+            font_enum_from_face(&face)
+        }
+        "FontSize" if super::reflection::derives_font(class) => {
+            let size = get_property_from_entry(world, id, "TextSize", entry).ok()?.as_f64()?;
+            enum_item_json("FontSize", font_size_for(size))
+        }
+        _ => None,
+    }
+}
+
+/// Legacy `Enum.FontSize` values by size, smallest first; Size42 is never chosen.
+const FONT_SIZES: [(f64, i64); 14] = [
+    (8.0, 0), (9.0, 1), (10.0, 2), (11.0, 3), (12.0, 4), (14.0, 5), (18.0, 6),
+    (24.0, 7), (28.0, 10), (32.0, 11), (36.0, 8), (48.0, 9), (60.0, 13), (96.0, 14),
+];
+
+/// Roblox (checked): the size truncated, then the smallest legacy size at least that big
+/// (13 gives Size14, 40 gives Size48, anything over 60 Size96).
+fn font_size_for(size: f64) -> i64 {
+    let size = size.trunc();
+    FONT_SIZES.iter().find(|(s, _)| *s >= size).map_or(14, |(_, v)| *v)
+}
+
+fn font_size_points(value: &Json) -> Option<f64> {
+    let item = value.get("$enum")?.get("value")?.as_i64()?;
+    FONT_SIZES.iter().find(|(_, v)| *v == item).map(|(s, _)| *s)
+        .or((item == 12).then_some(42.0))
+}
+
+/// `Font.fromEnum` of a `Font` enum item, as the FontFace it sets.
+fn font_face_from_enum(value: &Json) -> Option<Json> {
+    let item = value.get("$enum")?.get("value")?.as_u64()?;
+    let (name, weight, style) = *super::misc_values::LEGACY_FONTS.get(item as usize)?;
+    Some(json!({"$font":{"family":format!("rbxasset://fonts/families/{name}.json"),"weight":weight,"style":style}}))
+}
+
+/// The computed property `key` is the source of, and whether its change is signalled
+/// before the source's own.
+fn derived_of(class: &str, key: &str) -> Option<(String, bool)> {
+    if let Some(view) = key.strip_suffix('3') {
+        if super::reflection::brick_color_twin(class, view) == Some(key) {
+            return Some((view.to_owned(), true));
+        }
+        return None;
+    }
+    match key {
+        "FontFace" if super::reflection::derives_font(class) => Some(("Font".into(), false)),
+        "TextSize" if super::reflection::derives_font(class) => Some(("FontSize".into(), false)),
+        _ => None,
+    }
+}
+
+/// A write of a computed property goes to the property it is computed from.
+fn derived_write(class: &str, key: &str, value: &Json) -> mlua::Result<Option<(&'static str, Json)>> {
+    if let Some(twin) = super::reflection::brick_color_twin(class, key) {
+        return Ok(Some((twin, super::sequences::brick_color3_json(value)?)));
+    }
+    if !super::reflection::derives_font(class) {
+        return Ok(None);
+    }
+    Ok(match key {
+        "Font" => font_face_from_enum(value).map(|face| ("FontFace", face)),
+        "FontSize" => font_size_points(value).map(|size| ("TextSize", json!(size))),
+        _ => None,
+    })
+}
+
 fn enum_item_json(enum_type: &str, value: i64) -> Option<Json> {
     let name = super::enums::catalog_items(enum_type)?
         .into_iter()
@@ -4137,10 +4232,34 @@ fn not_replicated_default(class: &str, key: &str, face: impl FnOnce() -> Option<
 }
 
 pub(crate) fn instance_new_default(class: &str, key: &str) -> Option<Json> {
+    // Physics state Rove computes (assembly motion and mass, pose): a fixed
+    // default here would shadow the live value for parts scripts create.
+    if matches!(
+        key,
+        "AssemblyLinearVelocity" | "AssemblyAngularVelocity" | "AssemblyCenterOfMass" | "AssemblyMass"
+            | "AssemblyRootPart" | "Velocity" | "RotVelocity" | "Mass" | "CenterOfMass"
+    ) {
+        return None;
+    }
     let index = INSTANCE_NEW_DEFAULTS
         .binary_search_by(|(c, k, _)| (*c, *k).cmp(&(class, key)))
         .ok()?;
-    serde_json::from_str(INSTANCE_NEW_DEFAULTS[index].2).ok()
+    let mut value: Json = serde_json::from_str(INSTANCE_NEW_DEFAULTS[index].2).ok()?;
+    // The measured table keeps enums as type + value; engine code reads
+    // `/$enum/name` too (camera projection, physics modes, ...), so add it.
+    if let Some(item) = value.get_mut("$enum").and_then(Json::as_object_mut) {
+        if !item.contains_key("name") {
+            let (Some(kind), Some(number)) = (item.get("type").and_then(Json::as_str), item.get("value").and_then(Json::as_i64)) else {
+                return Some(value);
+            };
+            if let Some((name, _)) = super::enums::catalog_items(kind)
+                .and_then(|items| items.into_iter().find(|(_, v)| i64::from(*v) == number))
+            {
+                item.insert("name".into(), json!(name));
+            }
+        }
+    }
+    Some(value)
 }
 
 /// Last resort when a script reads a property Rove has no value for: an
@@ -4338,7 +4457,10 @@ fn client_omitted_default(class: &str, key: &str, complete: bool, local: bool) -
         return match key {
             "CreatorType" => Some(json!({"$enum":{"type":"CreatorType","name":"User","value":0}})),
             "CreatorId" => Some(json!(0)),
-            "PlaceId" | "GameId" | "PlaceVersion" => Some(json!(0)),
+            // The joined server's place and universe (0 offline, as in Studio).
+            "PlaceId" => Some(json!(crate::session_control::place_ids().map_or(0, |p| p.0))),
+            "GameId" => Some(json!(crate::session_control::place_ids().map_or(0, |p| p.1))),
+            "PlaceVersion" => Some(json!(0)),
             "Genre" => Some(json!({"$enum":{"type":"Genre","name":"All","value":1}})),
             _ => None,
         };
@@ -4871,6 +4993,17 @@ fn set_property_value(
     key: &str,
     value: Json,
 ) -> mlua::Result<()> {
+    set_property_value_watched(lua, ctx, id, key, value, true)
+}
+
+fn set_property_value_watched(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    key: &str,
+    value: Json,
+    watch_derived: bool,
+) -> mlua::Result<()> {
     if key == "BrickColor" && is_a(ctx, id, "BasePart") {
         return set_property(
             lua,
@@ -4880,6 +5013,29 @@ fn set_property_value(
             super::sequences::brick_color_json(&value)?,
         );
     }
+    let class = ctx.borrow().nodes.class_name(id).map(str::to_owned);
+    if let Some((twin, source)) = class.as_deref().map(|class| derived_write(class, key, &value)).transpose()?.flatten() {
+        // Roblox (checked): `BorderColor = Black` signals BorderColor and then
+        // BorderColor3; `Font = Arcade` signals FontFace and then Font when it changed.
+        if twin.ends_with("Color3") {
+            emit_property_changed(lua, ctx, id, key)?;
+            return set_property_value_watched(lua, ctx, id, twin, source, false);
+        }
+        return set_property(lua, ctx, id, twin, source);
+    }
+    // Roblox (checked) signals a computed view of this property with it: a BrickColor
+    // twin just before its colour, Font and FontSize just after FontFace and TextSize.
+    let derived = class.as_deref().filter(|_| watch_derived).and_then(|class| derived_of(class, key));
+    let derived = match derived {
+        Some((name, first))
+            if super::signals::has_receivers(lua, ctx, id, "Changed")?
+                || super::signals::has_receivers(lua, ctx, id, &format!("property:{name}"))? =>
+        {
+            let before = get_property(ctx, id, &name).ok();
+            Some((name, first, before))
+        }
+        _ => None,
+    };
     let part_color = key == "Color" && is_a(ctx, id, "BasePart");
     if part_color {
         super::sequences::color_json(&value)?;
@@ -5042,10 +5198,20 @@ fn set_property_value(
     if key == "CurrentCamera" {
         super::camera::refresh(lua, ctx)?;
     }
+    let derived_changed = |lua: &Lua, first: bool| -> mlua::Result<()> {
+        if let Some((name, at_first, before)) = &derived {
+            if *at_first == first && get_property(ctx, id, name).ok() != *before {
+                emit_property_changed(lua, ctx, id, name)?;
+            }
+        }
+        Ok(())
+    };
     if character_property {
         super::player_lifecycle::local_character(lua, ctx, id, old_value.as_ref(), &value)?;
     } else if changed && key != "Parent" {
+        derived_changed(lua, true)?;
         emit_property_changed(lua, ctx, id, key)?;
+        derived_changed(lua, false)?;
     }
     if watch_brick {
         let new_brick = super::sequences::closest_brick_json(&value)?;
@@ -5537,13 +5703,28 @@ fn creatable_description(lua: &Lua, class: &str) -> mlua::Result<&'static Json> 
             "The current thread cannot create 'Player' (lacking capability WritePlayer)".into(),
         ));
     }
-    (if class == "Player" {
+    let description = if class == "Player" {
         Some(local_player_constructor())
     } else {
         constructor_class(class)
-    })
-    .filter(|v| v.get("creatable").and_then(Json::as_bool) == Some(true))
-    .ok_or_else(|| mlua::Error::RuntimeError(format!("Unable to create an Instance of type \"{class}\"")))
+    };
+    // Roblox (checked on a server) names the capability some classes need, and refuses a
+    // few outright to all but its own scripts.
+    if let Some(desc) = description {
+        if let Some(capability) = desc.get("create_capability").and_then(Json::as_str) {
+            if !super::scheduler::has_capability(lua, capability) {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "The current thread cannot create '{class}' (lacking capability {capability})"
+                )));
+            }
+        }
+        if let Some(message) = desc.get("create_error").and_then(Json::as_str) {
+            return Err(mlua::Error::RuntimeError(message.to_owned()));
+        }
+    }
+    description
+        .filter(|v| v.get("creatable").and_then(Json::as_bool) == Some(true))
+        .ok_or_else(|| mlua::Error::RuntimeError(format!("Unable to create an Instance of type \"{class}\"")))
 }
 
 fn create_initialized_instance(
@@ -5844,6 +6025,24 @@ fn local_service_supported(class: &str) -> bool {
             | "StarterPlayer"
             | "StarterGui"
             | "StarterPack"
+            // More services Roblox hands out on first GetService (checked on a
+            // server; ControllerService is the client's gamepad service).
+            | "ControllerService"
+            | "AdService"
+            | "ChangeHistoryService"
+            | "KeyboardService"
+            | "MouseService"
+            | "TouchInputService"
+            | "NotificationService"
+            | "PermissionsService"
+            | "PointsService"
+            | "FriendService"
+            | "GamePassService"
+            | "VideoService"
+            | "StylingService"
+            | "UIDragDetectorService"
+            | "TimerService"
+            | "PlayerViewService"
     )
 }
 
@@ -6177,16 +6376,14 @@ fn is_archivable(ctx: &WorldRef, id: &str) -> mlua::Result<bool> {
                 .class_name(id)
                 .map(interned_or_owned_class)
                 .unwrap_or_default();
-            constructor_class(&class)
+            // Archivable is true unless something set it false: Roblox's
+            // default for every class, including ones scripts can't create.
+            Ok(constructor_class(&class)
                 .and_then(|c| c.get("properties"))
                 .and_then(|props| props.get("Archivable"))
                 .and_then(|p| p.get("value"))
                 .and_then(Json::as_bool)
-                .ok_or_else(|| {
-                    mlua::Error::RuntimeError(
-                        "Archivable is unavailable; cannot faithfully clone this instance".into(),
-                    )
-                })
+                .unwrap_or(true))
         }
     }
 }
@@ -6936,11 +7133,7 @@ impl UserData for InstanceHandle {
                 let entry_opt = world.nodes.entry(&this.id);
                 let node_class = entry_opt.map_or("", world_nodes::NodeEntry::class_name);
                 let key = canonical_member(node_class, raw_key);
-                if key == "DataCost" && !super::scheduler::has_capability(lua, "LocalUser") {
-                    return Err(mlua::Error::RuntimeError(
-                        "DataCost: lacking capability LocalUser".into(),
-                    ));
-                }
+                super::reflection::check_property_read(lua, node_class, key)?;
                 if key == "WaitForChild" {
                     drop(world);
                     return Ok(Value::Function(child_wait_function(lua)?));
@@ -6976,6 +7169,20 @@ impl UserData for InstanceHandle {
                     IndexStep::Workspace(id)
                 } else if node_class == "DataModel" && local_service_supported(key) {
                     IndexStep::ClientService(key)
+                } else if super::reflection::not_scriptable(node_class, key)
+                    && !super::instance_helpers::made_scriptable(lua, &ctx, &this.id, key)
+                {
+                    // Roblox (checked): a property its API marks not scriptable is no
+                    // member for a script; the read finds a child of that name or fails.
+                    match child_for_index(&world, &this.id, key) {
+                        Some(id) => IndexStep::Child(id),
+                        None => {
+                            let name = instance_full_name(&world, &this.id).unwrap_or_else(|_| node_class.to_owned());
+                            IndexStep::PropertyErr(mlua::Error::RuntimeError(format!(
+                                "{raw_key} is not a valid member of {node_class} \"{name}\""
+                            )))
+                        }
+                    }
                 } else {
                     let getters = world.getters.get(key).cloned();
                     let keyed_getters = world
@@ -6997,7 +7204,7 @@ impl UserData for InstanceHandle {
                             getters,
                             keyed_getters,
                         }
-                    } else if is_signal_name(key)
+                    } else if (is_signal_name(key) && super::reflection::property(node_class, key).is_none())
                         || received_event_signature_in_world(&world, node_class, key)
                         || api_event(node_class, key)
                     {
@@ -7171,7 +7378,7 @@ impl UserData for InstanceHandle {
                             }
                         }
                     }
-                    if is_signal_name(key) {
+                    if is_signal_name(key) && super::reflection::property(&class, key).is_none() {
                         return super::signals::signal(lua, &ctx, &this.id, key);
                     }
                     let property_key = canonical_hidden_property_str(&class, key);
@@ -8887,13 +9094,21 @@ fn lower_case_member_read(lua: &Lua, this: &InstanceHandle, key: &str, error: ml
     let declared = {
         let world = ctx.borrow();
         let class = world.nodes.class_name(&this.id).unwrap_or_default().to_owned();
-        !class.is_empty() && class_chain(&class).iter().any(|c| super::enums::api_declares(c, &upper))
+        // Not for a property scripts cannot use: its read would find a child by that name.
+        !class.is_empty()
+            && class_chain(&class).iter().any(|c| super::enums::api_declares(c, &upper))
+            && !super::reflection::not_scriptable(&class, &upper)
     };
     if !declared {
         return Err(error);
     }
     let Ok(Value::UserData(handle)) = instance(lua, &ctx, &this.id) else { return Err(error) };
-    let Ok(value) = handle.get::<Value>(upper.as_str()) else { return Err(error) };
+    let value = match handle.get::<Value>(upper.as_str()) {
+        Ok(value) => value,
+        // Reading a callback member fails the same way under either spelling.
+        Err(e) if e.to_string().contains("is a callback member of") => return Err(e),
+        Err(_) => return Err(error),
+    };
     distinct_alias(lua, value, key)
 }
 
@@ -8930,8 +9145,11 @@ fn roblox_member_error(this: &InstanceHandle, key: &str, error: mlua::Error) -> 
     let Ok(ctx) = this.ctx() else { return error };
     let world = ctx.borrow();
     let class = world.nodes.class_name(&this.id).unwrap_or_default().to_owned();
+    // A declared property scripts can't read (MaterialService.PlasticName)
+    // is "not a valid member" to scripts on Roblox (checked), like an unknown name.
+    let unscriptable = super::reflection::property(&class, key).is_some_and(|(_, p)| !p.scriptable());
     if class.is_empty()
-        || class_chain(&class).iter().any(|c| super::enums::api_declares(c, key))
+        || (!unscriptable && class_chain(&class).iter().any(|c| super::enums::api_declares(c, key)))
     {
         return error;
     }
@@ -8963,6 +9181,19 @@ fn check_roblox_assignment(
     let declared = chain
         .iter()
         .any(|c| super::enums::api_declares(c, raw_key) || super::enums::api_declares(c, key));
+    // Roblox (checked): a property its API marks not scriptable is no member for a
+    // script's write either, and a secured one needs its capability.
+    if declared
+        && super::reflection::not_scriptable(class, key)
+        && !super::instance_helpers::made_scriptable(lua, ctx, id, key)
+    {
+        let world = ctx.borrow();
+        let name = instance_full_name(&world, id).unwrap_or_else(|_| class.to_owned());
+        return Err(mlua::Error::RuntimeError(format!(
+            "{raw_key} is not a valid member of {class} \"{name}\""
+        )));
+    }
+    super::reflection::check_property_write(lua, class, key)?;
     if !declared {
         // Rove-registered members (compat setters) count as known.
         let world = ctx.borrow();

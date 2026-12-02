@@ -542,6 +542,15 @@ pub(crate) fn brick_color_json(value: &Json) -> Result<Json> {
         .ok_or_else(|| err("BrickColor requires a valid BrickColor"))?;
     Ok(json!({"$color3":[entry.r as f64/255.,entry.g as f64/255.,entry.b as f64/255.]}))
 }
+/// `BrickColor.Color` as JSON: Roblox (checked) scales each channel by the float 1/255,
+/// so Bright red's red reads 0.76862752437591553 (a part's Color takes 196/255 instead).
+pub(crate) fn brick_color3_json(value: &Json) -> Result<Json> {
+    let entry = value.get("$brickcolor").and_then(Json::as_i64)
+        .and_then(|n| i32::try_from(n).ok()).and_then(brick_entry)
+        .ok_or_else(|| err("BrickColor requires a valid BrickColor"))?;
+    let channel = |c| f64::from(f32::from(c) * (1.0f32 / 255.0));
+    Ok(json!({"$color3":[channel(entry.r),channel(entry.g),channel(entry.b)]}))
+}
 fn brick_palette() -> &'static [i32] {
     BRICK_PALETTE
 }

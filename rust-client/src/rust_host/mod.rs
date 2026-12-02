@@ -65,6 +65,7 @@ mod script_bytes;
 mod decompile_binding;
 mod reflected_signals;
 mod reflection;
+mod callback_members;
 mod method_security;
 mod encoding_service;
 mod saved_properties;
@@ -84,6 +85,7 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
     errors::install(lua)?;
     integrity::install(lua)?;
     enums::install(lua)?;
+    enums::warm_api_tables();
     numeric::install(lua)?;
     cframe::install(lua)?;
     closures::install(lua)?;
@@ -97,6 +99,7 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
     frame_phases::install_world(ctx);
     curves::install(ctx);
     bindables::install(lua, ctx)?;
+    callback_members::install(lua, ctx)?;
     misc_values::install(lua, ctx)?;
     geometry::install(lua, ctx)?;
     movement::install(lua, ctx)?;
