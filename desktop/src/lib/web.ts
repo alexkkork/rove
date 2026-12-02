@@ -8,7 +8,14 @@
 
 import { keepHwid, readKeptHwid } from "./hwid";
 
-const API = (import.meta.env.VITE_ROVE_API as string | undefined)?.replace(/\/$/, "") ?? "";
+const BUILT_API = (import.meta.env.VITE_ROVE_API as string | undefined)?.replace(/\/$/, "") ?? "";
+/** Rove's server. A page can point the app at another one at run time
+ *  (rovesource.vercel.app/play sets `window.__ROVE_API__` to its private,
+ *  signed-in server and refreshes it as its pass renews). */
+function api(): string {
+  const runtime = (globalThis as { __ROVE_API__?: unknown }).__ROVE_API__;
+  return typeof runtime === "string" && runtime ? runtime.replace(/\/$/, "") : BUILT_API;
+}
 const SESSION_KEY = "rove:web:session";
 const COOKIES_KEY = "rove:web:cookies";
 const SETTINGS_KEY = "rove:web:settings";
@@ -54,7 +61,7 @@ let session: string | null = load<string | null>(SESSION_KEY, null);
 let starting: Promise<string> | null = null;
 
 async function post(path: string, body: unknown, sid?: string): Promise<Response> {
-  return fetch(`${API}${path}`, {
+  return fetch(`${api()}${path}`, {
     method: "POST",
     headers: { "content-type": "application/json", ...(sid ? { "x-rove-session": sid } : {}) },
     body: JSON.stringify(body ?? {}),
@@ -167,8 +174,8 @@ let socket: WebSocket | null = null;
 let backoff = 800;
 
 function connect() {
-  if (socket || !API) return;
-  const ws = new WebSocket(API.replace(/^http/, "ws") + "/api/events");
+  if (socket || !api()) return;
+  const ws = new WebSocket(api().replace(/^http/, "ws") + "/api/events");
   socket = ws;
   ws.onopen = async () => {
     try {
@@ -233,7 +240,7 @@ export async function webForget() {
 
 async function fileRequest(path: string, init: (sid: string) => RequestInit, retried = false): Promise<Response> {
   const sid = await ensureSession();
-  const r = await fetch(`${API}${path}`, init(sid));
+  const r = await fetch(`${api()}${path}`, init(sid));
   if (r.status === 401 && !retried) {
     session = null;
     await startSession();
