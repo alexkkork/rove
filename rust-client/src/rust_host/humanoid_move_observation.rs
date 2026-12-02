@@ -38,8 +38,11 @@ pub(super) fn apply(lua: &Lua, ctx: &WorldRef, id: &str, input: [f64; 3], sequen
         .is_none_or(|old| !world::attribute_value_eq(&old, &next));
     world::set_engine_property(ctx, id, "__HumanoidMoveInput", json!(input), None)?;
     world::set_engine_property(ctx, id, "__HumanoidMoveSequence", json!(sequence), None)?;
-    world::set_engine_property(ctx, id, "MoveDirection", next, None)?;
-    if changed { world::emit_property_changed_direct(lua, ctx, id, "MoveDirection")?; }
+    world::set_engine_property(ctx, id, "MoveDirection", next.clone(), None)?;
+    if changed {
+        world::emit_property_changed_direct(lua, ctx, id, "MoveDirection")?;
+        crate::rust_host::client_replication::move_direction(ctx, id, &next);
+    }
     Ok(())
 }
 

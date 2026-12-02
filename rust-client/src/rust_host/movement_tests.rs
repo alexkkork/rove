@@ -738,3 +738,21 @@ fn local_humanoid_facing_writes_reach_the_predictor() {
     let stored: bool = lua.load("return game:GetService('Players'):FindFirstChild('LocalPlayer').Character.Humanoid.AutoRotate").eval().unwrap();
     assert!(stored);
 }
+
+#[test]
+fn physics_feedback_replicates_state_and_move_direction_and_takeoff_clears_jump() {
+    let (lua, world) = runtime();
+    lua.load("local h=game:GetService('Players'):FindFirstChild('LocalPlayer').Character:FindFirstChildOfClass('Humanoid'); h.Jump=true").exec().unwrap();
+    let feedback = |state: i32, name: &str, sequence: u64| json!({"humanoid_id":"hum","state":{"name":name,"value":state},
+        "running_speed":16.0,"move_input":[0.0,0.0,-1.0],"move_sequence":sequence});
+    super::apply_physics_feedback(&lua, &world, &feedback(8, "Running", 1)).unwrap();
+    super::apply_physics_feedback(&lua, &world, &feedback(3, "Jumping", 2)).unwrap();
+    // Roblox clears Jump when the humanoid takes off.
+    assert_eq!(world::get_property(&world, "hum", "Jump").unwrap(), json!(false));
+    let rows: Vec<serde_json::Value> = world.borrow().effects["remote_server_events"].as_array().unwrap()
+        .iter().filter(|r| r.get("property").is_some()).cloned().collect();
+    let value = |p: &str| rows.iter().find(|r| r["property"] == p).map(|r| r["value"].clone());
+    assert_eq!(value("NetworkHumanoidState"), Some(json!(3)));
+    assert_eq!(value("JumpReplicate"), Some(json!(false)));
+    assert_eq!(value("MoveDirectionInternal"), Some(json!({"$vector3":[0.0,0.0,-1.0]})));
+}

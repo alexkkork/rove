@@ -907,6 +907,8 @@ struct ReceivedWorld {
     skip_decode_errors: bool,
     metadata: u64,
     property_acks: PropertyAcknowledgments,
+    client_property_versions: rove_client_core::client_properties::ClientPropertyVersions,
+    client_properties_sent: u64,
     simulation_clock: SimulationStepClock,
     ready_property_ack: Option<PreparedPropertyAcks>,
     streaming_ready_sent: bool,
@@ -1005,6 +1007,8 @@ impl ReceivedWorld {
             skip_decode_errors: false,
             metadata: 0,
             property_acks: PropertyAcknowledgments::new(),
+            client_property_versions: Default::default(),
+            client_properties_sent: 0,
             simulation_clock: SimulationStepClock::new(),
             ready_property_ack: None,
             streaming_ready_sent: false,
@@ -1527,6 +1531,8 @@ impl ReceivedWorld {
                 self.simulation_clock.step,
             )
             .map_err(|_| "property-acknowledgement-rejected")?;
+        self.client_property_versions
+            .observe(schema, &view, &entry.value.property_changes);
         self.ready_property_ack = self
             .property_acks
             .prepare(&view)
@@ -1762,6 +1768,23 @@ impl ReceivedWorld {
                 }
                 if let Some(touch) = event.get("touch") {
                     contacts.push(touch_request(touch, &view, scope, &self.rpc_class_parents)?);
+                } else if let Some(property) = event.get("property").and_then(Value::as_str) {
+                    // The local Humanoid's own client-replicated properties. One
+                    // whose Humanoid already left, or that this server's schema
+                    // lacks, is dropped like the engine would.
+                    let Some(node) = event.get("node").and_then(Value::as_str) else { continue };
+                    let version = self.client_property_versions.take(node, property);
+                    let Ok(payload) = rove_client_core::client_properties::encode_change(
+                        schema, &view, node, property, &event["value"], version,
+                    ) else {
+                        continue;
+                    };
+                    self.client_properties_sent += 1;
+                    self.ready_rpc_outbound.push(EncodedRpcPacket {
+                        channel: 1,
+                        kind: RpcOutboundKind::ServerEvent,
+                        payload,
+                    });
                 } else if event.get("event").is_some() {
                     let signal = reflected_signal_from_value(&event)?;
                     let encoded =
@@ -2145,6 +2168,7 @@ impl ReceivedWorld {
             "unconsumed_receipts":{"remote_events":self.events,"streaming_regions":self.regions,
                 "property_acknowledgements":self.property_acks.report()["pending"],"metadata":self.metadata}});
         report["last_physics_warning"] = json!(self.last_physics_warning);
+        report["client_property_changes_sent"] = json!(self.client_properties_sent);
         report["physics_warnings"] = json!(self.physics_warnings);
         report["remote_client_callback_successes"] = json!(self.remote_client_callback_successes);
         report["remote_client_callback_errors"] = json!(self.remote_client_callback_errors);

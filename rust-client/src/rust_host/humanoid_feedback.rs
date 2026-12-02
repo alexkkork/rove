@@ -176,6 +176,16 @@ fn commit(lua: &Lua, ctx: &WorldRef, o: &Observation<'_>) -> mlua::Result<()> {
     if let Some(state) = o.state {
         humanoid_state::emit(lua, ctx, o.id, o.old_state, state)?;
     }
+    // The jump consumes Jump: Roblox clears it when the humanoid takes off (a
+    // script's `Jump = true` jumps once; the PlayerModule sets it again each
+    // frame the key is held), and the client replicates the false as well.
+    if o.state == Some(3)
+        && o.old_state != Some(3)
+        && property(ctx, o.id, "Jump").ok().and_then(|v| v.as_bool()) == Some(true)
+    {
+        world::set_property(lua, ctx, o.id, "Jump", json!(false))?;
+        crate::rust_host::client_replication::jump(ctx, o.id, false);
+    }
     // Running fires when the speed changes and, like Roblox, whenever the
     // humanoid enters the Running state (landing at speed 0 after a jump),
     // which is what returns the Animate script from its fall pose.

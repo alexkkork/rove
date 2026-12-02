@@ -251,6 +251,22 @@ pub fn encode_reflected_signal(
     Ok(payload)
 }
 
+/// A compressed PropertyValue of the received schema's `type_id`, as the
+/// client writes it in a property change (the same encoding as a reflected
+/// signal argument of that type).
+pub(crate) fn typed_property_value(
+    schema: &Schema,
+    type_id: u8,
+    value: &Value,
+    view: &WorldView,
+) -> Result<Vec<u8>, RpcError> {
+    typed_signal_value(schema, type_id, value, view)
+}
+
+pub(crate) fn encode_guid(node: &str) -> Result<Vec<u8>, RpcError> {
+    guid(Some(parse_guid(node)?)).map_err(|e| RpcError::Invalid(e.to_string()))
+}
+
 fn typed_signal_value(
     schema: &Schema,
     type_id: u8,

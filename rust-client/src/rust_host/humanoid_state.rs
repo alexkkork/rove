@@ -64,6 +64,9 @@ pub(super) fn emit(
     old: Option<i32>,
     next: i32,
 ) -> mlua::Result<()> {
+    if old != Some(next) {
+        super::client_replication::state(ctx, id, next);
+    }
     let Some(old) = old.filter(|old| *old != next) else {
         return Ok(());
     };

@@ -918,6 +918,9 @@ fn set_humanoid_pose_bool(
     };
     let was = world::get_property(ctx, id, key).ok().and_then(|v| v.as_bool()).unwrap_or(false);
     world::set_property(lua, ctx, id, key, json!(value))?;
+    if key == "Sit" && was != value {
+        super::client_replication::sit(ctx, id, value);
+    }
     // Sitting is a Humanoid state change: Seated, StateChanged and the
     // Animate script's sit pose follow at once, as in Roblox.
     if key == "Sit" && was != value {
@@ -1019,6 +1022,7 @@ fn set_humanoid_jump(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> mlua:
     let previous = world::get_property(ctx, id, "Jump").ok();
     if previous.as_ref().and_then(Json::as_bool) != Some(requested) {
         world::set_property(lua, ctx, id, "Jump", json!(requested))?;
+        super::client_replication::jump(ctx, id, requested);
     }
     if requested {
         let mut settings = Json::Object(Default::default());
@@ -1087,14 +1091,24 @@ fn humanoid_equip_tool(
     let Some(character) = ctx.borrow().nodes.live_parent(id) else {
         return Ok(MultiValue::new());
     };
+    // A tool lying in the Workspace is picked up by the server
+    // (Humanoid.ServerEquipTool); any other tool the client moves itself and
+    // replicates the Parent change (RobloxPlayer EquipTool, sub_10307F11C).
+    let in_workspace = ctx.borrow().nodes.get(&tool_id).is_some_and(|tool| tool.server_owned)
+        && ctx.borrow().nodes.live_parent(&tool_id).is_some_and(|parent| world::is_a(ctx, &parent, "Workspace"));
+    if in_workspace && super::client_replication::server_equip_tool(ctx, id, &tool_id) {
+        return Ok(MultiValue::new());
+    }
     if let Some(backpack) = find_player_backpack_for_character(ctx, &character) {
         for child in world::children(ctx, &character) {
             if child != tool_id && world::is_a(ctx, &child, "Tool") {
                 world::set_property(lua, ctx, &child, "Parent", json!({"$ref": backpack}))?;
+                super::client_replication::tool_parent(ctx, &child, &backpack);
             }
         }
     }
     world::set_property(lua, ctx, &tool_id, "Parent", json!({"$ref": character}))?;
+    super::client_replication::tool_parent(ctx, &tool_id, &character);
     Ok(MultiValue::new())
 }
 
@@ -1118,6 +1132,9 @@ fn humanoid_unequip_tools(
     for child in world::children(ctx, &character) {
         if world::is_a(ctx, &child, "Tool") {
             world::set_property(lua, ctx, &child, "Parent", dest.clone())?;
+            if let Some(backpack) = dest.get("$ref").and_then(Json::as_str) {
+                super::client_replication::tool_parent(ctx, &child, backpack);
+            }
         }
     }
     Ok(MultiValue::new())
@@ -1398,6 +1415,7 @@ fn tool_activate(
         .unwrap_or(true);
     if enabled {
         super::signals::fire(lua, ctx, id, "Activated", MultiValue::new())?;
+        super::client_replication::tool_event(ctx, id, "Activated");
     }
     Ok(MultiValue::new())
 }
@@ -1416,6 +1434,7 @@ fn tool_deactivate(
     }
     if ctx.borrow().nodes.is_live(id) {
         super::signals::fire(lua, ctx, id, "Deactivated", MultiValue::new())?;
+        super::client_replication::tool_event(ctx, id, "Deactivated");
     }
     Ok(MultiValue::new())
 }

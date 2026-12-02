@@ -27,6 +27,7 @@ pub mod host_io_bindings;
 pub(crate) mod hierarchy_events;
 pub(crate) mod humanoid_health;
 pub(crate) mod humanoid_state;
+pub(crate) mod client_replication;
 pub mod idle;
 pub mod input;
 pub mod instance_cache;

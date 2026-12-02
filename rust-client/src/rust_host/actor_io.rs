@@ -270,8 +270,11 @@ impl ActorIoRouter {
             let mut deferred_calls = Vec::new();
 
             for event in source_events {
+                // RemoteEvent rows carry arguments; client-replicated property
+                // rows (Humanoid state, MoveDirection) carry a property name.
                 if event.get("node").and_then(Json::as_str).is_none()
-                    || !event.get("arguments").is_some_and(Json::is_array)
+                    || !(event.get("arguments").is_some_and(Json::is_array)
+                        || event.get("property").is_some_and(Json::is_string))
                 {
                     return Err(mlua::Error::RuntimeError(
                         "malformed Actor RemoteEvent row".into(),
