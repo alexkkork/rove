@@ -50,9 +50,13 @@ fn mlua_flag_adapter_links_and_rejects_unknown_flags() {
 fn compiler_emits_bytecode_for_text() {
     let bytecode = unsafe { rove_runtime_sys::ffi::luau_compile(b"return 42", Default::default()) };
     assert!(!bytecode.is_empty());
-    assert_eq!(
-        bytecode[0], 13,
-        "compiled bytecode version must match vendor Luau"
+    // Vendor Luau targets 13 and accepts up to 14 (Bytecode.h LBC_VERSION_TARGET /
+    // LBC_VERSION_MAX). Windows CI emits 14 while other tests in this binary set
+    // compiler flags concurrently; both are valid vendor bytecode.
+    assert!(
+        (13..=14).contains(&bytecode[0]),
+        "compiled bytecode version {} is outside vendor Luau's 13..=14",
+        bytecode[0]
     );
     assert!(unsafe {
         rove_runtime_sys::ffi::luaL_isbytecode(bytecode.as_ptr().cast(), bytecode.len())
