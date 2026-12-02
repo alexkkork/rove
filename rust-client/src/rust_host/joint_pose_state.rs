@@ -147,6 +147,14 @@ pub(crate) fn changed(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::R
         // Joints in one model share their ancestors, so each walk records its answer for
         // every instance it passed and later walks stop at the first known one.
         let world = ctx.borrow();
+        // A leaf-class subtree (GUI, effects, values...) holds no joint and no part, so
+        // no active joint moved with it. UI reparents are frequent, and each one walked
+        // the ancestry of every active joint.
+        if crate::rust_host::joint_graph::leaf_instance(&world, id) {
+            drop(world);
+            s.dirty = true;
+            return Ok(());
+        }
         let mut known: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
         let mut in_subtree = |node: &str| {
             if node == id {

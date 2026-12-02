@@ -75,6 +75,7 @@ pub(super) fn prepare(
         return Err(err("joint pose batch exceeds 4096 joints"));
     }
     let mut roots = HashSet::new();
+    let mut assembly_roots = HashMap::new();
     for edge in &graph.edges {
         if !edits.contains_key(&edge.id) {
             continue;
@@ -85,7 +86,7 @@ pub(super) fn prepare(
         if edge.active {
             roots.insert(
                 graph
-                    .root(ctx, edge.a.as_deref().unwrap())?
+                    .root_memoized(ctx, edge.a.as_deref().unwrap(), &mut assembly_roots)?
                     .ok_or_else(|| err("joint root is unavailable"))?,
             );
         }

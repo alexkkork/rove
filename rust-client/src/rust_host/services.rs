@@ -920,6 +920,13 @@ fn change_tag(lua: &Lua, ctx: &WorldRef, id: &str, tag: &str, add: bool) -> mlua
     Ok(())
 }
 
+/// `GetTagged` answers for one world at one node-map epoch.
+#[derive(Default)]
+struct TaggedCache {
+    key: (usize, u64),
+    tags: HashMap<String, Rc<[String]>>,
+}
+
 fn collection_method(
     lua: &Lua,
     ctx: &WorldRef,
@@ -989,20 +996,40 @@ fn collection_method(
                 return Err(mlua::Error::RuntimeError("GetTagged expects a tag".into()));
             }
             let tag = tag_arg(lua, &values[0], 1, 1)?;
-            let tagged: Vec<String> = {
+            let tagged: Rc<[String]> = {
                 let world = ctx.borrow();
-                if let Some(root) = world.nodes.first_live_id_of_class("DataModel") {
-                    world
-                        .nodes
-                        .live_ids_with_tag(&tag)
-                        .filter(|node_id| {
-                            node_tags_known(&world, node_id)
-                                && is_in_datamodel_with_root(&world, node_id, &root)
-                        })
-                        .map(str::to_owned)
-                        .collect()
-                } else {
-                    Vec::new()
+                // Answers are reused while the node map is unchanged (its epoch moves on
+                // every node mutation, local or received); each call was a pass over
+                // every record, and games call GetTagged in loops while loading.
+                let key = (Rc::as_ptr(ctx) as usize, world.nodes.epoch());
+                let cached = lua.app_data_ref::<TaggedCache>().and_then(|cache| {
+                    (cache.key == key).then(|| cache.tags.get(&tag).cloned()).flatten()
+                });
+                match cached {
+                    Some(ids) => ids,
+                    None => {
+                        let ids: Rc<[String]> = if let Some(root) = world.nodes.first_live_id_of_class("DataModel") {
+                            world
+                                .nodes
+                                .live_ids_with_tag(&tag)
+                                .filter(|node_id| {
+                                    node_tags_known(&world, node_id)
+                                        && is_in_datamodel_with_root(&world, node_id, &root)
+                                })
+                                .map(str::to_owned)
+                                .collect()
+                        } else {
+                            Rc::from(Vec::new())
+                        };
+                        let mut cache = lua.remove_app_data::<TaggedCache>().unwrap_or_default();
+                        if cache.key != key || cache.tags.len() >= 64 {
+                            cache.key = key;
+                            cache.tags.clear();
+                        }
+                        cache.tags.insert(tag.clone(), ids.clone());
+                        lua.set_app_data(cache);
+                        ids
+                    }
                 }
             };
             let table = lua.create_table_with_capacity(tagged.len(), 0)?;

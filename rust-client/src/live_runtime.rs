@@ -2104,6 +2104,7 @@ fn vm_loop(
     let mut sequence = 0u64;
     let mut shared_drain = SharedDrainBudget::default();
     let mut stage_timings = std::collections::BTreeMap::<&'static str, crate::stage_timing::StageTiming>::new();
+    let mut milestones = crate::stage_timing::Milestones::default();
     let result = (|| -> Result<(), String> {
         while let Some(batch) = queue.next_queued_with_wait(
             vm.as_ref()
@@ -2188,12 +2189,21 @@ fn vm_loop(
                 ready = snapshot["initial_replication_complete"] == true;
                 bound = snapshot["local_player"].is_string();
                 sequence = snapshot["sequence"].as_u64().unwrap_or(0);
+                milestones.mark("vm_initialized");
+                if ready {
+                    milestones.mark("vm_initial_replication_complete");
+                }
+                let stage = Instant::now();
                 vm = Some(Runtime::with_animation_backend(snapshot, config.memory,
                     config.animation_backend.clone().unwrap_or_else(crate::animation_assets::default_backend), view.as_ref())?);
+                stage_timings.entry("vm_init").or_default().observe(stage);
                 initializations += 1;
             } else {
                 let delta = value;
-                ready |= delta["initial_replication_complete"] == true;
+                if !ready && delta["initial_replication_complete"] == true {
+                    ready = true;
+                    milestones.mark("vm_initial_replication_complete");
+                }
                 if delta.get("local_player").is_some() {
                     bound = delta["local_player"].is_string();
                 }
@@ -2252,6 +2262,7 @@ fn vm_loop(
                         remote_server,
                     )?;
                     job = response["job_id"].as_u64();
+                    milestones.mark("source_submitted");
                     if response["state_lost"] == true {
                         return Err("authored script lost the VM state".into());
                     }
@@ -2295,6 +2306,7 @@ fn vm_loop(
         "engine_host":if cfg!(feature = "rust-host") { "rust" } else { "legacy_cpp" }});
     report["script_catalog"] = script_catalog.report();
     report["vm_stage_timings"] = json!(stage_timings);
+    report["join_milestones_unix_ms"] = json!(milestones);
     report["remote_physics_poses_applied"] = json!(remote_physics_poses_applied);
     if let Ok(queue) = physics_feedback.lock() {
         report["physics_feedback_submitted"] = json!(queue.submitted);

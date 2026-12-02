@@ -31,11 +31,11 @@ impl CharacterChildren {
         if self.character.as_deref() != Some(character) || self.dirty || unobserved || stale() {
             self.ids.clear();
             self.bounded = true;
-            view.for_each_node(|node| {
-                if view.parent(node.id()) != Some(character) { return; }
+            // World-ordered children from the child index (a scan of every record before).
+            for node in view.child_nodes(character) {
                 if self.ids.len() < MAX_CHILDREN { self.ids.push(node.id().to_owned()); }
                 else { self.bounded = false; }
-            });
+            }
             if !self.bounded { self.ids.clear(); }
             self.scans += 1;
             self.character = Some(character.to_owned());

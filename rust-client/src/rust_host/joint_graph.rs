@@ -337,6 +337,8 @@ thread_local! {
     // Local pose writes do not change sequence or node count, so repeated
     // Position writes reuse the same connectivity graph.
     static GRAPH_CACHE: RefCell<HashMap<(usize, Scope), CachedGraph>> = RefCell::new(HashMap::new());
+    /// Worlds that have asked for the whole (`Scope::All`) graph.
+    static ALL_SCOPE_WORLDS: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
     #[cfg(test)]
     static GRAPH_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -464,6 +466,15 @@ impl Graph {
             let world = ctx.borrow();
             (world.joint_topology_revision, graph_relevant_count(&world))
         };
+        if scope == Scope::All {
+            ALL_SCOPE_WORLDS.with(|worlds| {
+                let mut worlds = worlds.borrow_mut();
+                if worlds.len() >= GRAPH_CACHE_LIMIT && !worlds.contains(&world_key) {
+                    worlds.clear();
+                }
+                worlds.insert(world_key);
+            });
+        }
         if let Some(graph) = GRAPH_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             cache.retain(|_, entry| entry.world.strong_count() > 0);
@@ -480,9 +491,58 @@ impl Graph {
         }) {
             return Ok(graph);
         }
+        // A world that also needs the whole graph (owned-part checks) gets its rigid graph
+        // from that one: the rigid edges are computed the same way in both, in the same
+        // order, so one build per topology change serves both scopes.
+        if scope == Scope::Rigid && ALL_SCOPE_WORLDS.with(|worlds| worlds.borrow().contains(&world_key)) {
+            if let Ok(all) = Self::build(ctx, Scope::All) {
+                if let Some(graph) = GRAPH_CACHE.with(|cache| {
+                    cache.borrow().get(&(world_key, Scope::Rigid)).and_then(|entry| {
+                        (entry.topology_revision == topology_revision && entry.node_count == node_count)
+                            .then(|| entry.graph.clone())
+                    })
+                }) {
+                    return Ok(graph);
+                }
+                let graph = Rc::new(all.rigid_subgraph());
+                Self::remember(ctx, Scope::Rigid, topology_revision, node_count, graph.clone());
+                return Ok(graph);
+            }
+        }
         let graph = Rc::new(Self::build_in_world(&ctx.borrow(), scope)?);
         #[cfg(test)]
         GRAPH_BUILDS.with(|count| count.set(count.get().saturating_add(1)));
+        if scope == Scope::All {
+            let rigid = Rc::new(graph.rigid_subgraph());
+            Self::remember(ctx, Scope::Rigid, topology_revision, node_count, rigid);
+        }
+        Self::remember(ctx, scope, topology_revision, node_count, graph.clone());
+        Ok(graph)
+    }
+    /// The graph of the rigid edges alone, as a `Scope::Rigid` build would make it.
+    fn rigid_subgraph(&self) -> Self {
+        let mut graph = Self {
+            edges: Vec::new(),
+            incident: HashMap::new(),
+            by_id: HashMap::new(),
+        };
+        for edge in self.edges.iter().filter(|edge| edge.rigid) {
+            let index = graph.edges.len();
+            if let Some(a) = &edge.a {
+                graph.incident.entry(a.clone()).or_default().push(index);
+            }
+            if let Some(b) = &edge.b {
+                if edge.a.as_ref() != Some(b) {
+                    graph.incident.entry(b.clone()).or_default().push(index);
+                }
+            }
+            graph.by_id.insert(edge.id.clone(), index);
+            graph.edges.push(edge.clone());
+        }
+        graph
+    }
+    fn remember(ctx: &WorldRef, scope: Scope, topology_revision: u64, node_count: usize, graph: Rc<Self>) {
+        let world_key = Rc::as_ptr(ctx) as usize;
         GRAPH_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             // Worlds/VMs can be short lived. Keep this opportunistic cache
@@ -498,11 +558,10 @@ impl Graph {
                     world: Rc::downgrade(ctx),
                     topology_revision,
                     node_count,
-                    graph: graph.clone(),
+                    graph,
                 },
             );
         });
-        Ok(graph)
     }
     pub(crate) fn build_in_world(ctx: &world::World, scope: Scope) -> mlua::Result<Self> {
         let accepts = |class: &str| {
@@ -733,6 +792,28 @@ impl Graph {
             return Ok(None);
         }
         geometry::mass_assembly_root(ctx, &self.connected(id, true)?, id).map(Some)
+    }
+    /// `root`, remembering the answer for every part of the assembly: the root depends
+    /// only on the assembly's part set, so later parts of it skip the assembly walk.
+    pub fn root_memoized(
+        &self,
+        ctx: &WorldRef,
+        id: &str,
+        memo: &mut HashMap<String, String>,
+    ) -> mlua::Result<Option<String>> {
+        if container(ctx, id, false)?.is_none() {
+            return Ok(None);
+        }
+        if let Some(root) = memo.get(id) {
+            return Ok(Some(root.clone()));
+        }
+        let members = self.connected(id, true)?;
+        let root = geometry::mass_assembly_root(ctx, &members, id)?;
+        for member in members {
+            memo.insert(member, root.clone());
+        }
+        memo.insert(id.to_owned(), root.clone());
+        Ok(Some(root))
     }
 }
 

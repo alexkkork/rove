@@ -4142,10 +4142,13 @@ pub(crate) fn mass_assembly_root(ctx: &WorldRef, members: &[String], id: &str) -
             _ => {}
         }
     }
-    world::ordered_ids(ctx)
-        .into_iter()
-        .find(|candidate| selected.contains(candidate))
-        .ok_or_else(|| err("assembly root is unavailable"))
+    // A tie goes to the first in world order. One winner needs no order; several are
+    // looked up in the world order without copying it (a copy of every id per call was
+    // most of the cost of posing joints in a big place).
+    if selected.len() == 1 {
+        return Ok(selected.into_iter().next().unwrap());
+    }
+    world::first_ordered_id_in(ctx, &selected).ok_or_else(|| err("assembly root is unavailable"))
 }
 
 fn mass_local_center(ctx: &WorldRef, id: &str) -> mlua::Result<[f64; 3]> {

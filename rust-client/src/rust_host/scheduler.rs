@@ -1498,7 +1498,7 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
             }
             state.maybe_shrink_buffers();
         }
-        super::script_threads::cleanup_finished(lua)?;
+        super::script_threads::cleanup_resumed(lua, &[thread_key(&thread)])?;
         Ok(())
     })?;
     task.set("cancel", cancel)?;
@@ -1927,6 +1927,7 @@ fn step_with_limits_for(
 ) -> StepReport {
     let budget = budget.min(NONYIELDING_LIMIT);
     let mut report = StepReport::default();
+    let mut resumed_keys = Vec::new();
 
     // A targeted resume (interactive job or immediate callback) deliberately
     // runs only one already-ready coroutine. Scanning and rebuilding the full
@@ -2116,6 +2117,7 @@ fn step_with_limits_for(
         let elapsed = started.elapsed();
         report.execution_time += elapsed;
         report.resumed += 1;
+        resumed_keys.push(key);
 
         let mut state = scheduler.borrow_mut();
         state.total_resumes = state.total_resumes.saturating_add(1);
@@ -2295,7 +2297,7 @@ fn step_with_limits_for(
     }
 
     if report.resumed > 0 {
-        super::script_threads::cleanup_finished(lua).unwrap_or_else(|error| {
+        super::script_threads::cleanup_resumed(lua, &resumed_keys).unwrap_or_else(|error| {
             scheduler.borrow_mut().record_error(error.to_string());
         });
     }

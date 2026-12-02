@@ -198,11 +198,42 @@ fn descendants(ctx: &WorldRef, root: &str) -> mlua::Result<Vec<String>> {
     if w.nodes.len() > MAX_WORLD_NODES {
         return Err(err("model traversal node limit exceeded"));
     }
+    // The subtree from the shared child index, then the same breadth-first order (each
+    // node's children sorted by id) as the world-wide child map below. Building that map
+    // on every GetPivot/PivotTo/GetBoundingBox was O(world) per call.
+    if let Some(below) = world::indexed_subtree(&w, root, MAX_NODES) {
+        if 1 + below.len() > MAX_NODES {
+            return Err(err("model traversal node limit exceeded"));
+        }
+        let parent_of = |id: &str| w.nodes.parent(id).flatten();
+        // Root inside its own subtree (an ancestry cycle) is an error, as in the walk below.
+        if parent_of(root).is_some_and(|parent| parent == root || below.contains(&parent)) {
+            return Err(err("model ancestry cycle"));
+        }
+        let mut children: HashMap<String, Vec<&str>> = HashMap::new();
+        for id in &below {
+            if let Some(parent) = parent_of(id) {
+                children.entry(parent).or_default().push(id.as_str());
+            }
+        }
+        for list in children.values_mut() {
+            list.sort_unstable();
+        }
+        let mut out = Vec::with_capacity(below.len() + 1);
+        let mut pending = VecDeque::from([root]);
+        while let Some(id) = pending.pop_front() {
+            out.push(id.to_owned());
+            if let Some(list) = children.get(id) {
+                pending.extend(list.iter().copied());
+            }
+        }
+        return Ok(out);
+    }
     let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
     for (id, n) in w.nodes.iter() {
         if !n.destroyed {
             if let Some(parent) = n.parent.as_deref() {
-                children.entry(parent).or_default().push(id);
+                children.entry(parent).or_default().push(id.as_str());
             }
         }
     }

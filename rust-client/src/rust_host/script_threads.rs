@@ -11,7 +11,7 @@ use mlua::{Lua, Table, Thread, Value};
 use std::{cell::RefCell, collections::HashSet, ffi::c_void};
 
 #[derive(Default)]
-struct ManagedThreadKeys(RefCell<HashSet<usize>>);
+struct ManagedThreadKeys(RefCell<HashSet<usize>>, std::cell::Cell<usize>);
 
 /// Script identity for ordinary Lua coroutines created by a script-owned
 /// scheduler task. Weak thread keys keep this metadata from extending a
@@ -65,8 +65,41 @@ fn remove(lua: &Lua, key: usize) -> mlua::Result<()> {
 pub(crate) fn cleanup_finished(lua: &Lua) -> mlua::Result<()> {
     let keys = lua
         .app_data_ref::<ManagedThreadKeys>()
-        .map(|keys| keys.0.borrow().iter().copied().collect::<Vec<_>>())
+        .map(|keys| {
+            let keys = &*keys;
+            keys.1.set(0);
+            keys.0.borrow().iter().copied().collect::<Vec<_>>()
+        })
         .unwrap_or_default();
+    cleanup_keys(lua, keys)
+}
+
+/// `cleanup_finished` for the threads a scheduler step just resumed (the only ones
+/// that can have finished through it), with a full pass once every 64 calls for
+/// threads that finished some other way. A full pass per step was quadratic with
+/// thousands of tasks alive, as a big game has while loading.
+pub(crate) fn cleanup_resumed(lua: &Lua, resumed: &[usize]) -> mlua::Result<()> {
+    let Some((sweep, managed)) = lua.app_data_ref::<ManagedThreadKeys>().map(|keys| {
+        let calls = keys.1.get() + 1;
+        keys.1.set(calls);
+        let set = keys.0.borrow();
+        let sweep = calls >= 64 || set.len() <= 64;
+        let managed: Vec<usize> = if sweep {
+            Vec::new()
+        } else {
+            resumed.iter().copied().filter(|key| set.contains(key)).collect()
+        };
+        (sweep, managed)
+    }) else {
+        return Ok(());
+    };
+    if sweep {
+        return cleanup_finished(lua);
+    }
+    cleanup_keys(lua, managed)
+}
+
+fn cleanup_keys(lua: &Lua, keys: Vec<usize>) -> mlua::Result<()> {
     let mut finished = Vec::new();
     for key in keys {
         let value = unsafe {

@@ -889,6 +889,7 @@ fn auxiliary_packet_name(kind: u8) -> Option<&'static str> {
 
 struct ReceivedWorld {
     stage_timings: BTreeMap<&'static str, StageTiming>,
+    milestones: crate::stage_timing::Milestones,
     attribute_receipts: crate::attribute_receipts::AttributeReceipts,
     archivable_receipts: crate::attribute_receipts::ArchivableReceipts,
     core: SessionCore,
@@ -989,6 +990,7 @@ impl ReceivedWorld {
         let reader = core.retain(0).map_err(|_| "world-reader-init-failed")?;
         Ok(Self {
             stage_timings: BTreeMap::new(),
+            milestones: Default::default(),
             attribute_receipts: Default::default(),
             archivable_receipts: Default::default(),
             core,
@@ -1496,10 +1498,14 @@ impl ReceivedWorld {
         self.stage_timings.entry("decode_commit").or_default().observe(stage);
         let stage = Instant::now();
         let sequence = match accepted {
-            IngestOutcome::SchemaInstalled { .. } => return Ok(vec![]),
+            IngestOutcome::SchemaInstalled { .. } => {
+                self.milestones.mark("schema");
+                return Ok(vec![]);
+            }
             IngestOutcome::GlobalsCommitted {
                 packet_sequence, ..
             } => {
+                self.milestones.mark("globals");
                 let view = self.core.world_view().ok_or("world-view-unavailable")?;
                 let scope = self.core.scope().ok_or("remote-session-scope-missing")?;
                 self.announced_players =
@@ -1509,7 +1515,10 @@ impl ReceivedWorld {
             }
             IngestOutcome::ReplicationCommitted {
                 packet_sequence, ..
-            } => packet_sequence,
+            } => {
+                self.milestones.mark("first_replication");
+                packet_sequence
+            }
         };
         let entries = self
             .core
@@ -1626,7 +1635,10 @@ impl ReceivedWorld {
             return Ok(None);
         }
         let player = match self.local_player() {
-            Ok(Some(player)) => player,
+            Ok(Some(player)) => {
+                self.milestones.mark("local_player");
+                player
+            }
             Ok(None) => return Ok(None),
             Err(reason) => {
                 self.last_physics_warning = Some(reason);
@@ -1692,6 +1704,7 @@ impl ReceivedWorld {
         }
         let region_received = locate_character(&view, &player)
             .and_then(|char_id| {
+                self.milestones.mark("character_located");
                 let kids = self.own_character_children.get(&view, &char_id);
                 locate_character_root(&view, &char_id, kids, Some(&self.rpc_class_parents))
             })
@@ -1731,6 +1744,9 @@ impl ReceivedWorld {
             .entry("character_prediction")
             .or_default()
             .observe(stage);
+        if frame.as_ref().is_some_and(|f| f.fixed_steps > 0) {
+            self.milestones.mark("first_character_frame");
+        }
         if let (Some(engine), Some(feedback)) = (self.engine.as_mut(), self.prediction.feedback()) {
             engine
                 .queue_physics_feedback(view.sequence(), feedback)
@@ -1909,7 +1925,10 @@ impl ReceivedWorld {
                 );
             }
         }
-        self.initial_tag |= record.tags.contains(&13);
+        if !self.initial_tag && record.tags.contains(&13) {
+            self.initial_tag = true;
+            self.milestones.mark("initial_world_tag");
+        }
         for ping in &record.pings {
             self.pings.observe(
                 ping["kind"].as_u64().ok_or("invalid-committed-ping")? as u8,
@@ -2194,6 +2213,7 @@ impl ReceivedWorld {
             "remote_poses_forwarded_to_vm": self.remote_physics_poses_forwarded,
             "latest_remote_roots": self.remote_physics_poses,
         });
+        report["join_milestones_unix_ms"] = json!(self.milestones);
         report["received_touch_packets"] = json!(self.received_touch_packets);
         report["received_touch_transitions"] = json!(self.received_touch_transitions);
         report["received_cluster_packets"] = json!(self.received_cluster_packets);
@@ -2527,14 +2547,9 @@ fn locate_character_root(
             inspect_child(id);
         }
     } else {
-        view.for_each_node(|node| {
-            if matches!(
-                node.parent(),
-                rove_client_core::world::ReadOnlyField::Value(parent) if parent == character_id
-            ) {
-                inspect_child(node.id());
-            }
-        });
+        for node in view.child_nodes(character_id) {
+            inspect_child(node.id());
+        }
     }
 
     if let Some(hum) = humanoid_id.as_deref() {
@@ -2571,6 +2586,35 @@ fn locate_character(
     let name = view
         .get_property(player_id, "Name")
         .and_then(|value| value.as_str().map(str::to_owned))?;
+    // A character is a Model named after the player directly under Workspace: look
+    // only at Workspace's children through the child index. This ran every physics
+    // tick and every batch until the character arrived, and a world scan per call was
+    // most of the receive thread's time while joining a big game.
+    let is_character = |node: &rove_client_core::world::ReadOnlyNode| {
+        node.class_name() == "Model"
+            && matches!(node.name(), rove_client_core::world::ReadOnlyField::Value(n) if n == name)
+    };
+    // The DataModel is the parent of the player's Players service.
+    if let Some(game) = view.parent(player_id).and_then(|players| view.parent(players)) {
+        let mut workspaces = 0;
+        let mut matches = Vec::new();
+        for child in view.child_nodes(game) {
+            if child.class_name() == "Workspace" {
+                workspaces += 1;
+                matches.extend(
+                    view.child_nodes(child.id())
+                        .into_iter()
+                        .filter(|node| is_character(node))
+                        .map(|node| node.id().to_owned()),
+                );
+            }
+        }
+        // Children come in world order, so the first match is the one a scan finds.
+        if workspaces == 1 {
+            return matches.into_iter().next();
+        }
+    }
+    // An unusual tree: the first in world order, by a scan.
     let mut found = None;
     view.for_each_node(|node| {
         if found.is_none()
@@ -2652,33 +2696,11 @@ fn evaluate_spawn_evidence(
             evidence.character_resolved = true;
             id
         }
+        // `locate_character` already ran this search (the same Model-under-Workspace
+        // match) and found nothing.
         None => {
-            let player_name = view
-                .get_property(&player_id, "Name")
-                .and_then(|value| value.as_str().map(str::to_owned));
-            let mut found = None;
-            if let Some(name) = player_name {
-                view.for_each_node(|node| {
-                    if found.is_none()
-                        && node.class_name() == "Model"
-                        && matches!(node.name(), rove_client_core::world::ReadOnlyField::Value(n) if n == name)
-                        && matches!(
-                            node.parent(),
-                            rove_client_core::world::ReadOnlyField::Value(parent)
-                                if view.class_name(parent) == Some("Workspace")
-                        )
-                    {
-                        found = Some(node.id().to_owned());
-                    }
-                });
-            }
-            match found {
-                Some(id) => id,
-                None => {
-                    trace_gate("no-character-property");
-                    return evidence;
-                }
-            }
+            trace_gate("no-character-property");
+            return evidence;
         }
     };
 
@@ -2693,20 +2715,19 @@ fn evaluate_spawn_evidence(
         trace_gate(&format!("char-parent={parent_class:?}"));
         return evidence;
     }
-    let mut humanoid = None;
-    let mut kids: Vec<String> = Vec::new();
-    view.for_each_node(|node| {
-        if matches!(
-            node.parent(),
-            rove_client_core::world::ReadOnlyField::Value(parent) if parent == character_id
-        ) {
-            kids.push(format!("{}:{}", node.id(), node.class_name()));
-            if node.class_name() == "Humanoid" {
-                humanoid = Some(node.id().to_owned());
-            }
-        }
-    });
-
+    // The character's children from the child index, in world order (this runs on every
+    // batch once the character exists; it was a scan of every record).
+    let kids: Vec<String> = view
+        .child_nodes(&character_id)
+        .into_iter()
+        .map(|node| node.id().to_owned())
+        .collect();
+    // The last Humanoid child in world order, as the scan picked.
+    let humanoid = kids
+        .iter()
+        .rev()
+        .find(|id| view.class_name(id) == Some("Humanoid"))
+        .cloned();
     let Some(humanoid_id) = humanoid else {
         trace_gate("no-humanoid");
         return evidence;
@@ -2721,7 +2742,7 @@ fn evaluate_spawn_evidence(
     {
         return evidence;
     }
-    let Some(root_id) = locate_character_root(view, &character_id, None, None) else {
+    let Some(root_id) = locate_character_root(view, &character_id, Some(&kids), None) else {
         trace_gate("no-primary-part");
         return evidence;
     };
@@ -2836,6 +2857,7 @@ fn worker(
             return json!({"ok":false,"error":error});
         }
     };
+    world.milestones.mark("worker_started");
     world.engine = engine;
     world.physics_enabled = physics_enabled;
     let mut next_physics = Instant::now();

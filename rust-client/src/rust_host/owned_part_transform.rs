@@ -8,17 +8,22 @@ struct Tracked(std::collections::HashSet<String>);
 pub(crate) fn discard_invalid(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let mut tracked = lua.remove_app_data::<Tracked>().unwrap_or_default();
     let mut stopped = Vec::new();
+    // The cached joint graph (rebuilt only when the joint topology changes); a fresh
+    // build of the whole graph on every pump was a large share of a big game's frame.
+    let needs_graph = !tracked.0.is_empty()
+        || ctx.borrow().effects.get("movement_intents").and_then(Json::as_array).is_some_and(
+            |rows| rows.iter().any(|row| row["kind"] == "OwnedPartCFrame"),
+        );
+    let graph = needs_graph.then(|| {
+        crate::rust_host::joint_graph::Graph::build(ctx, crate::rust_host::joint_graph::Scope::All)
+    });
     let mut world = ctx.borrow_mut();
     let mut intents = world
         .effects
         .remove("movement_intents")
         .unwrap_or_else(|| json!([]));
     if let Some(rows) = intents.as_array_mut() {
-        if !tracked.0.is_empty() || rows.iter().any(|row| row["kind"] == "OwnedPartCFrame") {
-            let graph = crate::rust_host::joint_graph::Graph::build_in_world(
-                &world,
-                crate::rust_host::joint_graph::Scope::All,
-            );
+        if let Some(graph) = graph {
             let valid = |id: &str| {
                 let Ok(graph) = &graph else {
                     return false;

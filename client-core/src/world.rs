@@ -1901,6 +1901,26 @@ impl WorldView {
             }
         }
     }
+    /// Direct children of `parent` in canonical world order, like `children_of`, but from
+    /// the maintained child index instead of a scan of every record. A view with local
+    /// edits answers with `children_of`, so its overlays and removals are honoured.
+    pub fn child_nodes(&self, parent: &str) -> Vec<ReadOnlyNode> {
+        if !(self.overlay.is_empty() && self.removed.is_empty() && self.new_order.is_empty()) {
+            return self.children_of(parent);
+        }
+        let mut children: Vec<(usize, ReadOnlyNode)> = self
+            .base
+            .child_ids(parent)
+            .iter()
+            .filter_map(|id| {
+                let shard = &self.base.shards[WorldData::shard_index(id)];
+                let position = shard.position(id)?;
+                shard.get(id).map(|record| (position, ReadOnlyNode(Arc::clone(record))))
+            })
+            .collect();
+        children.sort_unstable_by_key(|(position, _)| *position);
+        children.into_iter().map(|(_, node)| node).collect()
+    }
     /// Return direct children in canonical world order, including view overlays.
     pub fn children_of(&self, parent: &str) -> Vec<ReadOnlyNode> {
         let mut children = Vec::new();
@@ -2608,6 +2628,12 @@ mod tests {
             let in_order: Vec<String> = store.data.order.iter().flatten()
                 .filter(|id| store.data.get(id).is_some()).map(|id| id.to_string()).collect();
             assert_eq!(visited, in_order);
+            // The indexed, ordered child query matches the scanning one for every parent.
+            let view = store.view();
+            for parent in (0..60).map(|i| format!("n{i}")).chain(["root".into(), "ghost0".into()]) {
+                let ids = |nodes: Vec<ReadOnlyNode>| nodes.iter().map(|n| n.id().to_owned()).collect::<Vec<_>>();
+                assert_eq!(ids(view.child_nodes(&parent)), ids(view.children_of(&parent)));
+            }
             assert_eq!(indexed(&kept), kept_index);
             assert_eq!(indexed(&kept), scanned(&kept));
         }
@@ -3227,6 +3253,11 @@ mod tests {
             ["a"]
         );
         assert_eq!(base.children_of("root").len(), 2);
+        // The indexed query answers the same, in the same order, with and without edits.
+        let ids = |nodes: Vec<ReadOnlyNode>| nodes.iter().map(|n| n.id().to_owned()).collect::<Vec<_>>();
+        for (view, parent) in [(&base, "root"), (&base, "other"), (&overlay, "root"), (&overlay, "other")] {
+            assert_eq!(ids(view.child_nodes(parent)), ids(view.children_of(parent)));
+        }
     }
 
     #[test]

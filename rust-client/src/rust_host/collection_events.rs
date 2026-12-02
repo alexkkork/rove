@@ -484,11 +484,18 @@ pub(super) fn parent_changed(
     if was_inside == now_inside {
         return Ok(());
     }
-    let mut selected: Vec<_> = tagged(ctx)
-        .into_iter()
-        .filter(|(candidate, _)| under(ctx, &parents, candidate, id))
+    // The tagged instances under `id`: itself and its subtree. Only `id` moved, so its
+    // descendants stay under it. Walking the subtree replaces a pass over every tagged
+    // instance in the world on each scripted Parent change into or out of the game.
+    let mut selected: Vec<(String, Vec<String>)> = std::iter::once(id.to_owned())
+        .chain(super::world::descendants(ctx, id))
+        .filter_map(|candidate| {
+            let tags = world_tags_of(ctx, &candidate);
+            (!tags.is_empty()).then_some((candidate, tags))
+        })
         .collect();
     selected.sort_by(|a, b| a.0.cmp(&b.0));
+    selected.dedup_by(|a, b| a.0 == b.0);
     for (candidate, tags) in selected {
         for tag in tags {
             fire(lua, ctx, &candidate, &tag, now_inside)?;

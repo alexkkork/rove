@@ -5374,6 +5374,21 @@ pub fn ordered_ids(ctx: &WorldRef) -> Vec<String> {
         .collect()
 }
 
+/// Every live descendant of `root` from the shared child index (no synthetic-holder
+/// filtering), or None when the index cannot answer.
+pub(crate) fn indexed_subtree(world: &World, root: &str, limit: usize) -> Option<Vec<String>> {
+    world.nodes.indexed_descendants(root, &world.node_order, |_| false, limit)
+}
+
+/// The first id in world order that is in `ids`, without copying the order.
+pub(crate) fn first_ordered_id_in(ctx: &WorldRef, ids: &std::collections::HashSet<String>) -> Option<String> {
+    ctx.borrow()
+        .node_order
+        .iter()
+        .find(|id| ids.contains(id.as_ref()))
+        .map(|id| id.to_string())
+}
+
 /// The first id in world order whose class `matches`, without listing the rest.
 pub(crate) fn first_ordered_matching_id(ctx: &WorldRef, matches: impl Fn(&str) -> bool) -> Option<String> {
     let world = ctx.borrow();
@@ -6708,7 +6723,17 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
         super::player_lifecycle::local_parent(lua, ctx, id, old_parent, None)?;
     }
     hierarchy_events.publish(lua, ctx, 0)?;
-    super::lifecycle::destroy_script_instances(lua, &selected)?;
+    // Only script containers own threads ("script:<id>"); a subtree without one has
+    // nothing to stop, and looking cost a pass over every live thread per Destroy.
+    let script_ids: Vec<String> = {
+        let world = ctx.borrow();
+        selected
+            .iter()
+            .filter(|id| matches!(world.nodes.class_name(id), Some("Script" | "LocalScript" | "ModuleScript")))
+            .cloned()
+            .collect()
+    };
+    super::lifecycle::destroy_script_instances(lua, &script_ids)?;
     // Preserve the old ancestry until every descendant's removal event has
     // been queued; detaching the root first loses its ancestors for children.
     for id in &selected {
