@@ -68,6 +68,43 @@ pub struct Presence {
     pub universe_id: Option<u64>,
 }
 
+/// Why a request didn't reach Roblox, specific enough to act on (a DNS
+/// failure, a refused or reset connection, a TLS/certificate problem, often a
+/// proxy, VPN or filtered network). No cookies or query strings are included.
+fn unreachable_reason(url: &str, e: &reqwest::Error) -> String {
+    if e.is_timeout() {
+        return "Roblox did not answer in time".to_owned();
+    }
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "roblox.com".into());
+    let mut chain = Vec::new();
+    let mut source: Option<&dyn std::error::Error> = std::error::Error::source(e);
+    while let Some(err) = source {
+        chain.push(err.to_string());
+        source = err.source();
+    }
+    let detail = chain.join(": ").to_lowercase();
+    let why = if detail.contains("dns") || detail.contains("lookup") || detail.contains("resolve") || detail.contains("nodename") {
+        "its address couldn't be looked up (DNS); a VPN, proxy or network filter may be blocking Roblox"
+    } else if detail.contains("certificate") || detail.contains("tls") || detail.contains("ssl") || detail.contains("handshake") {
+        "the secure connection failed (TLS/certificate); a proxy, antivirus or network filter may be intercepting it, or the computer's clock is wrong"
+    } else if detail.contains("refused") {
+        "the connection was refused; a firewall or network filter may be blocking Roblox"
+    } else if detail.contains("reset") || detail.contains("broken pipe") || detail.contains("closed") {
+        "the connection was cut off; a VPN, proxy or network filter may be interfering"
+    } else {
+        "the connection failed"
+    };
+    let raw: String = chain.last().cloned().unwrap_or_default().chars().take(160).collect();
+    if raw.is_empty() {
+        format!("Could not reach Roblox ({host}): {why}")
+    } else {
+        format!("Could not reach Roblox ({host}): {why} [{raw}]")
+    }
+}
+
 impl Rbx {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
@@ -108,13 +145,17 @@ impl Rbx {
             if let Some(body) = body {
                 request = request.json(body);
             }
-            let response = request.send().await.map_err(|e| {
-                if e.is_timeout() {
-                    "Roblox did not answer in time".to_owned()
-                } else {
-                    "Could not reach Roblox; check your connection".to_owned()
+            // A failed connection never reached Roblox, so one retry is safe
+            // for any method; it covers brief network or DNS hiccups.
+            let retry = request.try_clone();
+            let response = match request.send().await {
+                Err(e) if e.is_connect() && retry.is_some() => {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    retry.unwrap().send().await
                 }
-            })?;
+                other => other,
+            }
+            .map_err(|e| unreachable_reason(url, &e))?;
             let status = response.status();
             if status.as_u16() == 403 && csrf.is_none() {
                 if let Some(token) = response
