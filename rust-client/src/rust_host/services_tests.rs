@@ -3061,3 +3061,66 @@ fn log_service_delivers_messages_once_the_queue_runs_dry() {
     assert!(!immediate);
     assert!(!inner);
 }
+
+#[test]
+fn get_tagged_index_matches_a_full_scan_through_random_edits() {
+    // GetTagged answers from a maintained tag index; after every edit it must hold
+    // exactly the tagged instances a pass over the whole DataModel finds.
+    let (lua,_ctx,_sched)=collection_runtime();
+    lua.load(r#"
+        local seed = 12345
+        local function rand(n) seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n + 1 end
+        local tags = {'a', 'b', 'c'}
+        local pool = {}
+        local holders = {game, Instance.new('Folder', game)}
+        for i = 1, 30 do
+            local item = Instance.new(i % 3 == 0 and 'Folder' or 'Part')
+            item.Parent = holders[rand(#holders)]
+            table.insert(pool, item)
+            if item:IsA('Folder') then table.insert(holders, item) end
+        end
+        local function scan(tag)
+            local found = {}
+            for _, item in ipairs(game:GetDescendants()) do
+                -- Fixture instances whose tags never arrived raise; GetTagged skips them.
+                local ok, has = pcall(item.HasTag, item, tag)
+                if ok and has then found[item] = true end
+            end
+            return found
+        end
+        for round = 1, 600 do
+            local item = pool[rand(#pool)]
+            local op = rand(7)
+            -- Edits of destroyed instances fail; that is fine here.
+            pcall(function()
+            if op <= 2 then
+                item:AddTag(tags[rand(3)])
+            elseif op == 3 then
+                item:RemoveTag(tags[rand(3)])
+            elseif op == 4 then
+                local target = holders[rand(#holders)]
+                if target ~= item and not target:IsDescendantOf(item) then item.Parent = target end
+            elseif op == 5 then
+                item.Parent = nil
+            elseif op == 6 and rand(10) == 1 then
+                item:Destroy()
+                local fresh = Instance.new('Part', holders[rand(#holders)])
+                fresh:AddTag(tags[rand(3)])
+                table.insert(pool, fresh)
+            else
+                item.Name = 'n' .. round
+            end
+            end)
+            for _, tag in ipairs(tags) do
+                local expected = scan(tag)
+                local got = collection:GetTagged(tag)
+                local count = 0
+                for _ in pairs(expected) do count += 1 end
+                assert(#got == count, ('round %d tag %s: %d vs %d'):format(round, tag, #got, count))
+                for _, item in ipairs(got) do
+                    assert(expected[item], ('round %d tag %s: unexpected %s'):format(round, tag, item:GetFullName()))
+                end
+            end
+        end
+    "#).exec().unwrap();
+}

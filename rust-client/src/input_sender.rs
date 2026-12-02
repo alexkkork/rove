@@ -77,7 +77,14 @@ pub(crate) struct ServerStepClock {
     base: Option<u32>,
     /// (local seconds, steps since `base`) of recent reports.
     reports: std::collections::VecDeque<(f64, f64)>,
+    /// Reports that arrived more than [`LATE_REPORT_STEPS`] behind the
+    /// estimate (a delayed report, or a server that stalled and fell behind
+    /// the extrapolation), and the most steps one was behind.
+    late_reports: u64,
+    max_behind: i32,
 }
+
+const LATE_REPORT_STEPS: i32 = 24;
 
 const CLOCK_WINDOW_SECS: f64 = 1.5;
 const RATE_WINDOW_SECS: f64 = 8.0;
@@ -85,12 +92,17 @@ const STEPS_PER_SECOND: f64 = 240.0;
 
 impl Default for ServerStepClock {
     fn default() -> Self {
-        Self { origin: std::time::Instant::now(), base: None, reports: Default::default() }
+        Self { origin: std::time::Instant::now(), base: None, reports: Default::default(), late_reports: 0, max_behind: 0 }
     }
 }
 
 impl ServerStepClock {
     pub(crate) fn observe(&mut self, step: u32, at: std::time::Instant) {
+        if let Some(clock) = self.snapshot() {
+            let behind = clock.estimate(at).wrapping_sub(step) as i32;
+            self.max_behind = self.max_behind.max(behind);
+            self.late_reports += u64::from(behind > LATE_REPORT_STEPS);
+        }
         let base = *self.base.get_or_insert(step);
         let t = at.saturating_duration_since(self.origin).as_secs_f64();
         let steps = f64::from(step.wrapping_sub(base) as i32);
@@ -98,6 +110,11 @@ impl ServerStepClock {
         while self.reports.len() > 2 && self.reports.front().is_some_and(|(seen, _)| t - seen > RATE_WINDOW_SECS) {
             self.reports.pop_front();
         }
+    }
+
+    /// (late reports, most steps behind), see the fields.
+    pub(crate) fn lateness(&self) -> (u64, i32) {
+        (self.late_reports, self.max_behind)
     }
 
     fn rate(&self) -> f64 {

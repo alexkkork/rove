@@ -320,6 +320,31 @@ impl NodeEntry {
     pub fn overlay_data(&self) -> Option<&NodeData> {
         self.node.overlay()
     }
+    /// Whether `has_tag` holds for some tag (true for every record it holds for).
+    pub fn has_any_tag(&self) -> bool {
+        if let Some(node) = self.node.full() {
+            if !node.collection_tags.is_empty() {
+                return true;
+            }
+            if node.local_revision != 0 || node.data.is_some() {
+                return false;
+            }
+        }
+        if let Some(data) = self.node.overlay() {
+            return !data.collection_tags.is_empty();
+        }
+        let Some(projected) = self.projected() else {
+            return false;
+        };
+        let any = |items: &Vec<serde_json::Value>| items.iter().any(serde_json::Value::is_string);
+        match projected.raw().metadata_section("collection_tags") {
+            ReadOnlyField::Value(serde_json::Value::Array(items)) => any(&items),
+            _ => match projected.section("collection_tags") {
+                Ok(ReadOnlyField::Value(serde_json::Value::Array(items))) => any(&items),
+                _ => false,
+            },
+        }
+    }
     pub fn has_tag(&self, tag: &str) -> bool {
         if let Some(node) = self.node.full() {
             if node.collection_tags.iter().any(|item| item == tag) {

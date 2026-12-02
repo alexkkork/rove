@@ -114,7 +114,8 @@ fn signal_diagnostics_count_live_listeners_and_waiters_only() {
     assert_eq!(snapshot.active_signal_keys, 1);
     assert_eq!(snapshot.active_connections, 1);
     assert_eq!(snapshot.waiting_coroutines, 1);
-    assert_eq!(snapshot.connection_limit_per_signal, 4096);
+    // Only a memory guard now; Roblox has no practical per-signal limit.
+    assert_eq!(snapshot.connection_limit_per_signal, 1 << 20);
 
     signals::fire(&lua, &world, "stats", "event", MultiValue::new()).unwrap();
     tick(&lua, &sched);
@@ -891,4 +892,40 @@ fn handlers_run_newest_first_and_disconnected_ones_are_dropped_before_they_start
         lua.load("return table.concat(log, ' ')").eval::<String>().unwrap(),
         "late c4"
     );
+}
+
+#[test]
+fn signals_take_tens_of_thousands_of_connections_and_waiters_like_roblox() {
+    // Roblox (checked on a live server, 2 Dec 2026): 30,000 Connects and 50,000
+    // Wait callers on one BindableEvent all run. Rove capped both at 4,096 and
+    // re-scanned every record on each Connect/Wait, so large counts were quadratic.
+    let (lua, world, sched) = fixture();
+    let signal = signals::signal(&lua, &world, "many", "event").unwrap();
+    lua.globals().set("event", signal).unwrap();
+    let started = Instant::now();
+    lua.load(
+        "hits=0; resumed=0; for i=1,20000 do event:Connect(function() hits+=1 end) end \
+         for i=1,20000 do task.spawn(function() event:Wait(); resumed+=1 end) end",
+    )
+    .exec()
+    .unwrap();
+    for _ in 0..4 {
+        let report = tick(&lua, &sched);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    }
+    assert_eq!(signals::diagnostics(&lua).unwrap().waiting_coroutines, 20000);
+    signals::fire(&lua, &world, "many", "event", MultiValue::new()).unwrap();
+    for _ in 0..50 {
+        let report = tick(&lua, &sched);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        if lua.globals().get::<i64>("resumed").unwrap() == 20000
+            && lua.globals().get::<i64>("hits").unwrap() == 20000
+        {
+            break;
+        }
+    }
+    assert_eq!(lua.globals().get::<i64>("hits").unwrap(), 20000);
+    assert_eq!(lua.globals().get::<i64>("resumed").unwrap(), 20000);
+    // Quadratic pruning took minutes here; linear work is well under this.
+    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
 }

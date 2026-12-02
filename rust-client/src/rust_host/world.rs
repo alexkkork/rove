@@ -267,6 +267,8 @@ pub struct World {
     /// Advances only when joint connectivity inputs change. Pose receipts can
     /// advance `sequence` many times without invalidating the rigid graph.
     pub(crate) joint_topology_revision: u64,
+    /// What changed since each cached joint graph was built (see `joint_graph`).
+    pub(crate) joint_dirty: super::joint_graph::JointDirtyLog,
     /// Set by `apply_delta` before applying: the batch removes something that is not a
     /// childless leaf, so the joint graph changes.
     pub(crate) received_removal_topology: bool,
@@ -523,6 +525,7 @@ impl World {
             curve_state: self.curve_state.clone(),
             sequence: self.sequence,
             joint_topology_revision: self.joint_topology_revision,
+            joint_dirty: Default::default(),
             actor_runnable_revision: self.actor_runnable_revision,
             actor_last_root_topology_revision: self.actor_last_root_topology_revision,
             script_catalog_generation: self.script_catalog_generation.clone(),
@@ -719,7 +722,7 @@ impl World {
             .sync_from_root(&root.curve_state, &self.local_namespace);
         self.sequence = root.sequence;
         if topology_merge_changed {
-            self.joint_topology_revision = self.joint_topology_revision.wrapping_add(1);
+            super::joint_graph::note_topology_full(self);
         }
         self.actor_last_root_topology_revision = Some(root.joint_topology_revision);
         self.material_history = root.material_history.clone();
@@ -771,6 +774,7 @@ impl World {
             curve_state: super::curves::CurveState::default(),
             sequence,
             joint_topology_revision: 0,
+            joint_dirty: Default::default(),
             actor_runnable_revision: 0,
             actor_last_root_topology_revision: None,
             script_catalog_generation: Arc::new(()),
@@ -1178,13 +1182,28 @@ impl World {
             })
             .unwrap_or_default();
         // Removals are judged on the world before this batch (see action_changes_joint_topology).
-        self.received_removal_topology = delta["actions"].as_array().is_some_and(|actions| {
-            actions.iter().any(|action| {
-                action["sequence"].as_u64().unwrap_or(0) > before_sequence
-                    && matches!(action["kind"].as_str(), Some("remove" | "destroy"))
-                    && self.action_changes_joint_topology(action)
-            })
-        });
+        // The joint graph is told which instances changed (`topology_ids`); a change it
+        // can't attribute to ids rebuilds it in full.
+        let mut topology_ids: Vec<String> = Vec::new();
+        let mut topology_unattributed = false;
+        self.received_removal_topology = false;
+        for action in delta["actions"].as_array().into_iter().flatten() {
+            if action["sequence"].as_u64().unwrap_or(0) > before_sequence
+                && matches!(action["kind"].as_str(), Some("remove" | "destroy"))
+                && self.action_changes_joint_topology(action)
+            {
+                self.received_removal_topology = true;
+                let before = topology_ids.len();
+                topology_ids.extend(
+                    action["id"]
+                        .as_str()
+                        .into_iter()
+                        .chain(action["ids"].as_array().into_iter().flatten().filter_map(Json::as_str))
+                        .map(str::to_owned),
+                );
+                topology_unattributed |= topology_ids.len() == before;
+            }
+        }
         let mut before_metadata = Vec::new();
         let before_catalog = self.script_catalog.clone();
         if let Some(root) = delta.as_object() {
@@ -1247,17 +1266,26 @@ impl World {
                     .collect()
             })
             .unwrap_or_default();
-        let topology_changed = self.received_removal_topology
-            || delta["actions"].as_array().is_some_and(|actions| {
-                actions.iter().enumerate().any(|(index, action)| {
-                    action["sequence"].as_u64().unwrap_or(0) > before_sequence
-                        && !matches!(action["kind"].as_str(), Some("remove" | "destroy"))
-                        && !noop_topology_sets.contains(&index)
-                        && self.action_changes_joint_topology(action)
-                })
-            });
+        let mut topology_changed = self.received_removal_topology;
+        for (index, action) in delta["actions"].as_array().into_iter().flatten().enumerate() {
+            if action["sequence"].as_u64().unwrap_or(0) > before_sequence
+                && !matches!(action["kind"].as_str(), Some("remove" | "destroy"))
+                && !noop_topology_sets.contains(&index)
+                && self.action_changes_joint_topology(action)
+            {
+                topology_changed = true;
+                match action["id"].as_str().or_else(|| action.pointer("/node/id").and_then(Json::as_str)) {
+                    Some(id) => topology_ids.push(id.to_owned()),
+                    None => topology_unattributed = true,
+                }
+            }
+        }
         if topology_changed {
-            self.joint_topology_revision = self.joint_topology_revision.wrapping_add(1);
+            if topology_unattributed {
+                super::joint_graph::note_topology_full(self);
+            } else {
+                super::joint_graph::note_topology_ids(self, topology_ids.iter().map(String::as_str));
+            }
         }
         let runnable_changed = delta.get("script_sources").is_some()
             || delta.get("initial_replication_complete").is_some()
@@ -2366,6 +2394,13 @@ fn compact_node_if_needed(ctx: &WorldRef, id: &str) {
 /// A committed received property supersedes its script value and linked aliases.
 fn clear_received_property_override(node: &mut Node, key: &str) {
     if node.data.is_none() {
+        return;
+    }
+    // Server authority: the own root shows the client's prediction; the
+    // server's poses of it reach the prediction, not the scripts directly.
+    if matches!(key, "CFrame" | "AssemblyLinearVelocity" | "Velocity")
+        && node.local_overrides.contains_key(super::movement::PREDICTED_POSE)
+    {
         return;
     }
     super::movement::clear_received_part_overrides(node, key);

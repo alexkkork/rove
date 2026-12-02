@@ -213,6 +213,17 @@ impl<'a> Graph<'a> {
         Ok(order)
     }
     fn walk(&mut self, root: &str, last_child_first: bool) -> mlua::Result<Vec<String>> {
+        self.walk_within(root, last_child_first, 100_000)?.ok_or_else(|| {
+            mlua::Error::RuntimeError("hierarchy subtree limit exceeded".into())
+        })
+    }
+    /// `walk`, or None once it passes `limit` instances.
+    fn walk_within(
+        &mut self,
+        root: &str,
+        last_child_first: bool,
+        limit: usize,
+    ) -> mlua::Result<Option<Vec<String>>> {
         let mut pending = vec![root.to_owned()];
         let mut selected = Vec::new();
         let mut seen = HashSet::new();
@@ -245,13 +256,11 @@ impl<'a> Graph<'a> {
                 pending.extend(children.into_iter().rev());
             }
             selected.push(id);
-            if selected.len() > 100_000 {
-                return Err(mlua::Error::RuntimeError(
-                    "hierarchy subtree limit exceeded".into(),
-                ));
+            if selected.len() > limit {
+                return Ok(None);
             }
         }
-        Ok(selected)
+        Ok(Some(selected))
     }
     fn move_node(
         &mut self,
@@ -284,14 +293,29 @@ impl<'a> Graph<'a> {
         } else {
             self.subtree(id)?
         };
-        let mut memo = HashMap::new();
-        let mut ancestry = observed
-            .get("AncestryChanged")
-            .into_iter()
-            .flatten()
-            .filter(|candidate| self.live(candidate) && self.under_memo(candidate, id, &mut memo))
-            .cloned()
-            .collect::<Vec<_>>();
+        let listeners = observed.get("AncestryChanged");
+        // The listeners in the moved subtree. Games connect AncestryChanged on thousands
+        // of instances, and checking each one's ancestry on every reparent dominated
+        // scripted Parent writes; when the subtree is smaller than the listener set, walk
+        // it instead (same instances: live ones under `id`; sorted below either way).
+        let walked = match listeners {
+            Some(set) if set.len() > 64 => self
+                .walk_within(id, false, set.len())?
+                .map(|nodes| nodes.into_iter().filter(|node| set.contains(node)).collect::<Vec<_>>()),
+            _ => None,
+        };
+        let mut ancestry = match walked {
+            Some(ancestry) => ancestry,
+            None => {
+                let mut memo = HashMap::new();
+                listeners
+                    .into_iter()
+                    .flatten()
+                    .filter(|candidate| self.live(candidate) && self.under_memo(candidate, id, &mut memo))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            }
+        };
         // Roblox (checked) fires AncestryChanged children first, then the
         // moved instance: t s1 s2 c for c{s1{t}, s2}.
         if ancestry.len() > 1 {

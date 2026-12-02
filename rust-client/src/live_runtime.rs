@@ -2074,12 +2074,21 @@ fn deliver_physics_feedback(
         return Ok(false);
     };
     let mut feedback = feedback;
+    // Server authority: the pose is the client's prediction, which received
+    // (older) server poses of the root must not replace in the VM.
+    let hold = feedback
+        .as_object_mut()
+        .and_then(|value| value.remove("hold_pose"))
+        .is_some_and(|value| value == true);
     let poses = feedback
         .as_object_mut()
         .and_then(|value| value.remove("engine_poses"));
     let mut command = json!({"op":"physics_feedback","feedback":feedback,"timeout_ms":10});
     if let Some(poses) = poses {
         command["engine_poses"] = poses;
+    }
+    if hold {
+        command["hold_pose"] = json!(true);
     }
     let response = vm.call(command)?;
     successful(&response)?;

@@ -565,6 +565,13 @@ impl Vm {
                         movement::apply_engine_poses_with_lua(&self.lua, &self.world, poses)
                             .map_err(|e| e.to_string())?,
                     );
+                    if engine_pose.as_ref().is_some_and(|r| r["status"] == "applied") {
+                        movement::hold_predicted_pose(
+                            &self.world,
+                            poses,
+                            command.get("hold_pose") == Some(&Json::Bool(true)),
+                        );
+                    }
                 }
                 if engine_pose
                     .as_ref()

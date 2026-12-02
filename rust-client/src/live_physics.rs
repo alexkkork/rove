@@ -24,6 +24,8 @@ mod prediction_gravity;
 mod prediction_move_target;
 #[path = "prediction_facing.rs"]
 mod prediction_facing;
+#[path = "prediction_rewind.rs"]
+mod prediction_rewind;
 const DEFAULT_WORLD_BOUNDS: [f32; 6] = [-1.0e6, -1.0e6, -1.0e6, 1.0e6, 1.0e6, 1.0e6];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,13 +110,16 @@ impl OwnCharacterEvidence {
                 // Without that hint (fixtures) fall back to the scope id.
                 None => Some(owner) == self.client_scope,
             })
-            && !matches!(
-                self.server_authority_mode,
-                Some(ReceivedFlag {
-                    value: true,
-                    source: EvidenceSource::ServerReplication
-                })
-            )
+    }
+
+    /// `Workspace.AuthorityMode = Server`: the server simulates the character
+    /// from the replicated InputActions. The client still predicts it
+    /// (`prediction_rewind`), but its physics are not sent.
+    pub fn server_authority(self) -> bool {
+        matches!(
+            self.server_authority_mode,
+            Some(ReceivedFlag { value: true, source: EvidenceSource::ServerReplication })
+        )
     }
 }
 
@@ -368,6 +373,15 @@ impl PhysicsJobScheduler {
 
 const NEARBY_COLLIDER_THRESHOLD: usize = 32;
 const NEARBY_COLLIDER_WINDOW_PADDING: f64 = 64.0;
+/// Half the width of the level floor `step_once` keeps under the server's
+/// last ground pose: wider than any distance walked within one reconcile.
+const FLOOR_HALF_EXTENT: f64 = 256.0;
+/// How long a server-authority jump request waits for the ground (0.5 s).
+const JUMP_HOLD_TICKS: u32 = 30;
+/// A body this little below the server's floor, not falling fast, stands on
+/// it (a pose taken from the server can sit a hair under the floor's top,
+/// and the ground sweep only catches surfaces from above).
+const FLOOR_SNAP: f64 = 0.25;
 
 /// Predicts the received local character in memory; no transport is attached.
 #[derive(Clone, Debug)]
@@ -396,6 +410,10 @@ pub struct LivePhysicsSimulator {
     last_call_at: Option<f64>,
     last_frame_at: Option<f64>,
     invalidated: bool,
+    /// Server-authority prediction: the nearby colliders plus the server's
+    /// floor (see `step_once`), rebuilt when either changes.
+    floor_surfaces: Vec<Aabb>,
+    floor_key: Option<(usize, [u64; 4], [u64; 3])>,
 }
 
 impl LivePhysicsSimulator {
@@ -466,6 +484,8 @@ impl LivePhysicsSimulator {
             last_call_at: None,
             last_frame_at: None,
             invalidated: false,
+            floor_surfaces: Vec::new(),
+            floor_key: None,
         })
     }
 
@@ -706,6 +726,119 @@ impl LivePhysicsSimulator {
         frame.dropped_seconds = report.dropped_seconds + delta - capped_delta;
         frame.ground_contacts = report.contacts;
         Ok(frame)
+    }
+
+    /// One fixed simulation step (1/240 s) of server-authority prediction
+    /// (`prediction_rewind`), driven by a step's input instead of wall time.
+    ///
+    /// `jump` is the jump speed when the step's input asks for a jump; it
+    /// takes effect only on the ground, as a Humanoid's Jump does. `floor` is
+    /// the height and position where the server last stood the character:
+    /// a level surface there is added to the colliders, so the prediction
+    /// stays on the ground the server reported even where Rove's simplified
+    /// colliders have no top (rotated parts, meshes, terrain). Returns true
+    /// when the step jumped.
+    fn step_once(
+        &mut self,
+        direction: [f64; 3],
+        jump: Option<f64>,
+        floor: Option<(f64, [f64; 2])>,
+    ) -> Result<bool, LivePhysicsError> {
+        if self.invalidated {
+            return Err(LivePhysicsError::Invalidated);
+        }
+        if !direction.iter().all(|v| v.is_finite() && v.abs() < 1.0e9) {
+            return Err(LivePhysicsError::InvalidIntent);
+        }
+        let dt = self.stepper.step_seconds;
+        let mut jumped = false;
+        if let Some(speed) = jump.filter(|s| s.is_finite() && *s > 0.0 && *s <= 100_000.0) {
+            if self.state.grounded
+                && self.state.velocity[1] <= 0.0
+                && !self.free_motion
+                && self.mover_velocity.is_none()
+                && self.facing.may_walk(self.active_state)
+            {
+                self.state.velocity[1] = speed;
+                self.state.grounded = false;
+                jumped = true;
+            }
+        }
+        let horizontal = crate::movement_math::horizontal_input(direction);
+        let mut next_state = self.state;
+        if let Some(mv) = self.mover_velocity {
+            next_state.velocity = mv;
+            if mv[1] > 0.0 {
+                next_state.grounded = false;
+            }
+        } else if !self.free_motion && !self.velocity_pending {
+            if self.facing.may_walk(self.active_state) {
+                next_state.velocity[0] = horizontal[0] * self.walk_speed;
+                next_state.velocity[2] = horizontal[2] * self.walk_speed;
+            } else {
+                next_state.velocity[0] = 0.0;
+                next_state.velocity[2] = 0.0;
+            }
+        }
+        if self.flying {
+            next_state.grounded = false;
+        }
+        let pad = 1.0;
+        let x_lo = next_state.center[0] - next_state.half_size[0] - pad;
+        let x_hi = next_state.center[0] + next_state.half_size[0] + pad;
+        let z_lo = next_state.center[2] - next_state.half_size[2] - pad;
+        let z_hi = next_state.center[2] + next_state.half_size[2] + pad;
+        let nearby = self.surfaces.len() > NEARBY_COLLIDER_THRESHOLD
+            && [x_lo, x_hi, z_lo, z_hi].into_iter().all(f64::is_finite);
+        if nearby {
+            let _ = self.surfaces_for_xz(x_lo, x_hi, z_lo, z_hi);
+        }
+        let suppress_gravity = self.flying || self.mover_velocity.is_some();
+        let saved_gravity = self.stepper.gravity;
+        if suppress_gravity {
+            self.stepper.gravity = 0.0;
+        }
+        if let Some((top, _)) = floor {
+            let foot = next_state.center[1] - next_state.half_size[1];
+            if !next_state.grounded
+                && !jumped
+                && (-4.0..=0.0).contains(&next_state.velocity[1])
+                && (top - FLOOR_SNAP..top).contains(&foot)
+            {
+                next_state.center[1] = top + next_state.half_size[1];
+                next_state.velocity[1] = 0.0;
+                next_state.grounded = true;
+            }
+        }
+        let base: &[Aabb] = if nearby { &self.nearby_surfaces } else { &self.surfaces };
+        let surfaces: &[Aabb] = match floor.filter(|(top, xz)| top.is_finite() && xz.iter().all(|v| v.is_finite())) {
+            Some((top, xz)) => {
+                let window = self.nearby_window_xz.filter(|_| nearby).unwrap_or([0.0; 4]).map(f64::to_bits);
+                let key = (self.surfaces.as_ptr() as usize, window, [top.to_bits(), xz[0].to_bits(), xz[1].to_bits()]);
+                if self.floor_key != Some(key) {
+                    self.floor_surfaces.clear();
+                    self.floor_surfaces.extend_from_slice(base);
+                    if let Ok(slab) = Aabb::new(
+                        [xz[0] - FLOOR_HALF_EXTENT, top - 4.0, xz[1] - FLOOR_HALF_EXTENT],
+                        [xz[0] + FLOOR_HALF_EXTENT, top, xz[1] + FLOOR_HALF_EXTENT],
+                    ) {
+                        self.floor_surfaces.push(slab);
+                    }
+                    self.floor_key = Some(key);
+                }
+                &self.floor_surfaces
+            }
+            None => base,
+        };
+        let step_result = self.stepper.step(&mut next_state, dt, surfaces);
+        self.stepper.gravity = saved_gravity;
+        let report = step_result.map_err(map_physics_error)?;
+        self.state = next_state;
+        self.rotation = self.facing.turn(self.rotation, direction, dt, self.active_state, self.free_motion);
+        if report.fixed_steps > 0 {
+            self.velocity_pending = false;
+        }
+        Ok(jumped)
     }
 
     pub fn apply_jump(&mut self, speed: f64) -> Result<bool, LivePhysicsError> {
@@ -1154,6 +1287,9 @@ struct ResolvedSnapshotParts {
     root_id: String,
     workspace_id: String,
     received_rotation: Option<[f64; 9]>,
+    /// The received root position as sent (`body.center` may be lifted out
+    /// of a collider the body starts inside).
+    received_center: [f64; 3],
     walk_speed_revision: u64,
 }
 
@@ -1375,6 +1511,7 @@ fn resolve_snapshot_parts(
     // also allowed for edge landings.
     // A body that starts embedded in geometry (spawn inside terrain) is lifted
     // to the surface top so the stepper starts supported instead of sinking.
+    let received_center = position;
     let mut position = position;
     for bounds in surfaces.iter() {
         let inside = (0..3).all(|axis| {
@@ -1450,6 +1587,7 @@ fn resolve_snapshot_parts(
         root_id: root,
         workspace_id: workspace,
         received_rotation,
+        received_center,
         walk_speed_revision,
     })
 }
@@ -1927,6 +2065,19 @@ pub struct LocalPrediction {
     dropped_seconds: f64,
     ground_contacts: u64,
     last_reason: &'static str,
+    /// Server-authority prediction (`prediction_rewind`).
+    rewind: prediction_rewind::Rewind,
+    server_authority: bool,
+    /// Set by the session each tick in server-authority places: the server
+    /// step the input frame of this tick is for, and the tick's id.
+    pub input_target: Option<(u32, u64)>,
+    /// Set by the session before each ISR record: the packet's server step.
+    pub isr_step: Option<u32>,
+    received_pose_step: Option<Option<u32>>,
+    /// A Jump request (speed, ticks left): like Humanoid.Jump it stays
+    /// until the character jumps, for at most `JUMP_HOLD_TICKS`.
+    jump_hold: Option<(f64, u32)>,
+    last_tick_at: Option<f64>,
 }
 
 impl Default for LocalPrediction {
@@ -1975,6 +2126,13 @@ impl Default for LocalPrediction {
             dropped_seconds: 0.,
             ground_contacts: 0,
             last_reason: "waiting_for_received_character",
+            rewind: prediction_rewind::Rewind::default(),
+            server_authority: false,
+            input_target: None,
+            isr_step: None,
+            received_pose_step: None,
+            jump_hold: None,
+            last_tick_at: None,
         }
     }
 }
@@ -2019,6 +2177,9 @@ impl LocalPrediction {
         self.observed_world_revision=self.observed_world_revision.max(record.world_sequence);
         if changed {
             self.received_pose_revision = self.received_pose_revision.max(record.world_sequence);
+            // ISR poses carry the server step they are for; a pose from
+            // ordinary replication (spawn, teleport) has none.
+            self.received_pose_step = Some(if record.packet_kind == 161 { self.isr_step } else { None });
         }
     }
 
@@ -2466,7 +2627,33 @@ impl LocalPrediction {
         self.last_received_walk_speed = Some(received_walk_speed);
         let reset_rotation = self.last_received_pose != Some(received_pose)
             || self.simulator.as_ref().is_none_or(|s| s.binding() != snapshot.evidence.binding);
+        let server_authority = snapshot.evidence.server_authority();
+        if server_authority != self.server_authority {
+            self.rewind.reset();
+            self.server_authority = server_authority;
+        }
+        // Server authority: a received pose is the server's state at its
+        // step, reconciled by `rewind` instead of replacing the prediction.
+        let mut server_pose = None;
         match self.simulator.as_mut() {
+            Some(simulator) if server_authority && simulator.binding() == snapshot.evidence.binding => {
+                if self.last_received_pose != Some(received_pose)
+                    && snapshot.revision > simulator.received_revision()
+                {
+                    server_pose = Some(prediction_rewind::ServerPose {
+                        step: self.received_pose_step.take().flatten(),
+                        center: snapshot.received_center,
+                        velocity: snapshot.body.velocity,
+                        rotation: received_rotation,
+                    });
+                    simulator.received_revision = snapshot.revision;
+                }
+                simulator.gravity = snapshot.gravity;
+                simulator.stepper.gravity = snapshot.gravity;
+                simulator.walk_speed = snapshot.walk_speed;
+                simulator.set_surfaces(Arc::clone(&snapshot.surfaces));
+                simulator.state.half_size = snapshot.body.half_size;
+            }
             Some(simulator) if simulator.binding() == snapshot.evidence.binding => {
                 if self.last_received_pose != Some(received_pose)
                     && snapshot.revision > simulator.received_revision()
@@ -2509,6 +2696,16 @@ impl LocalPrediction {
                     Arc::clone(&snapshot.surfaces),
                 )?);
                 self.received_state_dirty = true;
+                self.rewind.reset();
+                self.received_pose_step = None;
+                if server_authority {
+                    server_pose = Some(prediction_rewind::ServerPose {
+                        step: None,
+                        center: snapshot.received_center,
+                        velocity: snapshot.body.velocity,
+                        rotation: received_rotation,
+                    });
+                }
             }
         }
         self.last_received_pose = Some(received_pose);
@@ -2519,7 +2716,7 @@ impl LocalPrediction {
             simulator.gravity = gravity;
             simulator.stepper.gravity = gravity;
         }
-        if reset_rotation { if let Some(rotation)=received_rotation { simulator.rotation=rotation; } }
+        if reset_rotation && !server_authority { if let Some(rotation)=received_rotation { simulator.rotation=rotation; } }
         let mut pivoted = false;
         if let Some((root,position,rotation,sequence))=pending_pivot {
             if root==root_key {
@@ -2639,10 +2836,15 @@ impl LocalPrediction {
                     let empty=serde_json::json!({});
                     let settings=control.get("jump_settings").unwrap_or(&empty);
                     let accepted=match jump_speed(settings,simulator.gravity) {
+                        // Server authority: the jump is part of this tick's
+                        // input and happens at its step (`rewind`).
+                        Some(speed) if speed>0. && !simulator.free_motion && server_authority => {
+                            self.jump_hold=Some((speed, JUMP_HOLD_TICKS)); true
+                        }
                         Some(speed) if speed>0. && !simulator.free_motion => simulator.apply_jump(speed)?,
                         _=>false,
                     };
-                    if accepted {self.accepted_jumps+=1; self.jumping=true;} else {
+                    if accepted {self.accepted_jumps+=1; self.jumping|=!server_authority;} else {
                         self.rejected_jumps+=1;
                     }
                 }
@@ -2682,7 +2884,48 @@ impl LocalPrediction {
                 self.intent = MovementIntent { direction: [0.; 3] };
             }
         }
-        let mut frame = simulator.advance_with_policy(now_monotonic, self.intent, true)?;
+        let mut frame = if server_authority {
+            let tick_seconds = self.last_tick_at.map_or(0.0, |last| now_monotonic - last);
+            self.last_tick_at = Some(now_monotonic);
+            let jump = self.jump_hold.map(|(speed, _)| speed);
+            match self.input_target {
+                Some((target, tick)) => {
+                    self.rewind.record_input(tick, target, prediction_rewind::StepInput {
+                        direction: self.intent.direction,
+                        jump,
+                    });
+                    let steps = self.rewind.advance(simulator, target, server_pose, tick_seconds)?;
+                    self.jumping = self.rewind.jumping;
+                    self.jump_hold = match self.jump_hold {
+                        _ if self.rewind.jumped => None,
+                        Some((speed, ticks)) if ticks > 1 => Some((speed, ticks - 1)),
+                        _ => None,
+                    };
+                    let mut frame = simulator.current_frame();
+                    let offset = self.rewind.visual_offset();
+                    for (axis, value) in frame.position.iter_mut().enumerate() {
+                        *value += offset[axis];
+                    }
+                    frame.fixed_steps = steps;
+                    frame.simulated_seconds = steps as f64 * simulator.stepper.step_seconds;
+                    frame
+                }
+                None => {
+                    // No server step yet (no input is sent before one): show
+                    // the server's pose.
+                    if let Some(pose) = server_pose {
+                        simulator.state.center = pose.center;
+                        simulator.state.velocity = pose.velocity;
+                        if let Some(rotation) = pose.rotation {
+                            simulator.rotation = rotation;
+                        }
+                    }
+                    simulator.current_frame()
+                }
+            }
+        } else {
+            simulator.advance_with_policy(now_monotonic, self.intent, true)?
+        };
         frame.pivoted = pivoted;
         self.fixed_steps = self.fixed_steps.saturating_add(frame.fixed_steps as u64);
         self.simulated_seconds += frame.simulated_seconds;
@@ -2738,14 +2981,32 @@ impl LocalPrediction {
                     "position":frame.position,"rotation":frame.rotation}}}]
             }
         });
+        if self.server_authority {
+            // Received server poses of this root are older than the
+            // prediction: the VM keeps showing the predicted pose.
+            feedback["hold_pose"] = serde_json::json!(true);
+        }
         if let Some((sequence, reached)) = self.move_to_result {
             feedback["move_to_result"] = serde_json::json!({"sequence":sequence,"reached":reached});
         }
         Some(feedback)
     }
 
+    /// The own character is in a `Workspace.AuthorityMode = Server` place:
+    /// its prediction is local only (the server simulates it from input).
+    pub fn server_authority(&self) -> bool {
+        self.server_authority
+    }
+
+    /// The send loop stamped tick `tick`'s input frame for server step `step`.
+    pub fn input_stamped(&mut self, tick: u64, step: u32) {
+        self.rewind.restamp(tick, step);
+    }
+
     pub fn report(&self) -> serde_json::Value {
         serde_json::json!({
+            "server_authority":self.server_authority,
+            "rewind":self.rewind.report(),
             "active":self.simulator.is_some(),
             "status":self.last_reason,
             "fixed_steps":self.fixed_steps,
@@ -2887,7 +3148,10 @@ mod tests {
         let mut evidence = evidence();
         assert!(evidence.eligible());
         evidence.server_authority_mode = Some(ReceivedFlag { value: true, source: EvidenceSource::ServerReplication });
-        assert!(!evidence.eligible(), "the server simulates the character; its received pose is shown");
+        // Server authority: the client still predicts its character (and
+        // reconciles with the server's poses) but sends no physics.
+        assert!(evidence.eligible());
+        assert!(evidence.server_authority());
     }
 
     #[test]
@@ -3661,6 +3925,141 @@ mod tests {
         assert!(frame.grounded);
         assert!((frame.position[1] - 0.5).abs() < 1.0e-6);
         assert_eq!(frame.velocity[1], 0.0);
+    }
+
+    fn server_pose(step: u32, center: [f64; 3], vy: f64) -> prediction_rewind::ServerPose {
+        prediction_rewind::ServerPose { step: Some(step), center, velocity: [0.0, vy, 0.0], rotation: None }
+    }
+
+    #[test]
+    fn server_authority_prediction_moves_and_jumps_at_once() {
+        use prediction_rewind::{Rewind, StepInput};
+        let mut body = snapshot();
+        body.body.center = [0.0, 0.5, 0.0];
+        body.body.grounded = true;
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        let mut rewind = Rewind::default();
+        rewind.record_input(1, 1000, StepInput::default());
+        rewind.advance(&mut sim, 1000, Some(server_pose(960, [0.0, 0.5, 0.0], 0.0)), 0.0).unwrap();
+        // Walk +X: the predicted character moves in the same tick.
+        rewind.record_input(2, 1004, StepInput { direction: [1.0, 0.0, 0.0], jump: None });
+        assert_eq!(rewind.advance(&mut sim, 1004, None, 1.0 / 60.0).unwrap(), 4);
+        assert!((sim.state.center[0] - 1.0 * 10.0 / 240.0).abs() < 1e-9, "{:?}", sim.state.center);
+        // Jump: up at once, before any server pose shows it.
+        rewind.record_input(3, 1008, StepInput { direction: [1.0, 0.0, 0.0], jump: Some(50.0) });
+        rewind.advance(&mut sim, 1008, None, 1.0 / 60.0).unwrap();
+        assert!(rewind.jumping && sim.state.velocity[1] > 0.0 && sim.state.center[1] > 0.5);
+    }
+
+    #[test]
+    fn server_authority_reconcile_resets_to_the_server_step_and_replays_inputs() {
+        use prediction_rewind::{Rewind, StepInput};
+        let mut body = snapshot();
+        body.body.center = [0.0, 0.5, 0.0];
+        body.body.grounded = true;
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        let mut rewind = Rewind::default();
+        let walk = StepInput { direction: [1.0, 0.0, 0.0], jump: None };
+        rewind.record_input(1, 100, walk);
+        rewind.advance(&mut sim, 100, Some(server_pose(60, [0.0, 0.5, 0.0], 0.0)), 0.0).unwrap();
+        for tick in 2..=10u64 {
+            rewind.record_input(tick, 100 + 4 * (tick as u32 - 1), walk);
+            rewind.advance(&mut sim, 100 + 4 * (tick as u32 - 1), None, 1.0 / 60.0).unwrap();
+        }
+        // 36 steps of walking at 10 studs/s from x = 0.
+        let speed = 10.0 / 240.0;
+        assert!((sim.state.center[0] - 36.0 * speed).abs() < 1e-9);
+        // The server agrees at step 120 (x = 20 steps of walking): no change.
+        rewind.advance(&mut sim, 136, Some(server_pose(120, [20.0 * speed, 0.5, 0.0], 0.0)), 1.0 / 60.0).unwrap();
+        assert!((sim.state.center[0] - 36.0 * speed).abs() < 1e-9);
+        // The server was blocked: at step 124 it is 2 studs behind. The
+        // prediction restarts there and replays the 12 later steps.
+        rewind.advance(&mut sim, 136, Some(server_pose(124, [24.0 * speed - 2.0, 0.5, 0.0], 0.0)), 0.0).unwrap();
+        assert!((sim.state.center[0] - (36.0 * speed - 2.0)).abs() < 1e-9, "{:?}", sim.state.center);
+        // The shown pose eases toward it instead of jumping 2 studs.
+        assert!((rewind.visual_offset()[0] - 2.0).abs() < 1e-9);
+        rewind.advance(&mut sim, 140, None, 0.1).unwrap();
+        assert!(rewind.visual_offset()[0].abs() < 0.3);
+    }
+
+    #[test]
+    fn server_authority_idle_body_stays_grounded_through_reconciles() {
+        use prediction_rewind::{Rewind, StepInput};
+        let mut body = snapshot();
+        body.surfaces = vec![Aabb::new([-50.0, -1.0, -50.0], [50.0, 0.4, 50.0]).unwrap()];
+        body.body.center = [0.0, 3.0, 0.0];
+        body.body.grounded = true;
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        let mut rewind = Rewind::default();
+        rewind.record_input(1, 100, StepInput::default());
+        rewind.advance(&mut sim, 100, Some(server_pose(50, [0.0, 3.0, 0.0], 0.0)), 0.0).unwrap();
+        let mut target = 100;
+        for tick in 0..200u32 {
+            target += 4;
+            // Server poses with the small vertical jitter seen live.
+            let vy = [0.0, 0.1, -0.4, 0.1][(tick % 4) as usize];
+            let pose = (tick % 2 == 0).then(|| server_pose(target - 44, [0.0, 3.0, 0.0], vy));
+            rewind.advance(&mut sim, target, pose, 1.0 / 60.0).unwrap();
+            assert!(sim.state.grounded && (sim.state.center[1] - 3.0).abs() < 1e-9, "tick {tick}: {:?}", sim.state);
+        }
+    }
+
+    #[test]
+    fn server_authority_stops_at_a_wall_the_server_stopped_at() {
+        use prediction_rewind::{Rewind, StepInput};
+        let mut body = snapshot();
+        body.body.center = [0.0, 0.5, 0.0];
+        body.body.grounded = true;
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        let mut rewind = Rewind::default();
+        let walk = StepInput { direction: [1.0, 0.0, 0.0], jump: None };
+        rewind.record_input(1, 100, walk);
+        rewind.advance(&mut sim, 100, Some(server_pose(56, [0.0, 0.5, 0.0], 0.0)), 0.0).unwrap();
+        // The server walks 0.5 studs and is stopped at x = 0.5 (a wall Rove
+        // has no collider for); its poses lag the prediction by 40 steps.
+        let speed = 10.0 / 240.0;
+        let mut target = 100;
+        for _ in 0..60 {
+            target += 4;
+            let step = target - 40;
+            let x = ((step as f64 - 100.0) * speed).clamp(0.0, 0.5);
+            rewind.advance(&mut sim, target, Some(server_pose(step, [x, 0.5, 0.0], 0.0)), 1.0 / 60.0).unwrap();
+        }
+        assert!((sim.state.center[0] - 0.5).abs() < 1e-6, "{:?}", sim.state.center);
+        // Walking back is not blocked.
+        rewind.record_input(2, target, StepInput { direction: [-1.0, 0.0, 0.0], jump: None });
+        rewind.advance(&mut sim, target + 24, None, 1.0 / 60.0).unwrap();
+        assert!(sim.state.center[0] < 0.5 - 20.0 * speed);
+    }
+
+    #[test]
+    fn server_authority_keeps_the_ground_the_server_stood_on() {
+        use prediction_rewind::{Rewind, StepInput};
+        // No collider under the character at all (a mesh Rove cannot see):
+        // the server's two grounded poses at y = 3 make that height a floor,
+        // so the prediction walks on instead of falling.
+        let mut body = snapshot();
+        body.surfaces = vec![Aabb::new([100.0, -1.0, 100.0], [101.0, 0.0, 101.0]).unwrap()];
+        body.body.center = [0.0, 3.0, 0.0];
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        let mut rewind = Rewind::default();
+        let walk = StepInput { direction: [1.0, 0.0, 0.0], jump: None };
+        rewind.record_input(1, 100, walk);
+        rewind.advance(&mut sim, 100, Some(server_pose(56, [0.0, 3.0, 0.0], 0.0)), 0.0).unwrap();
+        rewind.advance(&mut sim, 104, Some(server_pose(60, [0.0, 3.0, 0.0], 0.0)), 0.0).unwrap();
+        for target in (108..400).step_by(4) {
+            rewind.advance(&mut sim, target, None, 1.0 / 60.0).unwrap();
+        }
+        assert!((sim.state.center[1] - 3.0).abs() < 1e-9 && sim.state.grounded, "{:?}", sim.state);
+        // A jump lands back on that floor.
+        rewind.record_input(2, 400, StepInput { direction: [1.0, 0.0, 0.0], jump: Some(50.0) });
+        rewind.advance(&mut sim, 404, None, 1.0 / 60.0).unwrap();
+        assert!(sim.state.center[1] > 3.0);
+        rewind.record_input(3, 408, walk);
+        for target in (408..800).step_by(4) {
+            rewind.advance(&mut sim, target, None, 1.0 / 60.0).unwrap();
+        }
+        assert!((sim.state.center[1] - 3.0).abs() < 1e-9 && sim.state.grounded && !rewind.jumping);
     }
 
     #[test]

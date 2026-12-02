@@ -155,6 +155,22 @@ pub(crate) fn changed(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::R
             s.dirty = true;
             return Ok(());
         }
+        // A subtree smaller than the active joints is cheaper to list (from the shared
+        // child index) than walking up from every joint and part; a destroyed instance is
+        // in neither list once `activations` runs, so the outcome is the same.
+        let limit = s.active.len().saturating_mul(3);
+        if let Some(nodes) = crate::rust_host::world::indexed_subtree(&world, id, limit)
+            .filter(|nodes| nodes.len() <= limit)
+        {
+            let mut moved: HashSet<&str> = nodes.iter().map(String::as_str).collect();
+            moved.insert(id);
+            s.active.retain(|joint, (a, b)| {
+                !moved.contains(joint.as_str()) && !moved.contains(a.as_str()) && !moved.contains(b.as_str())
+            });
+            drop(world);
+            s.dirty = true;
+            return Ok(());
+        }
         let mut known: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
         let mut in_subtree = |node: &str| {
             if node == id {

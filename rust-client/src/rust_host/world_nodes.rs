@@ -62,11 +62,26 @@ pub struct NodeMap {
     scans_since_mutation: std::cell::Cell<u32>,
     /// Which nodes changed since the raycast cache last looked.
     changes: RefCell<ChangeLog>,
+    /// Records that carry any CollectionService tag, kept once `live_ids_with_tag` is
+    /// first asked (see `TagIndex`).
+    tag_index: RefCell<Option<TagIndex>>,
     #[cfg(test)]
     child_scans: std::cell::Cell<usize>,
 }
 
 const CHANGE_LOG_LIMIT: usize = 4096;
+
+/// Every non-destroyed record with at least one tag (a superset: an entry is checked
+/// again when asked), plus the records mutated since. CollectionService:GetTagged
+/// scanned every record (and decoded each projected record's metadata) on every call,
+/// and games call it in loops; a mutation only marks its id here.
+#[derive(Default)]
+struct TagIndex {
+    tagged: std::collections::HashSet<Box<str>, foldhash::fast::RandomState>,
+    dirty: std::collections::HashSet<Box<str>, foldhash::fast::RandomState>,
+}
+/// Mutated ids an index holds before it is dropped (and rebuilt by the next query).
+const TAG_INDEX_MAX_DIRTY: usize = 65_536;
 
 struct ChangeLog {
     ids: Vec<Box<str>>,
@@ -98,7 +113,11 @@ struct ChildIndex {
 const CHILD_INDEX_MAX_DIRTY: usize = 256;
 
 const MAX_CHILDREN_CACHE_ENTRIES: usize = 6;
-const MAX_CLASS_CACHE_ENTRIES: usize = 8;
+/// Class lookups cached at once, least recently used dropped first. About thirty
+/// callers ask for different classes; with eight entries dropped oldest-first, a
+/// busy game cycled through them and most lookups (an Actor check every frame, the
+/// LogService on every print) scanned every record.
+const MAX_CLASS_CACHE_ENTRIES: usize = 32;
 const MAX_CHILDREN_CACHE_BYTES: usize = 16_384;
 const MAX_CACHED_CHILDREN: usize = 256;
 const MAX_DIRTY_IDS: usize = 64;
@@ -189,6 +208,16 @@ impl NodeMap {
     /// A mutation of one node: also noted in the change log.
     fn bump_epoch_for(&mut self, id: &str) {
         self.bump_epoch();
+        let tag_index = self.tag_index.get_mut();
+        if let Some(index) = tag_index {
+            if !index.dirty.contains(id) {
+                if index.dirty.len() >= TAG_INDEX_MAX_DIRTY {
+                    *tag_index = None;
+                } else {
+                    index.dirty.insert(id.into());
+                }
+            }
+        }
         let log = self.changes.get_mut();
         if log.overflow {
             return;
@@ -203,6 +232,7 @@ impl NodeMap {
     /// A mutation that may touch any node.
     fn bump_epoch_all(&mut self) {
         self.bump_epoch();
+        *self.tag_index.get_mut() = None;
         let log = self.changes.get_mut();
         log.overflow = true;
         log.ids = Vec::new();
@@ -845,11 +875,35 @@ impl NodeMap {
         self.records.iter().map(|entry| entry.id())
     }
     /// Live records holding `tag`, in the same order as `ids`, without a lookup per record.
+    /// Non-destroyed records carrying `tag`, from the tag index (built by one pass over
+    /// every record, then kept up to date from the mutated ids).
     pub fn live_ids_with_tag<'a>(&'a self, tag: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-        self.records
+        let find = |id: &str| self.records.find(self.hashes.hash_one(id), |entry| entry.id() == id);
+        let mut slot = self.tag_index.borrow_mut();
+        let index = slot.get_or_insert_with(|| TagIndex {
+            tagged: self
+                .records
+                .iter()
+                .filter(|entry| !entry.destroyed() && entry.has_any_tag())
+                .map(|entry| entry.id().into())
+                .collect(),
+            dirty: Default::default(),
+        });
+        for id in std::mem::take(&mut index.dirty) {
+            if find(&id).is_some_and(|entry| !entry.destroyed() && entry.has_any_tag()) {
+                index.tagged.insert(id);
+            } else {
+                index.tagged.remove(&id);
+            }
+        }
+        let ids = index
+            .tagged
             .iter()
-            .filter(move |entry| !entry.destroyed() && entry.has_tag(tag))
+            .filter_map(|id| find(id))
+            .filter(|entry| !entry.destroyed() && entry.has_tag(tag))
             .map(|entry| entry.id())
+            .collect::<Vec<_>>();
+        ids.into_iter()
     }
     pub fn shared_id(&self, id: &str) -> Option<std::sync::Arc<str>> {
         self.records
@@ -1006,13 +1060,14 @@ impl NodeMap {
         Some(best.map(|(_, id)| id.to_owned()))
     }
     pub fn first_live_id_of_class(&self, class: &str) -> Option<String> {
-        if let Some((_, id)) = self
-            .class_cache
-            .borrow()
-            .iter()
-            .find(|(cached, _)| cached.as_ref() == class)
         {
-            return id.as_deref().map(str::to_owned);
+            let mut cache = self.class_cache.borrow_mut();
+            if let Some(position) = cache.iter().position(|(cached, _)| cached.as_ref() == class) {
+                let entry = cache.remove(position);
+                let id = entry.1.as_deref().map(str::to_owned);
+                cache.push(entry);
+                return id;
+            }
         }
         let id = self
             .records
@@ -1040,25 +1095,23 @@ impl NodeMap {
     /// `class_ids` for several exact classes at once, interleaved in the same
     /// table order a single `matching_class` scan would produce.
     pub fn class_ids_any(&self, classes: &[&str]) -> Vec<String> {
+        let cached = |key: &str| {
+            let mut cache = self.class_members_cache.borrow_mut();
+            let position = cache.iter().position(|(cached, _)| cached.as_ref() == key)?;
+            let entry = cache.remove(position);
+            let ids = entry.1.iter().map(|id| (**id).to_owned()).collect::<Vec<_>>();
+            cache.push(entry);
+            Some(ids)
+        };
         if let [single] = classes {
-            if let Some((_, ids)) = self
-                .class_members_cache
-                .borrow()
-                .iter()
-                .find(|(cached, _)| cached.as_ref() == *single)
-            {
-                return ids.iter().map(|id| (**id).to_owned()).collect();
+            if let Some(ids) = cached(single) {
+                return ids;
             }
         }
         let key = classes.join("\0");
         if classes.len() != 1 {
-            if let Some((_, ids)) = self
-                .class_members_cache
-                .borrow()
-                .iter()
-                .find(|(cached, _)| cached.as_ref() == key)
-            {
-                return ids.iter().map(|id| (**id).to_owned()).collect();
+            if let Some(ids) = cached(&key) {
+                return ids;
             }
         }
         let ids: Vec<String> = self

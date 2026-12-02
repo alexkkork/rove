@@ -24,7 +24,10 @@ pub type SignalHubRef = Rc<RefCell<SignalHub>>;
 type SignalKey = (usize, Arc<str>, Arc<str>);
 type ClosedKey = (usize, Arc<str>);
 
-const MAX_CONNECTIONS: usize = 4096;
+// Roblox has no practical per-signal limit (30,000 Connects and 50,000 Wait
+// callers on one BindableEvent run fine on a live server, 2 Dec 2026). This
+// only guards memory against a runaway loop.
+const MAX_CONNECTIONS: usize = 1 << 20;
 const MAX_CLOSED_INSTANCES: usize = 4096;
 const INITIAL_CLOSED_SWEEP: usize = 256;
 
@@ -225,6 +228,29 @@ impl SignalHub {
 
     fn records_mut(&mut self, key: &SignalKey) -> &mut Vec<ConnectionRecord> {
         self.signals.entry(key.clone()).or_default()
+    }
+
+    /// Prune dead records only when a signal's record count reaches a power of
+    /// two (or is small). Pruning on every Connect/Wait made thousands of
+    /// waiters on one signal quadratic; this keeps the total work linear while
+    /// still bounding dead records to about half the list.
+    fn prune_due(&mut self, lua: &Lua, key: SignalKeyRef<'_>) {
+        let due = self
+            .signals
+            .get(&key)
+            .is_some_and(|records| records.len() < 64 || records.len().is_power_of_two());
+        if due {
+            self.prune_ref(lua, key);
+        }
+    }
+
+    /// Whether another connected record would exceed the memory guard. Counts
+    /// only when the list is already that long, so the common case is O(1).
+    fn at_connection_limit(&self, key: &SignalKey) -> bool {
+        self.signals.get(key).is_some_and(|records| {
+            records.len() >= MAX_CONNECTIONS
+                && records.iter().filter(|c| c.connected).count() >= MAX_CONNECTIONS
+        })
     }
 
     fn prune_ref(&mut self, lua: &Lua, key: SignalKeyRef<'_>) {
@@ -524,12 +550,8 @@ pub fn connect_owned(
     let signal_key = make_signal_key(ctx, id, key);
     // The engine accepts new connections on a destroyed instance; they simply
     // may never fire. Games rely on this when re-registering handlers.
-    hub.prune_ref(lua, key_ref(&signal_key));
-    let active = hub
-        .signals
-        .get(&signal_key)
-        .map_or(0, |v| v.iter().filter(|c| c.connected).count());
-    if active >= MAX_CONNECTIONS {
+    hub.prune_due(lua, key_ref(&signal_key));
+    if hub.at_connection_limit(&signal_key) {
         return Err(mlua::Error::RuntimeError(
             "signal connection limit reached".into(),
         ));
@@ -578,12 +600,8 @@ pub fn connect_native(
         ));
     }
     let signal_key = make_signal_key(ctx, instance_id, key);
-    hub.prune_ref(lua, key_ref(&signal_key));
-    if hub
-        .signals
-        .get(&signal_key)
-        .is_some_and(|rows| rows.iter().filter(|r| r.connected).count() >= MAX_CONNECTIONS)
-    {
+    hub.prune_due(lua, key_ref(&signal_key));
+    if hub.at_connection_limit(&signal_key) {
         return Err(mlua::Error::RuntimeError(
             "signal connection limit reached".into(),
         ));
@@ -1009,12 +1027,8 @@ fn register_waiter(lua: &Lua, key: SignalKey, hub: Weak<RefCell<SignalHub>>) -> 
         .ok_or_else(|| mlua::Error::RuntimeError("local signal hub has been released".into()))?;
     {
         let mut state = hub.borrow_mut();
-        state.prune_ref(lua, key_ref(&key));
-        let active = state
-            .signals
-            .get(&key)
-            .map_or(0, |v| v.iter().filter(|c| c.connected).count());
-        if active >= MAX_CONNECTIONS {
+        state.prune_due(lua, key_ref(&key));
+        if state.at_connection_limit(&key) {
             return Err(mlua::Error::RuntimeError(
                 "signal connection limit reached".into(),
             ));

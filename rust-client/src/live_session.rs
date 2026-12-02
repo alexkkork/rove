@@ -58,6 +58,8 @@ const LATE_FRAME_WAIT: Duration = Duration::from_millis(500);
 const MAX_STREAMS: usize = 256;
 const MAX_CHANNELS: usize = 64;
 const BYTECODE_RANGE_CAPABILITY: u64 = 0x10_0000;
+/// How long ISR packet delays are compared to place their steps.
+const ISR_OFFSET_WINDOW: Duration = Duration::from_secs(3);
 
 use crate::live_physics::physics_hz;
 
@@ -66,6 +68,11 @@ struct PhysicsOutput {
     latest: Option<(PredictionFrame, Instant)>,
     produced: u64,
     coalesced: u64,
+    /// (tick, server step) of input frames as the send loop stamped them,
+    /// for the server-authority prediction's input history.
+    input_stamps: Vec<(u64, u32)>,
+    /// The send lead (steps) of the newest stamped input frame.
+    input_lead: u32,
 }
 
 fn live_transport_allocation(
@@ -137,6 +144,8 @@ enum Effect {
         actions: Vec<crate::input_sender::ActionState>,
         camera: Option<crate::input_sender::Camera>,
         clock: crate::input_sender::StepClockSnapshot,
+        /// The world thread's id of this tick's input (`input_packets_built`).
+        tick: u64,
     },
     Failed(&'static str),
 }
@@ -948,6 +957,12 @@ struct ReceivedWorld {
     /// (server-authority input frames are scheduled from it).
     input_clock: crate::input_sender::ServerStepClock,
     input_packets_built: u64,
+    /// ISR packet step minus the step clock's estimate when it arrived:
+    /// (count, min, max, last). A report is late, never early, so this is
+    /// at most zero when both name the same server step.
+    isr_step_vs_clock: (u64, i32, i32, i32),
+    /// (arrival, ISR timestamp - step clock) of recent ISR packets.
+    isr_step_gaps: std::collections::VecDeque<(Instant, i32)>,
     physics_enabled: bool,
     physics_error: Option<&'static str>,
     last_physics_warning: Option<&'static str>,
@@ -1052,6 +1067,8 @@ impl ReceivedWorld {
             prediction_started: Instant::now(),
             input_clock: Default::default(),
             input_packets_built: 0,
+            isr_step_vs_clock: (0, i32::MAX, i32::MIN, 0),
+            isr_step_gaps: Default::default(),
             physics_enabled: false,
             physics_error: None,
             last_physics_warning: None,
@@ -1468,6 +1485,26 @@ impl ReceivedWorld {
         let stage = Instant::now();
         let previous = self.engine.as_ref().and_then(|_| self.core.world_view());
         let accepted = if payload.first() == Some(&161) {
+            // The ISR packet's timestamp is the server step its poses are for.
+            let label = payload.get(1..5).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            self.prediction.isr_step = None;
+            if let (Some(step), Some(clock)) = (label, self.input_clock.snapshot()) {
+                let now = Instant::now();
+                let gap = step.wrapping_sub(clock.estimate(now)) as i32;
+                let entry = &mut self.isr_step_vs_clock;
+                *entry = (entry.0 + 1, entry.1.min(gap), entry.2.max(gap), gap);
+                // In some servers the ISR timestamps run a constant 150-200
+                // steps behind the steps the server reports (`server_step`)
+                // and applies input frames at; in others they agree. The
+                // least delayed packet of the last seconds names the offset.
+                let window = &mut self.isr_step_gaps;
+                window.push_back((now, gap));
+                while window.len() > 1 && window.front().is_some_and(|(at, _)| now.duration_since(*at) > ISR_OFFSET_WINDOW) {
+                    window.pop_front();
+                }
+                let offset = window.iter().map(|(_, gap)| *gap).max().unwrap_or(0);
+                self.prediction.isr_step = Some(step.wrapping_sub(offset as u32));
+            }
             let Some(accepted) = self.core.ingest_instance_state(payload)
                 .map_err(|_e| {
                     if let Ok(dir) = std::env::var("ROVE_DUMP_BAD_PACKETS") {
@@ -2232,6 +2269,11 @@ impl ReceivedWorld {
                 "property_acknowledgements":self.property_acks.report()["pending"],"metadata":self.metadata}});
         report["input_packets_built"] = json!(self.input_packets_built);
         report["input_server_step_rate"] = json!(self.input_clock.snapshot().map(|clock| clock.rate()));
+        let (count, low, high, last) = self.isr_step_vs_clock;
+        report["isr_step_vs_clock"] = json!({"count":count,"min":(count>0).then_some(low),"max":(count>0).then_some(high),"last":last});
+        report["isr_step_offset"] = json!(self.isr_step_gaps.iter().map(|(_, gap)| *gap).max());
+        let (late, behind) = self.input_clock.lateness();
+        report["input_clock_late_reports"] = json!({"count":late,"max_steps_behind":behind});
         report["last_physics_warning"] = json!(self.last_physics_warning);
         report["client_property_changes_sent"] = json!(self.client_properties_sent);
         report["physics_warnings"] = json!(self.physics_warnings);
@@ -2924,12 +2966,32 @@ fn worker(
             if next_physics + physics_interval * 3 < Instant::now() {
                 next_physics = Instant::now() + physics_interval;
             }
+            // Server authority: the prediction runs at the step this tick's
+            // input frame will be stamped for, with the steps the send loop
+            // gave earlier frames.
+            let lead = match physics_output.lock() {
+                Ok(mut output) => {
+                    for (tick, step) in std::mem::take(&mut output.input_stamps) {
+                        world.prediction.input_stamped(tick, step);
+                    }
+                    output.input_lead
+                }
+                Err(_) => 0,
+            };
+            world.prediction.input_target = world
+                .input_clock
+                .snapshot()
+                .filter(|_| lead > 0)
+                .map(|clock| ((clock.estimate(Instant::now()) & !3).wrapping_add(lead), world.input_packets_built + 1));
             let stage = Instant::now();
             let frame = if world.physics_error.is_none() {
                 match world.advance_prediction() {
                     // A tick that moved the character to a script's CFrame is sent even
                     // though the pivot reset the step clock (no fixed step this tick).
-                    Ok(frame) => frame.filter(|frame| frame.fixed_steps > 0 || frame.pivoted),
+                    // In server-authority places the server simulates the
+                    // character from the input frames: nothing is sent.
+                    Ok(frame) => frame.filter(|frame| frame.fixed_steps > 0 || frame.pivoted)
+                        .filter(|_| !world.prediction.server_authority()),
                     Err(warning) => {
                         world.last_physics_warning = Some(warning);
                         world.physics_warnings = world.physics_warnings.saturating_add(1);
@@ -2980,7 +3042,8 @@ fn worker(
                 world.physics_error = Some("physics-output-unavailable");
             }
             if let Some((actions, camera, clock)) = world.next_input() {
-                let _ = outgoing.send(Effect::Input { actions, camera, clock });
+                let tick = world.input_packets_built;
+                let _ = outgoing.send(Effect::Input { actions, camera, clock, tick });
             }
         }
         let next = match held.take() {
@@ -3580,10 +3643,16 @@ pub fn run_with_options(
                             property_acks.commit(prepared.id(),written).map_err(|_| "property-acknowledgement-accounting-invalid")?;
                             if !written {return Err("property-acknowledgement-send-failed");}
                         }
-                        Effect::Input { actions, camera, clock } => {
+                        Effect::Input { actions, camera, clock, tick } => {
                             let camera=camera.filter(|_| negotiated & crate::input_sender::CAMERA_CAPABILITY != 0);
                             let frames=input_schedule.stamp(actions,clock.estimate(Instant::now()),connection.rtt());
-                            if let Some(f)=frames.first() { input_last_steps=Some((f.client_step,f.server_step,connection.rtt().as_secs_f64()*1000.0)); }
+                            if let Some(f)=frames.first() {
+                                input_last_steps=Some((f.client_step,f.server_step,connection.rtt().as_secs_f64()*1000.0));
+                                if let Ok(mut output)=physics_output.lock() {
+                                    if output.input_stamps.len()<1024 { output.input_stamps.push((tick,f.server_step)); }
+                                    output.input_lead=input_schedule.lead();
+                                }
+                            }
                             if let Some(payload)=crate::input_sender::packet_with_camera(&frames,camera.as_ref()) {
                             if !input_announced {
                                 let announcement=control_open(crate::input_sender::APPLICATION,crate::input_sender::CHANNEL,crate::input_sender::WIRE_ID)

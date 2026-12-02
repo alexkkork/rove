@@ -2100,6 +2100,24 @@ pub fn apply_engine_poses(ctx: &WorldRef, batch: &Json) -> Result<Json, String> 
     Ok(json!({"status":"applied","frames_applied":writes.len()}))
 }
 
+/// Marks the posed root as showing the server-authority prediction (or
+/// clears the mark): a received pose of that root is older than the
+/// prediction, so it must not replace what scripts read
+/// (`world::clear_received_property_override`).
+pub fn hold_predicted_pose(ctx: &WorldRef, batch: &Json, hold: bool) {
+    let Some(root) = batch.get("root_id").and_then(Json::as_str) else { return };
+    if let Some(node) = ctx.borrow_mut().nodes.get_mut(root) {
+        if hold {
+            node.local_overrides.insert(PREDICTED_POSE.into(), Json::Bool(true));
+        } else if node.local_overrides.contains_key(PREDICTED_POSE) {
+            node.local_overrides.remove(PREDICTED_POSE);
+        }
+    }
+}
+
+/// Local marker on a root whose pose comes from server-authority prediction.
+pub(crate) const PREDICTED_POSE: &str = "__PredictedPose";
+
 /// Session-facing variant that forwards physics observations to Actor VMs.
 pub fn apply_engine_poses_with_lua(lua: &Lua, ctx: &WorldRef, batch: &Json) -> mlua::Result<Json> {
     pose_events::apply(lua, ctx, batch, pose_events::POSE_KEYS, None, || apply_engine_poses(ctx, batch))

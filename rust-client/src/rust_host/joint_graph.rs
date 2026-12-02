@@ -189,6 +189,7 @@ fn endpoint(
     joint: &str,
     key: &str,
     attachment: bool,
+    deps: &mut Vec<String>,
 ) -> mlua::Result<Option<String>> {
     let value = property_in_world(ctx, joint, key)?;
     if value.is_null() {
@@ -199,6 +200,9 @@ fn endpoint(
         .and_then(Json::as_str)
         .ok_or_else(|| err("invalid joint endpoint reference"))?
         .to_owned();
+    // The answer depends on this instance (missing or not) and, for an
+    // attachment, on every ancestor walked up to its part.
+    deps.push(id.clone());
     if !ctx.nodes.contains_key(&id) {
         return Err(err("joint endpoint is unresolved"));
     }
@@ -222,6 +226,7 @@ fn endpoint(
             return Ok(None);
         };
         id = parent;
+        deps.push(id.clone());
         if !ctx.nodes.contains_key(&id) {
             return Err(err("attachment endpoint ancestor is unresolved"));
         }
@@ -274,7 +279,7 @@ pub(crate) fn local_mode_default(class: &str, key: &str) -> Option<Json> {
     };
     Some(json!({"$enum":{"type":kind,"name":name,"value":value}}))
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Edge {
     pub id: String,
     pub class: String,
@@ -324,7 +329,12 @@ impl Dsu {
         true
     }
 }
+#[derive(Clone)]
 pub(crate) struct Graph {
+    /// One entry per joint candidate in world order. A candidate that is destroyed (or
+    /// gone) is a blank entry: empty id and class, no endpoints, never active or
+    /// connected, and absent from `incident` and `by_id`, so code that walks `edges`
+    /// passes over it. Keeping the slots lets the graph be updated in place.
     pub edges: Vec<Edge>,
     pub incident: FastMap<String, Vec<usize>>,
     by_id: FastMap<String, usize>,
@@ -335,6 +345,7 @@ struct CachedGraph {
     topology_revision: u64,
     node_count: usize,
     graph: Rc<Graph>,
+    state: Box<Incremental>,
 }
 
 thread_local! {
@@ -342,15 +353,516 @@ thread_local! {
     // Local pose writes do not change sequence or node count, so repeated
     // Position writes reuse the same connectivity graph.
     static GRAPH_CACHE: RefCell<HashMap<(usize, Scope), CachedGraph>> = RefCell::new(HashMap::new());
-    /// Worlds that have asked for the whole (`Scope::All`) graph.
-    static ALL_SCOPE_WORLDS: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
     #[cfg(test)]
     static GRAPH_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(test)]
+    static FULL_GRAPH_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 const GRAPH_CACHE_LIMIT: usize = 64;
+const EDGE_LIMIT: usize = 100_000;
 
-/// Mark a world topology edit. Callers must use this only for connectivity
-/// inputs, never ordinary poses or unrelated replicated properties.
+/// The instances whose joint-relevant state changed since the graph was last built:
+/// ids written by `note_topology_ids`, or "everything" (`note_topology_full`). Each
+/// cached graph reads it from its own cursor, so the log is shared by both scopes;
+/// a graph that falls behind a trimmed log is rebuilt in full.
+#[derive(Default, Clone)]
+pub(crate) struct JointDirtyLog {
+    ids: Vec<Box<str>>,
+    /// Log position of `ids[0]`.
+    base: u64,
+    /// A graph whose cursor is before this position must be rebuilt in full.
+    full_before: u64,
+    /// `joint_topology_revision` after the last logged change. Anything else that moves
+    /// the revision is not described by the log, so a graph then rebuilds in full.
+    logged_revision: u64,
+}
+const DIRTY_LOG_LIMIT: usize = 1 << 16;
+impl JointDirtyLog {
+    fn end(&self) -> u64 {
+        self.base + self.ids.len() as u64
+    }
+}
+
+/// Record a joint topology change confined to `ids` (instances created, removed,
+/// reparented, or whose joint fields, Enabled or Anchored changed).
+pub(crate) fn note_topology_ids<'a>(world: &mut world::World, ids: impl IntoIterator<Item = &'a str>) {
+    world.joint_topology_revision = world.joint_topology_revision.wrapping_add(1);
+    let log = &mut world.joint_dirty;
+    for id in ids {
+        if log.ids.len() >= DIRTY_LOG_LIMIT {
+            let end = log.end();
+            log.ids = Vec::new();
+            log.base = end;
+            log.full_before = end;
+        }
+        // No deduplication against the last entry: a graph may already have read it.
+        log.ids.push(id.into());
+    }
+    log.logged_revision = world.joint_topology_revision;
+}
+
+/// Record a joint topology change that may involve anything.
+pub(crate) fn note_topology_full(world: &mut world::World) {
+    world.joint_topology_revision = world.joint_topology_revision.wrapping_add(1);
+    let log = &mut world.joint_dirty;
+    let end = log.end();
+    log.ids = Vec::new();
+    log.base = end;
+    log.full_before = end;
+    log.logged_revision = world.joint_topology_revision;
+}
+
+/// What the graph keeps between builds to update itself: the candidate behind each slot,
+/// the anchoring flags of each rigid joint that takes part in assembly resolution, and
+/// which slots depend on each instance.
+#[derive(Default)]
+struct Incremental {
+    order_epoch: u64,
+    /// World order entries already scanned for candidates.
+    scanned: usize,
+    /// Joint log position read so far.
+    cursor: u64,
+    /// Joint id per slot (`Graph::edges` index).
+    slots: Vec<Box<str>>,
+    /// (Part0/Attachment0 part Anchored, Part1 part Anchored) of a rigid joint that
+    /// connects two parts and so joins assemblies; None otherwise.
+    flags: Vec<Option<(bool, bool)>>,
+    /// Slots whose evaluation read each instance. Entries of a slot's earlier evaluation
+    /// stay until the next full build (a needless re-evaluation is harmless).
+    deps: FastMap<Box<str>, Vec<u32>>,
+    dep_entries: usize,
+    live_dep_entries: usize,
+    slot_dep_counts: Vec<u32>,
+    live_edges: usize,
+}
+
+/// One joint, as the full build evaluates it, and its anchoring flags when it joins
+/// assemblies (the active state of those comes from resolving each assembly).
+fn evaluate(
+    ctx: &world::World,
+    id: &str,
+    containers: &mut Containers,
+    deps: &mut Vec<String>,
+) -> (Edge, Option<(bool, bool)>) {
+    deps.push(id.to_owned());
+    let class = ctx.nodes.class_name(id).unwrap_or("").to_owned();
+    let parts = part_endpoints(&class);
+    let mut edge = Edge {
+        id: id.to_owned(),
+        rigid: rigid_class(&class),
+        class: class.clone(),
+        a: None,
+        b: None,
+        active: false,
+        connected: false,
+        error: None,
+    };
+    let mut inactive = false;
+    let single = if parts {
+        Ok(false)
+    } else {
+        single_endpoint(ctx, id, &class)
+    };
+    let mode_known = single.is_ok();
+    let single = match single {
+        Ok(v) => v,
+        Err(e) => {
+            edge.error = Some(e.to_string());
+            false
+        }
+    };
+    for (key, out) in [
+        (if parts { "Part0" } else { "Attachment0" }, &mut edge.a),
+        (if parts { "Part1" } else { "Attachment1" }, &mut edge.b),
+    ] {
+        match endpoint(ctx, id, key, !parts, deps) {
+            Ok(Some(v)) => *out = Some(v),
+            Ok(None) => inactive = true,
+            Err(e) => edge.error = Some(e.to_string()),
+        }
+        if single || !mode_known {
+            break;
+        }
+    }
+    let eligibility = (|| -> mlua::Result<()> {
+        match property_in_world(ctx, id, "Enabled")? {
+            Json::Bool(false) => inactive = true,
+            Json::Bool(true) => {}
+            _ => return Err(err("joint Enabled state is unavailable")),
+        }
+        let root = containers.of(
+            ctx,
+            id,
+            parts && !matches!(class.as_str(), "WeldConstraint" | "NoCollisionConstraint"),
+        )?;
+        if root.is_none() {
+            inactive = true;
+        }
+        if let Some(a) = &edge.a {
+            let first = containers.of(ctx, a, false)?;
+            if first.is_none() {
+                inactive = true;
+            }
+            if single && root != first {
+                inactive = true;
+            }
+            if let Some(b) = &edge.b {
+                let second = containers.of(ctx, b, false)?;
+                let reference_only = matches!(class.as_str(), "VectorForce" | "Torque");
+                if first != second || a == b && !reference_only {
+                    inactive = true;
+                }
+                if root.as_deref() == Some("@JointsService") {
+                    if !first
+                        .as_deref()
+                        .is_some_and(|id| ctx.nodes.class_name(id) == Some("Workspace"))
+                    {
+                        inactive = true;
+                    }
+                } else if root != first {
+                    inactive = true;
+                }
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = eligibility {
+        edge.error = Some(e.to_string());
+    }
+    if inactive {
+        edge.error = None;
+    }
+    // Whatever the walks above reached, the joint and its parts stop being live when
+    // any ancestor is removed (only the removed root is reported): depend on every
+    // ancestor of each.
+    for start in std::iter::once(id).chain(edge.a.as_deref()).chain(edge.b.as_deref()) {
+        record_ancestors(ctx, start, deps);
+    }
+    let mut flags = None;
+    if !inactive && edge.error.is_none() && edge.a.is_some() && (edge.b.is_some() || single) {
+        edge.active = true;
+        edge.connected = true;
+        if edge.rigid {
+            let a = edge.a.as_deref().unwrap();
+            let b = edge.b.as_deref().unwrap();
+            let read = |id| {
+                property_in_world(ctx, id, "Anchored")?
+                    .as_bool()
+                    .ok_or_else(|| err("joint endpoint Anchored state is unavailable"))
+            };
+            match read(a).and_then(|aa| Ok((aa, read(b)?))) {
+                Ok(pair) => flags = Some(pair),
+                Err(e) => edge.error = Some(e.to_string()),
+            }
+            // Active comes from resolving the assembly (`resolve_assemblies`).
+            edge.active = false;
+        }
+    }
+    (edge, flags)
+}
+
+/// Push `start` and each of its ancestors (up to a missing one, included) onto `deps`.
+fn record_ancestors(ctx: &world::World, start: &str, deps: &mut Vec<String>) {
+    let mut current = Some(start.to_owned());
+    let mut steps = 0usize;
+    while let Some(id) = current {
+        steps += 1;
+        if steps > 4096 {
+            break;
+        }
+        current = ctx.nodes.parent(&id).flatten();
+        deps.push(id);
+    }
+}
+
+fn blank_edge() -> Edge {
+    Edge {
+        id: String::new(),
+        class: String::new(),
+        a: None,
+        b: None,
+        rigid: false,
+        active: false,
+        connected: false,
+        error: None,
+    }
+}
+
+fn add_incident(incident: &mut FastMap<String, Vec<usize>>, part: &str, slot: usize) {
+    let list = match incident.get_mut(part) {
+        Some(list) => list,
+        None => incident.entry(part.to_owned()).or_default(),
+    };
+    if let Err(position) = list.binary_search(&slot) {
+        list.insert(position, slot);
+    }
+}
+
+fn remove_incident(incident: &mut FastMap<String, Vec<usize>>, part: &str, slot: usize) {
+    if let Some(list) = incident.get_mut(part) {
+        if let Ok(position) = list.binary_search(&slot) {
+            list.remove(position);
+        }
+        if list.is_empty() {
+            incident.remove(part);
+        }
+    }
+}
+
+/// Run the rigid joints' assembly resolution (the full build's union-find, in world order)
+/// over `slots`, which must be whole assemblies: whether a weld in an assembly is active
+/// depends only on that assembly's welds and their order.
+fn resolve_assemblies(graph: &mut Graph, flags: &[Option<(bool, bool)>], slots: &[usize]) {
+    let mut dsu = Dsu::default();
+    for &slot in slots {
+        let Some((aa, ab)) = flags[slot] else { continue };
+        let edge = &graph.edges[slot];
+        let (Some(a), Some(b)) = (edge.a.as_deref(), edge.b.as_deref()) else { continue };
+        let active = dsu.join(a, b, aa, ab);
+        graph.edges[slot].active = active;
+    }
+}
+
+impl Incremental {
+    fn accepts(scope: Scope, class: &str) -> bool {
+        if scope == Scope::Rigid {
+            rigid_class(class)
+        } else {
+            joint_class(class)
+        }
+    }
+
+    /// Evaluate `slot` again (or for the first time) and update the indexes; the parts
+    /// it touched before and after go to `touched`.
+    fn refresh_slot(
+        &mut self,
+        ctx: &world::World,
+        scope: Scope,
+        graph: &mut Graph,
+        slot: usize,
+        containers: &mut Containers,
+        touched: &mut Vec<String>,
+    ) {
+        let id = self.slots[slot].clone();
+        let mut deps = Vec::new();
+        let live = ctx.nodes.is_live(&id)
+            && ctx.nodes.class_name(&id).is_some_and(|class| Self::accepts(scope, class));
+        let (edge, flags) = if live {
+            evaluate(ctx, &id, containers, &mut deps)
+        } else {
+            // A destroyed or missing joint may come back (a received id created again).
+            deps.push(id.to_string());
+            (blank_edge(), None)
+        };
+        let old = std::mem::replace(&mut graph.edges[slot], blank_edge());
+        if !old.id.is_empty() {
+            self.live_edges -= 1;
+            if old.rigid {
+                touched.extend(old.a.iter().chain(old.b.iter()).cloned());
+            }
+            for part in old.a.iter().chain(old.b.iter()) {
+                remove_incident(&mut graph.incident, part, slot);
+            }
+            if graph.by_id.get(&old.id) == Some(&slot) {
+                graph.by_id.remove(&old.id);
+                // Another live slot of the same id (received again) takes over.
+                let other = self.deps.get(old.id.as_str()).and_then(|slots| {
+                    slots
+                        .iter()
+                        .map(|other| *other as usize)
+                        .filter(|other| *other != slot && graph.edges[*other].id == old.id)
+                        .max()
+                });
+                if let Some(other) = other {
+                    graph.by_id.insert(old.id.clone(), other);
+                }
+            }
+        }
+        if !edge.id.is_empty() {
+            self.live_edges += 1;
+            if let Some(a) = &edge.a {
+                add_incident(&mut graph.incident, a, slot);
+            }
+            if let Some(b) = &edge.b {
+                if edge.a.as_ref() != Some(b) {
+                    add_incident(&mut graph.incident, b, slot);
+                }
+            }
+            // Like the full build, a later duplicate of the same id wins.
+            match graph.by_id.get(&edge.id) {
+                Some(&other) if other > slot && !graph.edges[other].id.is_empty() => {}
+                _ => {
+                    graph.by_id.insert(edge.id.clone(), slot);
+                }
+            }
+            if edge.rigid {
+                touched.extend(edge.a.iter().chain(edge.b.iter()).cloned());
+            }
+        }
+        graph.edges[slot] = edge;
+        self.flags[slot] = flags;
+        deps.sort_unstable();
+        deps.dedup();
+        self.live_dep_entries -= self.slot_dep_counts[slot] as usize;
+        self.slot_dep_counts[slot] = deps.len() as u32;
+        self.live_dep_entries += deps.len();
+        self.dep_entries += deps.len();
+        for dep in deps {
+            let list = match self.deps.get_mut(dep.as_str()) {
+                Some(list) => list,
+                None => self.deps.entry(dep.into_boxed_str()).or_default(),
+            };
+            if list.last() != Some(&(slot as u32)) {
+                list.push(slot as u32);
+            }
+        }
+    }
+
+    /// Append candidates from the world order entries not scanned yet; their ids are
+    /// also changed instances (`changed`).
+    fn scan(&mut self, ctx: &world::World, scope: Scope, graph: &mut Graph, changed: &mut Vec<usize>, new_ids: &mut Vec<Box<str>>) {
+        let start = self.scanned;
+        for id in ctx.header_order_from(start) {
+            new_ids.push(id.into());
+            if ctx.nodes.class_name(id).is_some_and(|class| Self::accepts(scope, class)) {
+                changed.push(self.slots.len());
+                self.slots.push(id.into());
+                self.flags.push(None);
+                self.slot_dep_counts.push(0);
+                graph.edges.push(blank_edge());
+            }
+        }
+        self.scanned = ctx.order_len();
+    }
+
+    fn full(ctx: &world::World, scope: Scope) -> mlua::Result<(Graph, Self)> {
+        let mut state = Self {
+            order_epoch: ctx.order_epoch,
+            cursor: ctx.joint_dirty.end(),
+            ..Self::default()
+        };
+        let mut graph = Graph {
+            edges: Vec::new(),
+            incident: FastMap::default(),
+            by_id: FastMap::default(),
+        };
+        let mut slots = Vec::new();
+        state.scan(ctx, scope, &mut graph, &mut slots, &mut Vec::new());
+        let live = slots
+            .iter()
+            .filter(|slot| ctx.nodes.is_live(&state.slots[**slot]))
+            .count();
+        if live > EDGE_LIMIT {
+            return Err(err("joint graph exceeds its edge limit"));
+        }
+        let mut containers = Containers::default();
+        let mut touched = Vec::new();
+        for slot in slots {
+            state.refresh_slot(ctx, scope, &mut graph, slot, &mut containers, &mut touched);
+        }
+        let all = (0..graph.edges.len()).collect::<Vec<_>>();
+        resolve_assemblies(&mut graph, &state.flags, &all);
+        #[cfg(test)]
+        FULL_GRAPH_BUILDS.with(|count| count.set(count.get().saturating_add(1)));
+        Ok((graph, state))
+    }
+
+    /// Bring `graph` up to date with the world from the changes logged since the last
+    /// build. False when the log can't say what changed (the caller rebuilds in full).
+    fn update(
+        &mut self,
+        ctx: &world::World,
+        scope: Scope,
+        graph: &mut Rc<Graph>,
+        node_count_changed: bool,
+    ) -> mlua::Result<bool> {
+        let log = &ctx.joint_dirty;
+        if log.logged_revision != ctx.joint_topology_revision
+            || self.cursor < log.full_before
+            || self.cursor < log.base
+            || self.cursor > log.end()
+            || self.order_epoch != ctx.order_epoch
+            || self.scanned > ctx.order_len()
+            // Stale dependency entries piled up: start afresh.
+            || self.dep_entries > self.live_dep_entries.saturating_mul(4) + 65_536
+        {
+            return Ok(false);
+        }
+        let logged = &log.ids[(self.cursor - log.base) as usize..];
+        if node_count_changed && logged.is_empty() && self.scanned == ctx.order_len() {
+            // Records came or went without a logged change or a new order entry.
+            return Ok(false);
+        }
+        let graph = Rc::make_mut(graph);
+        let mut slots = Vec::new();
+        let mut new_ids = Vec::new();
+        self.scan(ctx, scope, graph, &mut slots, &mut new_ids);
+        for id in logged.iter().chain(new_ids.iter()) {
+            if let Some(dependents) = self.deps.get(id.as_ref()) {
+                slots.extend(dependents.iter().map(|slot| *slot as usize));
+            }
+        }
+        slots.sort_unstable();
+        slots.dedup();
+        let mut containers = Containers::default();
+        let mut touched = Vec::new();
+        for &slot in &slots {
+            self.refresh_slot(ctx, scope, graph, slot, &mut containers, &mut touched);
+        }
+        if self.live_edges > EDGE_LIMIT {
+            return Err(err("joint graph exceeds its edge limit"));
+        }
+        // Resolve every assembly that holds a part a changed rigid joint touched, before
+        // or after the change; the others are exactly as they were.
+        if !touched.is_empty() {
+            let mut seen_parts: HashSet<String> = HashSet::new();
+            let mut seen_slots: HashSet<usize> = HashSet::new();
+            let mut queue = touched;
+            let mut component = Vec::new();
+            while let Some(part) = queue.pop() {
+                if !seen_parts.insert(part.clone()) {
+                    continue;
+                }
+                for &slot in graph.incident.get(&part).into_iter().flatten() {
+                    if self.flags[slot].is_none() || !seen_slots.insert(slot) {
+                        continue;
+                    }
+                    component.push(slot);
+                    let edge = &graph.edges[slot];
+                    for other in edge.a.iter().chain(edge.b.iter()) {
+                        if !seen_parts.contains(other) {
+                            queue.push(other.clone());
+                        }
+                    }
+                }
+            }
+            component.sort_unstable();
+            resolve_assemblies(graph, &self.flags, &component);
+        }
+        self.cursor = log.end();
+        Ok(true)
+    }
+}
+
+/// Mark a joint topology edit that may involve anything; the graph is rebuilt in full.
+/// Callers must use this only for connectivity inputs, never ordinary poses or
+/// unrelated replicated properties.
+pub(crate) fn invalidate_cache(ctx: &WorldRef) {
+    note_topology_full(&mut ctx.borrow_mut());
+    let world_key = Rc::as_ptr(ctx) as usize;
+    GRAPH_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .retain(|(key, _), _| *key != world_key);
+    });
+}
+
+/// Mark a joint topology edit of `id`: created, removed or reparented, or a change to its
+/// joint fields, Enabled or Anchored. The graph updates the joints that depend on it.
+pub(crate) fn invalidate_id(ctx: &WorldRef, id: &str) {
+    note_topology_ids(&mut ctx.borrow_mut(), [id]);
+}
+
 struct Candidates {
     epoch: u64,
     scanned: usize,
@@ -451,19 +963,6 @@ fn graph_relevant_count(world: &world::World) -> usize {
     world.nodes.len().saturating_sub(world.nodes.class_count(LEAF_CLASSES))
 }
 
-pub(crate) fn invalidate_cache(ctx: &WorldRef) {
-    {
-        let mut world = ctx.borrow_mut();
-        world.joint_topology_revision = world.joint_topology_revision.wrapping_add(1);
-    }
-    let world_key = Rc::as_ptr(ctx) as usize;
-    GRAPH_CACHE.with(|cache| {
-        cache
-            .borrow_mut()
-            .retain(|(key, _), _| *key != world_key);
-    });
-}
-
 impl Graph {
     pub fn build(ctx: &WorldRef, scope: Scope) -> mlua::Result<Rc<Self>> {
         let world_key = Rc::as_ptr(ctx) as usize;
@@ -471,82 +970,56 @@ impl Graph {
             let world = ctx.borrow();
             (world.joint_topology_revision, graph_relevant_count(&world))
         };
-        if scope == Scope::All {
-            ALL_SCOPE_WORLDS.with(|worlds| {
-                let mut worlds = worlds.borrow_mut();
-                if worlds.len() >= GRAPH_CACHE_LIMIT && !worlds.contains(&world_key) {
-                    worlds.clear();
-                }
-                worlds.insert(world_key);
-            });
-        }
-        if let Some(graph) = GRAPH_CACHE.with(|cache| {
+        let cached = GRAPH_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             cache.retain(|_, entry| entry.world.strong_count() > 0);
-            cache.get(&(world_key, scope)).and_then(|entry| {
-                let same_world = entry
-                    .world
-                    .upgrade()
-                    .is_some_and(|cached| Rc::ptr_eq(&cached, ctx));
-                (same_world
-                    && entry.topology_revision == topology_revision
-                    && entry.node_count == node_count)
-                    .then(|| entry.graph.clone())
-            })
+            cache.remove(&(world_key, scope))
+        });
+        if let Some(mut entry) = cached.filter(|entry| {
+            entry
+                .world
+                .upgrade()
+                .is_some_and(|cached| Rc::ptr_eq(&cached, ctx))
         }) {
-            return Ok(graph);
-        }
-        // A world that also needs the whole graph (owned-part checks) gets its rigid graph
-        // from that one: the rigid edges are computed the same way in both, in the same
-        // order, so one build per topology change serves both scopes.
-        if scope == Scope::Rigid && ALL_SCOPE_WORLDS.with(|worlds| worlds.borrow().contains(&world_key)) {
-            if let Ok(all) = Self::build(ctx, Scope::All) {
-                if let Some(graph) = GRAPH_CACHE.with(|cache| {
-                    cache.borrow().get(&(world_key, Scope::Rigid)).and_then(|entry| {
-                        (entry.topology_revision == topology_revision && entry.node_count == node_count)
-                            .then(|| entry.graph.clone())
-                    })
-                }) {
-                    return Ok(graph);
-                }
-                let graph = Rc::new(all.rigid_subgraph());
-                Self::remember(ctx, Scope::Rigid, topology_revision, node_count, graph.clone());
+            if entry.topology_revision == topology_revision && entry.node_count == node_count {
+                let graph = entry.graph.clone();
+                Self::remember(ctx, scope, entry);
+                return Ok(graph);
+            }
+            let updated = entry.state.update(
+                &ctx.borrow(),
+                scope,
+                &mut entry.graph,
+                entry.node_count != node_count,
+            )?;
+            if updated {
+                #[cfg(test)]
+                GRAPH_BUILDS.with(|count| count.set(count.get().saturating_add(1)));
+                entry.topology_revision = topology_revision;
+                entry.node_count = node_count;
+                let graph = entry.graph.clone();
+                Self::remember(ctx, scope, entry);
                 return Ok(graph);
             }
         }
-        let graph = Rc::new(Self::build_in_world(&ctx.borrow(), scope)?);
+        let (graph, state) = Incremental::full(&ctx.borrow(), scope)?;
         #[cfg(test)]
         GRAPH_BUILDS.with(|count| count.set(count.get().saturating_add(1)));
-        if scope == Scope::All {
-            let rigid = Rc::new(graph.rigid_subgraph());
-            Self::remember(ctx, Scope::Rigid, topology_revision, node_count, rigid);
-        }
-        Self::remember(ctx, scope, topology_revision, node_count, graph.clone());
+        let graph = Rc::new(graph);
+        Self::remember(
+            ctx,
+            scope,
+            CachedGraph {
+                world: Rc::downgrade(ctx),
+                topology_revision,
+                node_count,
+                graph: graph.clone(),
+                state: Box::new(state),
+            },
+        );
         Ok(graph)
     }
-    /// The graph of the rigid edges alone, as a `Scope::Rigid` build would make it.
-    fn rigid_subgraph(&self) -> Self {
-        let mut graph = Self {
-            edges: Vec::new(),
-            incident: FastMap::default(),
-            by_id: FastMap::default(),
-        };
-        for edge in self.edges.iter().filter(|edge| edge.rigid) {
-            let index = graph.edges.len();
-            if let Some(a) = &edge.a {
-                graph.incident.entry(a.clone()).or_default().push(index);
-            }
-            if let Some(b) = &edge.b {
-                if edge.a.as_ref() != Some(b) {
-                    graph.incident.entry(b.clone()).or_default().push(index);
-                }
-            }
-            graph.by_id.insert(edge.id.clone(), index);
-            graph.edges.push(edge.clone());
-        }
-        graph
-    }
-    fn remember(ctx: &WorldRef, scope: Scope, topology_revision: u64, node_count: usize, graph: Rc<Self>) {
+    fn remember(ctx: &WorldRef, scope: Scope, entry: CachedGraph) {
         let world_key = Rc::as_ptr(ctx) as usize;
         GRAPH_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
@@ -557,17 +1030,12 @@ impl Graph {
                     cache.remove(&key);
                 }
             }
-            cache.insert(
-                (world_key, scope),
-                CachedGraph {
-                    world: Rc::downgrade(ctx),
-                    topology_revision,
-                    node_count,
-                    graph,
-                },
-            );
+            cache.insert((world_key, scope), entry);
         });
     }
+    /// The whole graph built from scratch without the cache (one edge per live joint, no
+    /// blank slots): for a world that isn't shared (`assembly_history`), and the reference
+    /// the incremental graph is tested against.
     pub(crate) fn build_in_world(ctx: &world::World, scope: Scope) -> mlua::Result<Self> {
         let accepts = |class: &str| {
             if scope == Scope::Rigid {
@@ -633,7 +1101,7 @@ impl Graph {
                 (if parts { "Part0" } else { "Attachment0" }, &mut edge.a),
                 (if parts { "Part1" } else { "Attachment1" }, &mut edge.b),
             ] {
-                match endpoint(ctx, &id, key, !parts) {
+                match endpoint(ctx, &id, key, !parts, &mut Vec::new()) {
                     Ok(Some(v)) => *out = Some(v),
                     Ok(None) => inactive = true,
                     Err(e) => edge.error = Some(e.to_string()),
@@ -1319,7 +1787,7 @@ pub(crate) fn install(ctx: &WorldRef) {
             if !crate::rust_host::enums::enum_item_matches(item, kind)? {
                 return Err(err(format!("{key} requires Enum.{kind}")));
             }
-            invalidate_cache(ctx);
+            invalidate_id(ctx, id);
             world::set_property(lua, ctx, id, key, values::to_json(lua, &value)?)?;
             Ok(true)
         });
@@ -1437,7 +1905,7 @@ pub(crate) fn install(ctx: &WorldRef) {
     for key in ["Part0", "Part1", "Attachment0", "Attachment1"] {
         world::register_keyed_setter(ctx, key, |lua, ctx, id, key, value| {
             if set_endpoint(lua, ctx, id, key, value)? {
-                invalidate_cache(ctx);
+                invalidate_id(ctx, id);
                 Ok(true)
             } else {
                 Ok(false)
@@ -1452,11 +1920,11 @@ pub(crate) fn install(ctx: &WorldRef) {
     }
 }
 
-/// `invalidate_cache` unless `id` is a leaf subtree, whose changes cannot alter the graph.
+/// `invalidate_id` unless `id` is a leaf subtree, whose changes cannot alter the graph.
 pub(crate) fn invalidate_unless_leaf(ctx: &WorldRef, id: &str) {
     let leaf = leaf_instance(&ctx.borrow(), id);
     if !leaf {
-        invalidate_cache(ctx);
+        invalidate_id(ctx, id);
     }
 }
 
@@ -2061,6 +2529,284 @@ mod graph_cache_tests {
                 ctx.borrow().nodes.peek(&format!("bg_{i}")).is_none(),
                 "bg_{i} should remain unmaterialized"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod incremental_tests {
+    use super::*;
+    use crate::rust_host::world::World;
+
+    /// xorshift64*: deterministic, no dependency.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+            &items[self.below(items.len())]
+        }
+        fn chance(&mut self, percent: u64) -> bool {
+            self.next() % 100 < percent
+        }
+    }
+
+    /// The incremental graph must equal a fresh full build: the same live edges in the
+    /// same order, the same incident lists (as edge ids) and the same id index.
+    fn assert_same(incremental: &Graph, full: &Graph, context: &str) {
+        let live = incremental.edges.iter().filter(|e| !e.id.is_empty()).collect::<Vec<_>>();
+        assert_eq!(live.len(), full.edges.len(), "{context}: edge count");
+        for (left, right) in live.iter().zip(full.edges.iter()) {
+            assert_eq!(*left, right, "{context}");
+        }
+        for blank in incremental.edges.iter().filter(|e| e.id.is_empty()) {
+            assert!(!blank.active && !blank.connected && blank.a.is_none() && blank.b.is_none());
+        }
+        let as_ids = |graph: &Graph| {
+            graph
+                .incident
+                .iter()
+                .map(|(part, slots)| {
+                    (part.clone(), slots.iter().map(|slot| graph.edges[*slot].id.clone()).collect::<Vec<_>>())
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        assert_eq!(as_ids(incremental), as_ids(full), "{context}: incident");
+        let index = |graph: &Graph| {
+            graph
+                .by_id
+                .iter()
+                .map(|(id, slot)| (id.clone(), graph.edges[*slot].clone()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let left = index(incremental);
+        let right = index(full);
+        assert_eq!(left.keys().collect::<Vec<_>>(), right.keys().collect::<Vec<_>>(), "{context}: by_id");
+        for (id, edge) in &left {
+            assert_eq!(edge, &right[id], "{context}: by_id {id}");
+        }
+    }
+
+    fn check(ctx: &WorldRef, context: &str) {
+        for scope in [Scope::Rigid, Scope::All] {
+            let incremental = Graph::build(ctx, scope).unwrap();
+            let full = Graph::build_in_world(&ctx.borrow(), scope).unwrap();
+            assert_same(&incremental, &full, context);
+            // Connectivity answers follow (GetConnectedParts order included).
+            for part in full.incident.keys() {
+                assert_eq!(
+                    incremental.connected(part, true).ok(),
+                    full.connected(part, true).ok(),
+                    "{context}: connected {part}"
+                );
+            }
+        }
+    }
+
+    const JOINTS: &[&str] = &[
+        "Weld", "Motor6D", "WeldConstraint", "Snap", "ManualWeld", "NoCollisionConstraint",
+        "BallSocketConstraint", "RopeConstraint", "AlignPosition", "VectorForce",
+    ];
+
+    fn joint_node(rng: &mut Rng, id: &str, parents: &[String], parts: &[String], attachments: &[String]) -> Json {
+        let class = *rng.pick(JOINTS);
+        let mut properties = serde_json::Map::new();
+        properties.insert("Enabled".into(), json!(!rng.chance(15)));
+        let reference = |rng: &mut Rng, pool: &[String]| -> Json {
+            match rng.below(10) {
+                0 => Json::Null,
+                1 => json!({"$ref": format!("ghost{}", rng.below(4))}),
+                _ => json!({"$ref": rng.pick(pool)}),
+            }
+        };
+        if part_endpoints(class) {
+            properties.insert("Part0".into(), reference(rng, parts));
+            properties.insert("Part1".into(), reference(rng, parts));
+        } else {
+            properties.insert("Attachment0".into(), reference(rng, attachments));
+            properties.insert("Attachment1".into(), reference(rng, attachments));
+        }
+        if class == "AlignPosition" {
+            let value = rng.below(2);
+            let name = if value == 0 { "OneAttachment" } else { "TwoAttachment" };
+            properties.insert("Mode".into(), json!({"$enum":{"type":"PositionAlignmentMode","name":name,"value":value}}));
+        }
+        if class == "VectorForce" {
+            let value = rng.below(3);
+            let name = ["Attachment0", "Attachment1", "World"][value];
+            properties.insert("RelativeTo".into(), json!({"$enum":{"type":"ActuatorRelativeTo","name":name,"value":value}}));
+        }
+        json!({"id":id,"class_name":class,"name":id,"parent":rng.pick(parents),"properties":properties})
+    }
+
+    #[test]
+    fn incremental_graph_matches_full_rebuild_through_received_batches() {
+        for seed in 1..=12u64 {
+            let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed.wrapping_mul(0x1000_0000_01B3));
+            let mut containers = vec!["workspace".to_owned(), "game".to_owned(), "js".to_owned()];
+            let mut parts = Vec::new();
+            let mut attachments = Vec::new();
+            let mut joints = Vec::new();
+            let mut nodes = vec![
+                json!({"id":"game","class_name":"DataModel","name":"game"}),
+                json!({"id":"workspace","class_name":"Workspace","name":"Workspace","parent":"game"}),
+                json!({"id":"js","class_name":"JointsService","name":"JointsService","parent":"game"}),
+            ];
+            for index in 0..4 {
+                let id = format!("m{index}");
+                nodes.push(json!({"id":id,"class_name":"Model","name":id,"parent":rng.pick(&containers)}));
+                containers.push(id);
+            }
+            for index in 0..14 {
+                let id = format!("p{index}");
+                nodes.push(json!({"id":id,"class_name":"Part","name":id,"parent":rng.pick(&containers),"properties":{"Anchored":rng.chance(25)}}));
+                parts.push(id);
+            }
+            for index in 0..6 {
+                let id = format!("at{index}");
+                nodes.push(json!({"id":id,"class_name":"Attachment","name":id,"parent":rng.pick(&parts)}));
+                attachments.push(id);
+            }
+            let mut holders = containers.clone();
+            holders.extend(parts.iter().cloned());
+            for index in 0..18 {
+                let id = format!("j{index}");
+                nodes.push(joint_node(&mut rng, &id, &holders, &parts, &attachments));
+                joints.push(id);
+            }
+            let ctx = Rc::new(RefCell::new(
+                World::from_snapshot(&json!({"version":1,"sequence":1,"services":{"Workspace":"workspace"},"nodes":nodes}), None).unwrap(),
+            ));
+            check(&ctx, &format!("seed {seed} start"));
+            let mut sequence = 1u64;
+            let mut next_id = 0usize;
+            FULL_GRAPH_BUILDS.with(|count| count.set(0));
+            for round in 0..150 {
+                let mut actions = Vec::new();
+                for _ in 0..1 + rng.below(4) {
+                    let mut everything = containers.clone();
+                    everything.extend(parts.iter().cloned());
+                    everything.extend(attachments.iter().cloned());
+                    everything.extend(joints.iter().cloned());
+                    let mut holders = containers.clone();
+                    holders.extend(parts.iter().cloned());
+                    holders.push(format!("ghost{}", rng.below(4)));
+                    let action = match rng.below(11) {
+                        0 => {
+                            next_id += 1;
+                            let id = format!("n{next_id}");
+                            let node = joint_node(&mut rng, &id, &holders, &parts, &attachments);
+                            joints.push(id);
+                            json!({"kind":"create","node":node})
+                        }
+                        1 => {
+                            // Sometimes a part arrives under a parent that arrives later.
+                            let id = if rng.chance(20) { format!("ghost{}", rng.below(4)) } else { next_id += 1; format!("n{next_id}") };
+                            let class = if rng.chance(70) { "Part" } else { "Model" };
+                            let node = json!({"id":id,"class_name":class,"name":id,"parent":rng.pick(&holders),"properties":{"Anchored":rng.chance(25)}});
+                            if class == "Part" { parts.push(id) } else { containers.push(id) }
+                            json!({"kind":"create","node":node})
+                        }
+                        2 => {
+                            next_id += 1;
+                            let id = format!("n{next_id}");
+                            attachments.push(id.clone());
+                            json!({"kind":"create","node":{"id":id,"class_name":"Attachment","name":id,"parent":rng.pick(&parts)}})
+                        }
+                        3 | 4 => {
+                            let target = rng.pick(&everything).clone();
+                            if target == "game" { continue; }
+                            let parent = if rng.chance(10) { Json::Null } else { json!({"$ref": rng.pick(&holders)}) };
+                            json!({"kind":"set","id":target,"fields":{"Parent":parent}})
+                        }
+                        5 => json!({"kind":"set","id":rng.pick(&parts),"fields":{"Anchored":rng.chance(30)}}),
+                        6 => json!({"kind":"set","id":rng.pick(&joints),"fields":{"Enabled":rng.chance(70)}}),
+                        7 | 8 => {
+                            let joint = rng.pick(&joints).clone();
+                            let (key, pool) = match rng.below(4) {
+                                0 => ("Part0", &parts),
+                                1 => ("Part1", &parts),
+                                2 => ("Attachment0", &attachments),
+                                _ => ("Attachment1", &attachments),
+                            };
+                            let value = if rng.chance(10) { Json::Null } else { json!({"$ref": rng.pick(pool)}) };
+                            json!({"kind":"set","id":joint,"fields":{key: value}})
+                        }
+                        9 => {
+                            let target = rng.pick(&everything).clone();
+                            if matches!(target.as_str(), "game" | "workspace") { continue; }
+                            {
+                                let kind = if rng.chance(50) { "remove" } else { "destroy" };
+                                json!({"kind": kind, "id": target})
+                            }
+                        }
+                        _ => {
+                            // A pose write: no topology change.
+                            json!({"kind":"set","id":rng.pick(&parts),"fields":{"CFrame":{"$cframe":{"position":[rng.below(9),0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}})
+                        }
+                    };
+                    actions.push(action);
+                }
+                for action in &mut actions {
+                    sequence += 1;
+                    action["sequence"] = json!(sequence);
+                }
+                let applied = ctx
+                    .borrow_mut()
+                    .apply_delta(&json!({"version":1,"delta":true,"sequence":sequence,"actions":actions}), None);
+                if applied.is_err() {
+                    continue;
+                }
+                check(&ctx, &format!("seed {seed} round {round} {}", Json::Array(actions)));
+            }
+            // Updates, not rebuilds: the graph was built in full at most a few times.
+            FULL_GRAPH_BUILDS.with(|count| assert!(count.get() <= 8, "seed {seed}: {} full builds", count.get()));
+        }
+    }
+
+    #[test]
+    fn incremental_graph_matches_full_rebuild_through_script_edits() {
+        let ctx = Rc::new(RefCell::new(World::from_snapshot(&json!({
+            "version":1,"sequence":7,"services":{"Workspace":"workspace"},"nodes":[
+                {"id":"game","class_name":"DataModel","name":"game"},
+                {"id":"workspace","class_name":"Workspace","name":"Workspace","parent":"game"}
+            ]
+        }), None).unwrap()));
+        let lua = Lua::new();
+        crate::rust_host::install_bindings(&lua, &ctx).unwrap();
+        lua.load(r#"
+            parts, joints, holders = {}, {}, {workspace}
+            for i = 1, 3 do local m = Instance.new('Model', workspace); table.insert(holders, m) end
+            for i = 1, 10 do local p = Instance.new('Part', holders[(i % #holders) + 1]); p.Anchored = i % 4 == 0; table.insert(parts, p); table.insert(holders, p) end
+        "#).exec().unwrap();
+        let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+        for round in 0..400 {
+            let a = rng.below(10) + 1;
+            let b = rng.below(10) + 1;
+            let h = rng.below(14) + 1;
+            let source = match rng.below(9) {
+                0 => format!("local w = Instance.new(({{'Weld','Motor6D','WeldConstraint','NoCollisionConstraint'}})[{}]); w.Part0 = parts[{a}]; w.Part1 = parts[{b}]; w.Parent = holders[{h}] or workspace; table.insert(joints, w)", rng.below(4) + 1),
+                1 => format!("local j = joints[{}]; if j then j.Part1 = parts[{b}] end", rng.below(40) + 1),
+                2 => format!("local j = joints[{}]; if j then j.Enabled = not j.Enabled end", rng.below(40) + 1),
+                3 => format!("parts[{a}].Anchored = not parts[{a}].Anchored"),
+                4 => format!("if parts[{a}] ~= holders[{h}] and not (holders[{h}] and holders[{h}]:IsDescendantOf(parts[{a}])) then parts[{a}].Parent = holders[{h}] end"),
+                5 => format!("parts[{a}].Parent = nil"),
+                6 => format!("local j = joints[{}]; if j then j:Destroy() end", rng.below(40) + 1),
+                7 => format!("local j = joints[{}]; if j then j.Parent = holders[{h}] or workspace end", rng.below(40) + 1),
+                _ => format!("parts[{a}].Position = Vector3.new({b}, 0, 0)"),
+            };
+            if let Err(error) = lua.load(&source).exec() {
+                // Setting a property of a destroyed instance and the like: fine to skip.
+                let _ = error;
+            }
+            check(&ctx, &format!("round {round}: {source}"));
         }
     }
 }
