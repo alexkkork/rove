@@ -200,6 +200,23 @@ export async function mockCall(cmd: string, a: Record<string, any>): Promise<unk
         })),
         next: null,
       };
+    case "friends_list": {
+      const offset = Number(a.offset ?? 0);
+      const all = [
+        { user_id: 501, name: "orbit_kid", display_name: "Orbit", status: "joinable", presence: { user_id: 501, kind: 2, location: GAMES[0].name, place_id: GAMES[0].place_id, job_id: crypto.randomUUID() }, game: GAMES[0].name },
+        { user_id: 502, name: "lanternfish", display_name: "Lantern", status: "game", presence: { user_id: 502, kind: 2, location: GAMES[1].name, place_id: GAMES[1].place_id, job_id: null }, game: GAMES[1].name },
+        { user_id: 503, name: "quietmoss", display_name: "Moss", status: "hidden", presence: { user_id: 503, kind: 2, location: "", place_id: null, job_id: null }, game: null },
+        { user_id: 504, name: "pebble_04", display_name: "Pebble", status: "online", presence: { user_id: 504, kind: 1, location: "Website", place_id: null, job_id: null }, game: null },
+        { user_id: 505, name: "dusk_builder", display_name: "Dusk", status: "studio", presence: { user_id: 505, kind: 3, location: "Studio", place_id: null, job_id: null }, game: null },
+        { user_id: 506, name: "nightjar", display_name: "Nightjar", status: "offline", presence: { user_id: 506, kind: 0, location: "", place_id: null, job_id: null }, game: null },
+      ].map((f) => ({ ...f, avatar: null }));
+      return { total: all.length, in_game: 3, online: 1, offset, next: null, friends: all.slice(offset) };
+    }
+    case "private_server_info":
+      return { universe_id: a.universeId, root_place_id: 1, available: true, price: Number(a.universeId) % 2 ? 100 : 0, limit: 1, owned: [], robux: 0 };
+    case "private_server_link":
+    case "private_server_create":
+      return { id: 1, name: a.name ?? "rove", place_id: 1, link: "https://www.roblox.com/share?code=0123456789abcdef0123456789abcdef&type=Server" };
     case "user_lookup":
       return { user_id: 42, name: a.name, display_name: a.name, avatar: null };
     case "launch": {

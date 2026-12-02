@@ -7,7 +7,8 @@ import { useDebounced } from "../lib/hooks";
 import { call, errorText } from "../lib/ipc";
 import { detect } from "../lib/detect";
 import { accountLabel, useStore } from "../lib/store";
-import type { GameCard, GameRef, Presence, ServerMode } from "../lib/types";
+import type { Account, Friend, GameCard, GameRef, Presence, PrivateServerLink, ServerMode } from "../lib/types";
+import { FriendsPanel, PrivateServerPanel } from "./PlayExtras";
 import { tourEmit } from "../tour/bus";
 import { modKey } from "../lib/platform";
 
@@ -40,6 +41,12 @@ export function Play() {
   const [searching, setSearching] = useState(false);
   const [follow, setFollow] = useState<Follow | null>(null);
   const [privateLink, setPrivateLink] = useState<string | null>(null);
+  /** Set when the link came from "private server" (made or reused here). */
+  const [privateOwn, setPrivateOwn] = useState<{ name: string; owner: string; game: string } | null>(null);
+  const [showFriends, setShowFriends] = useState(false);
+  const [showPrivate, setShowPrivate] = useState(false);
+  /** A friend pick clears the box; don't let that clear what it just filled. */
+  const keepFill = useRef(false);
   const [picked, setPicked] = useState<string[]>(() => {
     try {
       const preset = JSON.parse(sessionStorage.getItem("rove:launch-accounts") ?? "null");
@@ -67,8 +74,10 @@ export function Play() {
 
   // React to what was typed.
   useEffect(() => {
+    if (keepFill.current) { keepFill.current = false; return; }
     setFollow(null);
     setPrivateLink(null);
+    setPrivateOwn(null);
     if (detected.kind === "place") {
       setResults(null);
       void openGame(detected.placeId);
@@ -155,6 +164,29 @@ export function Play() {
     return () => window.removeEventListener("keydown", key);
   });
 
+  // Same as typing @username, but with presence read by the friend's own
+  // friend account (Roblox shows a server only to friends who may see it).
+  const pickFriend = (f: Friend) => {
+    const p = f.presence;
+    if (!p?.place_id) return;
+    if (text !== "") { keepFill.current = true; setText(""); }
+    setResults(null);
+    setPrivateLink(null);
+    setPrivateOwn(null);
+    setFollow({ user_id: f.user_id, name: f.name, display_name: f.display_name, avatar: f.avatar, presence: p });
+    void openGame(p.place_id);
+    if (p.job_id) { setMode("job"); setJobId(p.job_id); }
+    else if (mode === "job") { setMode("any"); setJobId(""); }
+    setShowFriends(false);
+  };
+  const takePrivate = (link: PrivateServerLink, owner: Account) => {
+    setPrivateLink(link.link);
+    setPrivateOwn({ name: link.name, owner: accountLabel(owner), game: game?.name ?? "" });
+    setShowPrivate(false);
+    setFollow(null);
+    toast("ok", "Private server ready", `Every selected account joins ${link.name || "it"}`);
+  };
+
   const pickGame = (g: GameCard | GameRef) => {
     setText(String(g.place_id));
     input.current?.blur();
@@ -173,6 +205,9 @@ export function Play() {
           <h1 className="page-title">play<span className="accent">.</span></h1>
           <div className="page-sub">Join any place with any of your accounts, one at a time or all at once.</div>
         </div>
+        <button className={`btn sm ${showFriends ? "primary" : ""}`} onClick={() => setShowFriends(!showFriends)}>
+          <Icon name="users" size={14} /> friends
+        </button>
       </div>
       <div className="play-grid">
         <div className="play-main">
@@ -190,6 +225,12 @@ export function Play() {
             {text && <button className="iconbtn" onClick={() => { setText(""); setGame(null); setJobId(""); input.current?.focus(); }}><Icon name="x" size={14} /></button>}
           </div>
 
+          <AnimatePresence>
+            {showFriends && (
+              <FriendsPanel key="friends" accounts={usable} defaultId={picked[0]} onJoin={pickFriend} onClose={() => setShowFriends(false)} />
+            )}
+          </AnimatePresence>
+
           {follow && (
             <motion.div className="card follow" initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }}>
               <Avatar src={follow.avatar} name={follow.display_name} size={44} />
@@ -197,7 +238,7 @@ export function Play() {
                 <div style={{ fontWeight: 600 }}>{follow.display_name} <span className="faint mono" style={{ fontSize: 12 }}>@{follow.name}</span></div>
                 <div className="muted" style={{ fontSize: 13 }}>
                   {!follow.presence ? "Presence needs a signed-in account." :
-                    follow.presence.kind === 2 ? (follow.presence.job_id ? `In ${follow.presence.location || "a game"}. Their server is selected below.` : `In ${follow.presence.location || "a game"}, but their server is private to you.`) :
+                    follow.presence.kind === 2 ? (follow.presence.job_id ? `In ${follow.presence.location || "a game"}. Their server is selected below.` : `In ${follow.presence.location || "a game"}, but Roblox hides their server from you (their privacy settings, or a private server). Their game is selected; the server isn't.`) :
                     follow.presence.kind === 1 ? "Online, not in a game." : "Offline."}
                 </div>
               </div>
@@ -208,9 +249,14 @@ export function Play() {
             <motion.div className="card private" initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }}>
               <span className="game-icon lg"><Icon name="lock" size={20} /></span>
               <div className="grow">
-                <div style={{ fontWeight: 600 }}>Private server link</div>
-                <div className="muted" style={{ fontSize: 13 }}>Each account resolves the invite with Roblox when it joins. The link's code is never logged.</div>
+                <div style={{ fontWeight: 600 }}>{privateOwn ? `${privateOwn.game || "Private server"} · ${privateOwn.name || "private server"}` : "Private server link"}</div>
+                <div className="muted" style={{ fontSize: 13 }}>
+                  {privateOwn ? `Owned by ${privateOwn.owner}. ` : ""}Each account resolves the invite with Roblox when it joins. The link's code is never logged.
+                </div>
               </div>
+              {privateOwn && (
+                <button className="iconbtn" title="Back to the game" onClick={() => { setPrivateLink(null); setPrivateOwn(null); }}><Icon name="x" size={14} /></button>
+              )}
             </motion.div>
           )}
 
@@ -255,6 +301,7 @@ export function Play() {
                   {game.description && <p className="gh-desc">{game.description.slice(0, 280)}{game.description.length > 280 ? "…" : ""}</p>}
                   <div className="row">
                     <button className="btn sm" onClick={() => go("servers")}><Icon name="servers" size={14} /> browse servers</button>
+                    <button className={`btn sm ${showPrivate ? "primary" : ""}`} onClick={() => setShowPrivate(!showPrivate)}><Icon name="lock" size={14} /> private server</button>
                   </div>
                 </div>
               </motion.div>
@@ -263,6 +310,12 @@ export function Play() {
                 <SavedRow title="favorites" games={saved.favorites} onPick={pickGame} empty="Star a game to keep it here." />
                 <SavedRow title="recent" games={saved.recents} onPick={pickGame} empty="Games you launch show up here." />
               </motion.div>
+            )}
+          </AnimatePresence>
+          <AnimatePresence>
+            {showPrivate && game && !privateLink && !(results && detected.kind === "search") && (
+              <PrivateServerPanel key={`ps-${game.place_id}`} game={game} accounts={usable} defaultId={picked[0]}
+                onLink={takePrivate} onClose={() => setShowPrivate(false)} />
             )}
           </AnimatePresence>
         </div>

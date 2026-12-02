@@ -404,6 +404,49 @@ async fn user_follow(state: State<'_, AppState>, name: String) -> Res<Value> {
     Ok(json!({"user_id": id, "name": name, "display_name": display, "avatar": avatar, "presence": presence}))
 }
 
+fn account_cookie(state: &AppState, account_id: &str) -> Res<(u64, String)> {
+    state.with_vault(|v| {
+        let a = v.get(account_id).ok_or("That account is gone")?;
+        if a.status == "expired" {
+            return Err(format!("{}'s sign-in has expired; add it again", a.display_name));
+        }
+        Ok((a.user_id, a.cookie.clone()))
+    })
+}
+
+/// One page of an account's friends (in-game first), read with its own cookie.
+#[tauri::command]
+async fn friends_list(state: State<'_, AppState>, account_id: String, offset: Option<usize>) -> Res<roblox::FriendsPage> {
+    let (user_id, cookie) = account_cookie(&state, &account_id)?;
+    state.rbx.friends_page(&cookie, user_id, offset.unwrap_or(0)).await
+}
+
+#[tauri::command]
+async fn private_server_info(state: State<'_, AppState>, account_id: String, universe_id: u64) -> Res<roblox::PrivateServerInfo> {
+    let (user_id, cookie) = account_cookie(&state, &account_id)?;
+    state.rbx.private_server_info(&cookie, user_id, universe_id).await
+}
+
+#[tauri::command]
+async fn private_server_link(state: State<'_, AppState>, account_id: String, server_id: u64) -> Res<roblox::PrivateServerLink> {
+    let (_, cookie) = account_cookie(&state, &account_id)?;
+    state.rbx.private_server_link(&cookie, server_id).await
+}
+
+/// Buys (or, when free, just makes) a private server. `expected_price` is
+/// the price the user confirmed; anything else is refused.
+#[tauri::command]
+async fn private_server_create(
+    state: State<'_, AppState>,
+    account_id: String,
+    universe_id: u64,
+    name: String,
+    expected_price: u64,
+) -> Res<roblox::PrivateServerLink> {
+    let (user_id, cookie) = account_cookie(&state, &account_id)?;
+    state.rbx.private_server_create(&cookie, user_id, universe_id, &name, expected_price).await
+}
+
 #[tauri::command]
 fn games_saved(state: State<'_, AppState>) -> Value {
     let library = state.library.lock().unwrap();
@@ -905,6 +948,10 @@ pub fn run() {
             servers_list,
             user_lookup,
             user_follow,
+            friends_list,
+            private_server_info,
+            private_server_link,
+            private_server_create,
             games_saved,
             game_favorite,
             launch,

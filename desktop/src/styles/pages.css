@@ -373,3 +373,25 @@
 }
 
 .rp-delete:hover { color: var(--red); }
+
+/* ---------- play: friends and private servers ---------- */
+.px-panel { margin-top: 14px; padding: 14px 16px; display: grid; gap: 10px; }
+.px-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 30px; }
+.px-owner { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.px-owner .select { height: 30px; width: auto; max-width: 220px; font-size: 13px; padding-top: 0; padding-bottom: 0; }
+.px-note { font-size: 13px; color: var(--muted); line-height: 1.5; }
+.px-note.bad { color: var(--red); }
+.px-note.warn { padding: 10px 12px; border-radius: 10px; background: color-mix(in srgb, var(--amber) 9%, var(--well)); border: 1px solid color-mix(in srgb, var(--amber) 30%, var(--line)); color: var(--text); }
+.px-list { display: grid; gap: 2px; max-height: 360px; overflow: auto; margin: 0 -8px; padding: 0 8px; }
+.px-friend { display: flex; align-items: center; gap: 11px; min-height: 48px; padding: 6px 8px; border-radius: 10px; text-align: left; transition: background .2s; }
+button.px-friend:hover:not(:disabled) { background: var(--bg-3); }
+.px-friend.off { opacity: .62; }
+.px-friend > .grow { display: grid; gap: 2px; }
+.px-name { font-size: 13.5px; font-weight: 500; }
+.px-name .mono { font-size: 11.5px; font-weight: 400; }
+.px-where { font-size: 12px; color: var(--muted); line-height: 1.4; }
+.px-join { font-family: var(--mono); font-size: 11px; color: var(--accent); display: inline-flex; align-items: center; gap: 4px; }
+.px-make { display: grid; gap: 8px; }
+.px-make .input { height: 32px; font-size: 13px; }
+.px-confirm { display: flex; align-items: center; gap: 9px; font-size: 13px; color: var(--text); text-align: left; }
+.px-confirm:disabled { opacity: .45; }

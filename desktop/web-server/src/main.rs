@@ -715,6 +715,16 @@ async fn dispatch(app: &Arc<App>, s: &Arc<Session>, cmd: &str, args: Value) -> R
     result
 }
 
+/// An account's user id and cookie, for calls made as that account.
+fn account_cookie(s: &Session, account_id: &str) -> Res<(u64, String)> {
+    let vault = s.vault.lock().unwrap();
+    let a = vault.get(account_id).ok_or("That account is gone")?;
+    if a.status == "expired" {
+        return Err(format!("{}'s sign-in has expired; add it again", a.display_name));
+    }
+    Ok((a.user_id, a.cookie.clone()))
+}
+
 async fn run(app: &Arc<App>, s: &Arc<Session>, cmd: &str, args: Value) -> Res<Value> {
     match cmd {
         "app_info" => Ok(json!({
@@ -816,6 +826,25 @@ async fn run(app: &Arc<App>, s: &Arc<Session>, cmd: &str, args: Value) -> Res<Va
             };
             let avatar = app.rbx.headshots(&[id]).await.remove(&id);
             Ok(json!({"user_id": id, "name": name, "display_name": display, "avatar": avatar, "presence": presence}))
+        }
+        "friends_list" => {
+            let (user_id, cookie) = account_cookie(s, &arg::<String>(&args, "account_id")?)?;
+            let offset: Option<usize> = arg(&args, "offset")?;
+            to_value(app.rbx.friends_page(&cookie, user_id, offset.unwrap_or(0)).await?)
+        }
+        "private_server_info" => {
+            let (user_id, cookie) = account_cookie(s, &arg::<String>(&args, "account_id")?)?;
+            to_value(app.rbx.private_server_info(&cookie, user_id, arg(&args, "universe_id")?).await?)
+        }
+        "private_server_link" => {
+            let (_, cookie) = account_cookie(s, &arg::<String>(&args, "account_id")?)?;
+            to_value(app.rbx.private_server_link(&cookie, arg(&args, "server_id")?).await?)
+        }
+        "private_server_create" => {
+            let (user_id, cookie) = account_cookie(s, &arg::<String>(&args, "account_id")?)?;
+            let name: String = arg(&args, "name")?;
+            let expected_price: u64 = arg(&args, "expected_price")?;
+            to_value(app.rbx.private_server_create(&cookie, user_id, arg(&args, "universe_id")?, &name, expected_price).await?)
         }
         "games_saved" => {
             let library = s.library.lock().unwrap();

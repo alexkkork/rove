@@ -35,6 +35,7 @@ export interface Presence {
   location: string;
   place_id: number | null;
   job_id: string | null;
+  universe_id?: number | null;
 }
 
 export interface Instance {
@@ -177,4 +178,45 @@ export interface LaunchRequest {
   server_mode: ServerMode;
   options: { lightweight: boolean; physics: boolean; lua_memory_mib: number; minutes: number; auto_rejoin: boolean; endless?: boolean };
   stagger_seconds: number;
+}
+
+/** joinable: game and server visible; game: game only; hidden: in a game, nothing visible. */
+export type FriendStatus = "joinable" | "game" | "hidden" | "online" | "studio" | "offline";
+
+export interface Friend {
+  user_id: number;
+  name: string;
+  display_name: string;
+  avatar: string | null;
+  presence: Presence | null;
+  game: string | null;
+  status: FriendStatus;
+}
+
+export interface FriendsPage {
+  total: number;
+  in_game: number;
+  online: number;
+  offset: number;
+  next: number | null;
+  friends: Friend[];
+}
+
+export interface PrivateServerInfo {
+  universe_id: number;
+  root_place_id: number;
+  available: boolean;
+  /** Robux per month; 0 is free. */
+  price: number;
+  limit: number;
+  owned: { id: number; name: string; playing: number; max_players: number }[];
+  robux: number | null;
+}
+
+export interface PrivateServerLink {
+  id: number;
+  name: string;
+  place_id: number;
+  /** Secret: anyone with it can join. Never log it. */
+  link: string;
 }
