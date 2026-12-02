@@ -283,7 +283,7 @@ fn malformed_target_cannot_partially_update_a_rig() {
     let mut good = identity();
     good.position[0] = 5.;
     let mut bad = identity();
-    bad.rotation = [0.; 9];
+    bad.rotation = [f64::NAN; 9];
     assert!(
         movement::apply_animation_poses(&lua, &ctx, &[(joint, good), (bone, bad)], &[]).is_err()
     );

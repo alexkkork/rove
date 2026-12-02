@@ -143,9 +143,9 @@ fn root_cframe_and_part_pivot_preflight_before_local_pose_changes() {
         for _,write in {
             function() r.CFrame=CFrame.new(math.huge,0,0) end,
             function() r.CFrame=CFrame.new(1e10,0,0) end,
-            function() r.CFrame=CFrame.new(0,0,0,0,0,0,0,0,0,0,0,0) end,
-            function() r.CFrame=CFrame.new(0,0,0,-1,0,0,0,1,0,0,0,1) end
         } do assert(not pcall(write)) end
+        -- Roblox accepts a zero or mirrored rotation (checked on a live server);
+        -- they're covered in model_pivots and the teleport tests.
         assert(r.CFrame==old and c.OtherPart.CFrame==other)
         r.CFrame=CFrame.new(10,3,0)
         assert(c.OtherPart.Position==Vector3.new(12,3,0))

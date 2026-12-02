@@ -238,12 +238,13 @@ fn invalid_transforms_receivers_and_external_primaries_do_not_mutate() {
     for _,call in {
         function() m:PivotTo(Vector3.zero) end,
         function() m:PivotTo(CFrame.new(0/0,0,0)) end,
-        function() m:PivotTo(CFrame.new(0,0,0,2,0,0,0,1,0,0,0,1)) end,
         function() m.WorldPivot=Vector3.zero end,
         function() p.PivotOffset=CFrame.new(math.huge,0,0) end,
         function() m:GetPivot(1) end,
         function() m:GetPrimaryPartCFrame() end,
     } do assert(not pcall(call));same(p.CFrame,before) end
+    -- Roblox accepts a scaled rotation (checked on a live server, 2 Dec 2026).
+    assert(pcall(function() m:PivotTo(CFrame.new(0,0,0,2,0,0,0,1,0,0,0,1)) end));m:PivotTo(before)
     local outside=part(workspace,CFrame.new(90,0,0));m.PrimaryPart=outside
     assert(not pcall(function() m:PivotTo(CFrame.new()) end));same(p.CFrame,before)
     m:Destroy();assert(pcall(function() return m:GetPivot() end)) -- Roblox reads a destroyed model's last pivot

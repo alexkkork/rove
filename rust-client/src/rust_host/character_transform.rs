@@ -58,7 +58,22 @@ fn normalized_frame(frame: &CFrameValue) -> Option<CFrameValue> {
     if !frame.rotation_known {
         return None;
     }
-    orthonormalize_rotation(frame.rotation).map(|rot| CFrameValue::new(frame.position, rot))
+    // Roblox accepts any rotation here without an error (checked on a live
+    // server): a scaled or degenerate one becomes the identity. A mirrored one
+    // can't be sent as a physics quaternion, so its X axis is flipped back.
+    let mut r = frame.rotation;
+    if r.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let det = r[0] * (r[4] * r[8] - r[5] * r[7]) - r[1] * (r[3] * r[8] - r[5] * r[6])
+        + r[2] * (r[3] * r[7] - r[4] * r[6]);
+    if det < 0. {
+        for row in 0..3 {
+            r[row * 3] = -r[row * 3];
+        }
+    }
+    let rot = orthonormalize_rotation(r).unwrap_or([1., 0., 0., 0., 1., 0., 0., 0., 1.]);
+    Some(CFrameValue::new(frame.position, rot))
 }
 
 fn prepare_bound(

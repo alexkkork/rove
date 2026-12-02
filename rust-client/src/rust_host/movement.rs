@@ -2467,10 +2467,11 @@ mod wave9_teleport_mover_tests {
         lua.load(
             r#"
             local hrp = game:GetService("Players").LocalPlayer.Character.HumanoidRootPart
+            -- Roblox accepts scaled and mirrored rotations without an error (checked
+            -- on a live server); what the physics sends must still be a rotation.
+            hrp.CFrame = CFrame.new(0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1)
+            hrp.CFrame = CFrame.new(0, 0, 0, -1, 0, 0, 0, 1, 0, 0, 0, 1)
             hrp.CFrame = CFrame.new(10, 20, 30, 1.0004, 0.0003, 0, 0, 0.9997, 0, 0, 0, 1.0002)
-            -- Genuinely invalid non-orthonormal / reflection still fail
-            assert(not pcall(function() hrp.CFrame = CFrame.new(0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1) end))
-            assert(not pcall(function() hrp.CFrame = CFrame.new(0, 0, 0, -1, 0, 0, 0, 1, 0, 0, 0, 1) end))
             "#,
         )
         .exec()
@@ -2478,10 +2479,12 @@ mod wave9_teleport_mover_tests {
         {
             let w = world.borrow();
             let intents = w.effects["movement_intents"].as_array().unwrap();
-            assert_eq!(intents.len(), 1);
-            let rot = intents[0]["cframe"]["$cframe"]["rotation"].as_array().unwrap();
-            let mat: [f64; 9] = std::array::from_fn(|i| rot[i].as_f64().unwrap());
-            assert!(crate::physics_sender::validate_rotation(mat));
+            assert_eq!(intents.len(), 3);
+            for intent in intents {
+                let rot = intent["cframe"]["$cframe"]["rotation"].as_array().unwrap();
+                let mat: [f64; 9] = std::array::from_fn(|i| rot[i].as_f64().unwrap());
+                assert!(crate::physics_sender::validate_rotation(mat), "{intent}");
+            }
         }
         world.borrow_mut().effects.remove("movement_intents");
 

@@ -64,10 +64,12 @@ fn run_scheduler(lua: &Lua) -> Vec<String> {
 #[test]
 fn cancelled_require_callers_do_not_resume_and_shared_module_cache_still_completes() {
     for fail in [false, true] {
+        // require starts the module at once (as on Roblox), so the module
+        // waits long enough to still be pending after the first step.
         let source = if fail {
-            "task.wait(0); shared.module_runs=(shared.module_runs or 0)+1; error('expected module failure')"
+            "task.wait(0.5); shared.module_runs=(shared.module_runs or 0)+1; error('expected module failure')"
         } else {
-            "task.wait(0); shared.module_runs=(shared.module_runs or 0)+1; return {answer=42}"
+            "task.wait(0.5); shared.module_runs=(shared.module_runs or 0)+1; return {answer=42}"
         };
         let (lua, world) = session(&json!({
             "nodes":[
@@ -128,6 +130,39 @@ fn cancelled_require_waiters_do_not_accumulate_while_module_execution_is_pending
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(lua.globals().get::<i64>("resumed").unwrap(), 1);
     assert!(lifecycle.borrow().modules["slow"].waiters.is_empty());
+}
+
+#[test]
+fn require_runs_a_non_yielding_module_before_returning() {
+    // Checked on a Roblox server: require runs the module at once, so a
+    // defer queued before the require runs after it, a defer the module
+    // queues runs after the requirer's following code, and require works in
+    // a metamethod. HD Admin's loader depends on this order.
+    let snapshot = json!({
+        "nodes": [
+            {"id":"root","class_name":"DataModel","name":"game","server_owned":true},
+            {"id":"m1","class_name":"ModuleScript","name":"A","parent":"root","server_owned":true},
+            {"id":"m2","class_name":"ModuleScript","name":"B","parent":"root","server_owned":true}
+        ],
+        "script_sources": {
+            "m1":{"source":"table.insert(shared.log,'body'); task.defer(function() table.insert(shared.log,'module defer') end); return {x=1}"},
+            "m2":{"source":"return {x=2}"}
+        }
+    });
+    let (lua, world) = session(&snapshot);
+    lua.globals().set("module_a", world::instance(&lua, &world, "m1").unwrap()).unwrap();
+    lua.globals().set("module_b", world::instance(&lua, &world, "m2").unwrap()).unwrap();
+    let task: Function = lua
+        .load("return function() shared.log={}; task.defer(function() table.insert(shared.log,'earlier defer') end); local a=require(module_a); table.insert(shared.log,'after '..a.x); local t=setmetatable({}, {__index=function() return require(module_b).x end}); table.insert(shared.log,'meta '..t.y) end")
+        .eval()
+        .unwrap();
+    scheduler::enqueue(&lua, task, MultiValue::new()).unwrap();
+    let errors = run_scheduler(&lua);
+    let log = lua
+        .load("return table.concat(shared.log, ',')")
+        .eval::<String>()
+        .unwrap();
+    assert_eq!(log, "body,after 1,meta 2,earlier defer,module defer", "errors={errors:?}");
 }
 
 #[test]

@@ -20,6 +20,9 @@ use super::{
 };
 
 const MAX_CATALOG_ENTRIES: usize = 16384;
+/// Luau's message for a yield where the caller cannot yield (a metamethod or
+/// a native callback): what a require that must wait for a module raises there.
+const YIELD_ACROSS_BOUNDARY: &str = "attempt to yield across metamethod/C-call boundary";
 const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
 /// Largest script Source or bytecode handled (see `bytecode_format::MAX_BYTES`).
 const MAX_SOURCE: usize = crate::bytecode_format::MAX_BYTES;
@@ -1229,7 +1232,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
 
     let weak_world = Rc::downgrade(ctx);
     let require_state = state.clone();
-    let begin_require = lua.create_function(move |lua, module: Value| {
+    let begin_require = lua.create_function(move |lua, (module, yieldable): (Value, bool)| {
             // Roblox's messages (checked on a Roblox server) for what is no module: nil, a
             // table or another class, and a string path without a valid prefix.
             const INVALID: &str = "Attempted to call require with invalid argument(s).";
@@ -1303,6 +1306,9 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
                                 if let Some(owner) = state.modules.get_mut(owner_id) {
                                     owner.waiting_for = Some(id.clone());
                                 }
+                            }
+                            if !yieldable {
+                                return Err(err(YIELD_ACROSS_BOUNDARY));
                             }
                             if let Some(entry) = state.modules.get_mut(&id) {
                                 entry.waiters.retain(|thread| scheduler::is_waiting(lua, thread));
@@ -1398,9 +1404,13 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
                         state.invalidate_status();
                         (waiters, response)
                     };
+                    // Checked on a Roblox server: when a module that yielded
+                    // finishes, its requirers resume at once, in request
+                    // order, ahead of work queued while the module ran.
                     for thread in resume {
                         if scheduler::is_waiting(lua, &thread) {
-                            scheduler::resume(lua, thread, response.clone())?;
+                            scheduler::resume(lua, thread.clone(), response.clone())?;
+                            scheduler::run_now(lua, &thread);
                         }
                     }
                     Ok(())
@@ -1413,6 +1423,38 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
                     Ok(thread) => {
                         if let Some(entry) = require_state.borrow_mut().modules.get_mut(&id) {
                             entry.owner_thread = Some(thread.to_pointer() as usize);
+                        }
+                        // Roblox runs a required module at once, inside the
+                        // require call: a module that does not yield has
+                        // finished (and its task.defer calls are queued) before
+                        // require returns. Only a yielding module makes the
+                        // caller wait for its completion.
+                        scheduler::run_now(lua, &thread);
+                        let mut guard = require_state.borrow_mut();
+                        let finished = guard.modules.get_mut(&id).and_then(|entry| match entry.state {
+                            ModuleState::Loading => None,
+                            ModuleState::Loaded => Some(
+                                entry
+                                    .value
+                                    .as_ref()
+                                    .map(|key| lua.registry_value::<Value>(key))
+                                    .transpose()
+                                    .map(|value| (value.unwrap_or(Value::Nil), None)),
+                            ),
+                            ModuleState::Failed => Some(Ok((
+                                Value::Nil,
+                                Some(entry.error.clone().unwrap_or_else(|| "module failed".into())),
+                            ))),
+                        });
+                        if let Some(finished) = finished {
+                            let (value, failure) = finished?;
+                            return Ok((true, value, failure));
+                        }
+                        if !yieldable {
+                            if let Some(entry) = guard.modules.get_mut(&id) {
+                                entry.waiters.retain(|thread| thread.to_pointer() != caller.to_pointer());
+                            }
+                            return Err(err(YIELD_ACROSS_BOUNDARY));
                         }
                     }
                     Err(error) => {
@@ -1432,8 +1474,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
         })?;
     let require_factory: Function = lua.load(
         "return function(begin) return function(module)\n\
-            if not coroutine.isyieldable() then error('require must run in a yieldable coroutine', 2) end\n\
-            local ready, value, failure = begin(module)\n\
+            local ready, value, failure = begin(module, coroutine.isyieldable())\n\
             if ready then if failure ~= nil then error(failure, 2) end; return value end\n\
             local result = table.pack(coroutine.yield())\n\
             if not result[1] then error(result[2] or 'ModuleScript failed', 2) end\n\

@@ -57,6 +57,6 @@ pub(super) fn prepare(
     validate_intent_queue(lua,ctx)?;
     Ok(Some(
         json!({"kind":"PivotTo","instance_id":id,"player_id":player,
-        "root_id":root,"cframe":record.frame.json()}),
+        "root_id":root,"cframe":record.frame.sendable_json()}),
     ))
 }

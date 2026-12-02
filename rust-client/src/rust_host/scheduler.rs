@@ -786,6 +786,15 @@ pub(crate) fn callback_now_from(
     Ok(())
 }
 
+/// Run a just-enqueued thread now, up to its first yield, as `task.spawn`
+/// does. Other ready work stays queued behind it.
+pub(super) fn run_now(lua: &Lua, thread: &Thread) {
+    let Some(scheduler) = lua.app_data_ref::<SchedulerRef>().map(|value| value.clone()) else {
+        return;
+    };
+    let _ = step_specific_thread(lua, &scheduler, Instant::now(), Duration::from_millis(100), thread);
+}
+
 /// Start a required ModuleScript in its own source context while preserving
 /// the caller's scheduler identity. Module code has a real `script` Instance,
 /// but requiring it does not grant or raise engine capabilities.

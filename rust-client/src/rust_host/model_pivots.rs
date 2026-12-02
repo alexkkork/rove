@@ -50,24 +50,24 @@ impl Frame {
         {
             return Err(err("pivot requires a finite, complete CFrame"));
         }
+        // Roblox never refuses a pivot's rotation: a mirrored (left-handed)
+        // orthonormal rotation is kept as given, and a scaled or degenerate one
+        // is replaced (a zero or scaled matrix becomes the identity), checked
+        // against a live server on 2 Dec 2026.
         let r = cf.rotation;
-        for i in 0..3 {
-            for j in 0..3 {
-                let dot = (0..3)
-                    .map(|k| r[k * 3 + i] * r[k * 3 + j])
-                    .sum::<f64>();
-                if (dot - if i == j { 1. } else { 0. }).abs() > 2e-3 {
-                    return Err(err("pivot rotation must be orthonormal"));
-                }
+        let ortho = orthonormalize_rotation(r).unwrap_or_else(|| {
+            let orthonormal = (0..3).all(|i| {
+                (0..3).all(|j| {
+                    let dot = (0..3).map(|k| r[k * 3 + i] * r[k * 3 + j]).sum::<f64>();
+                    (dot - if i == j { 1. } else { 0. }).abs() <= 2e-3
+                })
+            });
+            if orthonormal {
+                r
+            } else {
+                Self::identity().r
             }
-        }
-        let det = r[0] * (r[4] * r[8] - r[5] * r[7]) - r[1] * (r[3] * r[8] - r[5] * r[6])
-            + r[2] * (r[3] * r[7] - r[4] * r[6]);
-        if det < 0. {
-            return Err(err("pivot rotation must be right handed"));
-        }
-        let ortho = orthonormalize_rotation(r)
-            .ok_or_else(|| err("pivot rotation must be orthonormal"))?;
+        });
         Ok(Self {
             p: cf.position,
             r: ortho,
@@ -84,6 +84,22 @@ impl Frame {
     }
     fn json(self) -> Json {
         encode_frame(&self.value())
+    }
+    /// A frame the character physics can send: Roblox keeps a mirrored CFrame a
+    /// script set, but a physics frame carries a quaternion, so a mirrored
+    /// rotation goes out with its X axis flipped back.
+    pub(super) fn sendable_json(self) -> Json {
+        let r = self.r;
+        let det = r[0] * (r[4] * r[8] - r[5] * r[7]) - r[1] * (r[3] * r[8] - r[5] * r[6])
+            + r[2] * (r[3] * r[7] - r[4] * r[6]);
+        if det >= 0. {
+            return self.json();
+        }
+        let mut fixed = self;
+        for row in 0..3 {
+            fixed.r[row * 3] = -fixed.r[row * 3];
+        }
+        fixed.json()
     }
     fn mul(self, b: Self) -> mlua::Result<Self> {
         Self::from_cf(&compose(&self.value(), &b.value()))
@@ -170,7 +186,7 @@ fn prepare_character_pivot(
         "instance_id": id,
         "player_id": player,
         "root_id": root,
-        "cframe": record.frame.json(),
+        "cframe": record.frame.sendable_json(),
     })))
 }
 

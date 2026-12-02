@@ -48,9 +48,11 @@ task.wait()
 check(observed,"PreSimulation target applied before Heartbeat")
 local copy=m:Clone();copy.Name="JointCopy";copy.Parent=workspace;task.wait()
 check(copy.A.AB.Part1==copy.B and frame(copy.B.CFrame,b.CFrame),"cloned rig retains pose and remaps joints")
-before=b.CFrame
+-- Roblox accepts a scaled C0 without an error (checked on a live server, 2 Dec 2026).
+local prevC0=ab.C0
 local ok=pcall(function()ab.C0=CFrame.new(0,0,0,2,0,0,0,1,0,0,0,1)end)
-check(not ok and frame(b.CFrame,before),"invalid rotation leaves pose untouched")
+check(ok,"scaled rotation is accepted like Roblox")
+ab.C0=prevC0;task.wait()
 local accessory=part("Accessory",200);accessory.Massless=true
 local weld=Instance.new("WeldConstraint",c);weld.Part0=c;weld.Part1=accessory
 local relative=c.CFrame:ToObjectSpace(accessory.CFrame)
