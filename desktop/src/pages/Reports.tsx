@@ -92,7 +92,7 @@ function LogView({ logs }: { logs: Any[] }) {
   );
 }
 
-function ReportCard({ r, open, onToggle, onPriority, busy }: { r: Report; open: boolean; onToggle: () => void; onPriority: (p: "high" | "low") => void; busy: boolean }) {
+function ReportCard({ r, open, onToggle, onPriority, onDelete, busy }: { r: Report; open: boolean; onToggle: () => void; onPriority: (p: "high" | "low") => void; onDelete: () => void; busy: boolean }) {
   const st = STATES[r.status.state] ?? { label: r.status.state, tone: "idle" };
   const clients = (r.context?.clients ?? []) as Any[];
   const [copied, setCopied] = useState(false);
@@ -113,6 +113,10 @@ function ReportCard({ r, open, onToggle, onPriority, busy }: { r: Report; open: 
           <button className="iconbtn" title="Copy everything" aria-label="Copy everything"
             onClick={async () => { await navigator.clipboard.writeText(JSON.stringify(r, null, 2)); setCopied(true); setTimeout(() => setCopied(false), 1500); }}>
             <Icon name={copied ? "check" : "copy"} size={13} />
+          </button>
+          <button className="iconbtn rp-delete" title="Delete report" aria-label="Delete report" disabled={busy}
+            onClick={() => { if (confirm("Delete this report? It disappears from this page.")) onDelete(); }}>
+            <Icon name="trash" size={13} />
           </button>
         </div>
       </div>
@@ -196,6 +200,14 @@ export function Reports() {
       void load();
     } catch (e) { fail(e); } finally { setBusy(false); }
   };
+  const remove = async (id: string) => {
+    setBusy(true);
+    try {
+      await api("/api/reports/delete", { method: "POST", body: JSON.stringify({ id }) }, token);
+      setReports((list) => list?.filter((r) => r.id !== id) ?? list);
+      if (open === id) setOpen(null);
+    } catch (e) { fail(e); } finally { setBusy(false); }
+  };
   const setPriority = async (id: string, priority: "high" | "low") => {
     setBusy(true);
     try { await api("/api/reports/priority", { method: "POST", body: JSON.stringify({ id, priority }) }, token); await load(); } catch (e) { fail(e); } finally { setBusy(false); }
@@ -275,7 +287,7 @@ export function Reports() {
               <AnimatePresence initial={false}>
                 {shown.map((r) => (
                   <ReportCard key={r.id} r={r} open={open === r.id} busy={busy} onToggle={() => setOpen(open === r.id ? null : r.id)}
-                    onPriority={(p) => void setPriority(r.id, p)} />
+                    onPriority={(p) => void setPriority(r.id, p)} onDelete={() => void remove(r.id)} />
                 ))}
               </AnimatePresence>
             )}

@@ -520,6 +520,17 @@ async fn reports_priority(AxState(app): AxState<Arc<App>>, headers: HeaderMap, J
     }
 }
 
+/// POST /api/reports/delete {id} (signed in).
+async fn reports_delete(AxState(app): AxState<Arc<App>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !app.reports.token_ok(reports_token(&headers)) {
+        return fail(StatusCode::UNAUTHORIZED, "signed-out");
+    }
+    match app.reports.delete(body["id"].as_str().unwrap_or("")) {
+        Ok(v) => ok(v),
+        Err(e) => fail(StatusCode::BAD_REQUEST, e),
+    }
+}
+
 /// GET /api/reports/list: every report and its status (signed in).
 async fn reports_list(AxState(app): AxState<Arc<App>>, headers: HeaderMap) -> Response {
     if !app.reports.token_ok(reports_token(&headers)) {
@@ -1427,6 +1438,7 @@ async fn main() {
         .route("/api/reports/send", post(reports_send))
         .route("/api/reports/list", get(reports_list))
         .route("/api/reports/priority", post(reports_priority))
+        .route("/api/reports/delete", post(reports_delete))
         .layer(RequestBodyLimitLayer::new(2 * 1024 * 1024))
         .merge(
             Router::new()

@@ -126,13 +126,38 @@ impl Reports {
         Ok(json!({"id": id}))
     }
 
+    fn valid_id(id: &str) -> bool {
+        id.split_once('-').is_some_and(|(at, tail)| {
+            !at.is_empty() && at.bytes().all(|b| b.is_ascii_digit()) && tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+    }
+
+    /// Removes a report from the page. It's moved to `deleted/` (with its
+    /// status) rather than erased, so a mis-click can be undone by hand.
+    pub fn delete(&self, id: &str) -> Result<Value, String> {
+        if !Self::valid_id(id) {
+            return Err("Unknown report".into());
+        }
+        let trash = self.dir.join("deleted");
+        let _ = std::fs::create_dir_all(&trash);
+        for queue in ["high", "low"] {
+            let file = self.dir.join(queue).join(format!("{id}.json"));
+            if file.exists() {
+                std::fs::rename(&file, trash.join(format!("{id}.json"))).map_err(|_| "Couldn't delete the report".to_owned())?;
+                let status = file.with_extension("status.json");
+                if status.exists() {
+                    let _ = std::fs::rename(&status, trash.join(format!("{id}.status.json")));
+                }
+                return Ok(json!({"id": id, "deleted": true}));
+            }
+        }
+        Err("Unknown report".into())
+    }
+
     /// Moves a report (and its status) to the other queue, e.g. a report from
     /// the public button that the owner wants fixed right away.
     pub fn set_priority(&self, id: &str, high: bool) -> Result<Value, String> {
-        let valid = id.split_once('-').is_some_and(|(at, tail)| {
-            !at.is_empty() && at.bytes().all(|b| b.is_ascii_digit()) && tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_hexdigit())
-        });
-        if !valid {
+        if !Self::valid_id(id) {
             return Err("Unknown report".into());
         }
         let (from, to) = if high { ("low", "high") } else { ("high", "low") };

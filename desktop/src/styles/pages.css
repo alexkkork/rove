@@ -371,3 +371,5 @@
   .rp-row > span:nth-child(n+3) { grid-column: 2; }
   .rp-head h1 { font-size: 34px; }
 }
+
+.rp-delete:hover { color: var(--red); }
