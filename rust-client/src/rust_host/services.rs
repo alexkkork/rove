@@ -183,6 +183,8 @@ type GuiServiceStates = Rc<RefCell<HashMap<usize, (Weak<RefCell<world::World>>, 
 
 #[derive(Clone)]
 struct ContextInputItem {
+    /// "KeyCode", "UserInputType", "PlayerActions", or "string" for a
+    /// string hotkey (Roblox accepts one; no device input matches it).
     enum_type: &'static str,
     item_name: String,
 }
@@ -3929,26 +3931,88 @@ fn context_metadata_string_arg(value: &Value, method: &str) -> mlua::Result<Stri
     Ok(raw.to_str()?.to_string())
 }
 
+/// Roblox (RobloxPlayer's ContextActionService bind, checked): each input is
+/// an Enum.KeyCode, Enum.UserInputType or Enum.PlayerActions item, or a
+/// string; anything else (nil, numbers, other enums) fails with this text,
+/// which names BindAction for BindActionAtPriority too.
+const CAS_INVALID_HOTKEY: &str = "ContextActionService:BindAction called with an invalid hotkey (should be either Enum.KeyCode, Enum.UserInputType or string)";
+
 fn parse_context_input_item(lua: &Lua, value: &Value) -> mlua::Result<ContextInputItem> {
     ensure_enums(lua)?;
-    let Value::UserData(item) = value else {
-        return Err(mlua::Error::RuntimeError(
-            "ContextActionService inputType must be an Enum.KeyCode, Enum.UserInputType, or Enum.PlayerActions item"
-                .into(),
-        ));
-    };
-    for enum_type in ["KeyCode", "UserInputType", "PlayerActions"] {
-        if super::enums::enum_item_matches(item, enum_type)? {
+    match value {
+        Value::String(text) => {
             return Ok(ContextInputItem {
-                enum_type,
-                item_name: super::enums::enum_item_name(item)?,
-            });
+                enum_type: "string",
+                item_name: text.to_string_lossy().to_string(),
+            })
         }
+        Value::UserData(item) => {
+            for enum_type in ["KeyCode", "UserInputType", "PlayerActions"] {
+                if super::enums::enum_item_matches(item, enum_type)? {
+                    return Ok(ContextInputItem {
+                        enum_type,
+                        item_name: super::enums::enum_item_name(item)?,
+                    });
+                }
+            }
+        }
+        _ => {}
     }
-    Err(mlua::Error::RuntimeError(
-        "ContextActionService inputType must be an Enum.KeyCode, Enum.UserInputType, or Enum.PlayerActions item"
-            .into(),
-    ))
+    Err(mlua::Error::RuntimeError(CAS_INVALID_HOTKEY.into()))
+}
+
+/// BindAction's reflected arguments: Roblox's "Argument N missing or nil"
+/// and "Unable to cast <value> to <type>" (checked on a server, where these
+/// casts run before the local-script check).
+fn cas_bind_name_arg(lua: &Lua, value: Option<&Value>) -> mlua::Result<String> {
+    let text = match value {
+        None | Some(Value::Nil) => return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into())),
+        Some(Value::String(text)) => text.to_string_lossy().to_string(),
+        Some(other) => {
+            let tostring: mlua::Function = lua.globals().get("tostring")?;
+            tostring.call::<mlua::LuaString>(other.clone())?.to_string_lossy().to_string()
+        }
+    };
+    if text.is_empty() {
+        return Err(mlua::Error::RuntimeError(
+            "ContextActionService:BindAction called with an empty actionName".into(),
+        ));
+    }
+    if text.len() > MAX_CONTEXT_ACTION_NAME_BYTES || text.contains('\0') {
+        return Err(mlua::Error::RuntimeError(format!(
+            "BindAction actionName must be 1..={MAX_CONTEXT_ACTION_NAME_BYTES} UTF-8 bytes without NUL"
+        )));
+    }
+    Ok(text)
+}
+
+fn cas_bind_bool_arg(lua: &Lua, value: Option<&Value>, position: usize) -> mlua::Result<bool> {
+    match value {
+        None | Some(Value::Nil) => Err(mlua::Error::RuntimeError(format!("Argument {position} missing or nil"))),
+        Some(Value::Boolean(flag)) => Ok(*flag),
+        Some(Value::Integer(n)) => Ok(*n != 0),
+        Some(Value::Number(n)) => Ok(*n != 0.0),
+        Some(other) => Err(mlua::Error::RuntimeError(format!(
+            "Unable to cast {} to bool",
+            super::arg_cast::cast_source_name(lua, other)
+        ))),
+    }
+}
+
+fn cas_bind_int_arg(lua: &Lua, value: Option<&Value>, position: usize) -> mlua::Result<i32> {
+    match value {
+        None | Some(Value::Nil) => Err(mlua::Error::RuntimeError(format!("Argument {position} missing or nil"))),
+        Some(Value::Boolean(flag)) => Ok(*flag as i32),
+        Some(Value::Integer(n)) => Ok(super::arg_cast::int32_trunc(*n as f64)),
+        Some(Value::Number(n)) => Ok(super::arg_cast::int32_trunc(*n)),
+        Some(Value::String(text)) => super::arg_cast::strtod_prefix(&text.as_bytes())
+            .map(super::arg_cast::int32_trunc)
+            .ok_or_else(|| mlua::Error::RuntimeError("Unable to cast string to int".into())),
+        Some(other) => Err(mlua::Error::RuntimeError(format!(
+            "Unable to cast {} to int",
+            super::arg_cast::cast_source_name(lua, other)
+        ))),
+    }
 }
 
 fn shrink_context_actions(actions: &mut HashMap<String, ContextActionEntry>) {
@@ -4137,6 +4201,10 @@ fn build_bound_action_info_table(
     info.raw_set("createTouchButton", entry.create_touch_button)?;
     let inputs = lua.create_table_with_capacity(entry.input_types.len(), 0)?;
     for (idx, item) in entry.input_types.iter().enumerate() {
+        if item.enum_type == "string" {
+            inputs.raw_set(idx + 1, item.item_name.as_str())?;
+            continue;
+        }
         inputs.raw_set(
             idx + 1,
             super::enums::enum_item(lua, item.enum_type, &item.item_name)?,
@@ -4184,56 +4252,28 @@ fn context_action_service_method(
     match method {
         "BindAction" | "BindActionAtPriority" | "BindActionToInputTypes" => {
             let with_priority = method == "BindActionAtPriority";
-            let min_args = if with_priority { 4 } else { 3 };
-            if values.len() < min_args {
-                return Err(mlua::Error::RuntimeError(format!(
-                    "{method} expects actionName, functionToBind, createTouchButton{}",
-                    if with_priority {
-                        ", and priorityLevel"
-                    } else {
-                        ""
-                    }
-                )));
-            }
-            let action_name = context_action_name_arg(&values[0], method)?;
-            let Value::Function(ref callback) = values[1] else {
-                return Err(mlua::Error::RuntimeError(format!(
-                    "{method} expects a function for functionToBind"
-                )));
+            // Roblox casts every argument first (in order), then checks the
+            // name and the inputs.
+            let callback = match values.get(1) {
+                None | Some(Value::Nil) => {
+                    return Err(mlua::Error::RuntimeError("Argument 2 missing or nil".into()))
+                }
+                Some(Value::Function(callback)) => callback.clone(),
+                Some(other) => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "Unable to cast {} to Function",
+                        super::arg_cast::cast_source_name(lua, other)
+                    )))
+                }
             };
-            let Value::Boolean(create_touch_button) = values[2] else {
-                return Err(mlua::Error::RuntimeError(format!(
-                    "{method} expects a boolean for createTouchButton"
-                )));
-            };
+            let create_touch_button = cas_bind_bool_arg(lua, values.get(2), 3)?;
             let (priority_level, first_input_idx) = if with_priority {
-                let raw_p = match values[3] {
-                    Value::Integer(n) => n,
-                    Value::Number(n)
-                        if n.is_finite()
-                            && n.fract() == 0.0
-                            && n >= i32::MIN as f64
-                            && n <= i32::MAX as f64 =>
-                    {
-                        n as i64
-                    }
-                    _ => {
-                        return Err(mlua::Error::RuntimeError(
-                            "BindActionAtPriority expects a 32-bit signed integer priorityLevel"
-                                .into(),
-                        ))
-                    }
-                };
-                let p = i32::try_from(raw_p).map_err(|_| {
-                    mlua::Error::RuntimeError(
-                        "BindActionAtPriority priorityLevel must fit in a 32-bit signed integer"
-                            .into(),
-                    )
-                })?;
-                (p, 4)
+                (cas_bind_int_arg(lua, values.get(3), 4)?, 4)
             } else {
                 (2000, 3)
             };
+            let action_name = cas_bind_name_arg(lua, values.first())?;
+            let callback = &callback;
             let raw_inputs = &values[first_input_idx..];
             if raw_inputs.len() > MAX_CONTEXT_INPUT_TYPES {
                 return Err(mlua::Error::RuntimeError(format!(
@@ -8758,6 +8798,13 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
                     };
                     let ts = unix_timestamp_secs();
                     let log_id = ensure_log_listener(lua, &ctx)?;
+                    // Roblox (checked): delivered (and added to the history)
+                    // once the scheduler's queue runs dry.
+                    if let Some(ref lid) = log_id {
+                        if super::source_helpers::queue_message_out(lua, &ctx, lid, &text, msg_type) {
+                            return Ok(());
+                        }
+                    }
                     let listener_active = if let Some(ref lid) = log_id {
                         lua.app_data_ref::<super::signals::SignalHubRef>().is_some()
                             && lua.app_data_ref::<super::scheduler::SchedulerRef>().is_some()

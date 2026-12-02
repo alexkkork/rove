@@ -3535,12 +3535,18 @@ pub(super) fn resolve_instance_handle_waiters(lua: &Lua, ctx: &WorldRef) -> mlua
         if !super::scheduler::is_waiting(lua, &waiter.thread) {
             continue;
         }
-        let value = if let Some(target) = target {
-            instance(lua, ctx, &target)?
+        let value = if let Some(target) = &target {
+            instance(lua, ctx, target)?
         } else {
             Value::Nil
         };
-        super::scheduler::resume(lua, waiter.thread, MultiValue::from_vec(vec![value]))?;
+        if target.is_some() && waiter.child_name.is_some() {
+            // Roblox (checked): WaitForChild resumes after every deferred
+            // thread, including defers queued after the child arrived.
+            super::scheduler::resume_late(lua, waiter.thread, MultiValue::from_vec(vec![value]))?;
+        } else {
+            super::scheduler::resume(lua, waiter.thread, MultiValue::from_vec(vec![value]))?;
+        }
     }
     Ok(())
 }
@@ -7096,6 +7102,9 @@ impl InstanceHandle {
 impl UserData for InstanceHandle {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
         fields.add_meta_field("__type", "Instance");
+        for name in ["GetService", "service", "FindService"] {
+            fields.add_field_method_get(name, move |lua, this| service_provider_member(lua, this, name));
+        }
         fields.add_field_method_get("Name", |lua, this| {
             let ctx = this.ctx()?;
             let world = ctx.borrow();
@@ -7938,119 +7947,6 @@ impl UserData for InstanceHandle {
                 }
             },
         );
-        for method in ["GetService", "service"] {
-            methods.add_method(method, |lua, this, name: String| {
-                let ctx = this.ctx()?;
-                let (receiver_class, receiver_is_game, receiver_is_settings, mapped) = {
-                    let world = ctx.borrow();
-                    let receiver_class = world
-                        .nodes
-                        .class_name(&this.id)
-                        .map(str::to_owned)
-                        .ok_or_else(|| {
-                            mlua::Error::RuntimeError("instance is not in this world".into())
-                        })?;
-                    let game_id = world.nodes.first_live_id_of_class("DataModel");
-                    let is_settings = receiver_class == "UserSettings";
-                    (
-                        receiver_class,
-                        game_id.as_deref() == Some(&*this.id),
-                        is_settings,
-                        world.services.get(&name).cloned(),
-                    )
-                };
-                if receiver_is_settings {
-                    if name != "UserGameSettings" {
-                        return Err(mlua::Error::RuntimeError(
-                            "unknown user settings service".into(),
-                        ));
-                    }
-                    let id = mapped.ok_or_else(|| {
-                        mlua::Error::RuntimeError("UserGameSettings model unavailable".into())
-                    })?;
-                    return instance(lua, &ctx, &id);
-                }
-                if !receiver_is_game {
-                    return Err(not_service_provider(lua, &ctx, &this.id, "GetService"));
-                }
-                if let Some(id) = mapped {
-                    if !ctx.borrow().nodes.contains_key(&id) {
-                        return Err(mlua::Error::RuntimeError(
-                            "snapshot service reference is invalid".into(),
-                        ));
-                    }
-                    return instance(lua, &ctx, &id);
-                }
-                if local_service_supported(&name) {
-                    return ensure_client_service(lua, &ctx, &name);
-                }
-                let _ = receiver_class;
-                // Roblox's wording for a name that is no class; a class that is no
-                // service gives nil (checked on a Roblox server).
-                if !super::enums::api_class_is_service(&name) {
-                    if service_lookup_names_class(&name) {
-                        return Ok(Value::Nil);
-                    }
-                    return Err(mlua::Error::RuntimeError(format!("'{name}' is not a valid Service name")));
-                }
-                Err(mlua::Error::RuntimeError(format!(
-                    "service unavailable in snapshot: {name}"
-                )))
-            });
-        }
-        methods.add_method("FindService", |lua, this, name: String| {
-            let ctx = this.ctx()?;
-            let (receiver_is_game, receiver_is_settings, mapped, local_id) = {
-                let world = ctx.borrow();
-                let receiver_class = world.nodes.class_name(&this.id).ok_or_else(|| {
-                    mlua::Error::RuntimeError("instance is not in this world".into())
-                })?;
-                let is_settings = receiver_class == "UserSettings";
-                let game_id = world.nodes.first_live_id_of_class("DataModel");
-                let mapped = world.services.get(&name).cloned();
-                let local_id = if mapped.is_none() && local_service_supported(&name) {
-                    world.node_order.iter().find_map(|id| {
-                        let id_str: &str = id.as_ref();
-                        (world.nodes.class_name(id_str) == Some(name.as_str())
-                            && world.nodes.server_owned(id_str) == Some(false)
-                            && world.nodes.is_live(id_str))
-                        .then(|| id_str.to_owned())
-                    })
-                } else {
-                    None
-                };
-                (
-                    game_id.as_deref() == Some(&*this.id),
-                    is_settings,
-                    mapped,
-                    local_id,
-                )
-            };
-            if receiver_is_settings {
-                if name != "UserGameSettings" {
-                    return Ok(Value::Nil);
-                }
-                return match mapped {
-                    Some(id) => instance(lua, &ctx, &id),
-                    None => Ok(Value::Nil),
-                };
-            }
-            if !receiver_is_game {
-                return Err(not_service_provider(lua, &ctx, &this.id, "FindService"));
-            }
-            let id = mapped.or(local_id);
-            match id {
-                Some(id) => instance(lua, &ctx, &id),
-                // Roblox looks the name up as a class first: an unknown one fails with
-                // `'Bogus' is not a valid Service name`, while a class that is no service
-                // (`Part`) or one of the legacy lowercase class names gives nil (checked on a
-                // Roblox server).
-                None if super::enums::api_known() && !service_lookup_names_class(&name) => {
-                    Err(mlua::Error::RuntimeError(format!("'{name}' is not a valid Service name")))
-                }
-                None => Ok(Value::Nil),
-            }
-        });
         methods.add_method("GetFullName", |_, this, ()| {
             let ctx = this.ctx()?;
             let world = ctx.borrow();
@@ -9436,6 +9332,179 @@ fn locked_instance_error(ctx: &WorldRef, id: &str, action: LockedAction<'_>) -> 
 /// `workspace:GetService(...)` is "GetService is not a valid member of
 /// Workspace \"Workspace\"", `game.GetService(part, ...)` is "Expected ':'
 /// not '.' calling member function GetService".
+/// `GetService` / `service` on a service provider.
+fn get_service_member(lua: &Lua, this: &InstanceHandle, name: String) -> mlua::Result<Value> {
+    let ctx = this.ctx()?;
+    let (receiver_class, receiver_is_game, receiver_is_settings, mapped) = {
+        let world = ctx.borrow();
+        let receiver_class = world
+            .nodes
+            .class_name(&this.id)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                mlua::Error::RuntimeError("instance is not in this world".into())
+            })?;
+        let game_id = world.nodes.first_live_id_of_class("DataModel");
+        let is_settings = receiver_class == "UserSettings";
+        (
+            receiver_class,
+            game_id.as_deref() == Some(&*this.id),
+            is_settings,
+            world.services.get(&name).cloned(),
+        )
+    };
+    if receiver_is_settings {
+        if name != "UserGameSettings" {
+            return Err(mlua::Error::RuntimeError(
+                "unknown user settings service".into(),
+            ));
+        }
+        let id = mapped.ok_or_else(|| {
+            mlua::Error::RuntimeError("UserGameSettings model unavailable".into())
+        })?;
+        return instance(lua, &ctx, &id);
+    }
+    if !receiver_is_game {
+        return Err(not_service_provider(lua, &ctx, &this.id, "GetService"));
+    }
+    if let Some(id) = mapped {
+        if !ctx.borrow().nodes.contains_key(&id) {
+            return Err(mlua::Error::RuntimeError(
+                "snapshot service reference is invalid".into(),
+            ));
+        }
+        return instance(lua, &ctx, &id);
+    }
+    if local_service_supported(&name) {
+        return ensure_client_service(lua, &ctx, &name);
+    }
+    let _ = receiver_class;
+    // Roblox's wording for a name that is no class; a class that is no
+    // service gives nil (checked on a Roblox server).
+    if !super::enums::api_class_is_service(&name) {
+        if service_lookup_names_class(&name) {
+            return Ok(Value::Nil);
+        }
+        return Err(mlua::Error::RuntimeError(format!("'{name}' is not a valid Service name")));
+    }
+    Err(mlua::Error::RuntimeError(format!(
+        "service unavailable in snapshot: {name}"
+    )))
+}
+
+/// `FindService` on a service provider.
+fn find_service_member(lua: &Lua, this: &InstanceHandle, name: String) -> mlua::Result<Value> {
+    let ctx = this.ctx()?;
+    let (receiver_is_game, receiver_is_settings, mapped, local_id) = {
+        let world = ctx.borrow();
+        let receiver_class = world.nodes.class_name(&this.id).ok_or_else(|| {
+            mlua::Error::RuntimeError("instance is not in this world".into())
+        })?;
+        let is_settings = receiver_class == "UserSettings";
+        let game_id = world.nodes.first_live_id_of_class("DataModel");
+        let mapped = world.services.get(&name).cloned();
+        let local_id = if mapped.is_none() && local_service_supported(&name) {
+            world.node_order.iter().find_map(|id| {
+                let id_str: &str = id.as_ref();
+                (world.nodes.class_name(id_str) == Some(name.as_str())
+                    && world.nodes.server_owned(id_str) == Some(false)
+                    && world.nodes.is_live(id_str))
+                .then(|| id_str.to_owned())
+            })
+        } else {
+            None
+        };
+        (
+            game_id.as_deref() == Some(&*this.id),
+            is_settings,
+            mapped,
+            local_id,
+        )
+    };
+    if receiver_is_settings {
+        if name != "UserGameSettings" {
+            return Ok(Value::Nil);
+        }
+        return match mapped {
+            Some(id) => instance(lua, &ctx, &id),
+            None => Ok(Value::Nil),
+        };
+    }
+    if !receiver_is_game {
+        return Err(not_service_provider(lua, &ctx, &this.id, "FindService"));
+    }
+    let id = mapped.or(local_id);
+    match id {
+        Some(id) => instance(lua, &ctx, &id),
+        // Roblox looks the name up as a class first: an unknown one fails with
+        // `'Bogus' is not a valid Service name`, while a class that is no service
+        // (`Part`) or one of the legacy lowercase class names gives nil (checked on a
+        // Roblox server).
+        None if super::enums::api_known() && !service_lookup_names_class(&name) => {
+            Err(mlua::Error::RuntimeError(format!("'{name}' is not a valid Service name")))
+        }
+        None => Ok(Value::Nil),
+    }
+}
+
+/// Roblox (checked): GetService, service and FindService are members of
+/// service providers only (`workspace.GetService` is "GetService is not a
+/// valid member of Workspace \"Workspace\""). They are field getters, so no
+/// other member lookup pays for the check; each provider hands out one
+/// function per name.
+fn service_provider_member(lua: &Lua, this: &InstanceHandle, name: &'static str) -> mlua::Result<Value> {
+    let ctx = this.ctx()?;
+    {
+        let world = ctx.borrow();
+        let class = world.nodes.class_name(&this.id).unwrap_or("");
+        if !matches!(class, "DataModel" | "UserSettings" | "GlobalSettings") {
+            let full = instance_full_name(&world, &this.id).unwrap_or_else(|_| class.to_owned());
+            return Err(mlua::Error::RuntimeError(format!("{name} is not a valid member of {class} \"{full}\"")));
+        }
+    }
+    let key = format!("Rove.ServiceProvider.{name}");
+    if let Some(function) = lua.named_registry_value::<Option<mlua::Function>>(&key)? {
+        return Ok(Value::Function(function));
+    }
+    let function = lua.create_function(move |lua, args: MultiValue| {
+        let receiver_ud = match args.front() {
+            Some(Value::UserData(ud)) if ud.borrow::<InstanceHandle>().is_ok() => Some(ud.clone()),
+            _ => None,
+        };
+        let Some(receiver_ud) = receiver_ud else {
+            return Err(mlua::Error::RuntimeError(format!(
+                "Expected ':' not '.' calling member function {}",
+                if name == "FindService" { "FindService" } else { "GetService" }
+            )));
+        };
+        let service_name = match args.get(1) {
+            None | Some(Value::Nil) => {
+                return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()))
+            }
+            Some(Value::String(text)) => text.to_str()?.to_string(),
+            Some(value @ (Value::Integer(_) | Value::Number(_))) => lua
+                .coerce_string(value.clone())?
+                .map(|text| text.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            Some(other) => {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "invalid argument #2 to '{name}' (string expected, got {})",
+                    luau_typeof(lua, other)
+                )))
+            }
+        };
+        let receiver = receiver_ud.borrow::<InstanceHandle>()?;
+        if name == "FindService" {
+            find_service_member(lua, &receiver, service_name)
+        } else {
+            get_service_member(lua, &receiver, service_name)
+        }
+    })?;
+    super::closures::set_cname(lua, &function, name)?;
+    lua.set_named_registry_value(&key, function.clone())?;
+    Ok(Value::Function(function))
+}
+
 fn not_service_provider(lua: &Lua, ctx: &WorldRef, id: &str, method: &str) -> mlua::Error {
     unsafe extern "C" {
         fn rove_vm_called_by_namecall(state: *mut mlua::ffi::lua_State) -> std::os::raw::c_int;

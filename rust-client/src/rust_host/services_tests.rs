@@ -1159,10 +1159,12 @@ fn log_service_tracks_message_out_in_bounded_ring_buffer_and_clears_output() {
         local bin = string.char(255, 128)
         local hist = log:GetLogHistory()
         assert(#hist == 4, "expected 4 log entries, got " .. tostring(#hist))
-        assert(hist[1].message == "alpha 10" and hist[1].messageType == Enum.MessageType.MessageOutput)
-        assert(hist[2].message == "beta" and hist[2].messageType == Enum.MessageType.MessageWarning)
-        assert(hist[3].message == bin and hist[3].messageType == Enum.MessageType.MessageOutput)
-        assert(hist[4].message == "err_msg" and hist[4].messageType == Enum.MessageType.MessageError)
+        -- Roblox (checked): print/warn reach MessageOut and the history once
+        -- the queue runs dry, so the executor's direct firesignal lands first.
+        assert(hist[1].message == "err_msg" and hist[1].messageType == Enum.MessageType.MessageError)
+        assert(hist[2].message == "alpha 10" and hist[2].messageType == Enum.MessageType.MessageOutput)
+        assert(hist[3].message == "beta" and hist[3].messageType == Enum.MessageType.MessageWarning)
+        assert(hist[4].message == bin and hist[4].messageType == Enum.MessageType.MessageOutput)
 
         log:ClearOutput()
         assert(#log:GetLogHistory() == 0)
@@ -1623,10 +1625,30 @@ fn context_action_service_binds_prioritizes_manages_buttons_and_enforces_bounds(
         assert(not pcall(function() cas:BindAction("", function() end, false) end))
         assert(not pcall(function() cas:BindAction(string.rep("a", 257), function() end, false) end))
         assert(not pcall(function() cas:BindAction("bad_cb", "not_fn", false) end))
-        assert(not pcall(function() cas:BindAction("bad_touch", function() end, 1) end))
-        assert(not pcall(function() cas:BindActionAtPriority("bad_prio", function() end, false, 1.5) end))
-        assert(not pcall(function() cas:BindAction("bad_enum", function() end, false, Enum.Material.Plastic) end))
-        assert(not pcall(function() cas:BindAction("bad_num", function() end, false, 42) end))
+        -- Roblox (checked): createTouchButton and priorityLevel are reflection
+        -- casts, so a number is a bool and 1.5 an int; strings are hotkeys.
+        assert(pcall(function() cas:BindAction("num_touch", function() end, 1) end))
+        assert(pcall(function() cas:BindActionAtPriority("frac_prio", function() end, false, 1.5) end))
+        assert(cas:GetBoundActionInfo("frac_prio").priorityLevel == 1)
+        cas:BindAction("str_hotkey", function() end, false, "On", Enum.KeyCode.Q, Enum.UserInputType.Touch, Enum.PlayerActions.CharacterJump)
+        local hotkeys = cas:GetBoundActionInfo("str_hotkey").inputTypes
+        assert(hotkeys[1] == "On" and hotkeys[2] == Enum.KeyCode.Q and hotkeys[3] == Enum.UserInputType.Touch
+            and hotkeys[4] == Enum.PlayerActions.CharacterJump)
+        local function message(f) local ok, err = pcall(f) assert(not ok) return err end
+        local invalid = "ContextActionService:BindAction called with an invalid hotkey (should be either Enum.KeyCode, Enum.UserInputType or string)"
+        assert(message(function() cas:BindAction("bad_enum", function() end, false, Enum.Material.Plastic) end) == invalid)
+        assert(message(function() cas:BindAction("bad_num", function() end, false, 42) end) == invalid)
+        assert(message(function() cas:BindAction("bad_nil", function() end, false, Enum.KeyCode.A, nil) end) == invalid)
+        assert(message(function() cas:BindActionAtPriority("bad_mix", function() end, false, 1, "x", {}) end) == invalid)
+        assert(message(function() cas:BindAction("", function() end, false) end)
+            == "ContextActionService:BindAction called with an empty actionName")
+        assert(message(function() cas:BindAction("a", nil, false) end) == "Argument 2 missing or nil")
+        assert(message(function() cas:BindAction("a", "print", false) end) == "Unable to cast string to Function")
+        assert(message(function() cas:BindAction("a", print) end) == "Argument 3 missing or nil")
+        assert(message(function() cas:BindAction("a", print, {}) end) == "Unable to cast Array to bool")
+        assert(message(function() cas:BindAction(nil, print, false) end) == "Argument 1 missing or nil")
+        assert(message(function() cas:BindActionAtPriority("a", print, false, "x") end) == "Unable to cast string to int")
+        cas:UnbindAllActions()
         assert(not pcall(function() cas:SetPosition("a", Vector2.new(1, 2)) end))
         assert(not pcall(function() cas:SetTitle("a", 123) end))
     "#,
@@ -2984,4 +3006,58 @@ fn datamodel_bind_to_close_enforces_64_callback_bound_and_get_jobs_info_reports_
         summary,
         (64, "first".into(), "second".into(), "64".into())
     );
+}
+
+#[test]
+fn log_service_delivers_messages_once_the_queue_runs_dry() {
+    // Roblox (checked): MessageOut and GetLogHistory get a message only once
+    // the scheduler's queue has run dry, so a connection made later in the
+    // same cycle still receives it; a message logged by a MessageOut handler
+    // itself is dropped, one it defers is delivered.
+    use super::scheduler;
+    use std::time::{Duration, Instant};
+    let world = fixture();
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(scheduler::Scheduler::new()));
+    scheduler::install(&lua, &sched).unwrap();
+    crate::rust_host::install_bindings(&lua, &world).unwrap();
+    let body = lua
+        .load(
+            r#"
+            local log = game:GetService("LogService")
+            local function inhist(m) for _, h in log:GetLogHistory() do if h.message == m then return true end end return false end
+            got = {}
+            print("@a")
+            immediate = inhist("@a")
+            task.defer(function() table.insert(got, "D1") end)
+            log.MessageOut:Connect(function(m)
+                if m:sub(1, 1) ~= "@" then return end
+                table.insert(got, m)
+                if m == "@a" then
+                    print("@inner")
+                    task.defer(function() print("@deferred") end)
+                end
+            end)
+            table.insert(got, "connected")
+        "#,
+        )
+        .into_function()
+        .unwrap();
+    scheduler::enqueue(&lua, body, mlua::MultiValue::new()).unwrap();
+    for _ in 0..3 {
+        let report = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(100));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    }
+    let (got, immediate, inner): (String, bool, bool) = lua
+        .load(r#"
+            local log = game:GetService("LogService")
+            local inner = false
+            for _, h in log:GetLogHistory() do if h.message == "@inner" then inner = true end end
+            return table.concat(got, " | "), immediate, inner
+        "#)
+        .eval()
+        .unwrap();
+    assert_eq!(got, "connected | D1 | @a | @deferred");
+    assert!(!immediate);
+    assert!(!inner);
 }

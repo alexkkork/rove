@@ -346,6 +346,34 @@ l_noret luaG_methoderror(lua_State* L, const TValue* p1, const TString* p2)
     luaG_runerror(L, "attempt to call missing method '%s' of %s", getstr(p2), t1);
 }
 
+// Rove: obj:Prop() on one of Roblox's own datatypes fails at the lookup, like
+// Roblox's member index ("X is not a valid member of Vector3", no script
+// position); checked on a Roblox server for Vector3, Vector2, CFrame, Color3,
+// UDim2, Ray, Region3 and DateTime. Other values (UDim, Rect, EnumItem, ...)
+// keep Luau's "attempt to call a number value" from the call itself. Only
+// called from NAMECALL's slow paths when the member found is no function.
+void luaG_rovenamecallcheck(lua_State* L, const TValue* self, const TString* key)
+{
+    const char* t;
+    if (ttisvector(self))
+        t = "Vector3";
+    else if (ttisuserdata(self))
+    {
+        t = luaT_objtypename(L, self);
+        static const char* const types[] = {"Vector2", "CFrame", "Color3", "UDim2", "Ray", "Region3", "DateTime"};
+        bool found = false;
+        for (const char* name : types)
+            found = found || strcmp(t, name) == 0;
+        if (!found)
+            return;
+    }
+    else
+        return;
+    lua_rawcheckstack(L, 1);
+    luaO_pushfstring(L, "%s is not a valid member of %s", getstr(key), t);
+    luaD_throw(L, LUA_ERRRUN);
+}
+
 l_noret luaG_readonlyerror(lua_State* L)
 {
     luaG_runerror(L, "attempt to modify a readonly table");

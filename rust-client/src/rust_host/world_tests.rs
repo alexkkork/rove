@@ -2532,3 +2532,23 @@ fn script_member_errors_match_roblox() {
             == 'Unable to assign property Name. Provided string length (200000) is greater than or equal to max length (200000)')
     "#).exec().unwrap();
 }
+
+#[test]
+fn service_provider_members_exist_only_on_the_data_model() {
+    // Roblox (checked): workspace.GetService is "GetService is not a valid
+    // member of Workspace "Workspace"" (also FindService and service, and
+    // through namecall); the DataModel keeps them.
+    let lua = Lua::new();
+    let ctx = fixture();
+    super::world::install(&lua, &ctx).unwrap();
+    lua.load(r#"
+        local function err(f) local ok, e = pcall(f) assert(not ok) return e end
+        assert(err(function() return workspace.GetService end) == 'GetService is not a valid member of Workspace "Workspace"')
+        assert(err(function() return workspace:GetService("Workspace") end) == 'GetService is not a valid member of Workspace "Workspace"')
+        assert(err(function() return workspace.FindService end) == 'FindService is not a valid member of Workspace "Workspace"')
+        assert(err(function() return workspace.service end) == 'service is not a valid member of Workspace "Workspace"')
+        assert(err(function() return workspace.Part.GetService end) == 'GetService is not a valid member of Part "Workspace.Part"')
+        assert(type(game.GetService) == "function" and type(game.FindService) == "function")
+        assert(type(workspace.FindFirstChild) == "function")
+    "#).exec().unwrap();
+}

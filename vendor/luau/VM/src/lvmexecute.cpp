@@ -1017,6 +1017,8 @@ reentry:
                             ra = VM_REG(LUAU_INSN_A(insn));
                             if (ttisnil(ra))
                                 luaG_methoderror(L, ra + 1, tsvalue(kv));
+                            else if (!ttisfunction(ra))
+                                VM_PROTECT(luaG_rovenamecallcheck(L, ra + 1, tsvalue(kv)));
                         }
                     }
                     else if (LUAU_UNLIKELY(FFlag::DebugLuauUserDefinedClassesRuntime && ttisobject(rb)))
@@ -1050,6 +1052,8 @@ reentry:
                         ra = VM_REG(LUAU_INSN_A(insn));
                         if (ttisnil(ra))
                             luaG_methoderror(L, ra + 1, tsvalue(kv));
+                        else if (!ttisfunction(ra))
+                            VM_PROTECT(luaG_rovenamecallcheck(L, ra + 1, tsvalue(kv)));
                     }
                 }
 

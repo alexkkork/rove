@@ -367,13 +367,23 @@ pub(crate) fn engine_warning_with_stack(lua: &Lua, text: &str) -> mlua::Result<(
     engine_warning(lua, &world, &text)
 }
 
-/// Report a game script's uncaught error the way a Roblox server does
+/// A game script's uncaught error, logged the way a Roblox server does
 /// (checked with task.spawn/defer/delay, event handlers and coroutines):
 /// LogService gets one `MessageError` line
-/// ("msg\n    Stack Begin\n    Script 'X', Line 5 - function f\n    Stack End")
-/// and `ScriptContext.Error` fires with (msg, "X, line 5 - function f\n", script).
-/// A thread that died in a native function alone (task.spawn(error, "x"))
-/// has no frames and no script.
+/// ("msg\n    Stack Begin\n    Script 'X', Line 5 - function f\n    Stack End"),
+/// queued in order with the prints around it.
+pub(crate) fn log_script_error(lua: &Lua, error: &super::scheduler::ScriptError) -> mlua::Result<()> {
+    let Some(world) = lua.app_data_ref::<WorldRef>().map(|world| world.clone()) else {
+        return Ok(());
+    };
+    let mut text = error.message.clone();
+    text.extend_from_slice(stack_block(&error.frames).as_bytes());
+    message_out_typed(lua, &world, &text, "MessageError")
+}
+
+/// `ScriptContext.Error` for a game script's uncaught error: (msg,
+/// "X, line 5 - function f\n", script). A thread that died in a native
+/// function alone (task.spawn(error, "x")) has no frames and no script.
 pub(crate) fn report_script_error(
     lua: &Lua,
     error: &super::scheduler::ScriptError,
@@ -382,14 +392,11 @@ pub(crate) fn report_script_error(
     let Some(world) = lua.app_data_ref::<WorldRef>().map(|world| world.clone()) else {
         return Ok(());
     };
-    let mut text = error.message.clone();
-    text.extend_from_slice(stack_block(&error.frames).as_bytes());
     let mut trace = String::new();
     for (source, line, name) in &error.frames {
         let function = if name.is_empty() { String::new() } else { format!(" - function {name}") };
         trace.push_str(&format!("{source}, line {line}{function}\n"));
     }
-    message_out_typed(lua, &world, &text, "MessageError")?;
     let ids = {
         let world = world.borrow();
         let mut ids = world.nodes.class_ids("ScriptContext");
@@ -419,12 +426,130 @@ fn message_out_typed(lua: &Lua, world: &WorldRef, text: &[u8], message_type: &'s
         ids.retain(|id| world.nodes.is_live(id));
         ids
     };
-    if ids.is_empty() { return Ok(()); }
-    let kind = super::enums::enum_item(lua, "MessageType", message_type)?;
-    let args = MultiValue::from_vec(vec![Value::String(lua.create_string(text)?),
-        Value::UserData(kind), Value::Nil]);
-    for id in ids { super::signals::fire(lua, world, &id, "MessageOut", args.clone())?; }
+    for id in ids {
+        if !queue_message_out(lua, world, &id, text, message_type) {
+            fire_message_out(lua, world, &id, text, message_type)?;
+        }
+    }
     Ok(())
+}
+
+/// The most LogService messages that wait for delivery at once; Roblox
+/// delivers once per resumption cycle, so this only bounds a runaway loop.
+const MAX_PENDING_LOG: usize = 4096;
+
+struct PendingLogMessage {
+    world: std::rc::Weak<RefCell<super::world::World>>,
+    log_id: String,
+    text: Vec<u8>,
+    message_type: &'static str,
+}
+
+/// LogService messages logged since the last delivery.
+#[derive(Default)]
+pub(crate) struct PendingLog {
+    messages: Vec<PendingLogMessage>,
+    delivering: bool,
+}
+
+pub(crate) type PendingLogRef = Rc<RefCell<PendingLog>>;
+
+/// Roblox (checked) delivers LogService messages once the scheduler's queue
+/// has run dry, after every deferred thread and WaitForChild resume: a
+/// MessageOut connection made later in the same cycle still gets messages
+/// logged before it, `GetLogHistory` gains them only then, and a message
+/// logged while they are delivered (print/warn in a MessageOut handler) is
+/// dropped. Returns false when there is no scheduler to deliver it later;
+/// the caller delivers it now.
+pub(crate) fn queue_message_out(
+    lua: &Lua,
+    world: &WorldRef,
+    log_id: &str,
+    text: &[u8],
+    message_type: &'static str,
+) -> bool {
+    if lua.app_data_ref::<super::scheduler::SchedulerRef>().is_none()
+        || lua.app_data_ref::<super::signals::SignalHubRef>().is_none()
+    {
+        return false;
+    }
+    let pending = match lua.app_data_ref::<PendingLogRef>().map(|pending| pending.clone()) {
+        Some(pending) => pending,
+        None => {
+            let pending = PendingLogRef::default();
+            lua.set_app_data(pending.clone());
+            pending
+        }
+    };
+    let Ok(mut pending) = pending.try_borrow_mut() else {
+        return true;
+    };
+    if pending.delivering || pending.messages.len() >= MAX_PENDING_LOG {
+        return true;
+    }
+    pending.messages.push(PendingLogMessage {
+        world: Rc::downgrade(world),
+        log_id: log_id.to_owned(),
+        text: text.to_vec(),
+        message_type,
+    });
+    true
+}
+
+/// Whether LogService messages wait for delivery.
+pub(crate) fn has_pending_messages(lua: &Lua) -> bool {
+    lua.app_data_ref::<PendingLogRef>()
+        .is_some_and(|pending| pending.try_borrow().is_ok_and(|pending| !pending.messages.is_empty()))
+}
+
+/// Deliver the waiting LogService messages (MessageOut, and through Rove's
+/// own listener, GetLogHistory) in the order they were logged.
+pub(crate) fn deliver_pending_messages(lua: &Lua) -> mlua::Result<()> {
+    let Some(pending) = lua.app_data_ref::<PendingLogRef>().map(|pending| pending.clone()) else {
+        return Ok(());
+    };
+    let messages = {
+        let Ok(mut state) = pending.try_borrow_mut() else {
+            return Ok(());
+        };
+        if state.delivering || state.messages.is_empty() {
+            return Ok(());
+        }
+        state.delivering = true;
+        std::mem::take(&mut state.messages)
+    };
+    let mut result = Ok(());
+    let fire_all = || -> mlua::Result<()> {
+        for message in messages {
+            let Some(world) = message.world.upgrade() else { continue };
+            if !world.borrow().nodes.is_live(&message.log_id) {
+                continue;
+            }
+            fire_message_out(lua, &world, &message.log_id, &message.text, message.message_type)?;
+        }
+        Ok(())
+    };
+    // The handlers run now, up to their first yield, while delivery is on:
+    // what they log is dropped, what they defer runs later as usual.
+    match lua.app_data_ref::<super::scheduler::SchedulerRef>().map(|scheduler| scheduler.clone()) {
+        Some(scheduler) => match super::scheduler::frame_callback_batch(&scheduler, fire_all) {
+            Ok(handlers) => {
+                for (thread, _) in handlers {
+                    super::scheduler::run_now(lua, &thread);
+                }
+            }
+            Err(error) => result = Err(error),
+        },
+        None => result = fire_all(),
+    }
+    pending.borrow_mut().delivering = false;
+    result
+}
+
+fn fire_message_out(lua: &Lua, world: &WorldRef, id: &str, text: &[u8], message_type: &'static str) -> mlua::Result<()> {
+    let kind = super::enums::enum_item(lua, "MessageType", message_type)?;
+    let args = MultiValue::from_vec(vec![Value::String(lua.create_string(text)?), Value::UserData(kind), Value::Nil]);
+    super::signals::fire(lua, world, id, "MessageOut", args)
 }
 
 fn norm_path(input: &str) -> mlua::Result<String> {

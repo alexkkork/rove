@@ -196,6 +196,9 @@ pub struct SchedulerSnapshot {
 #[derive(Default)]
 pub struct Scheduler {
     ready: VecDeque<Pending>,
+    /// Threads that resume only once `ready` has run dry, after every
+    /// deferred thread queued in the same cycle (Roblox's WaitForChild).
+    late: VecDeque<Pending>,
     sleeping: Vec<Pending>,
     next_wake_at: Option<Instant>,
     tasks: HashMap<usize, TaskState>,
@@ -304,6 +307,9 @@ impl Scheduler {
     fn remove_queued_thread(&mut self, key: usize) {
         if !self.ready.is_empty() {
             self.ready.retain(|item| thread_key(&item.thread) != key);
+        }
+        if !self.late.is_empty() {
+            self.late.retain(|item| thread_key(&item.thread) != key);
         }
         if !self.sleeping.is_empty() {
             let earliest = self.next_wake_at;
@@ -549,7 +555,7 @@ impl Scheduler {
     }
 
     fn snapshot(&self) -> SchedulerSnapshot {
-        let ready = self.ready.len();
+        let ready = self.ready.len() + self.late.len();
         let sleeping = self.sleeping.len();
         let running = self.running.len();
         let waiting = self.waiting_count;
@@ -583,7 +589,7 @@ impl Scheduler {
     /// Bound diagnostics to counters, sanitized source labels and five sample
     /// rows. Never print VM pointers, callback arguments, or script source.
     fn queue_limit_diagnostic(&self) -> String {
-        let ready = self.ready.iter().map(|item| thread_key(&item.thread)).collect::<HashSet<_>>();
+        let ready = self.ready.iter().chain(self.late.iter()).map(|item| thread_key(&item.thread)).collect::<HashSet<_>>();
         let sleeping = self.sleeping.iter().map(|item| thread_key(&item.thread)).collect::<HashSet<_>>();
         let mut phases = BTreeMap::<&'static str, usize>::new();
         let mut owners = BTreeMap::<String, usize>::new();
@@ -1228,6 +1234,34 @@ pub fn resume(lua: &Lua, thread: Thread, args: MultiValue) -> Result<()> {
     result
 }
 
+/// Resume a parked thread once the ready queue has run dry, after every
+/// deferred thread, including ones queued while the queue drains. Roblox
+/// (checked) resumes a thread blocked in WaitForChild this way: a defer
+/// queued after the child arrived still runs first.
+pub fn resume_late(lua: &Lua, thread: Thread, args: MultiValue) -> Result<()> {
+    if !thread.is_resumable() {
+        return Ok(());
+    }
+    let scheduler = lua
+        .app_data_ref::<SchedulerRef>()
+        .ok_or_else(|| mlua::Error::RuntimeError("scheduler is not installed".into()))?
+        .clone();
+    let mut state = scheduler.borrow_mut();
+    let key = thread_key(&thread);
+    state.remove_queued_thread(key);
+    let policy = if let Some(policy) = state.tasks.get(&key).map(|task| task.policy) {
+        state.set_task_parked(key, false);
+        policy
+    } else {
+        state.active_policy.unwrap_or_default()
+    };
+    state.enqueue(thread, args, None, policy)?;
+    if let Some(item) = state.ready.pop_back() {
+        state.late.push_back(item);
+    }
+    Ok(())
+}
+
 /// Park a suspended coroutine until an external local event calls `resume`.
 pub fn park(lua: &Lua, thread: &Thread) -> Result<()> {
     let scheduler = lua
@@ -1737,22 +1771,36 @@ fn captured_script_error(thread: &Thread) -> Option<ScriptError> {
     Some(ScriptError { message, frames })
 }
 
-/// Queue an error a host callback caught for reporting after this step, as
-/// if its thread had died with it.
+/// Report an uncaught error of a game script's thread (or one a host
+/// callback caught, as if its thread had died with it): LogService gets the
+/// `MessageError` line now, in order with the prints around it, and
+/// `ScriptContext.Error` fires once the queue runs dry, before LogService
+/// delivers (Roblox order, checked). Executor threads are left alone (they
+/// have no owning script).
 pub(crate) fn queue_error_report(lua: &Lua, thread: Thread, error: ScriptError) {
     let Some(scheduler) = lua.app_data_ref::<SchedulerRef>().map(|s| s.clone()) else {
         return;
     };
-    let Ok(mut state) = scheduler.try_borrow_mut() else {
+    if super::script_threads::script_for_thread(lua, &thread).is_none() {
         return;
-    };
-    if state.error_reports.len() < MAX_ERROR_REPORTS {
-        state.error_reports.push((thread, error));
     }
+    {
+        let Ok(state) = scheduler.try_borrow() else {
+            return;
+        };
+        if state.error_reports.len() >= MAX_ERROR_REPORTS {
+            return;
+        }
+    }
+    if let Err(error) = super::source_helpers::log_script_error(lua, &error) {
+        scheduler.borrow_mut().record_error(error.to_string());
+    }
+    if let Ok(mut state) = scheduler.try_borrow_mut() {
+        state.error_reports.push((thread, error));
+    };
 }
 
-/// Report this step's uncaught errors from game scripts the way Roblox does.
-/// Executor threads are left alone (they have no owning script).
+/// Fire `ScriptContext.Error` for the uncaught errors queued so far.
 pub(crate) fn flush_error_reports(lua: &Lua, scheduler: &SchedulerRef) {
     let reports = {
         let Ok(mut state) = scheduler.try_borrow_mut() else {
@@ -1772,6 +1820,33 @@ pub(crate) fn flush_error_reports(lua: &Lua, scheduler: &SchedulerRef) {
             scheduler.borrow_mut().record_error(error.to_string());
         }
     }
+}
+
+/// How many times one step may deliver errors and log messages after its
+/// queue runs dry (a handler that keeps logging cannot hold the frame).
+const MAX_DRAIN_ROUNDS: usize = 8;
+
+/// The end of a resumption cycle: fire ScriptContext.Error for this cycle's
+/// errors, then deliver LogService messages. True when anything ran.
+fn drain_point(lua: &Lua, scheduler: &SchedulerRef) -> bool {
+    let has_errors = scheduler.try_borrow().is_ok_and(|state| !state.error_reports.is_empty());
+    let has_messages = super::source_helpers::has_pending_messages(lua);
+    if !has_errors && !has_messages {
+        return false;
+    }
+    // ScriptContext.Error handlers run before any MessageOut handler.
+    if let Ok(handlers) = frame_callback_batch(scheduler, || {
+        flush_error_reports(lua, scheduler);
+        Ok(())
+    }) {
+        for (thread, _) in handlers {
+            run_now(lua, &thread);
+        }
+    }
+    if let Err(error) = super::source_helpers::deliver_pending_messages(lua) {
+        scheduler.borrow_mut().record_error(error.to_string());
+    }
+    true
 }
 
 pub fn step(lua: &Lua, scheduler: &SchedulerRef, now: Instant, budget: Duration) -> StepReport {
@@ -1847,11 +1922,12 @@ pub(crate) fn step_phase(
     budget: Duration,
     fire: impl FnOnce() -> Result<()>,
 ) -> Result<StepReport> {
-    let (mut ready, mut sleeping, saved_next_wake) = {
+    let (mut ready, mut late, mut sleeping, saved_next_wake) = {
         let mut state = scheduler.borrow_mut();
         let next_wake = state.next_wake_at.take();
         (
             std::mem::take(&mut state.ready),
+            std::mem::take(&mut state.late),
             std::mem::take(&mut state.sleeping),
             next_wake,
         )
@@ -1874,8 +1950,10 @@ pub(crate) fn step_phase(
     // Restore on enqueue errors too; unrelated jobs must never disappear.
     let mut state = scheduler.borrow_mut();
     ready.append(&mut state.ready);
+    late.append(&mut state.late);
     sleeping.append(&mut state.sleeping);
     state.ready = ready;
+    state.late = late;
     state.sleeping = sleeping;
     state.next_wake_at = match (saved_next_wake, state.next_wake_at) {
         (Some(a), Some(b)) => Some(a.min(b)),
@@ -1988,19 +2066,25 @@ fn step_with_limits_for(
                 .ready
                 .iter()
                 .any(|item| thread_key(&item.thread) == wanted),
-            None => !state.ready.is_empty(),
+            None => {
+                !state.ready.is_empty()
+                    || !state.late.is_empty()
+                    || !state.error_reports.is_empty()
+                    || super::source_helpers::has_pending_messages(lua)
+            }
         }
     };
     if !has_ready_target {
         let mut state = scheduler.borrow_mut();
         state.maybe_shrink_buffers();
-        report.ready = state.ready.len();
+        report.ready = state.ready.len() + state.late.len();
         report.sleeping = state.sleeping.len();
         report.waiting = state.waiting_count();
         return report;
     }
 
     let host_deadline = Instant::now() + budget;
+    let mut drain_rounds = 0;
     while Instant::now() < host_deadline {
         let next = {
             let mut state = scheduler.borrow_mut();
@@ -2010,10 +2094,26 @@ fn step_with_limits_for(
                     .iter()
                     .position(|item| thread_key(&item.thread) == wanted)
                     .and_then(|index| state.ready.remove(index)),
-                None => state.ready.pop_front(),
+                None => match state.ready.pop_front() {
+                    Some(item) => Some(item),
+                    None => {
+                        // The queue ran dry: late resumes go now, and anything
+                        // they queue runs after them.
+                        let mut late = std::mem::take(&mut state.late);
+                        state.ready.append(&mut late);
+                        state.late = late;
+                        state.ready.pop_front()
+                    }
+                },
             }
         };
         let Some(mut item) = next else {
+            // Then ScriptContext.Error and LogService delivery, whose
+            // handlers may queue more work for this step.
+            if only_thread.is_none() && drain_rounds < MAX_DRAIN_ROUNDS && drain_point(lua, scheduler) {
+                drain_rounds += 1;
+                continue;
+            }
             break;
         };
         let key = thread_key(&item.thread);
@@ -2152,13 +2252,20 @@ fn step_with_limits_for(
         let output = match result {
             Ok(values) => values,
             Err(error) => {
-                let message = error.to_string();
-                state.record_error(message.clone());
-                if let Some(captured) = captured_script_error(&item.thread) {
-                    if state.error_reports.len() < MAX_ERROR_REPORTS {
-                        state.error_reports.push((item.thread.clone(), captured));
+                let captured = captured_script_error(&item.thread);
+                drop(state);
+                // Roblox (checked) reports a game script's error as the
+                // message alone, with no "stack traceback:" (and "Error
+                // occurred, no output from Luau." for a value that is no
+                // string); executor threads keep mlua's full text.
+                let message = match &captured {
+                    Some(captured) if super::script_threads::script_for_thread(lua, &item.thread).is_some() => {
+                        String::from_utf8_lossy(&captured.message).into_owned()
                     }
-                }
+                    _ => error.to_string(),
+                };
+                let mut state = scheduler.borrow_mut();
+                state.record_error(message.clone());
                 state.diagnostics.entry(key).or_default().execution_ms +=
                     elapsed.as_secs_f64() * 1000.0;
                 state.set_diagnostic_state(key, TaskStateKind::Error);
@@ -2166,6 +2273,10 @@ fn step_with_limits_for(
                 report.errors.push(message);
                 state.remove_task(key);
                 report.completed += 1;
+                drop(state);
+                if let Some(captured) = captured {
+                    queue_error_report(lua, item.thread.clone(), captured);
+                }
                 continue;
             }
         };
@@ -2301,10 +2412,12 @@ fn step_with_limits_for(
             scheduler.borrow_mut().record_error(error.to_string());
         });
     }
-    flush_error_reports(lua, scheduler);
+    if only_thread.is_none() {
+        flush_error_reports(lua, scheduler);
+    }
     let mut state = scheduler.borrow_mut();
     state.maybe_shrink_buffers();
-    report.ready = state.ready.len();
+    report.ready = state.ready.len() + state.late.len();
     report.sleeping = state.sleeping.len();
     report.waiting = state.waiting_count();
     report
@@ -2342,6 +2455,35 @@ mod queue_diagnostic_tests {
     fn callback_thread(lua: &Lua) -> Thread {
         let function = lua.load("return function() end").eval::<Function>().unwrap();
         lua.create_thread(function).unwrap()
+    }
+
+    #[test]
+    fn late_resumes_wait_for_every_deferred_thread() {
+        // Roblox (checked, WaitForChild): a late resume runs after the whole
+        // queue, including defers queued after it, and what it defers runs
+        // after the other late resumes.
+        let lua = Lua::new();
+        let scheduler = Rc::new(RefCell::new(Scheduler::new()));
+        install(&lua, &scheduler).unwrap();
+        let waiter = |name: &'static str| {
+            lua.load(format!("return function() coroutine.yield() table.insert(order, '{name}') task.defer(function() table.insert(order, '{name} defer') end) end"))
+                .eval::<Function>()
+                .unwrap()
+        };
+        lua.load("order = {}").exec().unwrap();
+        let w1 = enqueue(&lua, waiter("W1"), MultiValue::new()).unwrap();
+        let w2 = enqueue(&lua, waiter("W2"), MultiValue::new()).unwrap();
+        step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
+        park(&lua, &w1).unwrap();
+        park(&lua, &w2).unwrap();
+        lua.load("task.defer(function() table.insert(order, 'D1') task.defer(function() table.insert(order, 'D1 inner') end) end)").exec().unwrap();
+        resume_late(&lua, w1, MultiValue::new()).unwrap();
+        resume_late(&lua, w2, MultiValue::new()).unwrap();
+        lua.load("task.defer(function() table.insert(order, 'D2') end)").exec().unwrap();
+        let report = step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let order: String = lua.load("return table.concat(order, ' | ')").eval().unwrap();
+        assert_eq!(order, "D1 | D2 | D1 inner | W1 | W2 | W1 defer | W2 defer");
     }
 
     #[test]

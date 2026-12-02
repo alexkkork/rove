@@ -344,7 +344,7 @@ fn callback_runner(lua: &Lua, state: &BindableStateRef) -> Result<Function> {
             "return function(report)\n\
         return function(callback, done, ...)\n\
         local result = table.pack(xpcall(callback, report, ...))\n\
-        if not result[1] then result[2] = tostring(result[2]) end\n\
+        if not result[1] then local e = result[2]; result[2] = type(e) == \"string\" and e or \"\" end\n\
         done(table.unpack(result, 1, result.n))\n\
         end end",
         )
@@ -379,11 +379,9 @@ fn dispatch_pending(
                 .borrow_mut()
                 .pending_invokes
                 .remove(&invocation_id);
-            // An error in OnInvoke is logged before the invoker sees it
-            // (Roblox order, checked).
-            if let Some(scheduler) = lua.app_data_ref::<scheduler::SchedulerRef>().map(|s| s.clone()) {
-                scheduler::flush_error_reports(lua, &scheduler);
-            }
+            // An error in OnInvoke was logged when it was raised, before
+            // the invoker sees it; ScriptContext.Error fires once the queue
+            // runs dry, after the invoker resumed (Roblox order, checked).
             if let Some(pending) = pending {
                 if scheduler::is_waiting(lua, &pending.caller) {
                     // Returned values are copied like arguments.

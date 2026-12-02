@@ -254,3 +254,26 @@ fn vector2_constants_methods_cross_angle_fuzzy_idiv_and_int16_guards() {
     .exec()
     .expect("Vector2 and int16 parity suite");
 }
+
+#[test]
+fn datatype_properties_called_as_methods_are_not_valid_members() {
+    // Roblox (checked): obj:Prop() fails at the lookup for Vector3, Vector2,
+    // Color3 (and CFrame, UDim2, Ray, Region3, DateTime), with no script
+    // position; methods still work.
+    let lua = runtime();
+    lua.load(r#"
+        local function err(f) local ok, e = pcall(f) assert(not ok) return e end
+        local v = Vector3.new(1, 2, 3)
+        assert(err(function() return v:X() end) == "X is not a valid member of Vector3")
+        assert(err(function() return v:x() end) == "x is not a valid member of Vector3")
+        assert(err(function() return v:Magnitude() end) == "Magnitude is not a valid member of Vector3")
+        assert(err(function() return v:Unit() end) == "Unit is not a valid member of Vector3")
+        assert(err(function() return Vector2.new(1, 2):X() end) == "X is not a valid member of Vector2")
+        assert(err(function() return Color3.new():R() end) == "R is not a valid member of Color3")
+        assert(v:Dot(v) == 14 and v.X == 1)
+        local args = 0
+        -- Roblox (checked): the arguments are still evaluated first.
+        err(function() return v:X((function() args += 1 end)()) end)
+        assert(args == 1)
+    "#).exec().unwrap();
+}

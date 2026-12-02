@@ -436,3 +436,29 @@ fn bindable_values_cross_as_roblox_copies() {
         assert(not ok_bool and string.find(bool_error, "Invalid table key type used", 1, true))
     "#).exec().unwrap();
 }
+
+#[test]
+fn bindable_function_errors_that_are_not_strings_reach_the_invoker_as_empty_text() {
+    // Roblox (checked): error({}), error(nil) or error(Vector3) in OnInvoke
+    // gives the invoker "", a string error keeps its text.
+    let (lua, _world, sched) = fixture();
+    lua.load(
+        r#"
+        results = {}
+        for _, value in {{}, "boom"} do
+            local fn = Instance.new("BindableFunction")
+            fn.OnInvoke = function() error(value, 0) end
+            task.spawn(function()
+                local ok, e = pcall(function() return fn:Invoke() end)
+                table.insert(results, tostring(ok) .. ":" .. type(e) .. ":" .. tostring(e))
+            end)
+        end
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(&lua, &sched, Instant::now());
+    step(&lua, &sched, Instant::now());
+    let results: String = lua.load("return table.concat(results, '|')").eval().unwrap();
+    assert_eq!(results, "false:string:|false:string:boom");
+}

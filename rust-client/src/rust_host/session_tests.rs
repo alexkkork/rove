@@ -168,13 +168,16 @@ fn message_out_delivers_real_output_once_with_message_types() {
         "connection:Disconnect(); print('after disconnect')"}));
     assert_eq!(result["ok"], true, "{result}");
     session.vm.as_ref().unwrap().lua.load(r#"
-        assert(#rows==3)
-        assert(rows[1][1]=='hello 5' and rows[1][2]=='MessageOutput')
-        assert(rows[2][1]=='careful' and rows[2][2]=='MessageWarning')
-        assert(string.sub(rows[3][1],1,9)=='identity ' and rows[3][2]=='MessageOutput')
+        -- Roblox (checked): delivery waits for the queue to run dry, so a
+        -- connection made later in the same cycle gets the earlier print.
+        assert(#rows==4)
+        assert(rows[1][1]=='before subscription' and rows[1][2]=='MessageOutput')
+        assert(rows[2][1]=='hello 5' and rows[2][2]=='MessageOutput')
+        assert(rows[3][1]=='careful' and rows[3][2]=='MessageWarning')
+        assert(string.sub(rows[4][1],1,9)=='identity ' and rows[4][2]=='MessageOutput')
     "#).set_environment(session.vm.as_ref().unwrap().authored_environment.clone()).exec().unwrap();
     command(&mut session, json!({"op":"poll","timeout_ms":25}));
-    assert_eq!(session.vm.as_ref().unwrap().lua.load("return #rows").set_environment(session.vm.as_ref().unwrap().authored_environment.clone()).eval::<i64>().unwrap(),3);
+    assert_eq!(session.vm.as_ref().unwrap().lua.load("return #rows").set_environment(session.vm.as_ref().unwrap().authored_environment.clone()).eval::<i64>().unwrap(),4);
 }
 
 #[test]
@@ -233,7 +236,8 @@ fn message_out_listener_can_log_without_recursive_borrows() {
     "#}));
     assert_eq!(result["ok"],true,"{result}");
     for _ in 0..3 { command(&mut session,json!({"op":"poll","timeout_ms":25})); }
-    assert_eq!(session.vm.as_ref().unwrap().authored_environment.get::<i64>("count").unwrap(),2);
+    // Roblox (checked): a message logged by a MessageOut handler is dropped.
+    assert_eq!(session.vm.as_ref().unwrap().authored_environment.get::<i64>("count").unwrap(),1);
 }
 
 #[test]
