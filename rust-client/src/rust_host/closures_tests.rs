@@ -1115,3 +1115,47 @@ fn safe_environments_fastcall_builtins_until_getfenv_or_a_builtin_hook() {
     lua.load("hookfunction(type, function() return 'hooked' end)").exec().unwrap();
     assert_eq!(plain.call::<String>(1).unwrap(), "hooked");
 }
+
+// The forwarding __namecall that hookmetamethod inserts (instance_namecall)
+// looks the method up with __index. A yield inside that lookup used to return
+// into the native frame with the thread already suspended, which then
+// corrupted the stack and crashed the process (a namecall hook in a live
+// game). The lookup is not yieldable, like the VM's own NAMECALL lookup.
+#[test]
+fn hooked_namecall_method_lookup_cannot_yield_into_the_native_frame() {
+    let lua = runtime();
+    let values: Vec<String> = lua
+        .load(
+            r#"
+            local proxy = newproxy(true)
+            local mt = getmetatable(proxy)
+            mt.__index = function(_, key)
+                coroutine.yield(print)
+                return function(_, value) return key .. ':' .. tostring(value) end
+            end
+            local direct = coroutine.create(function() return proxy:Probe(1) end)
+            local direct_ok, direct_err = coroutine.resume(direct)
+            local old
+            old = hookmetamethod(proxy, '__namecall', function(self, ...)
+                return old(self, ...)
+            end)
+            local out = {}
+            for _ = 1, 3 do
+                local thread = coroutine.create(function() return proxy:Probe(2) end)
+                local ok, err = coroutine.resume(thread)
+                table.insert(out, tostring(ok) .. '|' .. tostring(err):gsub('^.-:%d+: ', '') .. '|' .. coroutine.status(thread))
+            end
+            mt.__index = function(_, key) return function(_, value) return key .. ':' .. tostring(value) end end
+            table.insert(out, proxy:Probe(3))
+            table.insert(out, tostring(direct_ok) .. '|' .. tostring(direct_err):gsub('^.-:%d+: ', ''))
+            return out
+        "#,
+        )
+        .eval()
+        .expect("hooked namecall with a yielding __index");
+    let blocked = "false|attempt to yield across metamethod/C-call boundary|dead";
+    assert_eq!(&values[..3], [blocked, blocked, blocked]);
+    assert_eq!(values[3], "Probe:3");
+    // Without the hook, the VM's own NAMECALL lookup reports the same error.
+    assert_eq!(values[4], "false|attempt to yield across metamethod/C-call boundary");
+}

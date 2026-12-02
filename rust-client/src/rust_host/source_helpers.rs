@@ -367,6 +367,17 @@ pub(crate) fn engine_warning_with_stack(lua: &Lua, text: &str) -> mlua::Result<(
     engine_warning(lua, &world, &text)
 }
 
+/// An engine error logged (not raised) with the calling script's stack, as
+/// Roblox logs "Maximum re-entrancy depth (80) exceeded calling task.defer":
+/// one `MessageError` line, no ScriptContext.Error (checked on a server).
+pub(crate) fn engine_error_with_stack(lua: &Lua, text: &str) -> mlua::Result<()> {
+    let Some(world) = lua.app_data_ref::<WorldRef>().map(|world| world.clone()) else {
+        return Ok(());
+    };
+    let text = format!("{text}{}", stack_block(&current_frames(lua)));
+    message_out_typed(lua, &world, text.as_bytes(), "MessageError")
+}
+
 /// A game script's uncaught error, logged the way a Roblox server does
 /// (checked with task.spawn/defer/delay, event handlers and coroutines):
 /// LogService gets one `MessageError` line

@@ -35,7 +35,8 @@ pub(crate) fn changed(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::R
             | "Mode"
             | "RelativeTo"
     ) {
-        crate::rust_host::joint_graph::invalidate_cache(ctx);
+        // A GUI or effect subtree holds no part or joint (see `leaf_instance`).
+        crate::rust_host::joint_graph::invalidate_unless_leaf(ctx, id);
     }
     state::changed(lua, ctx, id, key)
 }

@@ -114,15 +114,20 @@ fn container_in(
     }
     Ok(None)
 }
+/// The graph's maps are rebuilt on every topology change and were mostly SipHash time;
+/// foldhash (as NodeMap uses) is several times faster on short id strings. Nothing
+/// depends on their iteration order.
+pub(crate) type FastMap<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
+
 /// `container_in` for every joint and endpoint of one graph build. The world does not change
 /// during a build and joints in one model share their ancestors, so each walk records its
 /// answer for every instance it passed and later walks stop at the first known one. Only
 /// answers are recorded; a walk that fails (unresolved or cyclic ancestry) fails again.
 #[derive(Default)]
 struct Containers {
-    known: [HashMap<String, Option<String>>; 2],
+    known: [FastMap<String, Option<String>>; 2],
     /// Whether each class met is a WorldRoot.
-    world_roots: HashMap<String, bool>,
+    world_roots: FastMap<String, bool>,
 }
 impl Containers {
     fn of(&mut self, ctx: &world::World, start: &str, allow_service: bool) -> mlua::Result<Option<String>> {
@@ -284,8 +289,8 @@ pub(crate) struct Edge {
 }
 #[derive(Default)]
 struct Dsu {
-    parent: HashMap<String, String>,
-    anchored: HashMap<String, bool>,
+    parent: FastMap<String, String>,
+    anchored: FastMap<String, bool>,
 }
 impl Dsu {
     fn root(&mut self, id: &str) -> String {
@@ -321,8 +326,8 @@ impl Dsu {
 }
 pub(crate) struct Graph {
     pub edges: Vec<Edge>,
-    pub incident: HashMap<String, Vec<usize>>,
-    by_id: HashMap<String, usize>,
+    pub incident: FastMap<String, Vec<usize>>,
+    by_id: FastMap<String, usize>,
 }
 
 struct CachedGraph {
@@ -523,8 +528,8 @@ impl Graph {
     fn rigid_subgraph(&self) -> Self {
         let mut graph = Self {
             edges: Vec::new(),
-            incident: HashMap::new(),
-            by_id: HashMap::new(),
+            incident: FastMap::default(),
+            by_id: FastMap::default(),
         };
         for edge in self.edges.iter().filter(|edge| edge.rigid) {
             let index = graph.edges.len();
@@ -587,8 +592,8 @@ impl Graph {
         }
         let mut graph = Self {
             edges: Vec::with_capacity(ids.len()),
-            incident: HashMap::new(),
-            by_id: HashMap::new(),
+            incident: FastMap::default(),
+            by_id: FastMap::default(),
         };
         let mut dsu = Dsu::default();
         let mut containers = Containers::default();
@@ -1285,8 +1290,12 @@ pub(crate) fn install(ctx: &WorldRef) {
     {
         return;
     }
-    world::register_keyed_setter(ctx, "Parent", |_, ctx, _, _, _| {
-        invalidate_cache(ctx);
+    // A leaf subtree (GUI, effects, values... see `leaf_instance`) holds no part,
+    // attachment, joint or script, so moving it or toggling its Enabled cannot change
+    // the graph: the same rule received batches follow. Game scripts reparent and
+    // toggle GUI constantly, and each of these used to force a full graph rebuild.
+    world::register_keyed_setter(ctx, "Parent", |_, ctx, id, _, _| {
+        invalidate_unless_leaf(ctx, id);
         Ok(false)
     });
     for key in ["Mode", "RelativeTo"] {
@@ -1436,10 +1445,18 @@ pub(crate) fn install(ctx: &WorldRef) {
         });
     }
     for key in ["Anchored", "Enabled"] {
-        world::register_keyed_setter(ctx, key, |_, ctx, _, _, _| {
-            invalidate_cache(ctx);
+        world::register_keyed_setter(ctx, key, |_, ctx, id, _, _| {
+            invalidate_unless_leaf(ctx, id);
             Ok(false)
         });
+    }
+}
+
+/// `invalidate_cache` unless `id` is a leaf subtree, whose changes cannot alter the graph.
+pub(crate) fn invalidate_unless_leaf(ctx: &WorldRef, id: &str) {
+    let leaf = leaf_instance(&ctx.borrow(), id);
+    if !leaf {
+        invalidate_cache(ctx);
     }
 }
 
@@ -1508,6 +1525,52 @@ mod graph_cache_tests {
         assert_eq!(container_in(&world, "w1", true).unwrap().as_deref(), Some("@JointsService"));
         assert_eq!(container_in(&world, "p5", false).unwrap(), None);
         assert!(container_in(&world, "lost", false).is_err());
+    }
+
+    /// Script writes follow the same leaf rule as received batches: moving or toggling a GUI
+    /// or effect subtree keeps the cached graph, while moving a jointed part, toggling a
+    /// joint, or moving a leaf that holds a part rebuilds it.
+    #[test]
+    fn local_leaf_parent_and_enabled_sets_keep_the_graph() {
+        let ctx = Rc::new(RefCell::new(World::from_snapshot(&json!({"version":1,"sequence":7,"services":{"Workspace":"workspace"},"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"workspace","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"a","class_name":"Part","name":"a","parent":"workspace","properties":{"Anchored":false}},
+            {"id":"b","class_name":"Part","name":"b","parent":"workspace","properties":{"Anchored":false}},
+            {"id":"joint","class_name":"Weld","name":"joint","parent":"a","properties":{"Enabled":true,"Part0":{"$ref":"a"},"Part1":{"$ref":"b"}}},
+            {"id":"gui","class_name":"BillboardGui","name":"gui","parent":"a","properties":{"Enabled":true}},
+            {"id":"label","class_name":"TextLabel","name":"label","parent":"gui"},
+            {"id":"fx","class_name":"ParticleEmitter","name":"fx","parent":"a","properties":{"Enabled":true}},
+            {"id":"holder","class_name":"Sound","name":"holder","parent":"workspace"},
+            {"id":"c","class_name":"Part","name":"c","parent":"holder","properties":{"Anchored":false}}
+        ]}), None).unwrap()));
+        let lua = mlua::Lua::new();
+        world::install(&lua, &ctx).unwrap();
+        install(&ctx);
+        for id in ["workspace", "a", "b", "joint", "gui", "label", "fx", "holder"] {
+            lua.globals().set(id, world::instance(&lua, &ctx, id).unwrap()).unwrap();
+        }
+        let first = Graph::build(&ctx, Scope::Rigid).unwrap();
+        let set = |code: &str| {
+            lua.load(code).exec().unwrap();
+            Graph::build(&ctx, Scope::Rigid).unwrap()
+        };
+        for code in [
+            "gui.Parent = b",
+            "label.Parent = workspace",
+            "gui.Enabled = false",
+            "fx.Enabled = false",
+            "fx.Parent = b",
+        ] {
+            assert!(Rc::ptr_eq(&first, &set(code)), "{code}");
+        }
+        let moved = set("holder.Parent = a");
+        assert!(!Rc::ptr_eq(&first, &moved), "a leaf holding a part rebuilds");
+        let toggled = set("joint.Enabled = false");
+        assert!(!Rc::ptr_eq(&moved, &toggled));
+        assert!(toggled.edges.iter().any(|e| e.id == "joint" && !e.active));
+        let reparented = set("b.Parent = a");
+        assert!(!Rc::ptr_eq(&toggled, &reparented));
     }
 
     /// Received batches that only touch childless leaf instances keep the cached graph; a

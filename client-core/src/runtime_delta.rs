@@ -672,7 +672,8 @@ impl RuntimeDeltaNormalizer {
             self.service_roots = Arc::new(roots);
         }
         let extra = usize::from(!service_updates.is_empty())
-            + usize::from(initial_replication_complete || record.tags.contains(&13));
+            + usize::from(initial_replication_complete || record.tags.contains(&13))
+            + usize::from(record.tags.contains(&12));
         let mut delta_map = Map::with_capacity(4 + extra);
         delta_map.insert("version".into(), Value::from(1));
         delta_map.insert("delta".into(), Value::Bool(true));
@@ -683,6 +684,12 @@ impl RuntimeDeltaNormalizer {
         }
         if initial_replication_complete || record.tags.contains(&13) {
             delta_map.insert("initial_replication_complete".into(), Value::Bool(true));
+        }
+        // Tag 12: ReplicatedFirst has finished replicating. The real client
+        // starts ReplicatedFirst's client scripts then, long before the rest
+        // of the world (tag 13) has arrived.
+        if record.tags.contains(&12) {
+            delta_map.insert("replicated_first_complete".into(), Value::Bool(true));
         }
         Ok(NormalizedWorkerDelta {
             worker_delta: Value::Object(delta_map),
@@ -1970,6 +1977,26 @@ mod tests {
         assert_eq!(worker.compact_create_ids, full.compact_create_ids);
         assert_eq!(worker.compact_create_ids, ["p"]);
         assert_eq!(worker.worker_delta["initial_replication_complete"], true);
+        assert!(worker.worker_delta.get("replicated_first_complete").is_none());
+    }
+
+    #[test]
+    fn replicated_first_tag_marks_the_worker_delta_without_completing_the_world() {
+        let schema = schema();
+        let pre_store =
+            WorldStore::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]})).unwrap();
+        let pre = pre_store.view();
+        let mut receipt = record(json!({"version":1,"delta":true,"sequence":1,"actions":[]}), 1);
+        receipt.tags = vec![12];
+        let mut post_store = pre_store.clone();
+        post_store.apply_delta(&receipt.world_delta).unwrap();
+        let post = post_store.view();
+        let mut normalizer = RuntimeDeltaNormalizer::new(&schema).unwrap();
+        let worker = normalizer
+            .normalize_for_shared_view_worker(&pre, &post, &receipt, false)
+            .unwrap();
+        assert_eq!(worker.worker_delta["replicated_first_complete"], true);
+        assert!(worker.worker_delta.get("initial_replication_complete").is_none());
     }
 
     #[test]

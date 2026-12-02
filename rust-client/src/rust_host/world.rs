@@ -1261,6 +1261,7 @@ impl World {
         }
         let runnable_changed = delta.get("script_sources").is_some()
             || delta.get("initial_replication_complete").is_some()
+            || delta.get("replicated_first_complete").is_some()
             || delta["actions"].as_array().is_some_and(|actions| {
                 actions.iter().any(|action| {
                     action["sequence"].as_u64().unwrap_or(0) > before_sequence

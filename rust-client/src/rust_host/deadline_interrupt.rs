@@ -87,7 +87,15 @@ unsafe extern "C-unwind" fn interrupt(state: *mut ffi::lua_State, gc: i32) {
                 ffi::lua_rawget(state, ffi::LUA_REGISTRYINDEX);
                 ffi::lua_yield(state, 1);
             }
-        } else if Instant::now() >= budget.hard_deadline {
+        } else if now < budget.hard_deadline {
+            // Not at a yieldable point (an __index helper under a method
+            // lookup, a native callback): check again at the very next
+            // interrupt, so the thread is preempted at the first point that
+            // can yield. A whole stride later (up to 256 interrupts) the hard
+            // deadline, a few milliseconds on, may have passed and the thread
+            // would be ended instead.
+            budget.countdown.set(1);
+        } else {
             // A Lua callback inside a non-yieldable native operation (such as
             // table.sort) cannot be resumed later. End it through Luau's
             // protected error boundary instead of letting it hang the owner.

@@ -319,6 +319,20 @@ int islclosure(lua_State* L) {
     return 1;
 }
 
+// A C function with a continuation makes the calls it nests yieldable (Luau
+// keeps baseCcalls <= nCcalls for them, see luaD_callint), yet only a call
+// made with lua_callyieldable/lua_pcallyieldable can be continued after a
+// yield. A yield inside any other nested call (the scheduler's deadline
+// preemption in a Lua __index helper, a metamethod that yields) returns to
+// the C function with its thread already suspended; it then keeps using a
+// stack that belongs to the yield and crashes the process. Such a call is
+// made one C level deeper so it is not yieldable, as when the VM's own
+// NAMECALL looks a method up: a yield fails with "attempt to yield across
+// metamethod/C-call boundary" and preemption waits for a yieldable point.
+// On an error the enclosing protected call or resume restores nCcalls.
+void begin_nonyieldable(lua_State* L) { L->nCcalls++; }
+void end_nonyieldable(lua_State* L) { L->nCcalls--; }
+
 int instance_namecall(lua_State* L) {
     const int argc = lua_gettop(L);
     const char* method = lua_namecallatom(L, nullptr);
@@ -328,7 +342,9 @@ int instance_namecall(lua_State* L) {
         return 0;
     }
     lua_pushstring(L, method);
+    begin_nonyieldable(L);
     lua_gettable(L, 1);
+    end_nonyieldable(L);
     if (!lua_isfunction(L, -1)) {
         lua_pushfstring(L, "attempt to call missing method '%s'", method);
         lua_error(L);
@@ -801,7 +817,10 @@ int call_builtin_checked(lua_State* L) {
     const int argc = lua_gettop(L);
     lua_pushvalue(L, lua_upvalueindex(2));
     for (int i = 1; i <= argc; i++) lua_pushvalue(L, i);
-    if (lua_pcall(L, argc, 1, 0) != LUA_OK) lua_error(L);
+    begin_nonyieldable(L);
+    const int status = lua_pcall(L, argc, 1, 0);
+    end_nonyieldable(L);
+    if (status != LUA_OK) lua_error(L);
     if (!lua_isnil(L, -1)) lua_error(L);
     lua_pop(L, 1);
     lua_pushvalue(L, lua_upvalueindex(1));

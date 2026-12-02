@@ -1092,7 +1092,7 @@ fn playback_keeps_projected_stubs_lazy_and_reclaims_completed_tweens_and_destroy
     .unwrap();
     assert_eq!(lua.app_data_ref::<Store>().unwrap().sounds.len(), 0);
 
-    // 3. Creating & completing 400 tweens (> TWEEN_LIMIT=256) with Completed listeners reclaims
+    // 3. Creating & completing 400 tweens with Completed listeners reclaims
     // both Store::tweens capacity and SignalHub connection records.
     let baseline_connections = super::super::signals::diagnostics(&lua)
         .unwrap()
@@ -1212,4 +1212,47 @@ fn destroyed_sound_accepts_property_writes_and_stays_silent() {
     )
     .exec()
     .unwrap();
+}
+
+#[test]
+fn tween_service_has_no_live_tween_cap() {
+    // Roblox (checked on a live server): 3,000 playing repeat-forever tweens plus 5,000
+    // more created on one part raise no error. MM2's CoinVisualizer hit Rove's old
+    // "Tween instance budget exceeded" (256) during a round.
+    let snapshot = json!({
+        "version": 1,
+        "sequence": 0,
+        "services": {"Workspace": "workspace"},
+        "nodes": [
+            {"id": "game", "class_name": "DataModel", "name": "game"},
+            {"id": "workspace", "class_name": "Workspace", "name": "Workspace", "parent": "game"},
+            {"id": "part", "class_name": "Part", "name": "Part", "parent": "workspace", "properties": {"Transparency": 0.0}}
+        ]
+    });
+    let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &sched).unwrap();
+    super::super::install_bindings(&lua, &ctx).unwrap();
+    lua.load(
+        r#"
+        local ts = game:GetService("TweenService")
+        kept = {}
+        for i = 1, 400 do
+            local p = Instance.new("Part")
+            p.Parent = workspace
+            local tw = ts:Create(p, TweenInfo.new(1, Enum.EasingStyle.Linear, Enum.EasingDirection.InOut, -1, true), { Transparency = 1 })
+            tw:Play()
+            kept[i] = tw
+        end
+        for i = 1, 400 do
+            kept[#kept + 1] = ts:Create(workspace.Part, TweenInfo.new(5), { Transparency = 0.5 })
+        end
+        assert(kept[1].PlaybackState == Enum.PlaybackState.Playing)
+        assert(kept[800].PlaybackState == Enum.PlaybackState.Begin)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    assert_eq!(lua.app_data_ref::<Store>().unwrap().tweens.len(), 800);
 }

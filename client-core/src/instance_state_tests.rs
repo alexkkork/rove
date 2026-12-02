@@ -918,11 +918,11 @@ fn decodes_strings_ids_cframes_buffers_and_animation_track_wire_types() {
 
 fn encode_adaptive_vec3_test(bucket: u8, qx: i64, qy: i64, qz: i64) -> (u8, Vec<u8>) {
     let width: usize = match bucket {
-        0..=5 => 12,
-        6..=13 => 20,
-        14..=21 => 28,
-        22..=29 => 36,
-        30..=37 => 44,
+        0..=4 => 12,
+        5..=12 => 20,
+        13..=20 => 28,
+        21..=28 => 36,
+        29..=36 => 44,
         _ => 52,
     };
     let total_bytes = (4 + 3 * width) / 8;
@@ -962,15 +962,19 @@ fn adaptive_pv_decodes_all_bucket_widths_and_spherical_rotations_in_strict_and_l
     // Unused bit 7 must be rejected.
     assert!(read_adaptive_pv(&mut Reader::new(&[0xe1])).is_err());
 
-    // 2. Test every position bucket width (12, 20, 28, 36, 44, 52 bits -> 5, 8, 11, 14, 17, 20 bytes).
-    for (bucket, expected_bytes) in [(0u8, 5usize), (6, 8), (14, 11), (22, 14), (30, 17), (38, 20)]
+    // 2. Test every position bucket width (12, 20, 28, 36, 44, 52 bits -> 5, 8, 11, 14, 17, 20 bytes),
+    // at both edges of each tier (sub_104913890: ceil(bucket + log2(100)), next tier from 12).
+    for (bucket, expected_bytes) in [
+        (0u8, 5usize), (4, 5), (5, 8), (12, 8), (13, 11), (20, 11), (21, 14), (28, 14),
+        (29, 17), (36, 17), (37, 20), (63, 20),
+    ]
     {
         let width: i32 = match bucket {
-            0..=5 => 12,
-            6..=13 => 20,
-            14..=21 => 28,
-            22..=29 => 36,
-            30..=37 => 44,
+            0..=4 => 12,
+            5..=12 => 20,
+            13..=20 => 28,
+            21..=28 => 36,
+            29..=36 => 44,
             _ => 52,
         };
         let (hi2, vec_bytes) = encode_adaptive_vec3_test(bucket, -512, 1024, -256);
@@ -1109,8 +1113,9 @@ fn lenient_mode_probes_compatible_pv_and_swallows_adaptive_pv_without_dropping_l
         case0["rotation"]
     );
 
-    // Unrecognized adaptive PV (selector 29, or legacy prefix + non-zero adaptive trailer)
-    // swallows to Null while keeping earlier fields and subsequent records in the packet!
+    // Unrecognized PV bytes end the record's fields without publishing the PV
+    // (a null PV would replace the last received pose), keeping earlier
+    // fields and subsequent records in the packet.
     let specs = &[
         ("PhysicsRepRootPart", 28),
         ("ReplicationPV", 57),
@@ -1139,7 +1144,7 @@ fn lenient_mode_probes_compatible_pv_and_swallows_adaptive_pv_without_dropping_l
         mixed.records[0].fields["PhysicsRepRootPart"],
         json!({"$ref": "1:17"})
     );
-    assert_eq!(mixed.records[0].fields["ReplicationPV"], Value::Null);
+    assert!(!mixed.records[0].fields.contains_key("ReplicationPV"));
     assert!(!mixed.records[0].fields.contains_key("Transparency"));
     assert_eq!(
         mixed.records[1].fields["ReplicationPV"]["position"],
@@ -1170,4 +1175,120 @@ fn live_adaptive_pv_decodes_even_when_the_server_announces_legacy_pv() {
     assert_eq!(pv["wire_format"], "adaptive_pv", "{pv}");
     let position: Vec<f64> = pv["position"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
     assert!(position.iter().all(|c| c.abs() < 1000.0), "{position:?}");
+}
+
+// HumanoidRootPart ReplicationPV bodies captured on 2 Dec 2026 in a live
+// Crossroads (1818) server while the character walked and fell. The server's
+// sync said DebugAdaptivePVCompressor=false but sent AdaptivePV. The linear
+// velocity of a walking character (16 studs/s) has exponent bucket 5, which
+// Roblox reads with 20-bit components (sub_104913890: ceil(5 + log2(100)) = 12,
+// which already needs the 20-bit tier). Reading it as 12 bits misaligned the
+// record: the PV was dropped as null and the part showed its join CFrame.
+const LIVE_WALKING_HRP_PV: &str = "10f7daaa7316f1ab5e1500006ff52f0040f0ff799ffaf4ebff4780";
+const LIVE_FALLING_HRP_PV: &str = "1047dbaa9b12d1cb7905000000150100c00000120000efebfff7ff";
+const LIVE_FALLING_HRP_PV_FAST: &str = "1047dbaa3ec1f2ed7f2600006c0c0900e00000120000efebfff7ff";
+
+fn pv_vec(pv: &Value, path: &[usize]) -> Vec<f64> {
+    let mut value = &pv[if path.is_empty() { "position" } else { "decoded_velocities" }];
+    for &index in path {
+        value = &value[index];
+    }
+    value.as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect()
+}
+
+#[test]
+fn live_walking_hrp_velocity_bucket_5_reads_20_bit_components() {
+    for (body, position, linear) in [
+        (LIVE_WALKING_HRP_PV, [-85.144775390625, 17.403076171875, 94.671630859375], [6.103515625e-05, -0.16510009765625, 16.0001220703125]),
+        (LIVE_FALLING_HRP_PV, [-85.1435546875, 17.162841796875, 121.796142578125], [0.0, 4.328125, -16.0]),
+        (LIVE_FALLING_HRP_PV_FAST, [-85.1435546875, 44.07763671875, 127.929443359375], [0.000244140625, -55.61181640625, -16.0]),
+    ] {
+        let bytes = hex(body);
+        let mut r = Reader::new(&bytes);
+        let pv = read_adaptive_pv(&mut r).unwrap();
+        assert_eq!(r.remaining(), 0, "{body}: AdaptivePV must account for the whole record body");
+        assert_eq!(pv_vec(&pv, &[]), position.to_vec(), "{body}");
+        assert_eq!(pv_vec(&pv, &[0]), linear.to_vec(), "{body}");
+        for lenient in [true, false] {
+            let packet = packet(1, 0, &[(42, 4, bytes.clone())]);
+            let decoded = if lenient {
+                decode_packet_lenient(&packet, &schema(), true).unwrap()
+            } else {
+                decode_packet_adaptive(&packet, &schema()).unwrap()
+            };
+            let pv = &decoded.records[0].fields["ReplicationPV"];
+            assert_eq!(pv["wire_format"], "adaptive_pv", "{body}");
+            assert_eq!(pv_vec(pv, &[]), position.to_vec(), "{body}");
+        }
+    }
+}
+
+#[test]
+fn live_receiver_fixes_the_pv_format_and_never_publishes_an_undecodable_pv() {
+    let world = world();
+    let mut receiver = Receiver::default();
+    receiver.configure(true);
+    receiver.set_lenient(true);
+    // Adaptive-only records prove the connection's format.
+    for step in 0..3u32 {
+        let prepared = receiver
+            .prepare(&packet(10 + step, 0, &[(42, 4, hex(LIVE_WALKING_HRP_PV))]), &schema(), &world.view())
+            .unwrap();
+        assert_eq!(prepared.records.len(), 1);
+        receiver.committed(prepared);
+    }
+    let report = receiver.report();
+    assert_eq!(report["pv_format"], "adaptive", "{report}");
+    assert_eq!(report["pv_format_evidence"], json!([3, 0]), "{report}");
+
+    // A body that only fits the legacy reader (flags 0xe1: no position, no
+    // velocities, rotation selector 1) is not a legacy record on an adaptive
+    // connection: drop it instead of applying a coincidental pose, keep the
+    // next record of the same packet, and never publish a null PV.
+    let prepared = receiver
+        .prepare(
+            &packet(20, 0, &[(42, 4, vec![0xe1]), (43, 4, hex(LIVE_FALLING_HRP_PV))]),
+            &schema(),
+            &world.view(),
+        )
+        .unwrap();
+    assert_eq!(prepared.records.len(), 1);
+    assert_eq!(prepared.records[0].id.as_deref(), Some("1:43"));
+    assert!(prepared.records.iter().all(|record| record.fields.values().all(|v| !v.is_null())));
+    receiver.committed(prepared);
+    assert_eq!(receiver.report()["undecodable_records"], 1);
+    // A record the proven format cannot read sends the receiver back to probing.
+    assert_eq!(receiver.report()["pv_format"], "probing");
+
+    receiver.reset();
+    assert_eq!(receiver.report()["pv_format"], "probing");
+}
+
+#[test]
+fn lenient_decoding_drops_an_unsized_pv_instead_of_publishing_null() {
+    // Neither reader accounts for this body: the record keeps no PV field.
+    let body = vec![0x10, 0x47, 0xdb];
+    let decoded = decode_packet_lenient(&packet(1, 0, &[(42, 4, body), (43, 4, hex(LIVE_WALKING_HRP_PV))]), &schema(), true).unwrap();
+    assert_eq!(decoded.records.len(), 2);
+    assert!(!decoded.records[0].fields.contains_key("ReplicationPV"), "{:?}", decoded.records[0].fields);
+    assert_eq!(decoded.records[1].fields["ReplicationPV"]["wire_format"], "adaptive_pv");
+}
+
+#[test]
+fn isr_doubles_keep_non_finite_values_like_roblox() {
+    let double_schema = wide_schema(&[("Value", 12)]);
+    for (bits, expected) in [
+        (f64::INFINITY.to_bits(), json!({"$number":"inf"})),
+        (f64::NEG_INFINITY.to_bits(), json!({"$number":"-inf"})),
+        (f64::NAN.to_bits(), json!({"$number":"nan"})),
+        (2.5f64.to_bits(), json!(2.5)),
+    ] {
+        let decoded = decode_packet(
+            &packet_wide(12, 0, 1, &[(42, 1, bits.to_le_bytes().to_vec())]),
+            &double_schema,
+            false,
+        )
+        .unwrap();
+        assert_eq!(decoded.records[0].fields["Value"], expected);
+    }
 }

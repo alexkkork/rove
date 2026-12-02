@@ -272,7 +272,7 @@ impl Mailbox {
                 next.charge < LARGE_SHARED_BYTES
                     && matches!(&next.frame, Frame::SharedDelta(value, _)
                         if value.get("local_player").is_none()
-                            && value.get("initial_replication_complete") == delta.get("initial_replication_complete"))
+                            && same_load_barriers(value, delta))
             }))
     }
 
@@ -471,14 +471,20 @@ fn mergeable(left: &Frame, right: &Frame) -> bool {
         && !b
             .as_object()
             .is_some_and(|v| v.contains_key("local_player"))
-        && a.get("initial_replication_complete") == b.get("initial_replication_complete")
+        && same_load_barriers(a, b)
+}
+/// The initial-world and ReplicatedFirst load points each stay at their own
+/// frame boundary (a merged frame keeps only the first frame's metadata).
+fn same_load_barriers(a: &Value, b: &Value) -> bool {
+    a.get("initial_replication_complete") == b.get("initial_replication_complete")
+        && a.get("replicated_first_complete") == b.get("replicated_first_complete")
 }
 fn batchable(left: &Frame, right: &Frame) -> bool {
     if cfg!(feature = "rust-host") {
         if let (Frame::SharedDelta(a, _), Frame::SharedDelta(b, _)) = (left, right) {
             // Never combine identity/load barriers or a large packed receipt.
             return a.get("local_player").is_none() && b.get("local_player").is_none()
-                && a.get("initial_replication_complete") == b.get("initial_replication_complete");
+                && same_load_barriers(a, b);
         }
     }
     mergeable(left, right)
@@ -1302,6 +1308,7 @@ impl LiveRuntime {
             }
             if delta["actions"].as_array().is_some_and(Vec::is_empty)
                 && ready == self.initial_ready
+                && delta.get("replicated_first_complete").is_none()
                 && self.local_player == local_player
                 && !stats_changed
             {
@@ -2220,6 +2227,9 @@ fn vm_loop(
                     ready = true;
                     milestones.mark("vm_initial_replication_complete");
                 }
+                if delta["replicated_first_complete"] == true {
+                    milestones.mark("vm_replicated_first_complete");
+                }
                 if delta.get("local_player").is_some() {
                     bound = delta["local_player"].is_string();
                 }
@@ -2241,6 +2251,9 @@ fn vm_loop(
                 };
                 stage_timings.entry("vm_update").or_default().observe(stage);
                 shared_drain.observe(response["script_step_deferred"] == true, stage);
+                if response["script_runtime"]["local_scripts"].as_u64().is_some_and(|n| n > 0) {
+                    milestones.mark("vm_game_scripts_started");
+                }
                 if response["script_step_deferred"] != true {
                     observe_integrity_response(integrity, &response);
                 }

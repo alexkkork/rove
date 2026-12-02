@@ -5258,8 +5258,14 @@ fn misc_service(lua: &Lua, ctx: &WorldRef, id: &str, method: &str, args: MultiVa
             out.push_back(Value::Table(table));
         }
         ("Teams", "RebalanceTeams") => {}
-        ("ReplicatedFirst", "IsDefaultLoadingGuiRemoved" | "IsFinishedReplicating") => {
-            out.push_back(Value::Boolean(false))
+        ("ReplicatedFirst", "IsDefaultLoadingGuiRemoved") => out.push_back(Value::Boolean(false)),
+        ("ReplicatedFirst", "IsFinishedReplicating") => {
+            // Replication tag 12 (or the whole initial world, which follows it).
+            let world = ctx.borrow();
+            let finished = ["replicated_first_complete", "initial_replication_complete"]
+                .iter()
+                .any(|key| world.snapshot.get(*key).and_then(Json::as_bool) == Some(true));
+            out.push_back(Value::Boolean(finished))
         }
         ("ReplicatedFirst", "RemoveDefaultLoadingScreen" | "SetDefaultLoadingGuiRemoved") => {}
         ("ContentProvider", "Preload" | "PreloadAsync") => {}

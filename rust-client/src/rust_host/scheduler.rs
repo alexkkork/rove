@@ -2,7 +2,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     rc::Rc,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
@@ -15,6 +15,12 @@ mod deadline_interrupt;
 
 pub type SchedulerRef = Rc<RefCell<Scheduler>>;
 
+/// How many finished tasks' diagnostics and results are kept, and how many
+/// tasks one scheduler step may resume. There is no limit on queued tasks:
+/// Roblox (checked: 200,000 task.defer calls and 300,000 deferred event
+/// handlers all run at the next resumption point) has none, and ending the
+/// session over a burst of deferred callbacks stopped every game script.
+/// Memory stays bounded by the VM's heap limit and by `BACKLOG_HIGH`.
 const MAX_PENDING: usize = 16_384;
 const MIN_RETAINED_CAPACITY: usize = 32;
 const MAX_WAIT_SECONDS: f64 = 86_400.0;
@@ -165,6 +171,8 @@ pub struct TaskDiagnostics {
     pub yields: u64,
     pub slice_interruptions: u64,
     pub execution_ms: f64,
+    /// When the task finished (`Scheduler::finished_stamp`); 0 while it runs.
+    finished: u64,
 }
 
 /// Point-in-time queue census. This scheduler does not assign work to script
@@ -205,7 +213,10 @@ pub struct Scheduler {
     outcomes: HashMap<usize, TaskOutcome>,
     outcome_order: VecDeque<usize>,
     diagnostics: HashMap<usize, TaskDiagnostics>,
-    diagnostic_order: VecDeque<usize>,
+    /// Finished tasks whose diagnostics are kept, oldest first, with their
+    /// finish stamp; an entry whose task has since been replaced is skipped.
+    diagnostic_order: VecDeque<(usize, u64)>,
+    finished_stamp: u64,
     running: std::collections::HashSet<usize>,
     waiting_count: usize,
     done_completed: usize,
@@ -221,6 +232,8 @@ pub struct Scheduler {
     total_resumes: u64,
     total_preemptions: u64,
     active_policy: Option<TaskPolicy>,
+    /// Re-entrancy depth of the resumption running now (0 outside one).
+    current_depth: u8,
     contexts: Option<Table>,
     #[cfg(test)]
     wake_scans: u64,
@@ -236,6 +249,8 @@ struct Pending {
     /// connection is disconnected (Roblox checks the connection when the
     /// deferred handler is about to run, not when the event fires).
     gate: Option<Rc<Cell<bool>>>,
+    /// Re-entrancy depth this resumption runs at (see `MAX_REENTRY_DEPTH`).
+    depth: u8,
 }
 
 enum Wake {
@@ -255,9 +270,11 @@ struct TaskState {
     interactive_eligible: bool,
     context_cached: bool,
     parallel: bool,
-    /// How many event deliveries deep this task runs (an event handler that
-    /// fires an event starts a handler one deeper); Roblox stops at 80.
-    event_depth: u8,
+    /// Queue entries (ready, late or sleeping) this task has. Removing a task
+    /// from the queues only scans them when it has one: resuming a parked
+    /// thread used to scan the whole ready queue, which made a backlog of
+    /// deferred callbacks quadratic.
+    queued: u16,
 }
 
 impl Default for TaskState {
@@ -274,7 +291,7 @@ impl Default for TaskState {
             interactive_eligible: false,
             context_cached: false,
             parallel: false,
-            event_depth: 0,
+            queued: 0,
         }
     }
 }
@@ -297,7 +314,22 @@ impl Scheduler {
     }
 
     #[inline]
+    fn note_queued(&mut self, key: usize) {
+        if let Some(task) = self.tasks.get_mut(&key) {
+            task.queued = task.queued.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    fn note_dequeued(&mut self, key: usize) {
+        if let Some(task) = self.tasks.get_mut(&key) {
+            task.queued = task.queued.saturating_sub(1);
+        }
+    }
+
+    #[inline]
     fn push_sleeper(&mut self, item: Pending) {
+        self.note_queued(thread_key(&item.thread));
         if let Some(due) = item.due {
             self.next_wake_at = Some(self.next_wake_at.map_or(due, |earliest| earliest.min(due)));
         }
@@ -309,6 +341,11 @@ impl Scheduler {
     }
 
     fn remove_queued_thread(&mut self, key: usize) {
+        // Every queue entry belongs to a registered task (see `enqueue`).
+        match self.tasks.get_mut(&key) {
+            Some(task) if task.queued > 0 => task.queued = 0,
+            _ => return,
+        }
         if !self.ready.is_empty() {
             self.ready.retain(|item| thread_key(&item.thread) != key);
         }
@@ -357,8 +394,29 @@ impl Scheduler {
             if task.parked && !task.cancelled {
                 self.waiting_count = self.waiting_count.saturating_sub(1);
             }
+            self.keep_finished_diagnostic(key);
         }
         removed
+    }
+
+    /// Keep the diagnostics of the last `MAX_PENDING` finished tasks.
+    fn keep_finished_diagnostic(&mut self, key: usize) {
+        let Some(row) = self.diagnostics.get_mut(&key) else {
+            return;
+        };
+        self.finished_stamp = self.finished_stamp.wrapping_add(1).max(1);
+        row.finished = self.finished_stamp;
+        self.diagnostic_order.push_back((key, self.finished_stamp));
+        while self.diagnostic_order.len() > MAX_PENDING {
+            let Some((oldest, stamp)) = self.diagnostic_order.pop_front() else {
+                break;
+            };
+            if !self.tasks.contains_key(&oldest)
+                && self.diagnostics.get(&oldest).is_some_and(|row| row.finished == stamp)
+            {
+                self.remove_diagnostic(&oldest);
+            }
+        }
     }
 
     #[inline]
@@ -409,6 +467,13 @@ impl Scheduler {
 
     #[inline]
     fn maybe_shrink_diagnostics(&mut self) {
+        // Drop order entries whose row is gone (a reused thread key) once they
+        // outnumber the rows, so the order stays proportional to what it tracks.
+        if self.diagnostic_order.len() > self.diagnostics.len().saturating_mul(2) + MIN_RETAINED_CAPACITY {
+            let diagnostics = &self.diagnostics;
+            self.diagnostic_order
+                .retain(|(key, stamp)| diagnostics.get(key).is_some_and(|row| row.finished == *stamp));
+        }
         shrink_hash_map(&mut self.diagnostics);
         shrink_vec_deque(&mut self.diagnostic_order);
     }
@@ -450,38 +515,24 @@ impl Scheduler {
         args: MultiValue,
         due: Option<Instant>,
         policy: TaskPolicy,
+        depth: u8,
     ) -> Result<()> {
         let key = thread_key(&thread);
         let is_active = self.tasks.contains_key(&key);
-        if self.tasks.len() >= MAX_PENDING && !is_active {
-            return Err(mlua::Error::RuntimeError(
-                self.queue_limit_diagnostic(),
-            ));
-        }
         if !is_active {
             // Thread pointers are reused after a coroutine is collected. A new
             // task with that pointer must not inherit the old task's counters
             // or retained result.
             self.clear_stale_task_records(key);
         }
-        self.tasks.entry(key).or_insert_with(|| TaskState {
+        let task = self.tasks.entry(key).or_insert_with(|| TaskState {
             policy,
             ..TaskState::default()
         });
-        if !self.diagnostics.contains_key(&key) {
-            while self.diagnostic_order.len() >= MAX_PENDING {
-                let oldest_inactive = self
-                    .diagnostic_order
-                    .iter()
-                    .position(|old| !self.tasks.contains_key(old));
-                let Some(index) = oldest_inactive else { break };
-                if let Some(oldest) = self.diagnostic_order.remove(index) {
-                    self.remove_diagnostic(&oldest);
-                }
-            }
-            if self.diagnostic_order.len() < MAX_PENDING {
-                self.diagnostic_order.push_back(key);
-            }
+        task.queued = task.queued.saturating_add(1);
+        if let Some(row) = self.diagnostics.get_mut(&key) {
+            // Running again: no longer a finished task's record.
+            row.finished = 0;
         }
         self.set_diagnostic_state(
             key,
@@ -498,10 +549,12 @@ impl Scheduler {
             wake: None,
             sequence: self.next_sequence,
             gate: None,
+            depth,
         };
         self.next_sequence = self.next_sequence.wrapping_add(1);
-        if due.is_some() {
-            self.push_sleeper(item);
+        if let Some(due) = item.due {
+            self.next_wake_at = Some(self.next_wake_at.map_or(due, |earliest| earliest.min(due)));
+            self.sleeping.push(item);
         } else {
             self.ready.push_back(item);
         }
@@ -512,8 +565,8 @@ impl Scheduler {
         if self.tasks.contains_key(&key) {
             return;
         }
+        // Its `diagnostic_order` entry, if any, is skipped once it comes up.
         if self.remove_diagnostic(&key).is_some() {
-            remove_queued(&mut self.diagnostic_order, key);
             self.maybe_shrink_diagnostics();
         }
         if self.outcomes.remove(&key).is_some() {
@@ -590,114 +643,35 @@ impl Scheduler {
             ready_owner_attribution_available: false,
         }
     }
-
-    /// Bound diagnostics to counters, sanitized source labels and five sample
-    /// rows. Never print VM pointers, callback arguments, or script source.
-    fn queue_limit_diagnostic(&self) -> String {
-        let ready = self.ready.iter().chain(self.late.iter()).map(|item| thread_key(&item.thread)).collect::<HashSet<_>>();
-        let sleeping = self.sleeping.iter().map(|item| thread_key(&item.thread)).collect::<HashSet<_>>();
-        let mut phases = BTreeMap::<&'static str, usize>::new();
-        let mut owners = BTreeMap::<String, usize>::new();
-        let mut samples = Vec::<(String, &'static str, u64, f64, u64, u64)>::new();
-
-        for (key, task) in &self.tasks {
-            let phase = if self.running.contains(key) {
-                "running"
-            } else if ready.contains(key) {
-                "ready"
-            } else if sleeping.contains(key) {
-                "sleeping"
-            } else if task.parked {
-                "parked"
-            } else {
-                "other"
-            };
-            *phases.entry(phase).or_default() += 1;
-            *owners.entry(safe_owner_label(&task.owner)).or_default() += 1;
-            let diagnostic = self.diagnostics.get(key);
-            samples.push((
-                safe_owner_label(&task.owner),
-                phase,
-                diagnostic.map_or(0, |row| row.resumes),
-                diagnostic.map_or(0.0, |row| row.execution_ms),
-                diagnostic.map_or(0, |row| row.slice_interruptions),
-                diagnostic.map_or(0, |row| row.yields),
-            ));
-        }
-        samples.sort_unstable_by(|left, right| {
-            left.0.cmp(&right.0).then_with(|| left.1.cmp(right.1))
-        });
-
-        let phase_counts = ["ready", "sleeping", "parked", "running", "other"]
-            .into_iter()
-            .map(|phase| format!("{phase}={}", phases.get(phase).copied().unwrap_or(0)))
-            .collect::<Vec<_>>()
-            .join(",");
-        let mut owner_counts = owners.into_iter().collect::<Vec<_>>();
-        owner_counts.sort_unstable_by(|left, right| {
-            right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0))
-        });
-        let owner_totals = owner_counts.iter().cloned().collect::<HashMap<_, _>>();
-        samples.sort_unstable_by(|left, right| {
-            owner_totals.get(&right.0).cmp(&owner_totals.get(&left.0))
-                .then_with(|| left.0.cmp(&right.0))
-                .then_with(|| left.1.cmp(right.1))
-                .then_with(|| left.2.cmp(&right.2))
-        });
-        let mut selected_samples = Vec::new();
-        let mut sampled_owners = HashSet::new();
-        for sample in &samples {
-            if sampled_owners.insert(sample.0.as_str()) {
-                selected_samples.push(sample);
-                if selected_samples.len() == 5 {
-                    break;
-                }
-            }
-        }
-        let mut owner_labels = owner_counts.iter().take(8)
-            .map(|(owner, count)| format!("{owner}:{count}"))
-            .collect::<Vec<_>>();
-        if owner_counts.len() > 8 {
-            let omitted = owner_counts.iter().skip(8).map(|(_, count)| count).sum::<usize>();
-            owner_labels.push(format!("omitted:{omitted}"));
-        }
-        let sample_rows = selected_samples.iter().enumerate()
-            .map(|(index, (owner, phase, resumes, execution_ms, preemptions, yields))| {
-                format!("t{}:{phase}:{owner}:n{}:r{resumes}:cpu{execution_ms:.0}ms:p{preemptions}:y{yields}", index + 1, owner_totals.get(owner).copied().unwrap_or(0))
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        format!(
-            "scheduler queue limit reached (active={} {}; owners=[{}]; sample=[{}])",
-            self.tasks.len(), phase_counts, owner_labels.join(","), sample_rows
-        )
-    }
 }
 
-fn safe_owner_label(owner: &str) -> String {
-    if owner.is_empty() {
-        return "local".into();
-    }
-    owner.chars().take(32).map(|character| {
-        if character.is_ascii_alphanumeric() || matches!(character, ':' | '_' | '-' | '.') {
-            character
-        } else {
-            '_'
-        }
-    }).collect()
-}
+/// Roblox's re-entrancy limit (checked on a server): a deferred resumption
+/// runs one level deeper than the resumption that queued it, whether it was
+/// queued by task.defer or by firing an event; task.spawn and coroutines run
+/// at their caller's depth, and a thread woken by task.wait/task.delay (or
+/// any other wait) starts again at 0. Past 80, a deferred event handler is
+/// dropped and task.defer logs an error and leaves its thread unscheduled.
+pub(crate) const MAX_REENTRY_DEPTH: u32 = 80;
 
-/// Event re-entrancy depth of a scheduled task (0 for anything else).
-pub(crate) fn event_depth(lua: &Lua, thread: &Thread) -> u32 {
+/// Re-entrancy depth of the resumption running now (0 outside the scheduler).
+pub(crate) fn current_depth(lua: &Lua) -> u32 {
     lua.app_data_ref::<SchedulerRef>()
-        .and_then(|s| s.borrow().tasks.get(&thread_key(thread)).map(|t| t.event_depth as u32))
+        .and_then(|s| s.try_borrow().ok().map(|s| s.current_depth as u32))
         .unwrap_or(0)
 }
 
-pub(crate) fn set_event_depth(lua: &Lua, thread: &Thread, depth: u32) {
-    if let Some(s) = lua.app_data_ref::<SchedulerRef>() {
-        if let Some(task) = s.borrow_mut().tasks.get_mut(&thread_key(thread)) {
-            task.event_depth = depth.min(u8::MAX as u32) as u8;
+#[inline]
+fn depth_u8(depth: u32) -> u8 {
+    depth.min(u8::MAX as u32) as u8
+}
+
+/// Set the depth of `thread`'s ready entry, just queued by `resume`.
+fn set_queued_depth(lua: &Lua, thread: &Thread, depth: u32) {
+    if let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() {
+        if let Ok(mut state) = scheduler.try_borrow_mut() {
+            if let Some(item) = state.ready.back_mut().filter(|item| item.thread == *thread) {
+                item.depth = depth_u8(depth);
+            }
         }
     }
 }
@@ -720,7 +694,7 @@ pub(super) fn current_policy(lua: &Lua) -> TaskPolicy {
 
 /// Schedule a local function using the active parent policy or the default.
 pub fn enqueue(lua: &Lua, function: Function, args: MultiValue) -> Result<Thread> {
-    enqueue_inner(lua, function, args, current_policy(lua), false, None, None)
+    enqueue_inner(lua, function, args, current_policy(lua), false, None, None, None)
 }
 
 /// Schedule a local function with a per-thread execution budget.
@@ -730,7 +704,7 @@ pub fn enqueue_with_policy(
     args: MultiValue,
     policy: TaskPolicy,
 ) -> Result<Thread> {
-    enqueue_inner(lua, function, args, policy, true, None, None)
+    enqueue_inner(lua, function, args, policy, true, None, None, None)
 }
 
 /// Enqueue a source-owned script. Native host semantics assign identity 2 when
@@ -759,6 +733,7 @@ pub(super) fn enqueue_owned_shared(
         false,
         Some(owner),
         None,
+        None,
     )
 }
 
@@ -777,20 +752,31 @@ pub fn enqueue_from(
         false,
         None,
         creator,
+        None,
     )
 }
 
-/// Queue an event handler like `enqueue_from`; it only starts if `gate` is
-/// still set when its turn comes (a disconnected connection's queued
-/// deliveries are dropped, checked on Roblox).
+/// Queue an event handler like `enqueue_from`, at re-entrancy `depth`; it
+/// only starts if `gate` is still set when its turn comes (a disconnected
+/// connection's queued deliveries are dropped, checked on Roblox).
 pub(crate) fn enqueue_gated(
     lua: &Lua,
     function: Function,
     args: MultiValue,
     creator: Option<&Thread>,
     gate: Rc<Cell<bool>>,
+    depth: u32,
 ) -> Result<Thread> {
-    let thread = enqueue_from(lua, function, args, creator)?;
+    let thread = enqueue_inner(
+        lua,
+        function,
+        args,
+        current_policy(lua),
+        false,
+        None,
+        creator,
+        Some(depth),
+    )?;
     if let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() {
         let mut state = scheduler.borrow_mut();
         if let Some(item) = state.ready.back_mut().filter(|item| item.thread == thread) {
@@ -923,6 +909,7 @@ fn enqueue_inner(
     retain_outcome: bool,
     owner: Option<Arc<str>>,
     creator: Option<&Thread>,
+    depth: Option<u32>,
 ) -> Result<Thread> {
     if policy.slice.is_zero() || policy.total.is_zero() || policy.non_yielding_limit.is_zero() {
         return Err(mlua::Error::RuntimeError(
@@ -972,7 +959,9 @@ fn enqueue_inner(
         } else {
             None
         };
-        state.enqueue(thread.clone(), args, None, policy)?;
+        // A new thread runs at its creator's depth unless told otherwise.
+        let depth = depth_u8(depth.unwrap_or(state.current_depth as u32));
+        state.enqueue(thread.clone(), args, None, policy, depth)?;
         let contexts = state.ensure_contexts(lua)?;
         let hash_slots =
             1 + usize::from(!child_owner.is_empty()) + usize::from(script.is_some());
@@ -1255,7 +1244,7 @@ pub fn resume(lua: &Lua, thread: Thread, args: MultiValue) -> Result<()> {
             state.active_policy.unwrap_or_default()
         }
     };
-    let result = scheduler.borrow_mut().enqueue(thread, args, None, policy);
+    let result = scheduler.borrow_mut().enqueue(thread, args, None, policy, 0);
     result
 }
 
@@ -1280,7 +1269,7 @@ pub fn resume_late(lua: &Lua, thread: Thread, args: MultiValue) -> Result<()> {
     } else {
         state.active_policy.unwrap_or_default()
     };
-    state.enqueue(thread, args, None, policy)?;
+    state.enqueue(thread, args, None, policy, 0)?;
     if let Some(item) = state.ready.pop_back() {
         state.late.push_back(item);
     }
@@ -1418,7 +1407,43 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
         Ok(thread)
     })?;
     let defer = lua.create_function(|lua, (target, args): (Value, MultiValue)| {
-        schedule(lua, target, args, "defer")
+        let depth = current_depth(lua);
+        if depth >= MAX_REENTRY_DEPTH {
+            // Roblox (checked): no error is raised; one MessageError with the
+            // caller's stack is logged and the thread is returned unscheduled.
+            let thread = match target {
+                Value::Function(function) => lua.create_thread(function)?,
+                Value::Thread(thread) => thread,
+                _ => {
+                    return Err(mlua::Error::RuntimeError(
+                        "invalid argument #1 to 'defer' (function or thread expected)".into(),
+                    ))
+                }
+            };
+            super::source_helpers::engine_error_with_stack(
+                lua,
+                &format!("Maximum re-entrancy depth ({MAX_REENTRY_DEPTH}) exceeded calling task.defer"),
+            )?;
+            return Ok(thread);
+        }
+        // A deferred thread runs one level deeper than its caller.
+        match target {
+            Value::Function(function) => enqueue_inner(
+                lua,
+                function,
+                args,
+                current_policy(lua),
+                false,
+                None,
+                None,
+                Some(depth + 1),
+            ),
+            target => {
+                let thread = schedule(lua, target, args, "defer")?;
+                set_queued_depth(lua, &thread, depth + 1);
+                Ok(thread)
+            }
+        }
     })?;
     task.set("spawn", spawn)?;
     task.set("defer", defer)?;
@@ -1473,6 +1498,7 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
                     args,
                     Some(started + Duration::from_secs_f64(seconds)),
                     policy,
+                    0,
                 )?;
                 if let Some(item) = state.sleeping.last_mut() {
                     item.wake = Some(Wake::Delay);
@@ -1518,6 +1544,7 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
             MultiValue::new(),
             Some(started + Duration::from_secs_f64(seconds)),
             policy,
+            0,
         )?;
         if let Some(item) = state.sleeping.last_mut() {
             item.wake = Some(Wake::Wait { started });
@@ -1735,6 +1762,11 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
 
 /// Execute at most one host budget of VM work. Per-task slices can preempt at
 /// 5ms and resume on a later call when their policy permits it.
+/// Ready queue length past which a step may run up to `BACKLOG_EXTENSION`
+/// longer than its budget (see `step_with_limits_for`).
+const BACKLOG_HIGH: usize = 32_768;
+const BACKLOG_EXTENSION: Duration = Duration::from_millis(50);
+
 /// Uncaught errors reported per step at most; the rest only reach `errors`.
 const MAX_ERROR_REPORTS: usize = 256;
 
@@ -2018,6 +2050,7 @@ fn requeue_preempted(state: &mut Scheduler, item: Pending) {
         .iter()
         .position(|queued| queued.sequence > sequence)
         .unwrap_or(state.ready.len());
+    state.note_queued(thread_key(&item.thread));
     state.ready.insert(index, item);
 }
 
@@ -2087,10 +2120,10 @@ fn step_with_limits_for(
     let has_ready_target = {
         let state = scheduler.borrow();
         match only_thread {
-            Some(wanted) => state
-                .ready
-                .iter()
-                .any(|item| thread_key(&item.thread) == wanted),
+            Some(wanted) => {
+                state.tasks.get(&wanted).is_some_and(|task| task.queued > 0)
+                    && state.ready.iter().rev().any(|item| thread_key(&item.thread) == wanted)
+            }
             None => {
                 !state.ready.is_empty()
                     || !state.late.is_empty()
@@ -2108,16 +2141,41 @@ fn step_with_limits_for(
         return report;
     }
 
-    let host_deadline = Instant::now() + budget;
+    let mut host_deadline = Instant::now() + budget;
+    let mut extended = false;
     let mut drain_rounds = 0;
-    while Instant::now() < host_deadline {
+    loop {
+        // Roblox runs every deferred thread at the resumption point, however many
+        // there are. Rove keeps steps short so the client stays responsive, but
+        // when deferred callbacks pile up faster than steps drain them (a busy game
+        // still loading) a step keeps going a while longer: that slows how fast
+        // new replication (which fires more events) is taken in, as Roblox's frame
+        // rate drops, instead of letting the queue grow without bound.
+        if Instant::now() >= host_deadline {
+            if extended
+                || only_thread.is_some()
+                || scheduler.borrow().ready.len() < BACKLOG_HIGH
+            {
+                break;
+            }
+            extended = true;
+            host_deadline = Instant::now() + BACKLOG_EXTENSION;
+        } else if extended && scheduler.borrow().ready.len() < BACKLOG_HIGH / 2 {
+            break;
+        }
         let next = {
             let mut state = scheduler.borrow_mut();
-            match only_thread {
+            // A targeted thread (task.spawn, an immediate callback) was
+            // usually queued last: look from the back.
+            let popped = match only_thread {
+                // Once it has run (and not been queued again by a preemption)
+                // there is nothing to look for: the scan would walk the whole
+                // backlog on every task.spawn.
+                Some(wanted) if !state.tasks.get(&wanted).is_some_and(|task| task.queued > 0) => None,
                 Some(wanted) => state
                     .ready
                     .iter()
-                    .position(|item| thread_key(&item.thread) == wanted)
+                    .rposition(|item| thread_key(&item.thread) == wanted)
                     .and_then(|index| state.ready.remove(index)),
                 None => match state.ready.pop_front() {
                     Some(item) => Some(item),
@@ -2130,7 +2188,11 @@ fn step_with_limits_for(
                         state.ready.pop_front()
                     }
                 },
+            };
+            if let Some(item) = &popped {
+                state.note_dequeued(thread_key(&item.thread));
             }
+            popped
         };
         let Some(mut item) = next else {
             // Then ScriptContext.Error and LogService delivery, whose
@@ -2222,11 +2284,15 @@ fn step_with_limits_for(
                 }
             };
 
-        let previous_policy = scheduler.borrow().active_policy;
+        let (previous_policy, previous_depth) = {
+            let state = scheduler.borrow();
+            (state.active_policy, state.current_depth)
+        };
         {
             let mut state = scheduler.borrow_mut();
             state.running.insert(key);
             state.active_policy = Some(policy);
+            state.current_depth = item.depth;
             state.set_diagnostic_state(key, TaskStateKind::Running);
             let diagnostic = state.diagnostics.entry(key).or_default();
             diagnostic.resumes = diagnostic.resumes.saturating_add(1);
@@ -2239,6 +2305,7 @@ fn step_with_limits_for(
             let mut state = scheduler.borrow_mut();
             state.running.remove(&key);
             state.active_policy = previous_policy;
+            state.current_depth = previous_depth;
         }
         let elapsed = started.elapsed();
         report.execution_time += elapsed;
@@ -2391,6 +2458,7 @@ fn step_with_limits_for(
                 item.args = MultiValue::new();
                 item.due = Some(started + Duration::from_secs_f64(seconds));
                 item.wake = Some(Wake::Wait { started });
+                item.depth = 0;
                 item.sequence = state.next_sequence;
                 state.next_sequence = state.next_sequence.wrapping_add(1);
                 let diagnostic = state.diagnostics.entry(key).or_default();
@@ -2774,61 +2842,6 @@ mod queue_diagnostic_tests {
     }
 
     #[test]
-    fn queue_limit_diagnostic_reports_bounded_phase_and_owner_counts() {
-        let lua = Lua::new();
-        let mut scheduler = Scheduler::new();
-        let ready = callback_thread(&lua);
-        let sleeping = callback_thread(&lua);
-        let parked = callback_thread(&lua);
-        let running = callback_thread(&lua);
-        let ready_key = thread_key(&ready);
-        let sleeping_key = thread_key(&sleeping);
-        let parked_key = thread_key(&parked);
-        let running_key = thread_key(&running);
-        for (key, owner, is_parked) in [
-            (ready_key, "local", false),
-            (sleeping_key, "script:place-2", false),
-            (parked_key, "script:place-2", true),
-            (running_key, "script:place-3", false),
-        ] {
-            scheduler.tasks.insert(key, TaskState { owner: owner.into(), parked: is_parked, ..TaskState::default() });
-        }
-        scheduler.ready.push_back(Pending {
-            thread: ready,
-            args: MultiValue::new(),
-            due: None,
-            wake: None,
-            sequence: 0,
-            gate: None,
-        });
-        scheduler.sleeping.push(Pending {
-            thread: sleeping,
-            args: MultiValue::new(),
-            due: Some(Instant::now() + Duration::from_secs(30)),
-            wake: None,
-            sequence: 1,
-            gate: None,
-        });
-        scheduler.running.insert(running_key);
-        scheduler.diagnostics.insert(ready_key, TaskDiagnostics {
-            state: Some(TaskStateKind::Ready),
-            resumes: 3,
-            yields: 1,
-            slice_interruptions: 2,
-            execution_ms: 42.75,
-        });
-
-        let diagnostic = scheduler.queue_limit_diagnostic();
-        assert!(diagnostic.contains("active=4"));
-        assert!(diagnostic.contains("ready=1,sleeping=1,parked=1,running=1,other=0"));
-        assert!(diagnostic.contains("script:place-2:2"));
-        assert!(diagnostic.contains("sample=["));
-        assert!(diagnostic.contains(":r3:cpu43ms:p2:y1"));
-        assert!(!diagnostic.contains("0x"));
-        assert!(safe_owner_label("script:bad / name\n").starts_with("script:bad___name_"));
-    }
-
-    #[test]
     fn diagnostic_churn_evicts_completed_rows_before_active_jobs() {
         let lua = Lua::new();
         let scheduler = Rc::new(RefCell::new(Scheduler::new()));
@@ -2867,8 +2880,9 @@ mod queue_diagnostic_tests {
         }
 
         let state = scheduler.borrow();
+        // The last MAX_PENDING finished tasks' rows, plus every active task's.
         assert_eq!(state.diagnostic_order.len(), MAX_PENDING);
-        assert_eq!(state.diagnostics.len(), MAX_PENDING);
+        assert_eq!(state.diagnostics.len(), MAX_PENDING + 1);
         assert!(state.diagnostics.contains_key(&long_key));
         assert_eq!(state.diagnostics[&long_key].yields, 1);
         assert!(retained_threads.len() > MAX_PENDING, "keep thread pointers unique during churn");
@@ -2886,15 +2900,16 @@ mod queue_diagnostic_tests {
             yields: 3,
             slice_interruptions: 5,
             execution_ms: 41.0,
+            finished: 7,
         });
-        scheduler.diagnostic_order.push_back(key);
+        scheduler.diagnostic_order.push_back((key, 7));
         scheduler.outcomes.insert(key, TaskOutcome::Cancelled);
         scheduler.outcome_order.push_back(key);
 
         scheduler.clear_stale_task_records(key);
 
         assert!(!scheduler.diagnostics.contains_key(&key));
-        assert!(!scheduler.diagnostic_order.contains(&key));
+        // Its order entry is left behind and skipped when it comes up.
         assert!(!scheduler.outcomes.contains_key(&key));
         assert!(!scheduler.outcome_order.contains(&key));
     }

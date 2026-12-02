@@ -72,7 +72,8 @@ fn sequence(ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
             continue;
         }
         if !world::is_a(ctx, key, "Keyframe") {
-            return Err(err("local animation preview requires Keyframe children"));
+            // Roblox plays only the Keyframes; other children are ignored.
+            continue;
         }
         count += 1;
         let time = world::get_property(ctx, key, "Time")?
@@ -135,7 +136,9 @@ fn sequence(ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
                 && path.len() >= 2
                 && path[path.len() - 2] == "Head")
             {
-                return Err(err("unsupported local animation child"));
+                // Not a pose (an editor's leftover value object): Roblox ignores it
+                // and everything under it.
+                continue;
             }
             pending.extend(
                 children

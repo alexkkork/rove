@@ -914,6 +914,8 @@ struct ReceivedWorld {
     region_records: Vec<Value>,
     property_changes: u64,
     skip_decode_errors: bool,
+    /// Why skipped world packets were rejected (bounded), for the session report.
+    rejected_packet_reasons: BTreeMap<String, u64>,
     metadata: u64,
     property_acks: PropertyAcknowledgments,
     client_property_versions: rove_client_core::client_properties::ClientPropertyVersions,
@@ -1019,6 +1021,7 @@ impl ReceivedWorld {
             region_records: Vec::new(),
             property_changes: 0,
             skip_decode_errors: false,
+            rejected_packet_reasons: BTreeMap::new(),
             metadata: 0,
             property_acks: PropertyAcknowledgments::new(),
             client_property_versions: Default::default(),
@@ -1494,6 +1497,7 @@ impl ReceivedWorld {
             match self.core.ingest(payload) {
                 Ok(accepted) => accepted,
                 Err(e) if self.skip_decode_errors => {
+                    note_rejected_packet(&mut self.rejected_packet_reasons, payload, &e.to_string());
                     if let Ok(dir) = std::env::var("ROVE_DUMP_BAD_PACKETS") {
                         static DUMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                         let n = DUMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1959,6 +1963,11 @@ impl ReceivedWorld {
                 );
             }
         }
+        // Tag 12: ReplicatedFirst has finished replicating (it arrives long
+        // before 13, the end of the initial world).
+        if record.tags.contains(&12) {
+            self.milestones.mark("replicated_first_tag");
+        }
         if !self.initial_tag && record.tags.contains(&13) {
             self.initial_tag = true;
             self.milestones.mark("initial_world_tag");
@@ -2251,6 +2260,7 @@ impl ReceivedWorld {
             "latest_remote_roots": self.remote_physics_poses,
         });
         report["join_milestones_unix_ms"] = json!(self.milestones);
+        report["world_packet_reject_reasons"] = json!(self.rejected_packet_reasons);
         report["received_touch_packets"] = json!(self.received_touch_packets);
         report["received_touch_transitions"] = json!(self.received_touch_transitions);
         report["received_cluster_packets"] = json!(self.received_cluster_packets);
@@ -5639,5 +5649,44 @@ mod runtime_tests {
         assert_eq!(report["ok"], true, "{report}");
         assert_eq!(report["source_completed_successfully"], true, "{report}");
         assert_eq!(report["script_result"]["values"], json!([64.0, -32.0]));
+    }
+}
+
+/// Counts a skipped world packet under its packet kind and decode error, so a session
+/// report says why replication was lost (bounded: long messages are cut, and past 32
+/// distinct reasons the rest are counted under "other").
+fn note_rejected_packet(reasons: &mut BTreeMap<String, u64>, payload: &[u8], error: &str) {
+    const MAX_REASONS: usize = 32;
+    let mut reason = format!("{}: {}", payload.first().copied().unwrap_or(0), error);
+    if reason.len() > 160 {
+        let mut cut = 160;
+        while !reason.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        reason.truncate(cut);
+    }
+    if !reasons.contains_key(&reason) && reasons.len() >= MAX_REASONS {
+        reason = "other".to_owned();
+    }
+    *reasons.entry(reason).or_default() += 1;
+}
+
+#[cfg(test)]
+mod rejected_packet_reason_tests {
+    use super::*;
+
+    #[test]
+    fn reasons_are_counted_cut_and_bounded() {
+        let mut reasons = BTreeMap::new();
+        note_rejected_packet(&mut reasons, &[131, 1], "invalid packet: x");
+        note_rejected_packet(&mut reasons, &[131, 2], "invalid packet: x");
+        assert_eq!(reasons.get("131: invalid packet: x"), Some(&2));
+        note_rejected_packet(&mut reasons, &[131], &"é".repeat(200));
+        assert!(reasons.keys().all(|key| key.len() <= 160));
+        for n in 0..40 {
+            note_rejected_packet(&mut reasons, &[131], &format!("reason {n}"));
+        }
+        assert_eq!(reasons.len(), 33);
+        assert_eq!(reasons.get("other"), Some(&10));
     }
 }

@@ -321,7 +321,7 @@ fn received_creates_moves_and_removals_change_bounds_and_invalidate_cache() {
 }
 
 #[test]
-fn an_unreceived_pivot_stays_unknown_when_a_received_model_is_cloned() {
+fn an_unreceived_empty_model_pivot_is_the_origin_and_survives_clone() {
     let mut r=Runtime::new(json!({"version":1,"sequence":1,"services":{"Workspace":"workspace"},"nodes":[
         {"id":"workspace","class_name":"Workspace","name":"Workspace","parent":null,"properties":{}},
         {"id":"model","class_name":"Model","name":"Received","parent":"workspace","properties":{"PrimaryPart":null,"Archivable":true}}
@@ -329,10 +329,12 @@ fn an_unreceived_pivot_stays_unknown_when_a_received_model_is_cloned() {
     execute(
         &mut r,
         r#"
+        -- Roblox (checked): a Model with no parts and no pivot data answers the
+        -- origin, it doesn't error (every character's Humanoid.Status is one).
         local m=workspace.Received
-        assert(not pcall(function() m:GetPivot() end))
+        assert(m:GetPivot()==CFrame.new())
         local clone=m:Clone()
-        assert(not pcall(function() clone:GetPivot() end))
+        assert(clone:GetPivot()==CFrame.new())
         clone.WorldPivot=CFrame.new(20,0,0);assert(clone:GetPivot().X==20)
     "#,
     );
@@ -367,4 +369,37 @@ fn destroyed_models_answer_pivot_reads_but_refuse_moves() {
     local f=Instance.new("Model",workspace);local fp=part(f,CFrame.new(9,0,0));f.PrimaryPart=fp
     f:Destroy();assert(pcall(function() return f:GetPivot() end))
 "#);
+}
+
+#[test]
+fn received_models_with_an_empty_status_model_still_pivot() {
+    // Every character's Humanoid holds an empty "Status" Model that arrives without
+    // WorldPivot. Roblox (checked): an empty Model's GetPivot is the origin and it
+    // follows its parent's PivotTo. Rove used to fail Character:PivotTo here with
+    // "model pivot is unavailable in the snapshot".
+    let mut r = Runtime::new(
+        json!({"version":1,"sequence":1,"services":{"Workspace":"workspace"},"nodes":[
+        {"id":"workspace","class_name":"Workspace","name":"Workspace","parent":null,"properties":{}},
+        {"id":"char","class_name":"Model","name":"Char","parent":"workspace","properties":{"PrimaryPart":{"$ref":"root"}}},
+        {"id":"root","class_name":"Part","name":"HumanoidRootPart","parent":"char","properties":{
+            "Anchored":true,"Size":{"$vector3":[2,2,1]},
+            "CFrame":{"$cframe":{"position":[0,10,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+            "PivotOffset":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}},
+        {"id":"hum","class_name":"Humanoid","name":"Humanoid","parent":"char","properties":{}},
+        {"id":"status","class_name":"Model","name":"Status","parent":"hum","properties":{}}
+    ]}),
+        32,
+    )
+    .unwrap();
+    execute(
+        &mut r,
+        r#"
+        local c = workspace.Char
+        local status = c.Humanoid.Status
+        assert(status:GetPivot().Position == Vector3.zero, tostring(status:GetPivot()))
+        c:PivotTo(c:GetPivot() + Vector3.new(0, 0, 8))
+        assert(c.HumanoidRootPart.Position == Vector3.new(0, 10, 8), tostring(c.HumanoidRootPart.Position))
+        assert(status:GetPivot().Position == Vector3.new(0, 0, 8), tostring(status:GetPivot()))
+    "#,
+    );
 }

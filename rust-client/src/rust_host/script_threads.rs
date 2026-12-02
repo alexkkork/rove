@@ -75,7 +75,7 @@ pub(crate) fn cleanup_finished(lua: &Lua) -> mlua::Result<()> {
 }
 
 /// `cleanup_finished` for the threads a scheduler step just resumed (the only ones
-/// that can have finished through it), with a full pass once every 64 calls for
+/// that can have finished through it), with a full pass once every max(64, threads / 16) calls for
 /// threads that finished some other way. A full pass per step was quadratic with
 /// thousands of tasks alive, as a big game has while loading.
 pub(crate) fn cleanup_resumed(lua: &Lua, resumed: &[usize]) -> mlua::Result<()> {
@@ -83,7 +83,10 @@ pub(crate) fn cleanup_resumed(lua: &Lua, resumed: &[usize]) -> mlua::Result<()> 
         let calls = keys.1.get() + 1;
         keys.1.set(calls);
         let set = keys.0.borrow();
-        let sweep = calls >= 64 || set.len() <= 64;
+        // The full pass walks every managed thread, so space passes out in proportion
+        // to how many there are: with a backlog of thousands of queued script callbacks
+        // a pass every 64 steps (every task.spawn is a step) cost more than the callbacks.
+        let sweep = calls >= (set.len() / 16).max(64) || set.len() <= 64;
         let managed: Vec<usize> = if sweep {
             Vec::new()
         } else {

@@ -647,3 +647,100 @@ fn request_requires_init_and_retains_a_single_vm() {
     assert_eq!(result["ok"], true, "{result}");
     assert_eq!(result["values"][0].as_f64(), Some(42.));
 }
+
+#[test]
+fn reentrancy_depth_matches_roblox_for_task_defer_and_events() {
+    // All expectations checked on a Roblox server (2 Dec 2026): one depth counts deferred
+    // resumptions from task.defer and from events alike; task.spawn and coroutines run at
+    // their caller's depth; a thread woken from task.wait starts again at 0. Past 80,
+    // task.defer logs a MessageError (no ScriptContext.Error) and returns its thread
+    // unscheduled, and an event's handlers are dropped.
+    let mut session = Session::new();
+    command(&mut session, json!({"op":"init","memory_mb":64,"snapshot":{
+        "version":1,"sequence":0,"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"log","class_name":"LogService","name":"LogService","parent":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"}
+        ]}}));
+    let result = command(&mut session, json!({"op":"execute","source":r#"
+        r = {msgs = {}}
+        game:GetService('LogService').MessageOut:Connect(function(m, t)
+            if m:find('re%-entrancy') then table.insert(r.msgs, t.Name .. '|' .. m) end
+        end)
+        -- plain defer chain
+        local d = 0
+        local function step()
+            d += 1
+            if d == 80 then
+                local th = task.defer(step)
+                r.ret = typeof(th) .. ':' .. coroutine.status(th)
+                r.after = true
+                return
+            end
+            task.defer(step)
+        end
+        task.defer(step)
+        -- 50 nested event deliveries, then a defer chain: 31 more
+        local be = Instance.new('BindableEvent')
+        local n, d2 = 0, 0
+        local function step2() d2 += 1; task.defer(step2) end
+        be.Event:Connect(function() n += 1; if n < 50 then be:Fire() else step2() end end)
+        be:Fire()
+        -- defer and task.spawn alternating: spawn keeps the depth
+        local d3 = 0
+        local function step3()
+            d3 += 1
+            if d3 > 300 then return end
+            if d3 % 2 == 0 then task.spawn(step3) else task.defer(step3) end
+        end
+        task.defer(step3)
+        -- a wait in between resets the depth
+        local d4 = 0
+        local function step4() d4 += 1; if d4 > 120 then return end; task.wait(); task.defer(step4) end
+        task.defer(step4)
+        function results() return d, d2, n, d3, d4, r.ret, r.after, #r.msgs, r.msgs[1] end
+    "#}));
+    assert_eq!(result["ok"], true, "{result}");
+    for _ in 0..200 { command(&mut session, json!({"op":"poll","timeout_ms":10})); }
+    let result = command(&mut session, json!({"op":"execute","source":"return results()"}));
+    let values = &result["values"];
+    assert_eq!(values[0].as_f64(), Some(80.0), "{result}");
+    assert_eq!(values[1].as_f64(), Some(31.0), "{result}");
+    assert_eq!(values[2].as_f64(), Some(50.0), "{result}");
+    assert_eq!(values[3].as_f64(), Some(159.0), "{result}");
+    assert_eq!(values[4].as_f64(), Some(121.0), "{result}");
+    assert_eq!(values[5], "thread:suspended", "{result}");
+    assert_eq!(values[6], true, "{result}");
+    assert_eq!(values[7].as_f64(), Some(3.0), "{result}");
+    let message = values[8].as_str().unwrap();
+    assert!(message.starts_with("MessageError|Maximum re-entrancy depth (80) exceeded calling task.defer\n    Stack Begin\n    Script '"), "{message}");
+    assert!(message.ends_with("- function step\n    Stack End"), "{message}");
+}
+
+#[test]
+fn deferred_callbacks_have_no_queue_limit() {
+    // Roblox (checked) runs 200,000 task.defer calls and 300,000 deferred handler
+    // deliveries at one resumption point; Rove once failed past 16,384 queued tasks.
+    let mut session = Session::new();
+    command(&mut session, json!({"op":"init","memory_mb":256,"snapshot":{
+        "version":1,"sequence":0,"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"}
+        ]}}));
+    let result = command(&mut session, json!({"op":"execute","source":r#"
+        ran, handled = 0, 0
+        for i = 1, 40000 do task.defer(function() ran += 1 end) end
+        local be = Instance.new('BindableEvent')
+        be.Event:Connect(function() handled += 1 end)
+        for i = 1, 20000 do be:Fire(i) end
+    "#,"resume_across_frames":true}));
+    assert_eq!(result["ok"], true, "{result}");
+    for _ in 0..400 {
+        command(&mut session, json!({"op":"poll","timeout_ms":20}));
+        let done = command(&mut session, json!({"op":"execute","source":"return ran == 40000 and handled == 20000"}));
+        if done["values"][0] == true {
+            return;
+        }
+    }
+    panic!("deferred work did not finish");
+}

@@ -447,7 +447,11 @@ fn world_pivot(ctx: &WorldRef, id: &str, ids: Option<&[String]>) -> mlua::Result
             }) {
                 return Ok(bounds_impl(ctx, &owned, Frame::identity(), true)?.0);
             }
-            return Err(err("model pivot is unavailable in the snapshot"));
+            // A model with no parts and no pivot data (every character's Humanoid.Status)
+            // answers its default WorldPivot, the origin, as on Roblox (checked: an empty
+            // Model's GetPivot is 0,0,0 and it follows its parent's PivotTo). Failing here
+            // made Character:PivotTo error for every standard character.
+            return Ok(Frame::identity());
         }
         drop(w);
         return frame(ctx, id, "WorldPivot");

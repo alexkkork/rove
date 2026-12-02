@@ -793,14 +793,15 @@ pub fn fire(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, args: MultiValue) ->
             state.maybe_shrink_signals();
         }
     }
-    // Roblox drops event handlers past 80 nested deliveries (a handler that
-    // fires the event that started it, again and again) and warns once.
-    let depth = scheduler::event_depth(lua, &lua.current_thread()) + 1;
+    // Roblox drops event handlers past 80 nested deferred resumptions (a
+    // handler that fires the event that started it, again and again; task.defer
+    // counts too) and warns once.
+    let depth = scheduler::current_depth(lua) + 1;
     let mut warned = false;
     for delivery in deliveries {
         match delivery {
             Delivery::Callback(callback, creator_thread, gate) => {
-                if depth > MAX_EVENT_REENTRY {
+                if depth > scheduler::MAX_REENTRY_DEPTH {
                     if !warned {
                         warned = true;
                         let warn: Option<mlua::Function> = lua.globals().get("warn").ok();
@@ -812,14 +813,14 @@ pub fn fire(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, args: MultiValue) ->
                     }
                     continue;
                 }
-                let thread = scheduler::enqueue_gated(
+                scheduler::enqueue_gated(
                     lua,
                     callback,
                     args.clone(),
                     creator_thread.as_ref(),
                     gate,
+                    depth,
                 )?;
-                scheduler::set_event_depth(lua, &thread, depth);
             }
             Delivery::Waiter(thread) => {
                 if scheduler::is_waiting(lua, &thread) {
@@ -831,7 +832,6 @@ pub fn fire(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, args: MultiValue) ->
     Ok(())
 }
 
-const MAX_EVENT_REENTRY: u32 = 80;
 
 fn signal_from_value(lua: &Lua, value: Value) -> Result<(SignalHandle, SignalHubRef)> {
     let Value::UserData(data) = value else {
@@ -934,7 +934,7 @@ fn firesignal(lua: &Lua, args: MultiValue) -> Result<()> {
     for delivery in deliveries {
         match delivery {
             Delivery::Callback(callback, creator_thread, gate) => {
-                scheduler::enqueue_gated(lua, callback, args.clone(), creator_thread.as_ref(), gate)?;
+                scheduler::enqueue_gated(lua, callback, args.clone(), creator_thread.as_ref(), gate, scheduler::current_depth(lua) + 1)?;
             }
             Delivery::Waiter(thread) => {
                 if scheduler::is_waiting(lua, &thread) {

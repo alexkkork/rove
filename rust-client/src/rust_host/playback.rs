@@ -25,7 +25,6 @@ use super::{
     world::{self, WorldRef},
 };
 
-const TWEEN_LIMIT: usize = 256;
 const TWEEN_GOAL_LIMIT: usize = 32;
 
 #[path = "animation_clip.rs"]
@@ -302,9 +301,6 @@ impl UserData for TweenHandle {
                 }
                 prune_tweens(&mut store.tweens);
                 if !store.tweens.iter().any(|t| Rc::ptr_eq(t, &this.state)) {
-                    if store.tweens.len() >= TWEEN_LIMIT {
-                        return Err(err("Tween instance budget exceeded"));
-                    }
                     store.tweens.push(this.state.clone());
                 }
             }
@@ -471,9 +467,8 @@ fn tween_create(
     let state = {
         let mut store = ensure_store(lua);
         prune_tweens(&mut store.tweens);
-        if store.tweens.len() >= TWEEN_LIMIT {
-            return Err(err("Tween instance budget exceeded"));
-        }
+        // Roblox has no cap on live tweens (checked: 3,000 playing plus 5,000
+        // created on one server, no error), so neither does Rove.
         store.next_tween_id = store.next_tween_id.wrapping_add(1).max(1);
         let tween_id = format!("local-tween-{}", store.next_tween_id);
         let retired = Rc::downgrade(&store.retired_signals);

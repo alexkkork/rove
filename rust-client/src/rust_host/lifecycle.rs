@@ -84,6 +84,7 @@ struct ReconcileStamp {
     catalog_gen_ptr: usize,
     lifecycle_revision: u64,
     initial_ready: bool,
+    replicated_first_ready: bool,
     templates_ready: bool,
     actor_id: Option<String>,
     local_player: Option<String>,
@@ -969,6 +970,31 @@ impl AncestorMemo {
         }
         answer
     }
+}
+
+/// ReplicatedFirst has finished replicating (replication tag 12), or the whole
+/// initial world has (tag 13 comes after it).
+fn replicated_first_ready(world: &world::World) -> bool {
+    world.snapshot.get("replicated_first_complete").and_then(Json::as_bool) == Some(true)
+        || world.snapshot.get("initial_replication_complete").and_then(Json::as_bool) == Some(true)
+}
+
+fn in_replicated_first(world: &world::World, id: &str) -> bool {
+    let mut cursor = world.nodes.parent(id).flatten();
+    let mut steps = 0usize;
+    while let Some(current) = cursor {
+        if world.nodes.class_name(&current) == Some("ReplicatedFirst") {
+            return world.nodes.parent(&current).flatten().is_some_and(|parent| {
+                world.nodes.class_name(&parent) == Some("DataModel")
+            });
+        }
+        steps += 1;
+        if steps > world.nodes.len() {
+            return false;
+        }
+        cursor = world.nodes.parent(&current).flatten();
+    }
+    false
 }
 
 fn current_local_player_str(world: &world::World) -> Option<&str> {
@@ -2005,6 +2031,7 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
                         == Arc::as_ptr(&world.script_catalog_generation) as usize
                     && stamp.lifecycle_revision == guard.lifecycle_revision
                     && stamp.initial_ready == effective_ready
+                    && stamp.replicated_first_ready == replicated_first_ready(&world)
                     && stamp.templates_ready == guard.templates_ready
                     && stamp.actor_id == guard.actor_id
                     && stamp.local_player.as_deref() == player_str
@@ -2062,9 +2089,15 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
         let mut starts = 0usize;
         let mut ancestors = AncestorMemo::default();
         for id in script_ids {
-            let (should_run, reason, disabled) = {
+            let (should_run, keep_running, reason, disabled) = {
                 let world = ctx.borrow();
-                let initial_ready = state.borrow().initial_ready;
+                // A real client starts client scripts once the game has loaded,
+                // except those in ReplicatedFirst: they start as soon as
+                // ReplicatedFirst has finished replicating (the client's script
+                // start check reads ReplicatedFirst's IsFinishedReplicating flag
+                // for them), so loading screens run while the world loads.
+                let initial_ready = state.borrow().initial_ready
+                    || (replicated_first_ready(&world) && in_replicated_first(&world, &id));
                 let (eligible_flag, reason) = eligible_in(
                     &world,
                     actor.as_deref(),
@@ -2083,6 +2116,10 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
                     .unwrap_or(true);
                 (
                     eligible_flag && initial_ready,
+                    // The load gate only delays starts: a ReplicatedFirst script
+                    // already running keeps running if it moves before the game
+                    // has loaded.
+                    eligible_flag,
                     if initial_ready {
                         reason
                     } else {
@@ -2098,7 +2135,7 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
                     guard.self_destroyed.contains(&id),
                 )
             };
-            if active && (!should_run || disabled) && !self_destroy_continuation {
+            if active && (!keep_running || disabled) && !self_destroy_continuation {
                 if let Some(thread) = state
                     .borrow()
                     .scripts
@@ -2205,6 +2242,7 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
             catalog_gen_ptr: Arc::as_ptr(&world.script_catalog_generation) as usize,
             lifecycle_revision: guard.lifecycle_revision,
             initial_ready: guard.initial_ready,
+            replicated_first_ready: replicated_first_ready(&world),
             templates_ready: guard.templates_ready,
             actor_id: guard.actor_id.clone(),
             local_player: final_player,
@@ -2349,6 +2387,77 @@ mod reconcile_fast_path_tests {
         assert_eq!(receive(json!([{"kind":"set","id":"holder","fields":{"Parent":{"$ref":"rf"}}}])), 4);
         // Removing what holds a script reconciles too.
         assert_eq!(receive(json!([{"kind":"remove","id":"holder"}])), 5);
+    }
+
+    /// The real client starts ReplicatedFirst's client scripts once
+    /// ReplicatedFirst has replicated (tag 12), and every other client script
+    /// only when the game has loaded (tag 13), when game.Loaded fires.
+    #[test]
+    fn replicated_first_scripts_start_before_the_game_has_loaded() {
+        let snapshot = json!({
+            "version": 1,
+            "sequence": 1,
+            "initial_replication_complete": false,
+            "local_player": "player",
+            "nodes": [
+                {"id":"game","class_name":"DataModel","name":"game","server_owned":true},
+                {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","server_owned":true},
+                {"id":"players","class_name":"Players","name":"Players","parent":"game","server_owned":true},
+                {"id":"player","class_name":"Player","name":"Tester","parent":"players"},
+                {"id":"rf","class_name":"ReplicatedFirst","name":"ReplicatedFirst","parent":"game","server_owned":true},
+                {"id":"loading","class_name":"LocalScript","name":"Loading","parent":"rf","server_owned":true},
+                {"id":"inner","class_name":"Folder","name":"Inner","parent":"rf","server_owned":true},
+                {"id":"client","class_name":"Script","name":"ClientRun","parent":"inner","server_owned":true,
+                    "properties":{"RunContext":2}},
+                {"id":"pg","class_name":"PlayerGui","name":"PlayerGui","parent":"player"},
+                {"id":"hud","class_name":"LocalScript","name":"Hud","parent":"pg","server_owned":true}
+            ],
+            "script_sources": {
+                "loading": {"source": "game.Loaded:Wait()"},
+                "client": {"source": "local x = 1"},
+                "hud": {"source": "local y = 2"}
+            }
+        });
+        let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+        let lua = Lua::new();
+        super::super::integrity::install(&lua).unwrap();
+        let sched = Rc::new(RefCell::new(scheduler::Scheduler::new()));
+        scheduler::install(&lua, &sched).unwrap();
+        super::super::world::install(&lua, &world).unwrap();
+        super::super::source_helpers::install(&lua, &world).unwrap();
+        install(&lua, &world).unwrap();
+        let mut sequence = 1;
+        // Apply a receipt with these load fields, run the scheduler, and report
+        // each script's state.
+        let mut receive = |extra: Json| -> HashMap<String, String> {
+            sequence += 1;
+            let mut delta = json!({"version":1,"delta":true,"sequence":sequence,"actions":[]});
+            for (key, value) in extra.as_object().unwrap() {
+                delta[key] = value.clone();
+            }
+            world::apply_delta_with_lua(&lua, &world, &delta, None).unwrap();
+            reconcile(&lua, &world).unwrap();
+            scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_millis(20));
+            let status = reconcile(&lua, &world).unwrap();
+            status["details"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| (row["id"].as_str().unwrap().to_owned(), row["state"].as_str().unwrap().to_owned()))
+                .collect()
+        };
+
+        assert!(receive(json!({})).is_empty(), "nothing starts before ReplicatedFirst has replicated");
+
+        let early = receive(json!({"replicated_first_complete": true}));
+        assert_eq!(early.get("loading").map(String::as_str), Some("running"), "{early:?}");
+        assert_eq!(early.get("client").map(String::as_str), Some("completed"), "{early:?}");
+        assert!(!early.contains_key("hud"), "{early:?}");
+
+        let loaded = receive(json!({"initial_replication_complete": true}));
+        assert_eq!(loaded.get("loading").map(String::as_str), Some("completed"), "game.Loaded fired: {loaded:?}");
+        assert_eq!(loaded.get("hud").map(String::as_str), Some("completed"), "{loaded:?}");
+        assert_eq!(loaded.get("client").map(String::as_str), Some("completed"), "{loaded:?}");
     }
 }
 

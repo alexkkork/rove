@@ -839,3 +839,60 @@ fn plain_coroutine_yield_parks_and_round_trips_both_tuples() {
     assert_eq!(diagnostics.resumes, 2);
     assert_eq!(diagnostics.yields, 1);
 }
+
+// A game script that runs long enough to be preempted while every namecall
+// goes through an executor's hookmetamethod(game, "__namecall") hook. The
+// deadline interrupt used to yield inside the forwarding namecall's Lua
+// __index helper and crash the process (Steal An Egg, 2 Dec 2026). It must
+// complete with the right result, preempted only at yieldable points.
+#[test]
+fn preemption_during_hooked_namecall_method_lookup_completes() {
+    let (lua, scheduler) = runtime();
+    super::closures::install(&lua).unwrap();
+    let setup = lua
+        .load(
+            r#"
+            local proxy = newproxy(true)
+            local mt = getmetatable(proxy)
+            mt.__index = function(_, key)
+                local n = 0
+                for i = 1, 2000 do n += i end
+                return function(_, value) return value + n - 2001000 end
+            end
+            local old
+            old = hookmetamethod(proxy, '__namecall', function(self, ...)
+                local method = getnamecallmethod()
+                assert(method == 'Add', method)
+                return old(self, ...)
+            end)
+            hooked_proxy = proxy
+        "#,
+        )
+        .into_function()
+        .unwrap();
+    setup.call::<()>(()).unwrap();
+    let function = lua
+        .load("local total = 0; for i = 1, 40000 do total += hooked_proxy:Add(1) end; return total")
+        .into_function()
+        .unwrap();
+    let policy = TaskPolicy::new(Duration::from_millis(1), Duration::from_secs(20), true).unwrap();
+    let thread = scheduler::enqueue_with_policy(&lua, function, MultiValue::new(), policy).unwrap();
+    for _ in 0..20000 {
+        scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(5));
+        if scheduler::diagnostics(&scheduler, &thread).is_some_and(|d| {
+            matches!(
+                d.state,
+                Some(TaskStateKind::Completed | TaskStateKind::Error | TaskStateKind::Cancelled)
+            )
+        }) {
+            break;
+        }
+    }
+    let interruptions = scheduler::diagnostics(&scheduler, &thread).unwrap().slice_interruptions;
+    let outcome = scheduler::take_outcome(&scheduler, &thread).expect("hooked loop should finish");
+    let TaskOutcome::Completed(values) = outcome else {
+        panic!("hooked namecall loop did not complete: {outcome:?}")
+    };
+    assert_eq!(values.front().and_then(mlua::Value::as_i64), Some(40000));
+    assert!(interruptions > 0, "the loop should have been preempted");
+}

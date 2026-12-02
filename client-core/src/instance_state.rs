@@ -33,13 +33,27 @@ pub struct Packet {
     pub header_value: i32,
     pub group_count: u32,
     pub records: Vec<Record>,
+    /// Lenient decoding only: records whose body did not decode. Their
+    /// fields are dropped (never published as null), later records still
+    /// decode because every body is length prefixed.
+    pub undecodable_records: u32,
+}
+
+/// Which PV format the bytes proved, per record, while probing.
+/// Roblox picks the format once per connection (`sub_104DE9410`: the
+/// global `DebugAdaptivePVCompressor`, a connection capability bit or a
+/// replicator flag), never per record.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PvEvidence {
+    pub adaptive_only: u32,
+    pub legacy_only: u32,
 }
 
 fn reference(r: &mut Reader<'_>) -> Result<Option<String>, WireError> {
     Ok(read_key(r)?.map(|(scope, index)| format_key_string(scope, index)))
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PvDecodeMode {
     Legacy,
     AdaptiveStrict,
@@ -57,12 +71,18 @@ pub fn decode_packet(
     } else {
         PvDecodeMode::RequireConfigOrProbe
     };
-    decode_packet_mode(payload, schema, pv_mode, false)
+    decode_packet_mode(payload, schema, pv_mode, false, &mut PvEvidence::default())
 }
 
 /// Strict decode for servers with `DebugAdaptivePVCompressor=true` (the engine default).
 pub fn decode_packet_adaptive(payload: &[u8], schema: &Schema) -> Result<Packet, WireError> {
-    decode_packet_mode(payload, schema, PvDecodeMode::AdaptiveStrict, false)
+    decode_packet_mode(
+        payload,
+        schema,
+        PvDecodeMode::AdaptiveStrict,
+        false,
+        &mut PvEvidence::default(),
+    )
 }
 
 /// Tolerant decode used by the live receiver: records that fail part-way are
@@ -78,7 +98,13 @@ pub fn decode_packet_lenient(
     schema: &Schema,
     _legacy_pv: bool,
 ) -> Result<Packet, WireError> {
-    decode_packet_mode(payload, schema, PvDecodeMode::RequireConfigOrProbe, true)
+    decode_packet_mode(
+        payload,
+        schema,
+        PvDecodeMode::RequireConfigOrProbe,
+        true,
+        &mut PvEvidence::default(),
+    )
 }
 
 fn decode_packet_mode(
@@ -86,6 +112,7 @@ fn decode_packet_mode(
     schema: &Schema,
     pv_mode: PvDecodeMode,
     lenient: bool,
+    evidence: &mut PvEvidence,
 ) -> Result<Packet, WireError> {
     if payload.len() > MAX_PACKET_BYTES {
         return Err(WireError::new("ISR packet exceeds limit"));
@@ -101,7 +128,7 @@ fn decode_packet_mode(
         return Err(WireError::new("ISR group count exceeds limit"));
     }
     let mut records = Vec::new();
-    let mut records_bad = false;
+    let mut undecodable_records = 0u32;
     for _ in 0..group_count {
         // Live packets may end mid-group; keep what decodes.
         let header = (|| -> Result<(u16, u8, u8), WireError> {
@@ -160,31 +187,48 @@ fn decode_packet_mode(
             let body_reader = r.take(length)?;
             let mut body = Reader::new(body_reader);
             let mut fields = Map::new();
-            for i in 0..bits {
-                if mask[i / 64] & (1 << (i % 64)) == 0 {
-                    continue;
+            let decoded = (|| -> Result<(), WireError> {
+                for i in 0..bits {
+                    if mask[i / 64] & (1 << (i % 64)) == 0 {
+                        continue;
+                    }
+                    let Some(property) = lookup_isr_property(class, schema, i) else {
+                        break;
+                    };
+                    let (value, swallowed_tail) = decode_isr_property(
+                        &mut body,
+                        property,
+                        class,
+                        schema,
+                        &mask,
+                        i,
+                        bits,
+                        lod,
+                        pv_mode,
+                        lenient,
+                        Some(&mut *evidence),
+                    )?;
+                    // A value that could not be sized is not a value: never
+                    // publish it (a null ReplicationPV made a moving part
+                    // fall back to its creation CFrame).
+                    if swallowed_tail {
+                        break;
+                    }
+                    if fields.insert(property.name.clone(), value).is_some() {
+                        return Err(WireError::new("Duplicate ISR property"));
+                    }
                 }
-                let Some(property) = lookup_isr_property(class, schema, i) else {
-                    break;
-                };
-                let (value, swallowed_tail) = decode_isr_property(
-                    &mut body,
-                    property,
-                    class,
-                    schema,
-                    &mask,
-                    i,
-                    bits,
-                    lod,
-                    pv_mode,
-                    lenient,
-                )?;
-                if fields.insert(property.name.clone(), value).is_some() {
-                    return Err(WireError::new("Duplicate ISR property"));
+                Ok(())
+            })();
+            if let Err(error) = decoded {
+                if !lenient {
+                    return Err(error);
                 }
-                if swallowed_tail {
-                    break;
-                }
+                // The body is length prefixed, so the next record is still
+                // at a known boundary. Fields read before the failure may
+                // already be misaligned: drop the whole record.
+                fields.clear();
+                undecodable_records = undecodable_records.saturating_add(1);
             }
             // Live record bodies may end with zero pad bytes; anything else
             // left over means the field parse drifted.
@@ -206,13 +250,11 @@ fn decode_packet_mode(
                 Ok(record) => records.push(record),
                 Err(error) if lenient && !records.is_empty() => {
                     let _ = error;
-                    records_bad = true;
                     break;
                 }
                 Err(error) => return Err(error),
             }
         }
-        let _ = records_bad;
         if records.len() >= MAX_RECORDS { break; }
     }
     // Servers append a small trailer (clock/pad) after the record groups; the
@@ -222,6 +264,7 @@ fn decode_packet_mode(
         header_value,
         group_count,
         records,
+        undecodable_records,
     })
 }
 
@@ -297,7 +340,7 @@ fn probe_remaining_fields(
             return j >= class.isr_properties.len() && !class.isr_properties.is_empty();
         };
         match decode_isr_property(
-            probe, property, class, schema, mask, j, bits, lod, pv_mode, false,
+            probe, property, class, schema, mask, j, bits, lod, pv_mode, false, None,
         ) {
             Ok((_, true)) => return true,
             Ok((_, false)) => {}
@@ -319,6 +362,7 @@ fn decode_isr_property(
     lod: u8,
     pv_mode: PvDecodeMode,
     lenient: bool,
+    evidence: Option<&mut PvEvidence>,
 ) -> Result<(Value, bool), WireError> {
     let mut swallowed_tail = false;
     let value = match property.type_id {
@@ -340,13 +384,10 @@ fn decode_isr_property(
         }
         10 => json!(body.signed(32)?),
         11 => finite_f32(body.f32()?)?,
-        12 => {
-            let value = body.f64()?;
-            value
-                .is_finite()
-                .then(|| json!(value))
-                .ok_or_else(|| WireError::new("Non-finite ISR float"))?
-        }
+        // Roblox reads the raw double; NaN and infinities are valid property
+        // values (e.g. a NumberValue set to math.huge) and are tagged like
+        // the main replication path does.
+        12 => isr_f64_value(body.f64()?),
         13 => {
             let scale = finite_f32(body.f32()?)?;
             let offset = body.i32()?;
@@ -628,8 +669,22 @@ fn decode_isr_property(
         }
         55 | 62 => json!(body.u64()?),
         57 => match pv_mode {
-            PvDecodeMode::Legacy => read_pv(body, lod)?,
-            PvDecodeMode::AdaptiveStrict => read_adaptive_pv(body)?,
+            PvDecodeMode::Legacy | PvDecodeMode::AdaptiveStrict => {
+                let pv = if pv_mode == PvDecodeMode::Legacy {
+                    read_pv(body, lod)?
+                } else {
+                    read_adaptive_pv(body)?
+                };
+                // Live bodies are length prefixed: a PV that is the last
+                // field must account for the body (zero padding aside).
+                if lenient
+                    && !has_later_dirty_bit(mask, bit, bits)
+                    && body.slice()[body.position()..].iter().any(|&b| b != 0)
+                {
+                    return Err(WireError::new("ISR PV does not fill its record body"));
+                }
+                pv
+            }
             PvDecodeMode::RequireConfigOrProbe if !lenient => {
                 return Err(WireError::new(
                     "ISR PV format requires received DebugAdaptivePVCompressor=false",
@@ -656,14 +711,21 @@ fn decode_isr_property(
                 let adaptive_ok = read_adaptive_pv(&mut adaptive_probe)
                     .ok()
                     .filter(|_| check_tail(&adaptive_probe, PvDecodeMode::AdaptiveStrict));
+                let mut legacy_probe = body.clone();
+                let legacy_ok = read_pv(&mut legacy_probe, lod)
+                    .ok()
+                    .filter(|_| check_tail(&legacy_probe, PvDecodeMode::Legacy));
+                if let Some(evidence) = evidence {
+                    match (adaptive_ok.is_some(), legacy_ok.is_some()) {
+                        (true, false) => evidence.adaptive_only += 1,
+                        (false, true) => evidence.legacy_only += 1,
+                        _ => {}
+                    }
+                }
                 if let Some(pv) = adaptive_ok {
                     *body = adaptive_probe;
                     pv
                 } else {
-                    let mut legacy_probe = body.clone();
-                    let legacy_ok = read_pv(&mut legacy_probe, lod)
-                        .ok()
-                        .filter(|_| check_tail(&legacy_probe, PvDecodeMode::Legacy));
                     if let Some(pv) = legacy_ok {
                         *body = legacy_probe;
                         pv
@@ -1082,17 +1144,23 @@ fn adaptive_rot_tables() -> &'static [SphericalRotTable; 3] {
     })
 }
 
+/// Bits per component of an AdaptivePV vector with exponent `bucket`
+/// (`sub_104913890`): `ceil(bucket + log2(100))`, rounded up to the next of
+/// 12/20/28/36/44/52 when it reaches a tier (`FCVTPS`, then `CMP #12; B.GE`).
+/// So bucket 5 (values of 16..32 studs or studs/s, e.g. a walking
+/// character's velocity) already takes 20 bits, not 12.
+fn adaptive_component_width(bucket: u8) -> usize {
+    let needed = (f64::from(bucket) + 100f64.log2()).ceil() as usize;
+    [12, 20, 28, 36, 44]
+        .into_iter()
+        .find(|&width| needed < width)
+        .unwrap_or(52)
+}
+
 fn read_adaptive_vec3(r: &mut Reader<'_>, hi2: u8) -> Result<[f64; 3], WireError> {
     let b0 = r.u8()?;
     let bucket = (hi2 << 4) | (b0 & 0x0f);
-    let width: usize = match bucket {
-        0..=5 => 12,
-        6..=13 => 20,
-        14..=21 => 28,
-        22..=29 => 36,
-        30..=37 => 44,
-        _ => 52,
-    };
+    let width = adaptive_component_width(bucket);
     let total_bytes = (4 + 3 * width) / 8;
     let rest = r.take(total_bytes - 1)?;
     let mut buf = [0u8; 20];
@@ -1195,10 +1263,19 @@ pub(crate) struct Receiver {
     applied: u64,
     unresolved: u64,
     stale: u64,
+    undecodable: u64,
     lods: [u64; 4],
     last_timestamp: Option<u32>,
     last_error: Option<String>,
+    /// PV format proven by this connection's records (live decoding).
+    pv_evidence: PvEvidence,
+    pv_format: Option<PvDecodeMode>,
 }
+
+/// Records that decode only as one PV format before the connection's
+/// format is fixed. A record decodes under the wrong format only by
+/// coincidence, and a coincidental legacy read is a garbage pose.
+const PV_FORMAT_PROOF_RECORDS: u32 = 3;
 impl Receiver {
     pub fn configure(&mut self, legacy: bool) {
         self.legacy = legacy;
@@ -1273,6 +1350,9 @@ impl Receiver {
         self.applied = 0;
         self.unresolved = 0;
         self.stale = 0;
+        self.undecodable = 0;
+        self.pv_evidence = PvEvidence::default();
+        self.pv_format = None;
         self.lods = [0; 4];
         self.last_timestamp = None;
         self.last_error = None;
@@ -1290,10 +1370,18 @@ impl Receiver {
         // (see `decode_packet_lenient`).
         let pv_mode = if self.legacy && !self.lenient {
             PvDecodeMode::Legacy
+        } else if self.lenient {
+            self.pv_format.unwrap_or(PvDecodeMode::RequireConfigOrProbe)
         } else {
             PvDecodeMode::RequireConfigOrProbe
         };
-        let packet = match decode_packet_mode(payload, schema, pv_mode, self.lenient) {
+        let packet = match decode_packet_mode(
+            payload,
+            schema,
+            pv_mode,
+            self.lenient,
+            &mut self.pv_evidence,
+        ) {
             Ok(packet) => packet,
             Err(error) => {
                 self.rejected += 1;
@@ -1302,7 +1390,22 @@ impl Receiver {
             }
         };
         self.decoded += 1;
+        self.undecodable += u64::from(packet.undecodable_records);
         self.last_timestamp = Some(packet.timestamp);
+        if self.pv_format.is_some() && packet.undecodable_records > 0 {
+            // A proven format no longer accounts for a record: prove it again
+            // rather than keep dropping poses.
+            self.pv_format = None;
+            self.pv_evidence = PvEvidence::default();
+        }
+        if self.lenient && self.pv_format.is_none() {
+            let PvEvidence { adaptive_only, legacy_only } = self.pv_evidence;
+            if adaptive_only >= PV_FORMAT_PROOF_RECORDS && legacy_only == 0 {
+                self.pv_format = Some(PvDecodeMode::AdaptiveStrict);
+            } else if legacy_only >= PV_FORMAT_PROOF_RECORDS && adaptive_only == 0 {
+                self.pv_format = Some(PvDecodeMode::Legacy);
+            }
+        }
         // Retain only current instances, without walking the entire world.
         if self.received % 256 == 0 || self.stamps.len() + packet.records.len() > MAX_TRACKED {
             self.prune_for_world(world);
@@ -1351,7 +1454,13 @@ impl Receiver {
     pub fn report(&self) -> Value {
         json!({"packets_received":self.received,"packets_decoded":self.decoded,"packets_rejected":self.rejected,
             "packets_before_world":self.unavailable,"records_applied":self.applied,"unresolved_records":self.unresolved,
-            "stale_records_ignored":self.stale,"records_by_lod":self.lods,"tracked_instances":self.stamps.len(),
+            "stale_records_ignored":self.stale,"undecodable_records":self.undecodable,"records_by_lod":self.lods,
+            "pv_format":match self.pv_format {
+                Some(PvDecodeMode::AdaptiveStrict) => "adaptive",
+                Some(PvDecodeMode::Legacy) => "legacy",
+                _ => "probing",
+            },
+            "pv_format_evidence":[self.pv_evidence.adaptive_only, self.pv_evidence.legacy_only],"tracked_instances":self.stamps.len(),
             "legacy_pv_enabled":self.legacy,"last_packet_timestamp":self.last_timestamp,"last_decode_error":self.last_error})
     }
 }
