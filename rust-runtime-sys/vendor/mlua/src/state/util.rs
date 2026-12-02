@@ -24,6 +24,12 @@ impl Drop for StateGuard<'_> {
 
 // An optimized version of `callback_error` that does not allocate `WrappedFailure` userdata
 // and instead reuses unused values from previous calls (or allocates new).
+/// Rove: Luau has no integer type; mlua names its integer values "integer"
+/// ("thread expected, got number" on Roblox).
+fn rove_got_type(from: &str) -> &str {
+    if from == "integer" { "number" } else { from }
+}
+
 /// Rove: Luau's name for a value type in argument errors (mlua reports
 /// Rust types such as f64).
 fn rove_lua_type(name: &str) -> String {
@@ -82,7 +88,7 @@ fn rove_error_message_n(err: &Error, function: Option<&str>, nargs: i32) -> Stri
             }
             let detail = match cause.as_ref() {
                 Error::FromLuaConversionError { from, to: expected, .. } => {
-                    format!("{} expected, got {from}", rove_lua_type(expected))
+                    format!("{} expected, got {}", rove_lua_type(expected), rove_got_type(from))
                 }
                 other => rove_error_message(other, None),
             };
@@ -95,7 +101,9 @@ fn rove_error_message_n(err: &Error, function: Option<&str>, nargs: i32) -> Stri
                 None => format!("invalid argument #{pos} ({detail})"),
             }
         }
-        Error::FromLuaConversionError { from, to, .. } => format!("{} expected, got {from}", rove_lua_type(to)),
+        Error::FromLuaConversionError { from, to, .. } => {
+            format!("{} expected, got {}", rove_lua_type(to), rove_got_type(from))
+        }
         other => other.to_string(),
     }
 }
@@ -267,6 +275,8 @@ where
                 if msg.starts_with("invalid argument #")
                     || msg.starts_with("missing argument #")
                     || msg.starts_with("'setfenv' cannot change environment")
+                    || msg == "cannot cancel thread"
+                    || msg == "collectgarbage must be called with 'count'; use gcinfo() instead"
                 {
                     ffi::luaL_where(state, 1);
                     let mut len = 0usize;

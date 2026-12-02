@@ -13,6 +13,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <utility>
+#include <string>
 
 extern "C" void rove_vm_closures_mark(lua_State* L, int index);
 extern "C" void rove_vm_name_unnamed(lua_State* L, int index);
@@ -873,6 +874,37 @@ extern "C" int rove_vm_called_by_namecall(lua_State* L) {
     return ttisuserdata(self) || ttisvector(self);
 }
 
+// Nonzero when the running C function is an __index lookup made by
+// obj:key(...) for this key, seen through mlua's own =__mlua_index helper
+// frames. Roblox's Instance __namecall only finds methods, so `game:Name()`
+// fails with "Name is not a valid member of DataModel" instead of calling
+// the property's value.
+extern "C" int rove_vm_index_by_namecall(lua_State* L, const char* key, size_t key_len) {
+    // The native frames on top are the __index callback itself and the
+    // host's protected call around this check.
+    CallInfo* ci = L->ci;
+    for (int skipped = 0; ci != L->base_ci && ttisfunction(ci->func) && clvalue(ci->func)->isC; skipped++) {
+        if (skipped == 3) return 0;
+        ci--;
+    }
+    for (;;) {
+        if (ci == L->base_ci || !ttisfunction(ci->func) || clvalue(ci->func)->isC) return 0;
+        const Proto* p = clvalue(ci->func)->l.p;
+        if (!p->source || std::strcmp(getstr(p->source), "=__mlua_index") != 0) break;
+        ci--;
+    }
+    const Proto* p = clvalue(ci->func)->l.p;
+    const Instruction* pc = ci->savedpc;
+    if (!pc || pc - p->code < 2 || pc > p->code + p->sizecode) return 0;
+    const Instruction insn = pc[-2];
+    const int op = LUAU_INSN_OP(insn);
+    if (op != LOP_NAMECALL && op != LOP_NAMECALLUDATA) return 0;
+    const uint32_t aux = op == LOP_NAMECALLUDATA ? LUAU_INSN_AUX_KV16(pc[-1]) : pc[-1];
+    if (aux >= unsigned(p->sizek) || !ttisstring(&p->k[aux])) return 0;
+    const TString* name = tsvalue(&p->k[aux]);
+    return name->len == key_len && std::memcmp(getstr(name), key, key_len) == 0;
+}
+
 namespace {
 // task.wait([seconds]): yields (marker, seconds) to the host scheduler, which
 // resumes the thread with the elapsed time. A C function like Roblox's, so a
@@ -904,6 +936,62 @@ extern "C" void rove_vm_make_task_wait(lua_State* L) {
 // the code that resumed it. Nested scheduler resumptions are capped separately
 // and the innermost one fails with "C stack overflow" (task.spawn recursing
 // into itself runs 200 levels on Roblox).
+namespace {
+// The last scheduler resume that ended in an error, captured while the
+// thread's frames and error value are still intact (mlua replaces the value
+// with a traceback string afterwards). Read by the scheduler, which reports
+// game-script errors the way Roblox does (ScriptContext.Error, LogService).
+struct ResumeError {
+    lua_State* co = nullptr;
+    int is_string = 0;
+    std::string message;
+    // One line per Lua frame, innermost first: "<short_src>\x1f<line>\x1f<name>\n".
+    std::string frames;
+};
+thread_local ResumeError resume_error;
+constexpr size_t kResumeErrorMessageMax = 64 * 1024;
+constexpr int kResumeErrorFramesMax = 64;
+
+void capture_resume_error(lua_State* co)
+{
+    resume_error.co = co;
+    resume_error.message.clear();
+    resume_error.frames.clear();
+    resume_error.is_string = 0;
+    if (lua_gettop(co) > 0)
+    {
+        // A number is still a number here only for error(n, 0) and friends;
+        // Roblox prints it like a string (error(5) is "Script:1: 5").
+        const int type = lua_type(co, -1);
+        if (type == LUA_TSTRING || type == LUA_TNUMBER)
+        {
+            lua_pushvalue(co, -1);
+            size_t len = 0;
+            const char* text = lua_tolstring(co, -1, &len);
+            if (text)
+                resume_error.message.assign(text, len < kResumeErrorMessageMax ? len : kResumeErrorMessageMax);
+            lua_pop(co, 1);
+            resume_error.is_string = 1;
+        }
+    }
+    lua_Debug ar;
+    int kept = 0;
+    for (int level = 0; kept < kResumeErrorFramesMax && lua_getinfo(co, level, "sln", &ar); level++)
+    {
+        if (!ar.what || std::strcmp(ar.what, "C") == 0)
+            continue;
+        resume_error.frames += ar.short_src;
+        resume_error.frames += '\x1f';
+        resume_error.frames += std::to_string(ar.currentline);
+        resume_error.frames += '\x1f';
+        if (ar.name)
+            resume_error.frames += ar.name;
+        resume_error.frames += '\n';
+        kept++;
+    }
+}
+} // namespace
+
 extern "C" int rove_resume_scheduled(lua_State* co, lua_State* from, int narg)
 {
     static thread_local int depth = 0;
@@ -914,5 +1002,22 @@ extern "C" int rove_resume_scheduled(lua_State* co, lua_State* from, int narg)
     const int status = narg == -1 ? lua_resumeerror(co, from) : lua_resume(co, from, narg);
     depth--;
     from->nCcalls = saved;
+    if (status != LUA_OK && status != LUA_YIELD && status != LUA_ERRMEM)
+        capture_resume_error(co);
     return status;
+}
+
+// The error captured for `co` by its last failed scheduler resume, if that was
+// the most recent failure. Pointers stay valid until the next failed resume.
+extern "C" int rove_resume_error(lua_State* co, const char** message, size_t* message_len, int* is_string,
+    const char** frames, size_t* frames_len)
+{
+    if (resume_error.co != co)
+        return 0;
+    *message = resume_error.message.data();
+    *message_len = resume_error.message.size();
+    *is_string = resume_error.is_string;
+    *frames = resume_error.frames.data();
+    *frames_len = resume_error.frames.size();
+    return 1;
 }

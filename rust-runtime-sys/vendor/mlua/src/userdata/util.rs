@@ -290,7 +290,45 @@ pub(crate) unsafe fn init_userdata_metatable(
 }
 
 unsafe extern "C-unwind" fn lua_error_impl(state: *mut ffi::lua_State) -> c_int {
+    // Rove: an argument error from these member helpers carries the position
+    // of the script line that indexed, as Roblox's own __index/__newindex
+    // raise it ("Script:3: invalid argument #2 (string expected, got nil)").
+    // The helpers' own frames (=__mlua_index / =__mlua_newindex) are skipped.
+    let mut len = 0usize;
+    let p = ffi::lua_tolstring(state, -1, &mut len);
+    if !p.is_null() && std::slice::from_raw_parts(p as *const u8, len).starts_with(b"invalid argument #") {
+        for level in 1..8 {
+            ffi::luaL_where(state, level);
+            let mut wlen = 0usize;
+            let w = ffi::lua_tolstring(state, -1, &mut wlen);
+            let where_ = if w.is_null() { &[][..] } else { std::slice::from_raw_parts(w as *const u8, wlen) };
+            if where_.starts_with(b"__mlua_") {
+                ffi::lua_pop(state, 1);
+                continue;
+            }
+            if where_.is_empty() {
+                ffi::lua_pop(state, 1);
+            } else {
+                ffi::lua_insert(state, -2);
+                ffi::lua_concat(state, 2);
+            }
+            break;
+        }
+    }
     ffi::lua_error(state);
+}
+
+// Rove: whether the member lookup running under this helper was made by
+// obj:key(...) for this key (see vm_closures.cpp).
+unsafe extern "C-unwind" fn lua_isnamecall_impl(state: *mut ffi::lua_State) -> c_int {
+    unsafe extern "C" {
+        fn rove_vm_index_by_namecall(state: *mut ffi::lua_State, key: *const std::os::raw::c_char, key_len: usize) -> c_int;
+    }
+    let mut len = 0usize;
+    let key = ffi::lua_tolstring(state, 1, &mut len);
+    let found = !key.is_null() && rove_vm_index_by_namecall(state, key, len) != 0;
+    ffi::lua_pushboolean(state, found as c_int);
+    1
 }
 
 unsafe extern "C-unwind" fn lua_isfunction_impl(state: *mut ffi::lua_State) -> c_int {
@@ -317,10 +355,10 @@ unsafe fn init_userdata_metatable_index(state: *mut ffi::lua_State) -> Result<()
 
     // Create and cache `__index` generator
     let code = cr#"
-        local error, isfunction, istable, clone = ...
+        local error, isfunction, istable, clone, isnamecall = ...
         -- Roblox makes a fresh function each time one of these datatypes'
         -- methods is indexed (Vector2.one.Dot ~= Vector2.one.Dot).
-        local FRESH = { Vector2 = true, Color3 = true, UDim2 = true, Random = true, DateTime = true }
+        local FRESH = { Vector2 = true, Color3 = true, UDim2 = true, Random = true, DateTime = true, CFrame = true }
         local function method_value(fresh, value)
             if fresh and isfunction(value) then
                 return clone(value)
@@ -331,7 +369,9 @@ unsafe fn init_userdata_metatable_index(state: *mut ffi::lua_State) -> Result<()
         -- non-string key; these quote it ('1' is not a valid member of X)
         -- and the Instance/Enum family looks numbers up as strings.
         local QUOTED = { BrickColor = true, Path2DControlPoint = true, NumberRange = true, Rect = true,
-            TweenInfo = true, UDim = true, Font = true }
+            TweenInfo = true, UDim = true, Font = true, PhysicalProperties = true, Faces = true, Axes = true,
+            Vector3int16 = true, NumberSequence = true, ColorSequence = true, NumberSequenceKeypoint = true,
+            PathWaypoint = true, CatalogSearchParams = true }
         local COERCE = { Instance = true, Enums = true, Enum = true, EnumItem = true,
             RBXScriptSignal = true, RBXScriptConnection = true }
         -- Only Roblox's own datatypes follow these rules; Rove's other
@@ -388,6 +428,9 @@ unsafe fn init_userdata_metatable_index(state: *mut ffi::lua_State) -> Result<()
                 end
             end
 
+            -- Roblox: obj:Name() on an Instance finds methods only, so a
+            -- property called that way is not a valid member.
+            local instance = typename == "Instance"
             return function (self, key)
                 if type(key) ~= "string" then
                     key = badkey(self, key)
@@ -395,7 +438,11 @@ unsafe fn init_userdata_metatable_index(state: *mut ffi::lua_State) -> Result<()
                 if field_getters ~= nil then
                     local field_getter = field_getters[key]
                     if field_getter ~= nil then
-                        return field_getter(self)
+                        local value = field_getter(self)
+                        if instance and not isfunction(value) and isnamecall(key) then
+                            error(key .. " is not a valid member of " .. self.ClassName .. " \"" .. self:GetFullName() .. "\"")
+                        end
+                        return value
                     end
                 end
 
@@ -430,7 +477,8 @@ unsafe fn init_userdata_metatable_index(state: *mut ffi::lua_State) -> Result<()
         ffi::lua_pushcfunction(state, lua_isfunction_impl);
         ffi::lua_pushcfunction(state, lua_istable_impl);
         ffi::lua_pushcfunction(state, rove_vm_clone_cfunction);
-        ffi::lua_call(state, 4, 1);
+        ffi::lua_pushcfunction(state, lua_isnamecall_impl);
+        ffi::lua_call(state, 5, 1);
 
         #[cfg(feature = "luau-jit")]
         if ffi::luau_codegen_supported() != 0 {
@@ -501,8 +549,8 @@ unsafe fn init_userdata_metatable_newindex(state: *mut ffi::lua_State) -> Result
                 if isfunction(__newindex) then
                     __newindex(self, key, value)
                 elseif __newindex == nil then
-                    if OWN[t] and type(key) == "string" then
-                        error(key .. " is not a valid member of " .. t)
+                    if (OWN[t] and type(key) == "string") or t == "RaycastParams" or t == "OverlapParams" then
+                        error(tostring(key) .. " is not a valid member of " .. t)
                     end
                     error("attempt to set an unknown field '" .. tostring(key) .. "'")
                 else

@@ -69,6 +69,16 @@ impl Facing {
         })
     }
 
+    /// Whether the Humanoid walks under its move input. A seated (Sit, Seated) or
+    /// PlatformStand (PlatformStanding) Humanoid has no walk control on Roblox: the
+    /// input still sets MoveDirection, but the character does not move with it.
+    pub(crate) fn may_walk(&self, simulated_state: Option<u8>) -> bool {
+        !self.sit
+            && !self.platform_stand
+            && !self.state.is_some_and(|state| matches!(state, 13 | 14))
+            && !simulated_state.is_some_and(|state| matches!(state, 13 | 14))
+    }
+
     fn may_turn(&self, simulated_state: Option<u8>, free_motion: bool) -> bool {
         self.auto_rotate
             && !self.sit

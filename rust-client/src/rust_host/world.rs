@@ -3834,6 +3834,9 @@ fn get_property_from_entry(
     let projected = entry.projected().unwrap();
     let overlay = entry.overlay_data();
 
+    if let Some(value) = session_property(world, class_name, key) {
+        return Ok(value);
+    }
     if class_name == "DataModel" && key == "JobId" {
         if let Some(value) = world.snapshot.get("job_id") {
             return value
@@ -3942,8 +3945,47 @@ fn get_property_from_entry(
     )
 }
 
+/// Values the live session supplies rather than replication: the measured
+/// network data rates (Stats) and, in a private server, the join's private
+/// server id and owner (DataModel). None leaves the ordinary lookup in charge.
+fn session_property(world: &World, class_name: &str, key: &str) -> Option<Json> {
+    match (class_name, key) {
+        ("Stats", "DataReceiveKbps" | "DataSendKbps") => {
+            let field = if key == "DataReceiveKbps" {
+                "data_receive_kbps"
+            } else {
+                "data_send_kbps"
+            };
+            world
+                .snapshot
+                .get("session_stats")?
+                .get(field)?
+                .as_f64()
+                .filter(|value| value.is_finite() && *value >= 0.0)
+                .map(|value| json!(value))
+        }
+        ("DataModel", "PrivateServerId" | "VIPServerId") => world
+            .snapshot
+            .get("private_server")?
+            .get("id")?
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(|id| json!(id)),
+        ("DataModel", "PrivateServerOwnerId" | "VIPServerOwnerId") => world
+            .snapshot
+            .get("private_server")?
+            .get("owner_id")?
+            .as_u64()
+            .map(|id| json!(id)),
+        _ => None,
+    }
+}
+
 fn get_property_from_node(world: &World, id: &str, key: &str, node: &Node) -> mlua::Result<Json> {
     // The join response owns this ID; ordinary world replication omits it.
+    if let Some(value) = session_property(world, &node.class_name, key) {
+        return Ok(value);
+    }
     if node.class_name == "DataModel" && key == "JobId" {
         if let Some(value) = world.snapshot.get("job_id") {
             return value

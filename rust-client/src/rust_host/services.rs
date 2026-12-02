@@ -1592,7 +1592,10 @@ fn player_method(
                     "GetNetworkPing takes no arguments".into(),
                 ));
             }
-            let ping_secs = resolve_network_ping_seconds(ctx);
+            // Roblox keeps the ping as a float (Player+0x588, set from the
+            // network stats every 0.5 s as RTT ms / 1000, not halved), so
+            // the value scripts see is single precision.
+            let ping_secs = resolve_network_ping_seconds(ctx) as f32 as f64;
             result.push_back(Value::Number(ping_secs));
         }
         "IsFriendsWith" => {

@@ -3322,11 +3322,15 @@ pub fn run_with_options(
     let engine = config
         .map(|mut config| {
             config.pinned_session_code = true;
-            LiveRuntime::new_with_integrity(
+            let mut engine = LiveRuntime::new_with_integrity(
                 config,
                 issued.game_id.clone().ok_or("issued-job-id-missing")?,
                 integrity.clone(),
-            )
+            )?;
+            if let Some(id) = issued.private_server_routing_id() {
+                engine.set_private_server(id, issued.private_server_owner_id.unwrap_or(0));
+            }
+            Ok::<_, String>(engine)
         })
         .transpose()?;
         let runtime_rtt = engine.as_ref().map(LiveRuntime::session_rtt);
@@ -3373,6 +3377,8 @@ pub fn run_with_options(
         let mut user_left=false;
         let mut kicked: Option<String>=None;
         let mut dashboard_at=Instant::now();
+        let mut data_rates=crate::live_runtime::DataRateMeter::default();
+        let mut transport_ping_at=Instant::now();
         let mut ram_budget=crate::memory_budget::GrowingMemoryBudget::default();
         let mut ram_sample_at=Instant::now();
         let mut sync_sequence=0;
@@ -3413,6 +3419,20 @@ pub fn run_with_options(
                             ram_budget.sample_process();
                         }
                         if let Some(message)=crate::session_control::take_kick() { kicked=Some(message); user_left=true; return Ok(()); }
+                        if let Some(runtime)=&runtime_rtt {
+                            let stats=connection.quic_connection().stats();
+                            if let Some((receive,send))=data_rates.sample(Instant::now(),stats.udp_rx.bytes,stats.udp_tx.bytes) {
+                                runtime.observe_data_rates(receive,send);
+                            }
+                            // On this transport a Roblox client takes its ping
+                            // (Player:GetNetworkPing, Data Ping) from the
+                            // connection's RTT every 0.5 s; the time-sync echo
+                            // is rarely answered.
+                            if Instant::now()>=transport_ping_at {
+                                transport_ping_at=Instant::now()+Duration::from_millis(500);
+                                runtime.observe(connection.rtt().as_secs_f64()*1000.0);
+                            }
+                        }
                         if let Some(dashboard)=dashboard.as_ref() {
                             if dashboard.leave_requested() { user_left=true; return Ok(()); }
                             if Instant::now()>=dashboard_at {

@@ -148,6 +148,35 @@ fn stats_reads_only_fixture_measured_rtt() {
 }
 
 #[test]
+fn stats_data_rates_come_from_the_session() {
+    let (lua, world) = setup();
+    let read = "local s = game:GetService('Stats') return s.DataReceiveKbps, s.DataSendKbps";
+    // No measurement yet: 0, as before the first second of a Roblox session.
+    assert_eq!(lua.load(read).eval::<(f64, f64)>().unwrap(), (0.0, 0.0));
+    world.borrow_mut().snapshot["session_stats"] =
+        json!({"network_rtt_ms":30.0,"data_receive_kbps":42.5,"data_send_kbps":3.25});
+    assert_eq!(lua.load(read).eval::<(f64, f64)>().unwrap(), (42.5, 3.25));
+}
+
+#[test]
+fn private_server_id_and_owner_come_from_the_join() {
+    let (lua, world) = setup();
+    let read = "return game.PrivateServerId, game.PrivateServerOwnerId, game.VIPServerId, game.VIPServerOwnerId";
+    // A public server: Roblox's "" and 0.
+    assert_eq!(
+        lua.load(read).eval::<(String, i64, String, i64)>().unwrap(),
+        (String::new(), 0, String::new(), 0)
+    );
+    world.borrow_mut().snapshot["private_server"] =
+        json!({"id":"5f0b7f0e-2c1a-4d7e-9a43-0c2f9d1e8b77","owner_id":11223344});
+    let id = "5f0b7f0e-2c1a-4d7e-9a43-0c2f9d1e8b77".to_owned();
+    assert_eq!(
+        lua.load(read).eval::<(String, i64, String, i64)>().unwrap(),
+        (id.clone(), 11223344, id, 11223344)
+    );
+}
+
+#[test]
 fn stats_globals_use_the_same_service_and_only_actual_session_values() {
     let (lua, world) = setup();
     lua.load(
@@ -2260,7 +2289,8 @@ fn player_and_players_expose_ping_social_group_appearance_and_fallback_propertie
         local spec = players:FindFirstChild("Spectator")
 
         -- Default ping when Stats RTT is absent -> 0.045s
-        assert(math.abs(plr:GetNetworkPing() - 0.045) < 1e-9)
+        -- (single precision, as Roblox's float field)
+        assert(plr:GetNetworkPing() == buffer.readf32((function() local b = buffer.create(4) buffer.writef32(b, 0, 0.045) return b end)(), 0))
         assert(not pcall(function() plr:GetNetworkPing(1) end))
 
         -- Social & Group defaults + validation
@@ -2326,7 +2356,7 @@ fn player_and_players_expose_ping_social_group_appearance_and_fallback_propertie
         .load("return game:GetService('Players').LocalPlayer:GetNetworkPing()")
         .eval()
         .unwrap();
-    assert!((measured_ping - 0.0325).abs() < 1e-9);
+    assert_eq!(measured_ping, 0.0325f32 as f64);
 
     // Explicit snapshot properties on Players take precedence over fallback defaults
     let custom_snapshot = json!({

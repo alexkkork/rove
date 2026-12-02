@@ -474,6 +474,13 @@ impl Lua {
     /// # }
     /// ```
     #[allow(clippy::missing_safety_doc)]
+    /// Rove: the raw state the running code is on (inside a callback, the
+    /// calling thread), for read-only inspection of its call stack.
+    #[doc(hidden)]
+    pub fn current_state_ptr(&self) -> *mut ffi::lua_State {
+        self.lock().state()
+    }
+
     pub unsafe fn exec_raw<R: FromLuaMulti>(
         &self,
         args: impl IntoLuaMulti,

@@ -137,6 +137,9 @@ struct Instance {
     rejoin_at: Option<u64>,
     generation: u32,
     rejoins: Vec<u64>,
+    /// The game kicked this client (Player:Kick, close code 267). Rejoining
+    /// would only be kicked again, so auto-rejoin stops.
+    kicked: bool,
 }
 
 impl Instance {
@@ -364,6 +367,7 @@ impl Manager {
                 rejoin_at: None,
                 generation: 0,
                 rejoins: Vec::new(),
+                kicked: false,
             });
             id
         };
@@ -483,6 +487,7 @@ impl Manager {
         inst.end_reason = None;
         inst.failed = false;
         inst.report_seen = false;
+        inst.kicked = false;
         inst.stopping = None;
         inst.rejoin_at = None;
         inst.autoexec_sent = false;
@@ -686,9 +691,11 @@ impl Manager {
                     }
                 };
                 let reason = if stopped || report["kick_message"].is_string() || reason.contains(" · ") { reason } else { format!("{reason}{closed_by}") };
+                let kicked = game_kick(report);
                 let inst = &mut inner.instances[index];
                 inst.report_seen = true;
-                inst.failed = !ok;
+                inst.kicked = kicked;
+                inst.failed = !ok || kicked;
                 inst.end_reason = Some(reason.clone());
                 if stopped && inst.stopping.is_none() {
                     inst.stopping = Some(util::now_ms());
@@ -1047,6 +1054,7 @@ impl Manager {
                 });
             }
             let planned = inst.stopping.is_some()
+                || inst.kicked
                 || inst.spec.sandbox
                 || (!inst.failed
                     && !inst.spec.options.endless
@@ -1072,6 +1080,8 @@ impl Manager {
                 } else {
                     (false, "Stopped rejoining: 3 disconnects within 10 minutes".to_owned())
                 }
+            } else if inst.kicked && inst.spec.options.auto_rejoin && inst.stopping.is_none() {
+                (false, "Not rejoining: the game kicked this account".to_owned())
             } else {
                 (false, String::new())
             }
@@ -1080,6 +1090,20 @@ impl Manager {
             inner.log(id, if schedule { "notice" } else { "error" }, note);
         }
     }
+}
+
+/// Whether the game kicked the client: a server kick (packet 152, Player:Kick
+/// on the server), Roblox's DisconnectLuaKick close code 267, or the local
+/// player kicked by a client script. Network drops, timeouts and server
+/// shutdowns are not kicks, and auto-rejoin still covers them.
+fn game_kick(report: &Value) -> bool {
+    const DISCONNECT_LUA_KICK: i64 = 267;
+    let notification = find_key(report, "server_disconnect_notification").filter(|n| n.is_object());
+    report["kick_message"].is_string()
+        || notification.is_some_and(|n| {
+            n["kind"] == "server_kick" || n["reason_code"].as_i64() == Some(DISCONNECT_LUA_KICK)
+        })
+        || report["application_close"]["reason_code"].as_i64() == Some(DISCONNECT_LUA_KICK)
 }
 
 /// The first value stored under `key` anywhere in `value` (depth-first).
@@ -1097,6 +1121,28 @@ fn find_key<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_kicks_stop_auto_rejoin_but_drops_and_shutdowns_do_not() {
+        let kick = json!({"ok":true,"server_disconnect_notification":{"packet_id":152,"kind":"server_kick",
+            "reason_code":267,"reason":"Your account must be a week old","extra":null}});
+        assert!(game_kick(&kick));
+        let nested = json!({"ok":false,"session":{"server_disconnect_notification":{"kind":"server_kick","reason_code":267,"reason":null}}});
+        assert!(game_kick(&nested));
+        assert!(game_kick(&json!({"kick_message":"You were kicked from this experience: bye"})));
+        assert!(game_kick(&json!({"application_close":{"application":4,"reason_class":12,"reason_code":267}})));
+        assert!(game_kick(&json!({"server_disconnect_notification":{"kind":"disconnection_notification","reason_code":267,"reason":"x"}})));
+        // Not kicks: shutdowns, lost connections, timeouts, a normal end.
+        for report in [
+            json!({"ok":false,"server_disconnect_notification":{"kind":"disconnection_notification","reason_code":288,"reason":"The server has shut down"}}),
+            json!({"ok":false,"server_disconnect_notification":{"kind":"connection_lost","reason_code":null,"reason":null}}),
+            json!({"ok":false,"close_kind":"transport_timed_out","application_close":null}),
+            json!({"ok":false,"application_close":{"application":4,"reason_class":12,"reason_code":34}}),
+            json!({"ok":true,"stage":"receive_duration_complete"}),
+        ] {
+            assert!(!game_kick(&report), "{report}");
+        }
+    }
 
     fn worker() -> Option<PathBuf> {
         let path = std::env::var_os("ROVE_WORKER_BIN")

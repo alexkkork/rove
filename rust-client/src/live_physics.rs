@@ -639,8 +639,17 @@ impl LivePhysicsSimulator {
                 next_state.grounded = false;
             }
         } else if !self.free_motion && !self.velocity_pending {
-            next_state.velocity[0] = horizontal[0] * self.walk_speed;
-            next_state.velocity[2] = horizontal[2] * self.walk_speed;
+            if self.facing.may_walk(self.active_state) {
+                next_state.velocity[0] = horizontal[0] * self.walk_speed;
+                next_state.velocity[2] = horizontal[2] * self.walk_speed;
+            } else {
+                // Seated or PlatformStand: the Humanoid applies no walk force,
+                // so move input does not carry the body. (Rove's grounded
+                // flag is not reliable enough on real maps to keep airborne
+                // momentum here: a PlatformStand body then slid at WalkSpeed.)
+                next_state.velocity[0] = 0.0;
+                next_state.velocity[2] = 0.0;
+            }
         }
         if self.flying {
             next_state.grounded = false;
@@ -2905,11 +2914,19 @@ mod tests {
         let on = run(&mut prediction, vec![serde_json::json!({"kind":"Facing","instance_id":"1:5","player_id":"1:2",
             "character_id":"1:3","facing":facing(serde_json::json!({}))})], 1.0);
         assert!((yaw(&on).abs() - 90.0).abs() < 0.1, "{}", yaw(&on));
-        // Seated and PlatformStand Humanoids do not turn.
+        // Seated and PlatformStand Humanoids do not turn, and do not walk either
+        // (an observer saw a seated Rove character walk at WalkSpeed 16).
+        let before_sit = run(&mut prediction, vec![], 0.2);
         let seated = run(&mut prediction, vec![walk([0., 0., 1.], serde_json::json!({"sit":true,"state":13}))], 0.3);
         assert!((yaw(&seated) - 90.0).abs() < 0.1);
+        let moved = |a: &PredictionFrame, b: &PredictionFrame| (a.position[0] - b.position[0]).hypot(a.position[2] - b.position[2]);
+        assert!(moved(&seated, &before_sit) < 0.05, "seated moved {}", moved(&seated, &before_sit));
         let standing = run(&mut prediction, vec![walk([0., 0., 1.], serde_json::json!({"platform_stand":true}))], 0.3);
         assert!((yaw(&standing) - 90.0).abs() < 0.1);
+        assert!(moved(&standing, &seated) < 0.05, "platform-standing moved {}", moved(&standing, &seated));
+        // Standing up again walks at once.
+        let walking = run(&mut prediction, vec![walk([0., 0., 1.], serde_json::json!({"auto_rotate":false}))], 0.3);
+        assert!(moved(&walking, &standing) > 3.0, "walked only {}", moved(&walking, &standing));
         // Shift lock (RotationType CameraRelative): face the camera at once, even idle.
         let camera = [0., 0., -1., 0., 1., 0., 1., 0., 0.]; // CFrame.Angles(0, -pi/2, 0): looking along +X
         let locked = run(&mut prediction, vec![walk([0.; 3], serde_json::json!({"camera":camera}))], 1.0 / 120.0);

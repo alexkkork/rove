@@ -57,7 +57,7 @@ export function Settings() {
                 <Segmented<ServerMode> value={l.server_mode} onChange={(v) => save({ launch: { server_mode: v } })}
                   options={[{ value: "any", label: "any" }, { value: "same", label: "same" }, { value: "spread", label: "spread" }]} />
               </Row>
-              <Row title="Auto-rejoin" desc="Rejoin after kicks, shutdowns and lost connections. Stops after 3 disconnects in 10 minutes.">
+              <Row title="Auto-rejoin" desc="Rejoin after server shutdowns and lost connections. A kick by the game ends the client instead. Stops after 3 disconnects in 10 minutes.">
                 <Switch on={l.auto_rejoin} onChange={(v) => save({ launch: { auto_rejoin: v } })} />
               </Row>
               <Row title="Physics" desc="Simulate your own character and parts you own.">

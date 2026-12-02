@@ -907,22 +907,86 @@ impl PhysicsFeedbackQueue {
     }
 }
 
-/// One session's latest validated time-sync echo. NaN means no measurement;
-/// cloning shares the current session, while a fresh default starts unknown.
+/// One session's latest measured round trip (the transport's RTT, or a
+/// validated time-sync echo) and network data rates. NaN
+/// means no measurement; cloning shares the current session, while a fresh
+/// default starts unknown.
 #[derive(Clone)]
-pub(crate) struct SessionRtt(Arc<AtomicU64>);
+pub(crate) struct SessionRtt(Arc<[AtomicU64; 3]>);
 impl Default for SessionRtt {
-    fn default() -> Self { Self(Arc::new(AtomicU64::new(f64::NAN.to_bits()))) }
+    fn default() -> Self {
+        let unknown = || AtomicU64::new(f64::NAN.to_bits());
+        Self(Arc::new([unknown(), unknown(), unknown()]))
+    }
 }
 impl SessionRtt {
     pub(crate) fn observe(&self, millis: f64) {
         if millis.is_finite() && millis >= 0.0 {
-            self.0.store(millis.to_bits(), Ordering::Relaxed);
+            self.0[0].store(millis.to_bits(), Ordering::Relaxed);
+        }
+    }
+    /// Stats.DataReceiveKbps / DataSendKbps: the session's smoothed data rates
+    /// in kilobytes per second (see `DataRateMeter`).
+    pub(crate) fn observe_data_rates(&self, receive_kbps: f64, send_kbps: f64) {
+        for (slot, value) in [(1, receive_kbps), (2, send_kbps)] {
+            if value.is_finite() && value >= 0.0 {
+                self.0[slot].store(value.to_bits(), Ordering::Relaxed);
+            }
         }
     }
     fn statistics(&self) -> Option<Value> {
-        let millis = f64::from_bits(self.0.load(Ordering::Relaxed));
-        millis.is_finite().then(|| json!({"network_rtt_ms":millis,"source":"session_time_sync_echo"}))
+        let read = |slot: usize| {
+            Some(f64::from_bits(self.0[slot].load(Ordering::Relaxed))).filter(|value| value.is_finite())
+        };
+        let mut stats = serde_json::Map::new();
+        if let Some(millis) = read(0) {
+            stats.insert("network_rtt_ms".into(), json!(millis));
+            stats.insert("source".into(), json!("session_transport_rtt"));
+        }
+        if let (Some(receive), Some(send)) = (read(1), read(2)) {
+            stats.insert("data_receive_kbps".into(), json!(receive));
+            stats.insert("data_send_kbps".into(), json!(send));
+        }
+        (!stats.is_empty()).then_some(Value::Object(stats))
+    }
+}
+
+/// Turns a connection's running byte totals into Roblox-style data rates:
+/// kilobytes per second over each one-second window, eased toward the newest
+/// window so the value moves like the Stats readout rather than jumping.
+#[derive(Debug, Default)]
+pub(crate) struct DataRateMeter {
+    last: Option<(Instant, u64, u64)>,
+    rates: Option<(f64, f64)>,
+}
+impl DataRateMeter {
+    const WINDOW: Duration = Duration::from_secs(1);
+    const EASE: f64 = 0.5;
+
+    /// Feed the running received/sent byte totals; returns the new rates
+    /// (receive, send) once a window has closed.
+    pub(crate) fn sample(&mut self, now: Instant, received: u64, sent: u64) -> Option<(f64, f64)> {
+        let Some((at, last_received, last_sent)) = self.last else {
+            self.last = Some((now, received, sent));
+            return None;
+        };
+        let elapsed = now.saturating_duration_since(at);
+        if elapsed < Self::WINDOW {
+            return None;
+        }
+        let seconds = elapsed.as_secs_f64();
+        let receive = received.saturating_sub(last_received) as f64 / 1000.0 / seconds;
+        let send = sent.saturating_sub(last_sent) as f64 / 1000.0 / seconds;
+        self.last = Some((now, received, sent));
+        let rates = match self.rates {
+            Some((old_receive, old_send)) => (
+                old_receive + (receive - old_receive) * Self::EASE,
+                old_send + (send - old_send) * Self::EASE,
+            ),
+            None => (receive, send),
+        };
+        self.rates = Some(rates);
+        Some(rates)
     }
 }
 
@@ -949,6 +1013,7 @@ pub struct LiveRuntime {
     integrity: Arc<Mutex<Option<SessionIntegrityObserver>>>,
     session_rtt: SessionRtt,
     last_session_stats: Option<Value>,
+    private_server: Option<Value>,
 }
 impl LiveRuntime {
     /// Backpressure before decoding the next packet prevents two large JSON
@@ -1041,9 +1106,17 @@ impl LiveRuntime {
             integrity,
             session_rtt: SessionRtt::default(),
             last_session_stats: None,
+            private_server: None,
         })
     }
     pub(crate) fn session_rtt(&self) -> SessionRtt { self.session_rtt.clone() }
+    /// The join's private server id and owner, which a Roblox client shows as
+    /// game.PrivateServerId / PrivateServerOwnerId. Set before the first world.
+    pub(crate) fn set_private_server(&mut self, id: &str, owner_id: u64) {
+        if !id.is_empty() {
+            self.private_server = Some(json!({"id":id,"owner_id":owner_id}));
+        }
+    }
     pub fn set_integrity(&mut self, observer: SessionIntegrityObserver) {
         if let Ok(mut slot) = self.integrity.lock() {
             *slot = Some(observer);
@@ -1170,6 +1243,12 @@ impl LiveRuntime {
                        "GamepadEnabled":false,"AccelerometerEnabled":false,
                        "GyroscopeEnabled":false,"VREnabled":false}),
             );
+            if let Some(private_server) = &self.private_server {
+                snapshot
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("private_server".into(), private_server.clone());
+            }
             self.compacted_nodes += compact_snapshot(&mut snapshot, &view)? as u64;
             let sequence = snapshot["sequence"]
                 .as_u64()
@@ -2277,6 +2356,25 @@ mod tests {
         }
         assert!(other_session.statistics().is_none());
         assert_eq!(sample.clone().statistics(),sample.statistics());
+    }
+
+    #[test]
+    fn data_rates_are_per_second_kilobytes_eased_toward_each_window() {
+        use super::*;
+        let start = Instant::now();
+        let mut meter = DataRateMeter::default();
+        assert_eq!(meter.sample(start, 1_000, 500), None);
+        // Under a second: no new window yet.
+        assert_eq!(meter.sample(start + Duration::from_millis(400), 30_000, 900), None);
+        // First window: 100 kB received and 2 kB sent in 1 s.
+        assert_eq!(meter.sample(start + Duration::from_secs(1), 101_000, 2_500), Some((100.0, 2.0)));
+        // Next window 50 kB/s and 4 kB/s: the readout moves half way.
+        assert_eq!(meter.sample(start + Duration::from_secs(2), 151_000, 6_500), Some((75.0, 3.0)));
+        let rtt = SessionRtt::default();
+        rtt.observe_data_rates(75.0, 3.0);
+        assert_eq!(rtt.statistics(), Some(json!({"data_receive_kbps":75.0,"data_send_kbps":3.0})));
+        rtt.observe(40.0);
+        assert_eq!(rtt.statistics().unwrap()["network_rtt_ms"], json!(40.0));
     }
 
     #[test]
