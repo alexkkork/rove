@@ -67,11 +67,13 @@ name = "animation-codec"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "lz4_flex",
  "rbx_binary",
  "rbx_dom_weak",
  "rbx_xml",
  "serde_json",
  "xml-rs",
+ "zstd",
 ]
 
 [[package]]

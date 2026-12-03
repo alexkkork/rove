@@ -108,7 +108,10 @@ typedef struct mi_option_desc_s {
 #endif
 
 // Headless sessions release large startup bursts, then keep a small live set.
-// macOS uses immediate page reclamation; other platforms retain upstream defaults.
+// macOS uses immediate page reclamation. Other platforms keep upstream defaults
+// except the purge delay: the client sets it to 0 once its runtime loop runs,
+// and starting at 0 also returns what startup, offline sessions and idle
+// threads (the animation loader) free before that or between their wakeups.
 #if defined(__APPLE__)
 #define ROVE_PURGE_DELAY 0
 #define ROVE_PURGE_EXTEND_DELAY 0
@@ -120,7 +123,7 @@ typedef struct mi_option_desc_s {
 #undef MI_DEFAULT_ARENA_RESERVE
 #define MI_DEFAULT_ARENA_RESERVE 32768L
 #else
-#define ROVE_PURGE_DELAY 10
+#define ROVE_PURGE_DELAY 0
 #define ROVE_PURGE_EXTEND_DELAY 1
 #define ROVE_ARENA_PURGE_MULT 10
 #define ROVE_ABANDONED_PURGE 0

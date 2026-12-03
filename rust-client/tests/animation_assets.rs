@@ -257,7 +257,8 @@ fn authorized_asset_delivery_decodes_a_real_clip() {
     impl AnimationBackend for Observed {
         fn load(&self, reference: &str) -> Result<Value, AssetError> {
             let clip = self.inner.load(reference)?;
-            let frames = clip["keyframes"].as_array().unwrap();
+            let plain = animation_codec::packed::expand(&clip).unwrap();
+            let frames = plain["keyframes"].as_array().unwrap();
             *self.metadata.lock().unwrap() = json!({"length":clip["length"],"keyframes":frames.len(),
                 "pose_samples":frames.iter().map(|f|f["poses"].as_array().map_or(0,Vec::len)).sum::<usize>(),
                 "source_sha256":clip["source_sha256"]});

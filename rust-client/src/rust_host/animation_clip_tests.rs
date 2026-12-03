@@ -100,3 +100,84 @@ fn number_channels_interpolate_clamp_and_validate() {
     invalid["keyframes"][0]["number_poses"][0]["path"] = json!(["Root", "FaceControls", "JawDrop"]);
     assert!(Clip::compile(&invalid).is_err());
 }
+
+/// Loaded clips keep pose rows packed (`animation_codec::packed`); compiling
+/// one must give exactly what compiling its plain JSON gives.
+#[test]
+fn packed_rows_compile_like_plain_json() {
+    fn same(plain: &Json) {
+        let (packed, _) = animation_codec::packed::pack(plain).unwrap();
+        let rows = packed["keyframes"].as_array().unwrap();
+        assert!(rows.iter().any(|f| f["poses"].is_string()));
+        let (a, b) = (Clip::compile(plain), Clip::compile_loaded(&packed, true));
+        let (a, b) = match (a, b) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(a), Err(b)) => return assert_eq!(a.to_string(), b.to_string()),
+            (a, b) => panic!("{:?} {:?}", a.err(), b.err()),
+        };
+        assert_eq!(*a, *b);
+        assert_eq!(a.keyframes().len(), b.keyframes().len());
+        for i in 0..a.keyframes().len() {
+            assert_eq!(a.keyframe_json(i), b.keyframe_json(i));
+        }
+        assert_eq!(a.channels.len(), b.channels.len());
+        assert_eq!(a.numbers.len(), b.numbers.len());
+        for (x, y) in a.channels.iter().zip(&b.channels) {
+            assert_eq!(x.path, y.path);
+            assert_eq!(x.key_count(), y.key_count());
+            for step in 0..=40 {
+                let (fx, wx) = x.sample(step as f64 * 0.05 - 0.1).unwrap();
+                let (fy, wy) = y.sample(step as f64 * 0.05 - 0.1).unwrap();
+                assert_eq!((fx.position, fx.rotation, wx), (fy.position, fy.rotation, wy));
+            }
+        }
+        for (x, y) in a.numbers.iter().zip(&b.numbers) {
+            assert_eq!(x.path, y.path);
+            for step in 0..=40 {
+                assert_eq!(x.sample(step as f64 * 0.05 - 0.1).unwrap(), y.sample(step as f64 * 0.05 - 0.1).unwrap());
+            }
+        }
+        // Without the loader's trust the packed text is not rows.
+        assert!(Clip::compile(&packed).is_err());
+    }
+    let pose = |path: &[&str], x: f64, extra: Json| {
+        let mut row = json!({"path":path,"position":[x,0.1,-2.],"rotation":[0.,-1.,0.,1.,0.,0.,0.,0.,1.]});
+        for (k, v) in extra.as_object().unwrap() {
+            row[k] = v.clone();
+        }
+        row
+    };
+    let number = |name: &str, value: f64, style: Json| {
+        json!({"path":["Head","FaceControls",name],"value":value,"weight":0.75,"easing_style":style,"easing_direction":Json::Null})
+    };
+    let frame = |time: f64, poses: Vec<Json>, numbers: Vec<Json>| {
+        json!({"time":time,"name":"Keyframe","markers":[{"name":"Hit","value":"x"}],"poses":poses,"number_poses":numbers})
+    };
+    let clip = |frames: Vec<Json>| json!({"version":1,"kind":"KeyframeSequence","name":"Test","looped":true,"keyframes":frames});
+    // Float32-exact and wider values, weights, mask weights, every easing.
+    same(&clip(
+        (0..12)
+            .map(|i| {
+                let t = i as f64 / 10.;
+                frame(
+                    t,
+                    vec![
+                        pose(&["HumanoidRootPart", "LowerTorso"], t * 3., json!({"easing_style":i % 6,"easing_direction":i % 3})),
+                        pose(&["HumanoidRootPart", "LowerTorso", "UpperTorso"], 0.5, json!({"weight":0.25,"mask_weight":0.5})),
+                    ],
+                    vec![number("JawDrop", t, json!(i % 6)), number("Smile", 1. - t, Json::Null)],
+                )
+            })
+            .collect(),
+    ));
+    // Two keyframes at one time: the later rows replace the earlier ones and
+    // the keyframes keep their number rows as JSON.
+    same(&clip(vec![
+        frame(0., vec![pose(&["Root", "Arm"], 1., json!({}))], vec![number("JawDrop", 0.2, json!(2))]),
+        frame(0., vec![pose(&["Root", "Arm"], 2., json!({}))], vec![number("JawDrop", 0.4, json!(1))]),
+        frame(1., vec![pose(&["Root", "Arm"], 3., json!({}))], vec![]),
+    ]));
+    // Rejected the same way.
+    same(&clip(vec![frame(0., vec![pose(&["Root", "Arm"], 1., json!({"easing_style":9}))], vec![])]));
+    same(&clip(vec![frame(0., vec![pose(&["Root", "Arm"], 1., json!({}))], vec![number("Bad", 0., json!(7))])]));
+}

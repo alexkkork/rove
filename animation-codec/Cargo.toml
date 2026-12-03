@@ -8,6 +8,12 @@ publish = false
 rbx_binary = "=3.0.1"
 rbx_dom_weak = "=4.2.0"
 rbx_xml = "=3.0.1"
+lz4_flex = "0.13.1"
+zstd = "0.13.2"
 xml-rs = "=1.0.0"
 flate2 = "=1.1.10"
 serde_json = "1.0"
+
+[dev-dependencies]
+rbx_reflection = "=7.0.0"
+rbx_reflection_database = "=3.0.1"

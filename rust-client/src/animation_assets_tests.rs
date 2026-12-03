@@ -89,8 +89,14 @@ fn offline_backend_decodes_real_xml_and_reports_missing_authentication() {
         .load("rbxasset://animations/two-keyframes.rbxmx")
         .unwrap();
     assert_eq!(clip["length"], 2.0);
+    // Pose rows travel packed; expanded they are the plain clip, whose
+    // encoded length the clip records for the size limits.
+    let mut plain = animation_codec::packed::expand(&clip).unwrap();
+    let recorded = plain.as_object_mut().unwrap().remove(PLAIN_LEN).unwrap();
+    assert_eq!(recorded, json!(crate::json_bounds::encoded_len(&plain)));
+    assert_eq!(plain_json_len(&clip, true), crate::json_bounds::encoded_len(&plain));
     assert_eq!(
-        clip["keyframes"][1]["poses"][1]["position"],
+        plain["keyframes"][1]["poses"][1]["position"],
         json!([4.0, 0.0, 0.0])
     );
     assert_eq!(clip["source_sha256"].as_str().unwrap().len(), 64);

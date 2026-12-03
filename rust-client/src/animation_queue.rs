@@ -291,7 +291,11 @@ fn load(shared: Shared, backend: Arc<dyn AnimationBackend>) {
             Ok(Err(error)) => json!({"error":error.code()}),
             Err(_) => json!({"error":"animation_loader_failed"}),
         };
-        let mut len = crate::json_bounds::encoded_len(&body);
+        // Counted as plain JSON (`{"clip":` and `}` around the clip).
+        let mut len = match body.get("clip") {
+            Some(clip) => 9 + crate::animation_assets::plain_json_len(clip, true),
+            None => crate::json_bounds::encoded_len(&body),
+        };
         let mut body = body;
         if len > MAX_CLIP_BYTES {
             body = json!({"error":"animation_asset_size_limit"});

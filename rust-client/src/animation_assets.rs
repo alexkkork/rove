@@ -11,6 +11,30 @@ use std::{
 };
 
 pub const MAX_CLIP_BYTES: usize = 8 * 1024 * 1024;
+/// Field of a loaded clip: its encoded length as plain JSON. Loaded clips keep
+/// their pose rows packed (`animation_codec::packed`); every clip size limit
+/// still counts the plain JSON.
+pub(crate) const PLAIN_LEN: &str = "plain_json_len";
+
+/// The encoded length of `clip` as plain JSON. `loaded`: it came from this
+/// runtime's loader, so a recorded plain length is its own.
+pub(crate) fn plain_json_len(clip: &Value, loaded: bool) -> usize {
+    match clip.get(PLAIN_LEN).and_then(Value::as_u64).filter(|_| loaded) {
+        Some(len) => len as usize,
+        None => crate::json_bounds::encoded_len(clip),
+    }
+}
+
+/// Sets a field of a clip that has fields, keeping `len` its encoded length.
+fn set_counted(clip: &mut Value, len: &mut usize, key: &str, value: Value) {
+    use crate::json_bounds::encoded_len;
+    match clip.get(key) {
+        Some(old) => *len = *len - encoded_len(old) + encoded_len(&value),
+        // `,"key":value`
+        None => *len += 1 + encoded_len(&Value::from(key)) + 1 + encoded_len(&value),
+    }
+    clip[key] = value;
+}
 const MAX_BYTES: usize = animation_codec::MAX_INPUT;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -403,15 +427,17 @@ impl AnimationBackend for AnimationAssetBackend {
             Reference::Local(path) => self.local_bytes(path)?,
             Reference::Roblox(id) => self.remote_bytes(*id)?,
         };
-        let mut clip = animation_codec::decode(&raw).map_err(AssetError::DecodeFailed)?;
-        clip["source_sha256"] = json!(format!("{:x}", Sha256::digest(&raw)));
+        // Packed as it decodes: a large clip held as JSON rows was tens of
+        // megabytes until the VM compiled it.
+        let (mut clip, mut len) = animation_codec::decode_packed(&raw).map_err(AssetError::DecodeFailed)?;
+        set_counted(&mut clip, &mut len, "source_sha256", json!(format!("{:x}", Sha256::digest(&raw))));
         if let Reference::Roblox(id) = parsed {
-            clip["asset_id"] = json!(id.to_string());
+            set_counted(&mut clip, &mut len, "asset_id", json!(id.to_string()));
         }
-        // Sized without a second encoded copy of a clip that may be megabytes.
-        if !crate::json_bounds::encoded_within(&clip, MAX_CLIP_BYTES) {
+        if len > MAX_CLIP_BYTES {
             return Err(AssetError::TooLarge);
         }
+        clip[PLAIN_LEN] = json!(len);
         Ok(clip)
     }
 }

@@ -1,10 +1,12 @@
 //! Data-only conversion of bounded RBXM KeyframeSequence assets. No scripts run.
-use rbx_dom_weak::{
-    types::{CFrame, Ref, Variant},
-    Instance, WeakDom,
-};
+use rbx_dom_weak::types::CFrame;
 use serde_json::{json, Value};
 use std::io::Read;
+
+mod lean;
+pub mod packed;
+use lean::{Dom, Node, PropRef};
+use packed::Packer;
 
 pub const MAX_INPUT: usize = 4 * 1024 * 1024;
 const MAX_NODES: usize = 65_536;
@@ -51,12 +53,12 @@ fn validate_container(data: &[u8]) -> Result<(), &'static str> {
     Err("missing_end_chunk")
 }
 
-fn number(node: &Instance, key: &str, default: f64) -> Result<f64, &'static str> {
-    let value = match node.properties.get(&key.into()) {
-        Some(Variant::Float32(v)) => *v as f64,
-        Some(Variant::Float64(v)) => *v,
-        Some(_) => return Err("invalid_numeric_property"),
-        None => default,
+fn number<Id>(node: &Node<Id>, key: &str, default: f64) -> Result<f64, &'static str> {
+    let value = match node.props.get(key) {
+        PropRef::F32(v) => v as f64,
+        PropRef::F64(v) => v,
+        PropRef::Missing => default,
+        _ => return Err("invalid_numeric_property"),
     };
     if value.is_finite() {
         Ok(value)
@@ -65,17 +67,16 @@ fn number(node: &Instance, key: &str, default: f64) -> Result<f64, &'static str>
     }
 }
 
-fn enumeration(node: &Instance, key: &str) -> Result<Value, &'static str> {
-    match node.properties.get(&key.into()) {
-        Some(Variant::Enum(v)) => Ok(json!(v.to_u32())),
-        Some(Variant::EnumItem(v)) => Ok(json!(v.value)),
-        None => Ok(Value::Null),
+fn enumeration<Id>(node: &Node<Id>, key: &str) -> Result<Value, &'static str> {
+    match node.props.get(key) {
+        PropRef::Enum(v) => Ok(json!(v)),
+        PropRef::Missing => Ok(Value::Null),
         _ => Err("invalid_enum_property"),
     }
 }
 
-fn rig_data(node: &Instance) -> Result<Value, &'static str> {
-    if !node.children().is_empty() {
+fn rig_data<Id>(node: &Node<Id>) -> Result<Value, &'static str> {
+    if !node.children.is_empty() {
         return Err("unsupported_rig_data_children");
     }
     let mut fields = serde_json::Map::new();
@@ -87,10 +88,11 @@ fn rig_data(node: &Instance) -> Result<Value, &'static str> {
         "postTransform",
         "transform",
     ] {
-        if let Some(value) = node.properties.get(&key.into()) {
+        let value = node.props.get(key);
+        if !matches!(value, PropRef::Missing) {
             let bytes: &[u8] = match value {
-                Variant::BinaryString(v) => v.as_ref(),
-                Variant::String(v) => v.as_bytes(),
+                PropRef::Bin(v) => v,
+                PropRef::Str(v) => v.as_bytes(),
                 _ => return Err("unsupported_rig_data_field"),
             };
             if bytes.len() > MAX_INPUT {
@@ -110,9 +112,9 @@ fn rig_data(node: &Instance) -> Result<Value, &'static str> {
     Ok(json!({"name":node.name,"fields":fields,"interpreted":false}))
 }
 
-fn pose(
-    dom: &WeakDom,
-    reference: Ref,
+fn pose<D: Dom>(
+    dom: &D,
+    reference: D::Id,
     parent: &[String],
     depth: usize,
     output: &mut Vec<Value>,
@@ -121,16 +123,16 @@ fn pose(
     if depth > 64 || output.len() + numbers.len() >= MAX_NODES {
         return Err("pose_limit");
     }
-    let node = dom.get_by_ref(reference).ok_or("missing_instance")?;
-    if node.class.as_str() != "Pose" {
+    let node = dom.get(reference).ok_or("missing_instance")?;
+    if node.class != "Pose" {
         return Err("unsupported_pose_child");
     }
     if node.name.len() > 256 {
         return Err("pose_name_limit");
     }
-    let frame = match node.properties.get(&"CFrame".into()) {
-        Some(Variant::CFrame(v)) => *v,
-        None => CFrame::identity(),
+    let frame = match node.props.get("CFrame") {
+        PropRef::CFrame(v) => *v,
+        PropRef::Missing => CFrame::identity(),
         _ => return Err("invalid_pose_frame"),
     };
     let p = frame.position;
@@ -147,20 +149,21 @@ fn pose(
         return Err("nonfinite_pose_frame");
     }
     let mut path = parent.to_vec();
-    path.push(node.name.clone());
+    path.push(node.name.to_owned());
     let mut sample = json!({"path":path,"position":position,"rotation":rotation});
     // Version-1 consumers default to weight 1 and Linear/In. Omitting those
     // values avoids repeating them tens of thousands of times in real clips.
-    let weight = number(node, "Weight", 1.0)?;
+    let weight = number(&node, "Weight", 1.0)?;
     if weight != 1.0 {
         sample["weight"] = json!(weight);
     }
-    let mask_weight = number(node, "MaskWeight", 0.0)?;
+    // Pose.MaskWeight does not serialize: rbx_binary drops it from files.
+    let mask_weight = number(&node, "MaskWeight", 0.0)?;
     if mask_weight != 0.0 {
         sample["mask_weight"] = json!(mask_weight);
     }
     for key in ["EasingStyle", "EasingDirection"] {
-        let value = enumeration(node, key)?;
+        let value = enumeration(&node, key)?;
         if !value.is_null() && value != 0 {
             sample[if key == "EasingStyle" {
                 "easing_style"
@@ -170,23 +173,23 @@ fn pose(
         }
     }
     output.push(sample);
-    for reference in node.children() {
-        let child = dom.get_by_ref(*reference).ok_or("missing_pose_child")?;
-        if child.class.as_str() == "Pose" {
+    for reference in node.children {
+        let child = dom.get(*reference).ok_or("missing_pose_child")?;
+        if child.class == "Pose" {
             pose(dom, *reference, &path, depth + 1, output, numbers)?;
-        } else if child.class.as_str() == "Folder"
+        } else if child.class == "Folder"
             && child.name == "FaceControls"
             && node.name == "Head"
         {
             // NumberPose is the documented facial channel hierarchy beneath a
             // Head Pose. Preserve scalar samples separately from joint CFrames.
             // Clamping belongs to evaluation; decoding retains the stored value.
-            for reference in child.children() {
+            for reference in child.children {
                 if output.len() + numbers.len() >= MAX_NODES {
                     return Err("pose_limit");
                 }
-                let scalar = dom.get_by_ref(*reference).ok_or("missing_number_pose")?;
-                if scalar.class.as_str() != "NumberPose" || !scalar.children().is_empty() {
+                let scalar = dom.get(*reference).ok_or("missing_number_pose")?;
+                if scalar.class != "NumberPose" || !scalar.children.is_empty() {
                     return Err("unsupported_face_controls_child");
                 }
                 if scalar.name.len() > 256 {
@@ -194,11 +197,11 @@ fn pose(
                 }
                 let mut channel = path.clone();
                 channel.push("FaceControls".to_owned());
-                channel.push(scalar.name.clone());
-                numbers.push(json!({"path":channel,"value":number(scalar,"Value",0.0)?,
-                    "weight":number(scalar,"Weight",1.0)?,
-                    "easing_style":enumeration(scalar,"EasingStyle")?,
-                    "easing_direction":enumeration(scalar,"EasingDirection")?}));
+                channel.push(scalar.name.to_owned());
+                numbers.push(json!({"path":channel,"value":number(&scalar,"Value",0.0)?,
+                    "weight":number(&scalar,"Weight",1.0)?,
+                    "easing_style":enumeration(&scalar,"EasingStyle")?,
+                    "easing_direction":enumeration(&scalar,"EasingDirection")?}));
             }
         }
         // Roblox reads only Pose children (and a Head's FaceControls); anything
@@ -209,6 +212,19 @@ fn pose(
 }
 
 pub fn decode(data: &[u8]) -> Result<Value, &'static str> {
+    decode_with(data, &mut None)
+}
+
+/// `decode`, with each keyframe's rows packed as they are decoded (see
+/// `packed`), and the encoded length of the clip `decode` would return.
+pub fn decode_packed(data: &[u8]) -> Result<(Value, usize), &'static str> {
+    let mut packer = Some(Packer::new());
+    let mut clip = decode_with(data, &mut packer)?;
+    let len = packer.take().unwrap().finish(&mut clip);
+    Ok((clip, len))
+}
+
+fn decode_with(data: &[u8], packer: &mut Option<Packer>) -> Result<Value, &'static str> {
     if data.is_empty() || data.len() > MAX_INPUT {
         return Err("input_size_limit");
     }
@@ -221,20 +237,25 @@ pub fn decode(data: &[u8]) -> Result<Value, &'static str> {
         if plain.len() > MAX_INPUT {
             return Err("expansion_limit");
         }
-        return decode_plain(&plain);
+        return decode_plain(&plain, packer);
     }
-    decode_plain(data)
+    decode_plain(data, packer)
 }
 
-fn decode_plain(data: &[u8]) -> Result<Value, &'static str> {
+fn decode_plain(data: &[u8], packer: &mut Option<Packer>) -> Result<Value, &'static str> {
     let dom = if data.starts_with(b"<roblox!") {
         validate_container(data)?;
+        // Most assets: read without building a WeakDom (see `lean`). The tree
+        // is freed before the clip JSON is handed on.
+        if let Some(tree) = lean::read(data) {
+            return decode_dom(&tree, packer);
+        }
         rbx_binary::from_reader(data).map_err(|_| "model_decode_failed")?
     } else {
         validate_xml(data)?;
         rbx_xml::from_reader_default(data).map_err(|_| "model_decode_failed")?
     };
-    decode_dom(&dom)
+    decode_dom(&dom, packer)
 }
 
 fn validate_xml(data: &[u8]) -> Result<(), &'static str> {
@@ -276,51 +297,65 @@ fn validate_xml(data: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn decode_dom(dom: &WeakDom) -> Result<Value, &'static str> {
-    if dom.root().children().len() != 1 {
+fn decode_dom<D: Dom>(dom: &D, packer: &mut Option<Packer>) -> Result<Value, &'static str> {
+    if dom.roots().len() != 1 {
         return Err("expected_one_animation_clip");
     }
-    let clip = dom
-        .get_by_ref(dom.root().children()[0])
-        .ok_or("missing_clip")?;
-    if clip.class.as_str() == "CurveAnimation" {
-        return curves::decode(dom, clip);
+    let clip = dom.get(dom.roots()[0]).ok_or("missing_clip")?;
+    if clip.class == "CurveAnimation" {
+        return curves::decode(dom, &clip, packer);
     }
-    if clip.class.as_str() != "KeyframeSequence" {
+    keyframes(dom, &clip, packer)
+}
+
+/// A keyframe's rows: packed when decoding for the client.
+fn rows(packer: &mut Option<Packer>, rows: Vec<Value>, numbers: bool) -> Value {
+    match packer {
+        Some(packer) => packer.pack(rows, numbers),
+        None => Value::Array(rows),
+    }
+}
+
+fn keyframes<D: Dom>(
+    dom: &D,
+    clip: &Node<D::Id>,
+    packer: &mut Option<Packer>,
+) -> Result<Value, &'static str> {
+    if clip.class != "KeyframeSequence" {
         return Err("unsupported_animation_clip");
     }
-    let looped = match clip.properties.get(&"Loop".into()) {
-        Some(Variant::Bool(v)) => *v,
-        None => true, // Measured KeyframeSequence constructor default.
+    let looped = match clip.props.get("Loop") {
+        PropRef::Bool(v) => v,
+        PropRef::Missing => true, // Measured KeyframeSequence constructor default.
         _ => return Err("invalid_loop_property"),
     };
     let mut frames = Vec::new();
     let mut rigs = Vec::new();
-    for reference in clip.children() {
-        let node = dom.get_by_ref(*reference).ok_or("missing_keyframe")?;
-        if node.class.as_str() == "AnimationRigData" {
-            rigs.push(rig_data(node)?);
+    for reference in clip.children {
+        let node = dom.get(*reference).ok_or("missing_keyframe")?;
+        if node.class == "AnimationRigData" {
+            rigs.push(rig_data(&node)?);
             continue;
         }
-        if node.class.as_str() != "Keyframe" {
+        if node.class != "Keyframe" {
             // Not part of the animation; Roblox's GetKeyframes skips it too.
             continue;
         }
-        let time = number(node, "Time", 0.0)?;
+        let time = number(&node, "Time", 0.0)?;
         if !(0.0..=86400.0).contains(&time) {
             return Err("keyframe_time_limit");
         }
         let mut poses = Vec::new();
         let mut numbers = Vec::new();
         let mut markers = Vec::new();
-        for child_ref in node.children() {
-            let child = dom.get_by_ref(*child_ref).ok_or("missing_keyframe_child")?;
-            if child.class.as_str() == "Pose" {
-                pose(&dom, *child_ref, &[], 0, &mut poses, &mut numbers)?;
-            } else if child.class.as_str() == "KeyframeMarker" {
-                let value = match child.properties.get(&"Value".into()) {
-                    Some(Variant::String(v)) => v.as_str(),
-                    None => "",
+        for child_ref in node.children {
+            let child = dom.get(*child_ref).ok_or("missing_keyframe_child")?;
+            if child.class == "Pose" {
+                pose(dom, *child_ref, &[], 0, &mut poses, &mut numbers)?;
+            } else if child.class == "KeyframeMarker" {
+                let value = match child.props.get("Value") {
+                    PropRef::Str(v) => v,
+                    PropRef::Missing => "",
                     _ => return Err("invalid_marker_value"),
                 };
                 if child.name.len() > 256 || value.len() > 4096 {
@@ -333,8 +368,8 @@ fn decode_dom(dom: &WeakDom) -> Result<Value, &'static str> {
         frames.push(object([
             ("time", json!(time)),
             ("name", json!(node.name)),
-            ("poses", Value::Array(poses)),
-            ("number_poses", Value::Array(numbers)),
+            ("poses", rows(packer, poses, false)),
+            ("number_poses", rows(packer, numbers, true)),
             ("markers", Value::Array(markers)),
         ]));
     }
@@ -398,9 +433,9 @@ mod curves {
     /// FloatCurve.ValuesAndTimes: u32 version (2), u32 n, n keys of 14 bytes
     /// (u8 mode, u8 tangent flags, f32 value, f32 left, f32 right), then u32
     /// version (1), u32 n, n u32 times in 1/2400 s ticks.
-    fn float_keys(node: &Instance) -> Option<Vec<Key>> {
-        let bytes: &[u8] = match node.properties.get(&"ValuesAndTimes".into())? {
-            Variant::BinaryString(v) => v.as_ref(),
+    fn float_keys<Id>(node: &Node<Id>) -> Option<Vec<Key>> {
+        let bytes: &[u8] = match node.props.get("ValuesAndTimes") {
+            PropRef::Bin(v) => v,
             _ => return None,
         };
         if u32_at(bytes, 0)? != 2 {
@@ -473,19 +508,19 @@ mod curves {
         keys: Vec<Key>,
     }
 
-    fn component(dom: &WeakDom, curve: &Instance, axis: &str) -> Vec<Key> {
+    fn component<D: Dom>(dom: &D, curve: &Node<D::Id>, axis: &str) -> Vec<Key> {
         curve
-            .children()
+            .children
             .iter()
-            .filter_map(|r| dom.get_by_ref(*r))
-            .find(|c| c.class.as_str() == "FloatCurve" && c.name == axis)
-            .and_then(float_keys)
+            .filter_map(|r| dom.get(*r))
+            .find(|c| c.class == "FloatCurve" && c.name == axis)
+            .and_then(|c| float_keys(&c))
             .unwrap_or_default()
     }
 
-    fn walk(
-        dom: &WeakDom,
-        folder: &Instance,
+    fn walk<D: Dom>(
+        dom: &D,
+        folder: &Node<D::Id>,
         path: &mut Vec<String>,
         depth: usize,
         channels: &mut Vec<Channel>,
@@ -501,29 +536,29 @@ mod curves {
             order: 0,
         };
         let mut has = false;
-        for r in folder.children() {
-            let Some(child) = dom.get_by_ref(*r) else { continue };
-            match (child.class.as_str(), child.name.as_str()) {
+        for r in folder.children {
+            let Some(child) = dom.get(*r) else { continue };
+            match (child.class, child.name) {
                 ("Vector3Curve", "Position") => {
-                    channel.position = ["X", "Y", "Z"].map(|a| component(dom, child, a));
+                    channel.position = ["X", "Y", "Z"].map(|a| component(dom, &child, a));
                     has = true;
                 }
                 ("EulerRotationCurve", "Rotation") => {
-                    channel.rotation = ["X", "Y", "Z"].map(|a| component(dom, child, a));
-                    channel.order = match child.properties.get(&"RotationOrder".into()) {
-                        Some(Variant::Enum(v)) => v.to_u32(),
+                    channel.rotation = ["X", "Y", "Z"].map(|a| component(dom, &child, a));
+                    channel.order = match child.props.get("RotationOrder") {
+                        PropRef::Enum(v) => v,
                         _ => 0,
                     };
                     has = true;
                 }
                 ("Folder", "FaceControls") => {
-                    for r in child.children() {
-                        let Some(curve) = dom.get_by_ref(*r) else { continue };
-                        if curve.class.as_str() == "FloatCurve" {
-                            if let Some(keys) = float_keys(curve) {
+                    for r in child.children {
+                        let Some(curve) = dom.get(*r) else { continue };
+                        if curve.class == "FloatCurve" {
+                            if let Some(keys) = float_keys(&curve) {
                                 let mut p = path.clone();
                                 p.push("FaceControls".into());
-                                p.push(curve.name.clone());
+                                p.push(curve.name.to_owned());
                                 numbers.push(NumberChannel { path: p, keys });
                             }
                         }
@@ -531,7 +566,7 @@ mod curves {
                 }
                 ("Folder", name) => {
                     path.push(name.to_owned());
-                    walk(dom, child, path, depth + 1, channels, numbers)?;
+                    walk(dom, &child, path, depth + 1, channels, numbers)?;
                     path.pop();
                 }
                 _ => {} // RotationCurve, MarkerCurve ...: not sampled.
@@ -581,18 +616,22 @@ mod curves {
         [m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2], m[2][0], m[2][1], m[2][2]]
     }
 
-    pub(super) fn decode(dom: &WeakDom, clip: &Instance) -> Result<Value, &'static str> {
-        let looped = match clip.properties.get(&"Loop".into()) {
-            Some(Variant::Bool(v)) => *v,
+    pub(super) fn decode<D: Dom>(
+        dom: &D,
+        clip: &Node<D::Id>,
+        packer: &mut Option<Packer>,
+    ) -> Result<Value, &'static str> {
+        let looped = match clip.props.get("Loop") {
+            PropRef::Bool(v) => v,
             _ => true,
         };
         let mut channels = Vec::new();
         let mut numbers = Vec::new();
-        for r in clip.children() {
-            let Some(root) = dom.get_by_ref(*r) else { continue };
-            if root.class.as_str() == "Folder" {
-                let mut path = vec![root.name.clone()];
-                walk(dom, root, &mut path, 0, &mut channels, &mut numbers)?;
+        for r in clip.children {
+            let Some(root) = dom.get(*r) else { continue };
+            if root.class == "Folder" {
+                let mut path = vec![root.name.to_owned()];
+                walk(dom, &root, &mut path, 0, &mut channels, &mut numbers)?;
             }
         }
         if channels.is_empty() && numbers.is_empty() {
@@ -645,8 +684,8 @@ mod curves {
                 object([
                     ("time", json!(t)),
                     ("name", json!("Keyframe")),
-                    ("poses", Value::Array(poses)),
-                    ("number_poses", Value::Array(number_poses)),
+                    ("poses", rows(packer, poses, false)),
+                    ("number_poses", rows(packer, number_poses, true)),
                     ("markers", json!([])),
                 ])
             })
@@ -670,7 +709,7 @@ mod tests {
     use super::*;
     use rbx_dom_weak::{
         types::{BinaryString, Enum, Matrix3, Vector3},
-        InstanceBuilder,
+        InstanceBuilder, WeakDom,
     };
 
     #[test]
@@ -686,6 +725,10 @@ mod tests {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         encoder.write_all(xml).unwrap();
         assert_eq!(decode(&encoder.finish().unwrap()).unwrap(), plain);
+        let (clip, len) = decode_packed(xml).unwrap();
+        assert!(clip["keyframes"][1]["poses"].is_string());
+        assert_eq!(packed::expand(&clip).unwrap(), plain);
+        assert_eq!(len, packed::encoded_len(&plain));
     }
 
     #[test]
@@ -709,7 +752,24 @@ mod tests {
         let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_child(builder));
         let mut bytes = Vec::new();
         rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
-        decode(&bytes)
+        let plain = decode(&bytes);
+        // Read by the lean reader, with what rbx_binary's tree gives.
+        assert!(lean::read(&bytes).is_some());
+        let reference = rbx_binary::from_reader(&bytes[..])
+            .map_err(|_| "model_decode_failed")
+            .and_then(|dom| decode_dom(&dom, &mut None));
+        assert_eq!(plain, reference);
+        // Packed rows expand to the same clip; the plain length is exact.
+        match (&plain, decode_packed(&bytes)) {
+            (Ok(plain), Ok((clip, len))) => {
+                assert_eq!(packed::expand(&clip).as_ref(), Some(plain));
+                assert_eq!(len, packed::encoded_len(plain));
+                assert_eq!(packed::pack(plain), Some((clip, len)));
+            }
+            (Err(a), Err(b)) => assert_eq!(a, &b),
+            (a, b) => panic!("{a:?} {b:?}"),
+        }
+        plain
     }
 
     #[test]

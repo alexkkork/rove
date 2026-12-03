@@ -2760,7 +2760,7 @@ pub fn complete_animation_requests(lua: &Lua, responses: &Json) -> mlua::Result<
     let entries = responses
         .as_array()
         .ok_or_else(|| err("animation response batch must be an array"))?;
-    complete_animation_entries(lua, entries)
+    complete_animation_entries(lua, entries, false)
 }
 
 /// Route loader results independently. One unsupported asset must not abort a frame.
@@ -2792,10 +2792,10 @@ fn complete_loaded_one(lua: &Lua, response: &Json) -> mlua::Result<()> {
         store.tracks.first().map(|t| t.borrow().world.clone())
             .or_else(|| lua.app_data_ref::<std::rc::Weak<RefCell<world::World>>>().and_then(|w| w.upgrade()))
     };
-    let failure = match complete_animation_entries(lua, std::slice::from_ref(response)) {
+    let failure = match complete_animation_entries(lua, std::slice::from_ref(response), true) {
         Ok(()) => response.get("error").and_then(Json::as_str),
         Err(_) => {
-            complete_animation_entries(lua, &[json!({"reference":reference,"error":"animation_clip_rejected"})])?;
+            complete_animation_entries(lua, &[json!({"reference":reference,"error":"animation_clip_rejected"})], true)?;
             Some("animation_clip_rejected")
         }
     };
@@ -2808,7 +2808,9 @@ fn complete_loaded_one(lua: &Lua, response: &Json) -> mlua::Result<()> {
 /// Bytes of loaded animation clips one VM may hold.
 const ANIMATION_CLIP_BUDGET: usize = 128 * 1024 * 1024;
 
-fn complete_animation_entries(lua: &Lua, entries: &[Json]) -> mlua::Result<()> {
+/// `loaded`: the entries come from this runtime's loader, whose clips keep
+/// their pose rows packed.
+fn complete_animation_entries(lua: &Lua, entries: &[Json], loaded: bool) -> mlua::Result<()> {
     if entries.len() > 32 {
         return Err(err("animation response batch exceeds 32 entries"));
     }
@@ -2906,7 +2908,7 @@ fn complete_animation_entries(lua: &Lua, entries: &[Json]) -> mlua::Result<()> {
                 }
             }
             // Counted, not built: a large clip's text was another full copy at load.
-            total = total.saturating_add(crate::json_bounds::encoded_len(clip));
+            total = total.saturating_add(crate::animation_assets::plain_json_len(clip, loaded));
             // Counted as clip JSON, well above the compiled size: the default
             // Animate script alone loads 28 animations (about 20 MB of JSON).
             if total > ANIMATION_CLIP_BUDGET.saturating_sub(store.animation_clip_bytes) {
@@ -2914,7 +2916,7 @@ fn complete_animation_entries(lua: &Lua, entries: &[Json]) -> mlua::Result<()> {
             }
             validated.push((
                 reference,
-                Some(Rc::new(animation_clip::Clip::compile(clip)?)),
+                Some(Rc::new(animation_clip::Clip::compile_loaded(clip, loaded)?)),
                 String::new(),
             ));
         }
