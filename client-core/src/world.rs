@@ -16,7 +16,7 @@ use std::{
     hash::{Hash, Hasher},
     io,
     mem::size_of,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 
 // Smaller shards stay in the allocator's small pages and copy less data
@@ -1184,15 +1184,313 @@ impl WorldData {
     }
 }
 
+const MAX_PENDING_SETS: usize = 20_000;
+const PENDING_SHARD_COUNT: usize = 64;
+const PENDING_ORDER_CHUNK_SIZE: usize = 256;
+const PENDING_ID_CHUNK_SIZE: usize = 64;
+
+#[derive(Clone)]
+struct PendingSetEntry {
+    ticket: u64,
+    action: Arc<Value>,
+}
+
+type PendingEntryChunk = VecDeque<Arc<PendingSetEntry>>;
+
+#[derive(Clone, Default)]
+struct PendingIdQueue {
+    chunks: VecDeque<Arc<PendingEntryChunk>>,
+    len: usize,
+}
+
+impl PendingIdQueue {
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn front_ticket(&self) -> Option<u64> {
+        self.chunks
+            .front()
+            .and_then(|chunk| chunk.front())
+            .map(|entry| entry.ticket)
+    }
+
+    fn push_back(&mut self, entry: Arc<PendingSetEntry>) {
+        if let Some(chunk) = self.chunks.back_mut() {
+            if chunk.len() < PENDING_ID_CHUNK_SIZE {
+                Arc::make_mut(chunk).push_back(entry);
+                self.len += 1;
+                return;
+            }
+        }
+        let mut fresh = if self.chunks.is_empty() {
+            VecDeque::with_capacity(1)
+        } else {
+            VecDeque::with_capacity(PENDING_ID_CHUNK_SIZE)
+        };
+        fresh.push_back(entry);
+        self.chunks.push_back(Arc::new(fresh));
+        self.len += 1;
+    }
+
+    fn pop_front_if_ticket(&mut self, ticket: u64) -> bool {
+        let Some(front_chunk) = self.chunks.front() else {
+            return false;
+        };
+        if !front_chunk
+            .front()
+            .is_some_and(|entry| entry.ticket == ticket)
+        {
+            return false;
+        }
+        if front_chunk.len() <= 1 {
+            self.chunks.pop_front();
+        } else {
+            let chunk = self.chunks.front_mut().expect("front chunk exists");
+            Arc::make_mut(chunk).pop_front();
+            if chunk.is_empty() {
+                self.chunks.pop_front();
+            }
+        }
+        self.len -= 1;
+        true
+    }
+}
+
+type PendingShard = HashMap<Arc<str>, Arc<PendingIdQueue>>;
+type PendingOrderChunk = VecDeque<(u64, Arc<str>)>;
+
+fn empty_pending_shard() -> &'static Arc<PendingShard> {
+    static EMPTY: OnceLock<Arc<PendingShard>> = OnceLock::new();
+    EMPTY.get_or_init(|| Arc::new(HashMap::new()))
+}
+
+fn shrink_pending_shard(shard: &mut PendingShard) {
+    if shard.is_empty() {
+        if shard.capacity() > 0 {
+            *shard = HashMap::new();
+        }
+    } else if shard.capacity() >= 64 && shard.capacity() > shard.len().saturating_mul(4) {
+        shard.shrink_to(shard.len().saturating_mul(2));
+    }
+}
+
+#[derive(Clone)]
+struct PendingSets {
+    shards: [Arc<PendingShard>; PENDING_SHARD_COUNT],
+    order: VecDeque<Arc<PendingOrderChunk>>,
+    order_len: usize,
+    total: usize,
+    next_ticket: u64,
+}
+
+impl Default for PendingSets {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Arc::clone(empty_pending_shard())),
+            order: VecDeque::new(),
+            order_len: 0,
+            total: 0,
+            next_ticket: 0,
+        }
+    }
+}
+
+impl PendingSets {
+    fn shard_index(id: &str) -> usize {
+        let mut hasher = DefaultHasher::new();
+        id.hash(&mut hasher);
+        (hasher.finish() as usize) & (PENDING_SHARD_COUNT - 1)
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.shards[Self::shard_index(id)].contains_key(id)
+    }
+
+    #[cfg(test)]
+    fn distinct_id_count(&self) -> usize {
+        self.shards.iter().map(|shard| shard.len()).sum()
+    }
+
+    fn pop_front_order(&mut self) -> Option<(u64, Arc<str>)> {
+        while let Some(chunk) = self.order.front() {
+            if chunk.is_empty() {
+                self.order.pop_front();
+                continue;
+            }
+            if chunk.len() == 1 {
+                let popped = chunk.front().cloned();
+                self.order.pop_front();
+                self.order_len -= 1;
+                return popped;
+            }
+            let chunk = self.order.front_mut()?;
+            let popped = Arc::make_mut(chunk).pop_front();
+            if popped.is_some() {
+                self.order_len -= 1;
+            }
+            return popped;
+        }
+        None
+    }
+
+    fn push_back_order(&mut self, ticket: u64, id: Arc<str>) {
+        if let Some(chunk) = self.order.back_mut() {
+            if chunk.len() < PENDING_ORDER_CHUNK_SIZE {
+                Arc::make_mut(chunk).push_back((ticket, id));
+                self.order_len += 1;
+                return;
+            }
+        }
+        let mut fresh = VecDeque::with_capacity(PENDING_ORDER_CHUNK_SIZE);
+        fresh.push_back((ticket, id));
+        self.order.push_back(Arc::new(fresh));
+        self.order_len += 1;
+    }
+
+    fn push(&mut self, id: &str, action: Arc<Value>) {
+        while self.total >= MAX_PENDING_SETS {
+            let Some((ticket, evict_id)) = self.pop_front_order() else {
+                break;
+            };
+            let evict_shard_idx = Self::shard_index(&evict_id);
+            let is_live = self.shards[evict_shard_idx]
+                .get(&evict_id)
+                .is_some_and(|queue| queue.front_ticket() == Some(ticket));
+            if !is_live {
+                continue;
+            }
+            let drop_sole_entry = self.shards[evict_shard_idx].len() == 1
+                && self.shards[evict_shard_idx]
+                    .get(&evict_id)
+                    .is_some_and(|queue| queue.len == 1);
+            if drop_sole_entry {
+                self.shards[evict_shard_idx] = Arc::clone(empty_pending_shard());
+                self.total -= 1;
+                continue;
+            }
+            let mut drop_shard = false;
+            {
+                let shard = Arc::make_mut(&mut self.shards[evict_shard_idx]);
+                let remove_key = if let Some(queue) = shard.get_mut(&evict_id) {
+                    if Arc::make_mut(queue).pop_front_if_ticket(ticket) {
+                        self.total -= 1;
+                        queue.is_empty()
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if remove_key {
+                    shard.remove(&evict_id);
+                    if shard.is_empty() {
+                        drop_shard = true;
+                    } else {
+                        shrink_pending_shard(shard);
+                    }
+                }
+            }
+            if drop_shard {
+                self.shards[evict_shard_idx] = Arc::clone(empty_pending_shard());
+            }
+        }
+        let ticket = self.next_ticket;
+        self.next_ticket = self.next_ticket.wrapping_add(1);
+        let key = {
+            let shard = Arc::make_mut(&mut self.shards[Self::shard_index(id)]);
+            let key = if let Some((existing, _)) = shard.get_key_value(id) {
+                Arc::clone(existing)
+            } else {
+                Arc::from(id)
+            };
+            let queue = shard
+                .entry(Arc::clone(&key))
+                .or_insert_with(|| Arc::new(PendingIdQueue::default()));
+            Arc::make_mut(queue).push_back(Arc::new(PendingSetEntry { ticket, action }));
+            key
+        };
+        self.total += 1;
+        self.push_back_order(ticket, key);
+    }
+
+    fn take(&mut self, id: &str) -> Option<Arc<PendingIdQueue>> {
+        let shard_idx = Self::shard_index(id);
+        if !self.shards[shard_idx].contains_key(id) {
+            return None;
+        }
+        let entries = if self.shards[shard_idx].len() == 1 {
+            let entries = self.shards[shard_idx].get(id).cloned()?;
+            self.shards[shard_idx] = Arc::clone(empty_pending_shard());
+            entries
+        } else {
+            let mut drop_shard = false;
+            let entries = {
+                let shard = Arc::make_mut(&mut self.shards[shard_idx]);
+                let entries = shard.remove(id)?;
+                if shard.is_empty() {
+                    drop_shard = true;
+                } else {
+                    shrink_pending_shard(shard);
+                }
+                entries
+            };
+            if drop_shard {
+                self.shards[shard_idx] = Arc::clone(empty_pending_shard());
+            }
+            entries
+        };
+        self.total -= entries.len;
+        self.maybe_shrink();
+        Some(entries)
+    }
+
+    fn maybe_shrink(&mut self) {
+        if self.total == 0 {
+            *self = Self::default();
+            return;
+        }
+        if self.order_len > self.total.saturating_mul(2).max(PENDING_ORDER_CHUNK_SIZE) {
+            let mut rebuilt = VecDeque::new();
+            let mut current = VecDeque::with_capacity(PENDING_ORDER_CHUNK_SIZE);
+            let mut new_len = 0usize;
+            for chunk in &self.order {
+                for (ticket, id) in chunk.iter() {
+                    let shard_idx = Self::shard_index(id);
+                    let live = self.shards[shard_idx]
+                        .get(id)
+                        .and_then(|q| q.front_ticket())
+                        .is_some_and(|front_ticket| *ticket >= front_ticket);
+                    if !live {
+                        continue;
+                    }
+                    if current.len() == PENDING_ORDER_CHUNK_SIZE {
+                        rebuilt.push_back(Arc::new(std::mem::replace(
+                            &mut current,
+                            VecDeque::with_capacity(PENDING_ORDER_CHUNK_SIZE),
+                        )));
+                    }
+                    current.push_back((*ticket, Arc::clone(id)));
+                    new_len += 1;
+                }
+            }
+            if !current.is_empty() {
+                rebuilt.push_back(Arc::new(current));
+            }
+            self.order = rebuilt;
+            self.order_len = new_len;
+        }
+    }
+}
+
 /// Live, receipt-ordered world state with stable node identity.
 #[derive(Clone)]
 pub struct WorldStore {
     data: Arc<WorldData>,
     pool: InternPool,
-    /// Sets whose instance had not been created yet (streaming order). Shared like the
-    /// rest of the store: a received packet is applied to a clone of the store, and a
-    /// deep copy of thousands of waiting sets per packet dominated the network thread.
-    pending_sets: Arc<Vec<Arc<Value>>>,
+    /// Sets whose instance had not been created yet (streaming order), indexed by
+    /// target node ID so unrelated packets do O(1) work without cloning or scanning.
+    pending_sets: Arc<PendingSets>,
 }
 
 impl WorldStore {
@@ -1239,7 +1537,7 @@ impl WorldStore {
         Ok(Self {
             data: Arc::new(data),
             pool,
-            pending_sets: Arc::new(Vec::new()),
+            pending_sets: Arc::new(PendingSets::default()),
         })
     }
 
@@ -1306,6 +1604,7 @@ impl WorldStore {
         // Stage in a shallow COW copy. No mutation reaches `self` until every
         // action validates, so malformed packets cannot leave partial state.
         let mut next = self.data.as_ref().clone();
+        let mut next_pending: Option<PendingSets> = None;
         let mut compact_by_action = HashMap::with_capacity(compact_properties.len());
         for binding in compact_properties {
             if compact_by_action
@@ -1323,45 +1622,6 @@ impl WorldStore {
             if creates.insert(binding.action_index, binding).is_some() {
                 return Err("duplicate compact create binding".into());
             }
-        }
-        // Replay sets whose node has since streamed in.
-        if !self.pending_sets.is_empty() {
-            let pending = std::mem::take(Arc::make_mut(&mut self.pending_sets));
-            let mut still = Vec::new();
-            for action in pending {
-                let Some(id) = action.get("id").and_then(Value::as_str) else { continue };
-                let Some(fields) = action.get("fields").and_then(Value::as_object) else { continue };
-                let Some(record) = next.get(id).cloned() else {
-                    still.push(action);
-                    continue;
-                };
-                let mut changed = (*record).clone();
-                for (key, value) in fields {
-                    match key.as_str() {
-                        "Parent" => {
-                            let next_parent = resolve_parent_slot(
-                                value,
-                                changed.parent.as_ref(),
-                                Some(&next),
-                                &mut self.pool,
-                            )?;
-                            changed.set_parent(next_parent);
-                        }
-                        "Name" => {
-                            let next_name = resolve_name_slot(
-                                value,
-                                &changed.class_name,
-                                changed.name.as_ref(),
-                                &mut self.pool,
-                            )?;
-                            changed.set_name(next_name);
-                        }
-                        _ => changed.set_property_ref_with_shared(key, value, shared)?,
-                    }
-                }
-                next.replace_record(changed);
-            }
-            self.pending_sets = Arc::new(still);
         }
         let mut last_action_sequence = self.data.sequence;
         let mut removed_any = false;
@@ -1466,9 +1726,58 @@ impl WorldStore {
                         metadata.extend(tags);
                         node.metadata = PackedMetadata::new(&metadata)?;
                     }
+                    let node_id = Arc::clone(&node.id);
                     next.insert(node);
                     if next.node_count > MAX_NODES {
                         return Err("world delta exceeds 400000 nodes".into());
+                    }
+                    let has_pending = next_pending
+                        .as_ref()
+                        .unwrap_or_else(|| self.pending_sets.as_ref())
+                        .contains(&node_id);
+                    if has_pending {
+                        let pending = next_pending
+                            .get_or_insert_with(|| self.pending_sets.as_ref().clone());
+                        if let Some(entries) = pending.take(&node_id) {
+                            if let Some(record) = next.get(&node_id).cloned() {
+                                let mut changed = record.as_ref().clone();
+                                for chunk in &entries.chunks {
+                                    for entry in chunk.iter() {
+                                        let Some(fields) =
+                                            entry.action.get("fields").and_then(Value::as_object)
+                                        else {
+                                            continue;
+                                        };
+                                        for (key, value) in fields {
+                                            match key.as_str() {
+                                                "Parent" => {
+                                                    let next_parent = resolve_parent_slot(
+                                                        value,
+                                                        changed.parent.as_ref(),
+                                                        Some(&next),
+                                                        &mut self.pool,
+                                                    )?;
+                                                    changed.set_parent(next_parent);
+                                                }
+                                                "Name" => {
+                                                    let next_name = resolve_name_slot(
+                                                        value,
+                                                        &changed.class_name,
+                                                        changed.name.as_ref(),
+                                                        &mut self.pool,
+                                                    )?;
+                                                    changed.set_name(next_name);
+                                                }
+                                                _ => changed.set_property_ref_with_shared(
+                                                    key, value, shared,
+                                                )?,
+                                            }
+                                        }
+                                    }
+                                }
+                                next.replace_record(changed);
+                            }
+                        }
                     }
                 }
                 "set" => {
@@ -1479,11 +1788,9 @@ impl WorldStore {
                         .ok_or("set action fields must be an object")?;
                     let Some(record) = next.get(id).cloned() else {
                         compact_by_action.retain(|(index, _), _| *index != action_index);
-                        let pending = Arc::make_mut(&mut self.pending_sets);
-                        if pending.len() >= 20_000 {
-                            pending.remove(0);
-                        }
-                        pending.push(Arc::new(delta["actions"][action_index].clone()));
+                        let pending = next_pending
+                            .get_or_insert_with(|| self.pending_sets.as_ref().clone());
+                        pending.push(id, Arc::new(delta["actions"][action_index].clone()));
                         continue;
                     };
                     let mut changed = record.as_ref().clone();
@@ -1642,15 +1949,10 @@ impl WorldStore {
         if removed_any {
             next.compact_if_sparse();
         }
-        if let Some(pending) = Arc::get_mut(&mut self.pending_sets) {
-            if pending.is_empty() && pending.capacity() > 0 {
-                pending.shrink_to_fit();
-            } else if pending.capacity() >= 64 && pending.capacity() > pending.len().saturating_mul(4) {
-                let target = pending.len().saturating_mul(2);
-                pending.shrink_to(target);
-            }
-        }
         next.sequence = target_sequence;
+        if let Some(pending) = next_pending {
+            self.pending_sets = Arc::new(pending);
+        }
         self.data = Arc::new(next);
         self.prune_interns();
         Ok(())
@@ -4345,5 +4647,373 @@ mod tests {
         assert_eq!(cleared_shard_cap, 0, "cleared world must release all shard HashTable capacity");
         assert_eq!(store.data.order.storage_bytes(), 0, "cleared world must release ReceiptOrder chunks");
         assert!(store.retained_bytes() * 8 < peak_retained);
+    }
+
+    #[test]
+    fn pending_sets_are_id_indexed_fifo_bounded_and_cow_preserved() {
+        use serde_json::json;
+
+        let mut store =
+            WorldStore::from_snapshot(&json!({"version": 1, "sequence": 0, "nodes": [{"id": "live", "class_name": "Part", "properties": {}}]}))
+                .unwrap();
+
+        let mut seq = 0u64;
+        let mut actions = Vec::with_capacity(MAX_PENDING_SETS + 5);
+        for i in 0..(MAX_PENDING_SETS + 5) {
+            seq += 1;
+            actions.push(json!({
+                "kind": "set",
+                "sequence": seq,
+                "id": format!("missing-{i}"),
+                "fields": {"Transparency": (i % 10) as f64 / 10.0}
+            }));
+        }
+        store
+            .apply_delta(&json!({"version": 1, "delta": true, "sequence": seq, "actions": actions}))
+            .unwrap();
+
+        assert_eq!(store.pending_sets.total, MAX_PENDING_SETS);
+        assert_eq!(store.pending_sets.distinct_id_count(), MAX_PENDING_SETS);
+        // First 5 entries (missing-0..missing-4) were evicted in FIFO order.
+        for evicted in 0..5 {
+            assert!(!store.pending_sets.contains(&format!("missing-{evicted}")));
+        }
+        assert!(store.pending_sets.contains("missing-5"));
+        assert!(store.pending_sets.contains(&format!("missing-{}", MAX_PENDING_SETS + 4)));
+
+        // WorldStore::clone() shares pending_sets in O(1), and an unrelated packet with
+        // no matching create/missing set must NOT trigger Arc::make_mut or break PtrEq.
+        let cloned = store.clone();
+        assert!(Arc::ptr_eq(&store.pending_sets, &cloned.pending_sets));
+        let seq1 = seq + 1;
+        let seq2 = seq + 2;
+        seq = seq2;
+        store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": seq,
+                "actions": [
+                    {"kind": "create", "sequence": seq1, "id": "other-new", "node": {"id": "other-new", "class_name": "Part", "properties": {}}},
+                    {"kind": "set", "sequence": seq2, "id": "live", "fields": {"Anchored": true}}
+                ]
+            }))
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&store.pending_sets, &cloned.pending_sets),
+            "unrelated creates/sets must not clone or mutate pending_sets"
+        );
+        drop(cloned);
+
+        // Creating missing-5 flushes its pending set immediately in the same delta.
+        seq += 1;
+        store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": seq,
+                "actions": [{"kind": "create", "sequence": seq, "id": "missing-5", "node": {"id": "missing-5", "class_name": "Part", "properties": {}}}]
+            }))
+            .unwrap();
+        assert_eq!(store.get_property("missing-5", "Transparency"), Some(json!(0.5)));
+        assert!(!store.pending_sets.contains("missing-5"));
+        assert_eq!(store.pending_sets.total, MAX_PENDING_SETS - 1);
+    }
+
+    #[test]
+    fn pending_sets_roll_back_atomically_on_malformed_delta() {
+        use crate::packed_properties::CompactSharedProperty;
+        use crate::shared_payload::SharedPayload;
+        use serde_json::json;
+
+        let mut store = WorldStore::from_snapshot(&json!({
+            "version": 1,
+            "sequence": 0,
+            "nodes": [{"id": "live", "class_name": "Part", "properties": {}}]
+        }))
+        .unwrap();
+
+        store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 1,
+                "actions": [{"kind": "set", "sequence": 1, "id": "queued", "fields": {"Transparency": 0.5}}]
+            }))
+            .unwrap();
+        let before = store.clone();
+
+        let bad_defer = store.apply_delta(&json!({
+            "version": 1,
+            "delta": true,
+            "sequence": 3,
+            "actions": [
+                {"kind": "set", "sequence": 2, "id": "missing-new", "fields": {"Anchored": true}},
+                {"kind": "unsupported_kind", "sequence": 3, "id": "live"}
+            ]
+        }));
+        assert!(bad_defer.is_err());
+        assert!(Arc::ptr_eq(&store.pending_sets, &before.pending_sets));
+        assert!(!store.pending_sets.contains("missing-new"));
+
+        let bad_create = store.apply_delta(&json!({
+            "version": 1,
+            "delta": true,
+            "sequence": 3,
+            "actions": [
+                {"kind": "create", "sequence": 2, "id": "queued", "node": {"id": "queued", "class_name": "Part", "properties": {}}},
+                {"kind": "unsupported_kind", "sequence": 3, "id": "live"}
+            ]
+        }));
+        assert!(bad_create.is_err());
+        assert!(Arc::ptr_eq(&store.pending_sets, &before.pending_sets));
+        assert!(store.pending_sets.contains("queued"));
+        assert!(!store.contains("queued"));
+
+        let unused_binding = [CompactSharedProperty {
+            action_index: 1,
+            property: "NonExistentField".into(),
+            payload: SharedPayload::from_raw(b"orphan".to_vec()),
+            force_bytes: false,
+        }];
+        let bad_compact = store.apply_compact_delta(
+            &json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 3,
+                "actions": [
+                    {"kind": "set", "sequence": 2, "id": "missing-new", "fields": {"Anchored": true}},
+                    {"kind": "set", "sequence": 3, "id": "live", "fields": {"Transparency": 0.1}}
+                ]
+            }),
+            None,
+            &unused_binding,
+        );
+        assert!(bad_compact.is_err());
+        assert!(Arc::ptr_eq(&store.pending_sets, &before.pending_sets));
+        assert!(!store.pending_sets.contains("missing-new"));
+    }
+
+    #[test]
+    fn pending_sets_shard_cow_preserves_untouched_shards_and_chunks() {
+        use serde_json::json;
+
+        let mut store = WorldStore::from_snapshot(&json!({
+            "version": 1,
+            "sequence": 0,
+            "nodes": [{"id": "live", "class_name": "Part", "properties": {}}]
+        }))
+        .unwrap();
+
+        let mut seq = 0u64;
+        let mut actions = Vec::with_capacity(MAX_PENDING_SETS);
+        for i in 0..MAX_PENDING_SETS {
+            seq += 1;
+            actions.push(json!({
+                "kind": "set",
+                "sequence": seq,
+                "id": format!("missing-{i}"),
+                "fields": {"Transparency": 0.25}
+            }));
+        }
+        store
+            .apply_delta(&json!({"version": 1, "delta": true, "sequence": seq, "actions": actions}))
+            .unwrap();
+
+        let pinned = store.clone();
+        seq += 1;
+        store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": seq,
+                "actions": [{"kind": "set", "sequence": seq, "id": "churn-1", "fields": {"Anchored": true}}]
+            }))
+            .unwrap();
+
+        assert_eq!(store.pending_sets.total, MAX_PENDING_SETS);
+        assert!(!store.pending_sets.contains("missing-0"));
+        assert!(store.pending_sets.contains("churn-1"));
+
+        let shared_shards = store
+            .pending_sets
+            .shards
+            .iter()
+            .zip(pinned.pending_sets.shards.iter())
+            .filter(|(a, b)| Arc::ptr_eq(a, b))
+            .count();
+        assert!(
+            shared_shards >= PENDING_SHARD_COUNT - 2,
+            "expected >= {} shared shards, got {shared_shards}",
+            PENDING_SHARD_COUNT - 2
+        );
+
+        let min_chunks = store
+            .pending_sets
+            .order
+            .len()
+            .min(pinned.pending_sets.order.len());
+        let shared_middle_chunks = store
+            .pending_sets
+            .order
+            .iter()
+            .skip(1)
+            .zip(pinned.pending_sets.order.iter().skip(1))
+            .take(min_chunks.saturating_sub(2))
+            .filter(|(a, b)| Arc::ptr_eq(a, b))
+            .count();
+        assert!(
+            shared_middle_chunks >= min_chunks.saturating_sub(4),
+            "expected middle order chunks to stay shared, got {shared_middle_chunks}/{min_chunks}"
+        );
+    }
+
+    #[test]
+    fn pending_sets_hot_single_id_eviction_and_order_shrink_preserve_cow() {
+        use serde_json::json;
+
+        let mut store = WorldStore::from_snapshot(&json!({
+            "version": 1,
+            "sequence": 0,
+            "nodes": [{"id": "live", "class_name": "Part", "properties": {}}]
+        }))
+        .unwrap();
+
+        // 1. Hot single-ID queue: push MAX_PENDING_SETS + 5 sets for one ID while pinned
+        //    under strong_count == 2 and check middle chunks stay Arc::ptr_eq.
+        let mut seq = 0u64;
+        let mut hot_actions = Vec::with_capacity(MAX_PENDING_SETS);
+        for i in 0..MAX_PENDING_SETS {
+            seq += 1;
+            hot_actions.push(json!({
+                "kind": "set",
+                "sequence": seq,
+                "id": "hot-part",
+                "fields": {"Transparency": (i % 10) as f64 / 10.0}
+            }));
+        }
+        store
+            .apply_delta(&json!({"version": 1, "delta": true, "sequence": seq, "actions": hot_actions}))
+            .unwrap();
+
+        let pinned_hot = store.clone();
+        for _ in 0..5 {
+            seq += 1;
+            store
+                .apply_delta(&json!({
+                    "version": 1,
+                    "delta": true,
+                    "sequence": seq,
+                    "actions": [{"kind": "set", "sequence": seq, "id": "hot-part", "fields": {"Transparency": 0.9}}]
+                }))
+                .unwrap();
+        }
+        assert_eq!(store.pending_sets.total, MAX_PENDING_SETS);
+        let shard_idx = PendingSets::shard_index("hot-part");
+        let old_queue = pinned_hot.pending_sets.shards[shard_idx].get("hot-part").unwrap();
+        let new_queue = store.pending_sets.shards[shard_idx].get("hot-part").unwrap();
+        assert_eq!(old_queue.len, MAX_PENDING_SETS);
+        assert_eq!(new_queue.len, MAX_PENDING_SETS);
+        assert!(old_queue.chunks.len() >= 300);
+        assert!(old_queue.chunks[1].capacity() >= PENDING_ID_CHUNK_SIZE);
+        let shared_id_chunks = old_queue
+            .chunks
+            .iter()
+            .skip(1)
+            .zip(new_queue.chunks.iter().skip(1))
+            .take(old_queue.chunks.len().saturating_sub(2))
+            .filter(|(a, b)| Arc::ptr_eq(a, b))
+            .count();
+        assert!(
+            shared_id_chunks >= old_queue.chunks.len().saturating_sub(4),
+            "expected hot single-ID middle chunks to stay shared, got {shared_id_chunks}/{}",
+            old_queue.chunks.len()
+        );
+        drop(pinned_hot);
+
+        // Create "hot-part" to drain all 20,000 queued sets cleanly.
+        seq += 1;
+        store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": seq,
+                "actions": [{"kind": "create", "sequence": seq, "id": "hot-part", "node": {"id": "hot-part", "class_name": "Part", "properties": {}}}]
+            }))
+            .unwrap();
+        assert_eq!(store.pending_sets.total, 0);
+        assert_eq!(store.get_property("hot-part", "Transparency"), Some(json!(0.9)));
+
+        // 2. Exercise PendingSets::maybe_shrink order-chunk rebuild when order_len > total * 2 > 256.
+        let mut stale_actions = Vec::with_capacity(300);
+        for i in 0..300 {
+            seq += 1;
+            stale_actions.push(json!({
+                "kind": "set",
+                "sequence": seq,
+                "id": format!("shrink-{i}"),
+                "fields": {"Transparency": 0.25}
+            }));
+        }
+        store
+            .apply_delta(&json!({"version": 1, "delta": true, "sequence": seq, "actions": stale_actions}))
+            .unwrap();
+        assert_eq!(store.pending_sets.total, 300);
+        assert_eq!(store.pending_sets.order_len, 300);
+
+        // Creating 151 items leaves total == 149 while order_len was 300 (> 149 * 2 = 298 > 256),
+        // triggering order compaction down to 149 live entries.
+        let mut create_actions = Vec::with_capacity(151);
+        for i in 0..151 {
+            seq += 1;
+            create_actions.push(json!({
+                "kind": "create",
+                "sequence": seq,
+                "id": format!("shrink-{i}"),
+                "node": {"id": format!("shrink-{i}"), "class_name": "Part", "properties": {}}
+            }));
+        }
+        store
+            .apply_delta(&json!({"version": 1, "delta": true, "sequence": seq, "actions": create_actions}))
+            .unwrap();
+        assert_eq!(store.pending_sets.total, 149);
+        assert_eq!(store.pending_sets.order_len, 149);
+        assert!(store.pending_sets.contains("shrink-151"));
+        assert!(!store.pending_sets.contains("shrink-150"));
+        for shard in &store.pending_sets.shards {
+            if shard.is_empty() {
+                assert!(Arc::ptr_eq(shard, empty_pending_shard()));
+            }
+        }
+
+        // 3. Repeated pushes for the same ID share a single shard Arc<str> allocation in `order`.
+        seq += 1;
+        store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": seq,
+                "actions": [{"kind": "set", "sequence": seq, "id": "shrink-151", "fields": {"Transparency": 0.5}}]
+            }))
+            .unwrap();
+        let reuse_shard_idx = PendingSets::shard_index("shrink-151");
+        let (shard_key, _) = store.pending_sets.shards[reuse_shard_idx]
+            .get_key_value("shrink-151")
+            .unwrap();
+        let back_entry = store.pending_sets.order.back().unwrap().back().unwrap();
+        assert_eq!(back_entry.1.as_ref(), "shrink-151");
+        assert!(Arc::ptr_eq(shard_key, &back_entry.1));
+
+        let single_shard_idx = PendingSets::shard_index("shrink-152");
+        let single_queue = store.pending_sets.shards[single_shard_idx]
+            .get("shrink-152")
+            .unwrap();
+        assert_eq!(single_queue.len, 1);
+        assert!(
+            single_queue.chunks[0].capacity() < PENDING_ID_CHUNK_SIZE,
+            "single-entry PendingIdQueue first chunk capacity ({}) should stay below {}",
+            single_queue.chunks[0].capacity(),
+            PENDING_ID_CHUNK_SIZE
+        );
     }
 }
