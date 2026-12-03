@@ -1241,3 +1241,29 @@ fn topbar_safe_insets_use_the_topbar_area_when_the_host_gives_none() {
         assert(p.X + z.X <= 801, tostring(p)) -- the test display is 800 wide
     "#).exec().unwrap();
 }
+
+#[test]
+fn nested_automatic_size_grows_with_content() {
+    let (lua, _ctx, _sched) = setup_lua_gui_world();
+    lua.load(
+        r#"
+        local pg = game:GetService("Players").tester.PlayerGui
+        local sg = Instance.new("ScreenGui", pg)
+        local out = {}
+        for _, withList in {false} do
+            local outer = Instance.new("Frame") outer.Size = UDim2.fromOffset(300, 0)
+            outer.AutomaticSize = Enum.AutomaticSize.Y outer.Parent = sg
+            if withList then Instance.new("UIListLayout", outer) end
+            local mid = Instance.new("Frame") mid.Size = UDim2.new(1, 0, 0, 0)
+            mid.AutomaticSize = Enum.AutomaticSize.Y mid.Parent = outer
+            local t = Instance.new("Frame") t.Size = UDim2.fromOffset(90, 20) t.Parent = mid
+            table.insert(out, tostring(withList) .. ":" .. tostring(outer.AbsoluteSize) .. "/" .. tostring(mid.AbsoluteSize))
+        end
+        local got = table.concat(out, " ")
+        assert(got == "false:300, 20/300, 20", got)
+        "#,
+    )
+    .exec()
+    .unwrap();
+}
+

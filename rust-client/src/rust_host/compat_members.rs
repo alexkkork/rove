@@ -743,6 +743,12 @@ pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
         ("DataModel", "MatchmakingType") => json!({"$enum":{"type":"MatchmakingType","name":"Default","value":0}}),
         ("DataModel", "GearGenreSetting") => json!({"$enum":{"type":"GearGenreSetting","name":"AllGenres","value":0}}),
         ("Workspace", "FilteringEnabled") => json!(true),
+        // Place settings read before Workspace's own properties arrive get
+        // Roblox's defaults (a Roblox server: Gravity 196.2; sUNC's game reads it).
+        ("Workspace", "Gravity") => json!(196.1999969482422),
+        ("Workspace", "AirDensity") => json!(0.0012000000569969416),
+        ("Workspace", "FallenPartsDestroyHeight") => json!(-500.0),
+        ("Workspace", "GlobalWind") => json!({"$vector3":[0,0,0]}),
         ("Players", "BubbleChat") => json!(false),
         ("Players", "ClassicChat") => json!(true),
         ("Player", "AutoJumpEnabled" | "CanLoadCharacterAppearance") => json!(true),

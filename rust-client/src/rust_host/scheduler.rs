@@ -1438,6 +1438,34 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
                 None,
                 Some(depth + 1),
             ),
+            // Roblox (checked): a running or normal thread may defer itself
+            // when no arguments are passed (`task.defer(coroutine.running())`
+            // then `coroutine.yield()`); it resumes at the end of the step if
+            // it is suspended by then and is dropped silently if it finished.
+            Value::Thread(thread)
+                if args.is_empty()
+                    && matches!(thread.status(), ThreadStatus::Running | ThreadStatus::Normal) =>
+            {
+                let scheduler = lua
+                    .app_data_ref::<SchedulerRef>()
+                    .ok_or_else(|| mlua::Error::RuntimeError("scheduler is not installed".into()))?
+                    .clone();
+                let mut state = scheduler.borrow_mut();
+                let key = thread_key(&thread);
+                if state.tasks.get(&key).is_some_and(|task| task.queued > 0) {
+                    return Err(mlua::Error::RuntimeError(
+                        "Cannot call task.defer on a thread that is already 'deferred' in the task library"
+                            .into(),
+                    ));
+                }
+                let policy = state
+                    .tasks
+                    .get(&key)
+                    .map(|task| task.policy)
+                    .unwrap_or_else(|| state.active_policy.unwrap_or_default());
+                state.enqueue(thread.clone(), args, None, policy, depth_u8(depth + 1))?;
+                Ok(thread)
+            }
             target => {
                 let thread = schedule(lua, target, args, "defer")?;
                 set_queued_depth(lua, &thread, depth + 1);

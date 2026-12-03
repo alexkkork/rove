@@ -44,6 +44,43 @@ impl ScaleState {
     pub(crate) fn remove(&mut self, id: &str) {
         self.caches.remove(id);
     }
+    fn cache_bytes(id: &str, cache: &ScaleCache) -> usize {
+        let mut bytes = id.len() + 128;
+        for (id, fields) in &cache.rows {
+            bytes = bytes.saturating_add(id.len() + 128);
+            for (key, entry) in fields {
+                bytes = bytes.saturating_add(key.len() + 256);
+                bytes = bytes.saturating_add(serde_json::to_vec(entry).map_or(usize::MAX / 4, |v| v.len()));
+            }
+        }
+        bytes
+    }
+    /// Roblox has no limit here, so over the budget the other models'
+    /// baselines are dropped, largest first (their next ScaleTo starts from
+    /// their current geometry), and only `keep` alone over budget errors.
+    fn trim_to_budget(&mut self, keep: Option<&str>) -> mlua::Result<()> {
+        let mut sizes: Vec<(String, usize)> = self
+            .caches
+            .iter()
+            .map(|(id, cache)| (id.clone(), Self::cache_bytes(id, cache)))
+            .collect();
+        let mut total: usize = sizes.iter().map(|(_, n)| *n).fold(0, usize::saturating_add);
+        if total <= CACHE_LIMIT {
+            return Ok(());
+        }
+        sizes.sort_by(|a, b| b.1.cmp(&a.1));
+        for (id, n) in sizes {
+            if total <= CACHE_LIMIT {
+                break;
+            }
+            if Some(id.as_str()) == keep {
+                continue;
+            }
+            self.caches.remove(&id);
+            total = total.saturating_sub(n);
+        }
+        self.check_budget()
+    }
     fn check_budget(&self) -> mlua::Result<()> {
         let mut bytes = 0usize;
         for (id, cache) in &self.caches {
@@ -144,7 +181,7 @@ pub(crate) fn clone_scale_state(
             state.caches.insert(new.clone(), Arc::new(copy));
         }
     }
-    state.check_budget()?;
+    state.trim_to_budget(None)?;
     Ok(state)
 }
 /// A model's `ScaleTo` scale, 1 when it has none (animation playback reads it).
@@ -751,7 +788,7 @@ fn apply(
         }
     }
     state.caches.insert(root.into(), Arc::new(cache));
-    state.check_budget()?;
+    state.trim_to_budget(Some(root))?;
     let command = if world::uses_actor_namespace(ctx) {
         if ids.len() > 4096 {
             return Err(err("Actor ScaleTo target limit exceeded"));

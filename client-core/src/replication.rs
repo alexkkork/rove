@@ -14,7 +14,15 @@ use std::sync::Arc;
 
 const MAX_PACKET: usize = 16 * 1024 * 1024;
 const MAX_PROPERTIES: usize = 100_000;
-const MAX_SHARED_BYTES: usize = 32 * 1024 * 1024;
+/// Logical shared-string bytes one packet may introduce. Packets are at most
+/// `MAX_PACKET` on the wire, so this only guards decompressed cache streams.
+const MAX_PACKET_SHARED_BYTES: usize = 64 * 1024 * 1024;
+/// Session bound on retained shared-string storage (zstd when that is smaller,
+/// paged to the private property file when large). A real client keeps every
+/// shared string the server sends for the whole session, so this is only a
+/// sanity bound that real games never approach; reaching it used to reject
+/// most of a big game's map (Blox Fruits needs far more than 32 MiB logical).
+const MAX_SESSION_SHARED_STORED_BYTES: usize = 1024 * 1024 * 1024;
 /// Multi-property creates at or above this estimated JSON size pack straight
 /// into `Arc<PackedProperties>` instead of keeping expanded `Map`s in `SessionDelta`.
 const COMPACT_CREATE_MIN_EAGER_BYTES: usize = 96;
@@ -218,6 +226,7 @@ pub struct ReplicationDecoder {
     shared: HashMap<[u8; 16], Arc<SharedPayload>>,
     shared_bytes: usize,
     shared_stored_bytes: usize,
+    max_shared_stored_bytes: usize,
     sequence: u64,
     generation: u64,
     pub preserve_remote_success_variants: bool,
@@ -234,6 +243,7 @@ impl ReplicationDecoder {
             shared: HashMap::new(),
             shared_bytes: 0,
             shared_stored_bytes: 0,
+            max_shared_stored_bytes: MAX_SESSION_SHARED_STORED_BYTES,
             sequence: 0,
             generation: 0,
             preserve_remote_success_variants: false,
@@ -411,14 +421,14 @@ impl ReplicationDecoder {
                 }
             } else if !in_committed {
                 additional = additional
-                    .checked_add(value.len())
+                    .checked_add(value.stored_bytes())
                     .ok_or_else(|| WireError::new("Shared-string memory limit exceeded"))?;
             }
         }
         if self
-            .shared_bytes
+            .shared_stored_bytes
             .checked_add(additional)
-            .filter(|n| *n <= MAX_SHARED_BYTES)
+            .filter(|n| *n <= self.max_shared_stored_bytes)
             .is_none()
         {
             return Err(WireError::new("Shared-string memory limit exceeded"));
@@ -778,11 +788,14 @@ impl ReplicationDecoder {
         if !decoder.pending_shared.is_empty() {
             return Err(WireError::new("Unresolved shared-string reference"));
         }
-        let staged_shared_bytes = decoder.shared_bytes;
+        let staged_shared_bytes = decoder
+            .shared_additions
+            .iter()
+            .fold(0usize, |total, (_, value)| total.saturating_add(value.stored_bytes()));
         if self
-            .shared_bytes
+            .shared_stored_bytes
             .checked_add(staged_shared_bytes)
-            .filter(|n| *n <= MAX_SHARED_BYTES)
+            .filter(|n| *n <= self.max_shared_stored_bytes)
             .is_none()
         {
             return Err(WireError::new(
@@ -1920,7 +1933,7 @@ impl PacketParser<'_> {
             if self
                 .shared_bytes
                 .checked_add(raw.len())
-                .filter(|n| *n <= MAX_SHARED_BYTES)
+                .filter(|n| *n <= MAX_PACKET_SHARED_BYTES)
                 .is_none()
             {
                 return Err(WireError::new("Packet shared-string memory limit exceeded"));
@@ -3571,12 +3584,14 @@ mod tests {
     }
 
     #[test]
-    fn compression_does_not_bypass_logical_shared_payload_limit() {
+    fn session_shared_strings_are_bounded_by_retained_bytes_not_logical_size() {
+        // A real client keeps every shared string for the session; compressible
+        // payloads only cost their retained (zstd) bytes against the bound.
         let mut decoder = ReplicationDecoder::new(schema(false));
-        let large = SharedPayload::from_raw(vec![0x33; MAX_SHARED_BYTES]);
+        let large = SharedPayload::from_raw(vec![0x33; 48 * 1024 * 1024]);
         assert!(large.is_compressed());
-        assert_eq!(large.len(), MAX_SHARED_BYTES);
         assert!(large.stored_bytes() < 1024 * 1024);
+        decoder.max_shared_stored_bytes = large.stored_bytes() + 8;
         let first = PacketTransaction {
             world_delta: json!({"version":1,"delta":true,"sequence":1,"actions":[]}),
             events: vec![],
@@ -3592,10 +3607,11 @@ mod tests {
             next_region: None,
         };
         decoder.commit(&first).unwrap();
-        assert_eq!(decoder.shared_string_payload_bytes(), MAX_SHARED_BYTES);
+        assert_eq!(decoder.shared_string_payload_bytes(), 48 * 1024 * 1024);
         assert_eq!(decoder.shared_string_stored_bytes(), large.stored_bytes());
 
-        let extra = SharedPayload::from_raw(vec![0x44]);
+        let extra = SharedPayload::from_raw((0..64u8).collect());
+        assert!(extra.stored_bytes() > 8);
         let rejected = PacketTransaction {
             world_delta: json!({"version":1,"delta":true,"sequence":2,"actions":[]}),
             events: vec![],
@@ -3612,9 +3628,9 @@ mod tests {
         };
         assert!(decoder.commit(&rejected).is_err());
         assert_eq!(decoder.shared_string_count(), 1);
-        assert_eq!(decoder.shared_string_payload_bytes(), MAX_SHARED_BYTES);
         assert_eq!(decoder.shared_string_stored_bytes(), large.stored_bytes());
         assert_eq!(decoder.sequence(), 1);
+        assert!(MAX_SESSION_SHARED_STORED_BYTES >= 1024 * 1024 * 1024);
     }
 
     #[test]

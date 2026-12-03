@@ -1423,15 +1423,14 @@ fn text_service_get_text_size(
     let frame = frame
         .borrow::<super::numeric::Vector2>()
         .map_err(|_| mlua::Error::RuntimeError("frameSize must be Vector2".into()))?;
-    if !frame.x.is_finite()
-        || !frame.y.is_finite()
-        || !(0.0..=32768.0).contains(&frame.x)
-        || !(0.0..=32768.0).contains(&frame.y)
-    {
-        return Err(mlua::Error::RuntimeError(
-            "frameSize must contain finite values in 0..32768".into(),
-        ));
-    }
+    // Roblox (checked): any frame is accepted; one that is not a positive
+    // finite width (math.huge, NaN, negative) does not wrap. Adopt Me
+    // measures its loading text with Vector2.new(1e999, 1e999).
+    let wrap_width = if frame.x.is_finite() && frame.x > 0.0 {
+        f64::from(frame.x).min(32768.0)
+    } else {
+        32768.0
+    };
     if zero_size {
         let vector = super::numeric::push_vector2(lua, 0.0, 0.0)?;
         return Ok(MultiValue::from_vec(vec![Value::UserData(vector)]));
@@ -1443,7 +1442,7 @@ fn text_service_get_text_size(
     let font = values::to_json(lua, &font_value)?;
     let request = json!({
         "request_id":1,"kind":"bounds","text":text.as_ref(),"size":size,
-        "width":frame.x,"font":font.get("$font").cloned().ok_or_else(|| mlua::Error::RuntimeError("invalid font descriptor".into()))?
+        "width":wrap_width,"font":font.get("$font").cloned().ok_or_else(|| mlua::Error::RuntimeError("invalid font descriptor".into()))?
     });
     let raw = serde_json::to_vec(&request).map_err(mlua::Error::external)?;
     let bounds = crate::engine_text_measure::measure(&raw).map_err(mlua::Error::RuntimeError)?;

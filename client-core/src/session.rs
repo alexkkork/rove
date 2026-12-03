@@ -100,17 +100,28 @@ impl SessionDelta {
     }
 
     fn estimated_bytes(&self) -> usize {
-        // Reserve for eager readers too, without expanding all values at once.
-        self.shared
-            .iter()
-            .fold(estimate_value(&self.compact).saturating_add(self.creates.iter().map(|binding| binding.eager_bytes.saturating_add(binding.properties.stored_bytes())).sum::<usize>()), |bytes, binding| {
+        // Bindings share their payload `Arc`s (one per distinct shared string,
+        // also held by the decoder's session table), so charge each distinct
+        // payload's retained bytes once. Charging every binding for the payload
+        // plus a twice-logical-size eager reserve made one Blox Fruits record
+        // "need" 380 MB when the packet itself was at most 16 MiB.
+        let base = estimate_value(&self.compact).saturating_add(
+            self.creates
+                .iter()
+                .map(|binding| binding.eager_bytes.saturating_add(binding.properties.stored_bytes()))
+                .sum::<usize>(),
+        );
+        let mut seen = std::collections::HashSet::with_capacity(self.shared.len());
+        self.shared.iter().fold(base, |bytes, binding| {
+            let bytes = bytes
+                .saturating_add(size_of::<crate::packed_properties::CompactSharedProperty>())
+                .saturating_add(binding.property.len());
+            if seen.insert(Arc::as_ptr(&binding.payload)) {
+                bytes.saturating_add(binding.payload.stored_bytes())
+            } else {
                 bytes
-                    .saturating_add(size_of::<crate::packed_properties::CompactSharedProperty>())
-                    .saturating_add(binding.property.len())
-                    .saturating_add(binding.payload.stored_bytes())
-                    .saturating_add(binding.payload.len().saturating_mul(2))
-                    .saturating_add(128)
-            })
+            }
+        })
     }
 }
 

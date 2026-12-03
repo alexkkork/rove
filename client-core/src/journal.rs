@@ -97,10 +97,6 @@ pub enum JournalError {
         previous: u64,
         requested: u64,
     },
-    RecordTooLarge {
-        required_bytes: usize,
-        max_bytes: usize,
-    },
     Backpressure {
         records: usize,
         accounted_bytes: usize,
@@ -134,10 +130,6 @@ impl fmt::Display for JournalError {
             Self::SequenceNotIncreasing { previous, requested } => write!(
                 f,
                 "journal sequence {requested} does not follow {previous}"
-            ),
-            Self::RecordTooLarge { required_bytes, max_bytes } => write!(
-                f,
-                "journal record requires {required_bytes} bytes, above {max_bytes}-byte limit"
             ),
             Self::Backpressure { records, accounted_bytes } => write!(
                 f,
@@ -268,13 +260,10 @@ impl<T> ReplayJournal<T> {
                 });
             }
         }
-        if accounted_bytes > self.max_bytes {
-            fail!(JournalError::RecordTooLarge {
-                required_bytes: accounted_bytes,
-                max_bytes: self.max_bytes,
-            });
-        }
-
+        // A record above the whole byte budget is still accepted once nothing
+        // older is retained: it already exists in memory, so refusing it would
+        // only drop a valid server packet (Adopt Me / Blox Fruits map loads).
+        // The journal then holds just that record until it is acknowledged.
         self.prune_acknowledged();
         loop {
             let new_total = match self.accounted_bytes.checked_add(accounted_bytes) {
@@ -554,6 +543,25 @@ mod tests {
     }
 
     #[test]
+    fn oversized_record_is_accepted_alone_and_backpressures_behind_unread_data() {
+        let mut journal = ReplayJournal::with_limits(4, 256).unwrap();
+        let reader = journal.retain(0).unwrap();
+        journal.append(1, 1_u8, 1).unwrap();
+        assert!(matches!(
+            journal.append(2, 2_u8, 10_000),
+            Err(JournalError::Backpressure { records: 1, .. })
+        ));
+        journal.acknowledge(reader, 1).unwrap();
+        journal.append(2, 2_u8, 10_000).unwrap();
+        assert_eq!(journal.stats().records, 1);
+        assert_eq!(journal.read_after(reader, 1, 8).unwrap()[0].sequence, 2);
+        journal.acknowledge(reader, 2).unwrap();
+        journal.append(3, 3_u8, 1).unwrap();
+        assert_eq!(journal.stats().records, 1);
+        assert!(journal.stats().accounted_bytes <= 256);
+    }
+
+    #[test]
     fn readers_are_journal_scoped_and_acknowledgments_are_validated() {
         let mut first = ReplayJournal::<()>::with_limits(3, 1024).unwrap();
         let second = ReplayJournal::<()>::with_limits(3, 1024).unwrap();
@@ -581,11 +589,11 @@ mod tests {
     }
 
     #[test]
-    fn overflow_and_oversized_record_fail_without_advancing_sequence() {
+    fn overflow_fails_without_advancing_sequence() {
         let mut journal = ReplayJournal::with_limits(2, 128).unwrap();
         assert!(matches!(
             journal.append(1, 0_u8, usize::MAX),
-            Err(JournalError::AccountingOverflow) | Err(JournalError::RecordTooLarge { .. })
+            Err(JournalError::AccountingOverflow)
         ));
         journal.append(1, 0_u8, 1).unwrap();
         assert!(matches!(

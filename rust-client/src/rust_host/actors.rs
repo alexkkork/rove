@@ -909,7 +909,7 @@ fn encode_value(
         Value::Table(table) => {
             let identity = table.to_pointer() as usize;
             if !ancestors.insert(identity) {
-                return Err(error("cyclic Actor message tables are unsupported"));
+                return Err(error("tables cannot be cyclic"));
             }
             let mut entries = Vec::new();
             for pair in table.clone().pairs::<Value, Value>() {
@@ -972,9 +972,10 @@ fn encode_value(
             }
             values::to_json(lua, &Value::UserData(userdata.clone()))
         }
-        Value::Function(_) | Value::Thread(_) => {
-            Err(error("Actor messages cannot copy functions or threads"))
-        }
+        // Roblox (checked): SendMessage with a function or thread, alone or in a
+        // table, doesn't error; it can't cross VMs, so it arrives as nil (the same
+        // as Rove's cross-VM firesignal). PS99 sends tables holding callbacks.
+        Value::Function(_) | Value::Thread(_) => Ok(Json::Null),
         _ => values::to_json(lua, value),
     }
 }

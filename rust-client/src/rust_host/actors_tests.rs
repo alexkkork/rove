@@ -179,14 +179,16 @@ fn actor_status_reports_its_vm_generation_and_real_integrity_counters() {
 }
 
 #[test]
-fn messages_reject_functions_cycles_and_parallel_binding() {
+fn messages_accept_functions_reject_cycles_and_parallel_binding() {
     let (root, world, pool) = setup();
     ensure_actor(&root, &world, &pool, "worker").unwrap();
     let function_result: bool = root
         .load("local a=workspace:FindFirstChild('worker'); local ok=pcall(function() a:SendMessage('x',function() end) end); return ok")
         .eval()
         .unwrap();
-    assert!(!function_result);
+    // Roblox (checked): a function argument is accepted (it can't cross VMs
+    // and arrives as nil); only cyclic tables are refused.
+    assert!(function_result);
     let cycle_result: bool = root
         .load("local a=workspace:FindFirstChild('worker'); local t={}; t.self=t; local ok=pcall(function() a:SendMessage('x',t) end); return ok")
         .eval()

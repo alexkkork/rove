@@ -330,6 +330,10 @@ struct LayoutScratch {
     boxes: HashMap<Arc<str>, Box2>,
     auto_boxes_pool: Vec<HashMap<Arc<str>, Box2>>,
     visiting: Vec<Arc<str>>,
+    /// The current guess for each AutomaticSize object being measured: a
+    /// layout that asks for that object's box mid-measurement gets this guess
+    /// instead of a cycle error (Roblox lays out against the current size).
+    provisional: HashMap<Arc<str>, Box2>,
     props: HashMap<Arc<str>, GuiObjectLayoutProps>,
     modifiers: HashMap<Arc<str>, NodeModifiers>,
     gui_children_arena: Vec<Arc<str>>,
@@ -360,6 +364,7 @@ impl LayoutScratch {
             self.auto_boxes_pool.truncate(4);
         }
         self.visiting.clear();
+        self.provisional.clear();
         if self.visiting.capacity() > MAX_DEPTH * 2 {
             self.visiting.shrink_to(MAX_DEPTH);
         }
@@ -1575,7 +1580,19 @@ fn box_for_scratch(
     } else if let Some(b) = scratch.boxes.get(id) {
         return Ok(*b);
     }
-    if depth > MAX_DEPTH || scratch.visiting.iter().any(|v| v.as_ref() == id) {
+    if depth <= MAX_DEPTH && scratch.visiting.iter().any(|v| v.as_ref() == id) {
+        if let Some(b) = scratch.provisional.get(id) {
+            return Ok(*b);
+        }
+    }
+    // Inside an AutomaticSize measurement (an override map holds the measured
+    // ancestor's guess) a node that started this measurement is measured again
+    // against that guess: reading a child's size sizes its AutomaticSize
+    // parent, which measures the child. Its parent resolves from the map, so
+    // one re-entry can't recurse further.
+    let visits = scratch.visiting.iter().filter(|v| v.as_ref() == id).count();
+    let reentry_ok = override_boxes.is_some() && visits == 1;
+    if depth > MAX_DEPTH || (visits > 0 && !reentry_ok) {
         return Err("GUI ancestry cycle or depth limit".into());
     }
     let shared_id = shared_id_for(ctx, id);
@@ -1910,6 +1927,7 @@ fn automatic_size(
                 - anchor[1] * candidate.h;
             local.clear();
             local.insert(Arc::clone(shared_id), candidate);
+            scratch.provisional.insert(Arc::clone(shared_id), candidate);
             let mut area = candidate;
             let mut padding = [0.; 4];
             if let Some(ref component) = own_padding_id {
@@ -1993,6 +2011,7 @@ fn automatic_size(
     })();
     local.clear();
     scratch.auto_boxes_pool.push(local);
+    scratch.provisional.remove(shared_id.as_ref());
     result
 }
 

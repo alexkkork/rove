@@ -1059,3 +1059,35 @@ fn runtime_executor_globals_are_marked_isolated_from_getrenv_and_excluded_from_f
         .expect("Actor VM executor global marking, getrenv isolation, and filtergc exclusion");
     assert!(actor_ok);
 }
+
+#[test]
+fn a_running_thread_may_defer_itself_without_arguments() {
+    // Roblox (checked on a server): `task.defer(coroutine.running())` then a
+    // yield resumes the thread later; with arguments, or a second defer while
+    // queued, it errors; a thread that returns before the defer is dropped.
+    let (lua, scheduler) = runtime();
+    lua.load(
+        r##"
+        log = {}
+        local t = coroutine.create(function()
+            local ok = pcall(task.defer, coroutine.running())
+            local ok2, e2 = pcall(task.defer, coroutine.running())
+            local ok3, e3 = pcall(task.defer, coroutine.running(), 1)
+            table.insert(log, tostring(ok) .. "|" .. tostring(e2) .. "|" .. tostring(e3))
+            local n = select("#", coroutine.yield())
+            table.insert(log, "resumed " .. n)
+        end)
+        coroutine.resume(t)
+        local done = coroutine.create(function() task.defer(coroutine.running()) end)
+        coroutine.resume(done)
+    "##,
+    )
+    .exec()
+    .unwrap();
+    let report = scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(10));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        lua.load("return table.concat(log, ';')").eval::<String>().unwrap(),
+        "true|Cannot call task.defer on a thread that is already 'deferred' in the task library|cannot defer non-suspended coroutine with arguments;resumed 0"
+    );
+}

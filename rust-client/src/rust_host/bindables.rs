@@ -121,10 +121,30 @@ fn set_on_invoke(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> Result<bo
             state.borrow_mut().callbacks.remove(&key);
             return Ok(true);
         }
-        _ => {
-            return Err(mlua::Error::RuntimeError(
-                "OnInvoke must be a function or nil".into(),
-            ))
+        // Roblox (checked) accepts any value here, a callable table or even a
+        // number; invoking a non-function then fails. Wrap it so Invoke calls
+        // it the way Luau would.
+        other => {
+            let target = other.clone();
+            lua.create_function(move |lua, args: mlua::MultiValue| {
+                match &target {
+                    Value::Table(t) => {
+                        let call: Option<mlua::Function> = t
+                            .metatable()
+                            .and_then(|m| m.raw_get::<Option<mlua::Function>>("__call").ok().flatten());
+                        match call {
+                            Some(f) => {
+                                let mut full = vec![target.clone()];
+                                full.extend(args);
+                                f.call::<mlua::MultiValue>(mlua::MultiValue::from_vec(full))
+                            }
+                            None => Err(mlua::Error::RuntimeError("attempt to call a table value".into())),
+                        }
+                    }
+                    other => Err(mlua::Error::RuntimeError(format!("attempt to call a {} value", other.type_name()))),
+                }
+                .map(|v| { let _ = lua; v })
+            })?
         }
     };
     prune_inactive_callers(lua);

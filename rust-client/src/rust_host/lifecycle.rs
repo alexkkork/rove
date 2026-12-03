@@ -1543,7 +1543,11 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
             if not result[1] then error(result[2] or 'ModuleScript failed', 2) end\n\
             return result[2]\n\
         end end"
-    ).eval()?;
+    )
+    // Roblox's require is native: no frame of this glue may show in a
+    // traceback (it printed "src/rust_host/lifecycle.rs:<line>:4" before).
+    .set_name("=[C]")
+    .eval()?;
     globals.set("require", require_factory.call::<Function>(begin_require)?)?;
 
     let weak_world = Rc::downgrade(ctx);
@@ -1888,6 +1892,25 @@ fn install_builtins(
             .map(|x| x.as_str().unwrap().to_owned())
             .collect();
         if overridden.contains(&path[0]) {
+            // The server's default PlayerModule tree reaches StarterPlayerScripts
+            // without bytecode for its stock modules (a real client has them built
+            // in), so a copied stock module with no code runs the pinned builtin at
+            // the same path. Forked modules that carry code keep it (MM2's
+            // CameraModule). Adopt Me: PlayerScriptsLoader's require(PlayerModule)
+            // failed with "Module code did not return exactly one value".
+            let existing = path.iter().try_fold(target.to_owned(), |parent, name| {
+                find_named_child(ctx, &parent, name)
+            });
+            if let Some(existing) = existing {
+                let class = entry["class_name"].as_str().unwrap_or_default();
+                if world::is_a(ctx, &existing, class)
+                    && source_item(&state.borrow(), ctx, &existing).is_err()
+                {
+                    let mut guard = state.borrow_mut();
+                    guard.builtin_sources.insert(existing, entry.clone());
+                    guard.bump_revision();
+                }
+            }
             continue;
         }
         for index in 0..path.len() {
