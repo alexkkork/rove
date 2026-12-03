@@ -155,6 +155,8 @@ fn malformed_and_oversized_runs_do_not_reach_the_shaper() {
     assert!(backend.bounds(&req).is_err());
     assert!(backend.bounds(&request(&"x".repeat(4097), 0.0)).is_err());
     let mut req = request("x", 0.0);
-    req["runs"] = json!([{ "text":"x", "style":{"size":1001} }]);
+    // Sizes above 1000 measure (GetTextSize on Roblox, checked); the shaper
+    // still refuses absurd ones.
+    req["runs"] = json!([{ "text":"x", "style":{"size":100001} }]);
     assert!(backend.bounds(&req).is_err());
 }

@@ -508,7 +508,7 @@ fn localization_service_returns_a_translator_and_passes_text_through() {
         .load(r#"
             local ls = game:GetService('LocalizationService')
             local t = ls:GetTranslatorForPlayer(nil)
-            return t.ClassName, t:Translate('hello')
+            return t.ClassName, t:Translate(game, 'hello')
         "#)
         .eval()
         .unwrap();

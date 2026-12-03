@@ -125,7 +125,10 @@ pub(crate) fn display_update(root: &Map<String, Json>) -> Result<Option<Json>, S
 }
 
 fn camera(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
-    if !world::is_a(ctx, id, "Camera") || !ctx.borrow().nodes.is_live(id) {
+    // Roblox (checked): a destroyed Camera still projects, casts rays and takes
+    // CFrame writes from its last CFrame (Doors calls these every frame on a
+    // camera it has destroyed). Only a non-Camera is an error.
+    if !world::is_a(ctx, id, "Camera") || !ctx.borrow().nodes.contains_key(id) {
         return Err(error("camera operation requires a live Camera"));
     }
     Ok(())
@@ -353,7 +356,9 @@ fn update_surface(ctx: &WorldRef, supplied_fov: &[&str]) -> mlua::Result<Vec<(St
     let (Some(id), Some(next)) = (current, display.filter(|d| d.attached())) else {
         return Ok(vec![]);
     };
-    if camera(ctx, &id).is_err() {
+    // The engine's own display bookkeeping is for live cameras only (scripts
+    // may still use a destroyed one, see `camera`).
+    if camera(ctx, &id).is_err() || !ctx.borrow().nodes.is_live(&id) {
         return Ok(vec![]);
     }
     let before = surface(ctx, &id);
@@ -509,7 +514,7 @@ fn publish_observed(
     already_reported: impl Fn(&str, &str) -> bool,
 ) -> mlua::Result<()> {
     for (id, old, old_fov) in before.cameras {
-        if camera(ctx, &id).is_err() {
+        if camera(ctx, &id).is_err() || !ctx.borrow().nodes.is_live(&id) {
             continue;
         }
         let next = surface(ctx, &id);
@@ -923,9 +928,22 @@ fn bool_prop_or(ctx: &WorldRef, id: &str, key: &str, default: bool) -> bool {
 }
 
 fn set_camera_cframe(lua: &Lua, ctx: &WorldRef, id: &str, cf: CFrameValue) -> mlua::Result<()> {
+    // Roblox (checked): a NaN, infinite or huge (beyond f32) Camera.CFrame write
+    // is ignored without an error; the camera keeps its previous CFrame (Bee
+    // Swarm sets one every frame while a target is missing).
+    if cf.position.iter().chain(&cf.rotation).any(|v| !v.is_finite() || v.abs() > f32::MAX as f64) {
+        return Ok(());
+    }
     validate_frame(&cf)?;
     let ud = Value::UserData(lua.create_userdata(cf)?);
     let encoded = values::to_json(lua, &ud)?;
+    // A destroyed camera still takes the write (Roblox, checked), but it is out
+    // of the world: store it directly instead of as a live pose change.
+    if !ctx.borrow().nodes.is_live(id) {
+        world::set_engine_property(ctx, id, "CFrame", encoded.clone(), None)?;
+        world::set_engine_property(ctx, id, "CoordinateFrame", encoded, None)?;
+        return Ok(());
+    }
     let changes = world::apply_pose_batch(
         ctx,
         &[world::PoseWrite {

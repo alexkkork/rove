@@ -6585,6 +6585,33 @@ fn local_service_supported(class: &str) -> bool {
 
 /// Return the stable client-owned local service Instance, creating it only for
 /// the pinned list of services that the legacy runtime supplies locally.
+/// Services the server fills with content (StarterPlayer and friends, and
+/// Lighting's sky and post effects, SoundService's sound groups, Chat and
+/// LocalizationService tables): a real client only has the server's instance,
+/// so GetService, FindService and game.<Name> must give that one, not a copy
+/// Rove made before it arrived (Work at a Pizza Place: game.Lighting.Blur
+/// failed because GetService returned an empty local Lighting while the
+/// server's Lighting held 22 effects).
+pub(crate) fn prefers_replicated_service(class: &str) -> bool {
+    matches!(
+        class,
+        "StarterPlayer" | "StarterPack" | "StarterGui" | "Teams" | "ReplicatedFirst" | "JointsService"
+            | "MaterialService" | "Lighting" | "SoundService" | "LocalizationService" | "Chat"
+            | "TextChatService"
+    )
+}
+
+/// The server's live instance of service `class` under the DataModel, if any.
+pub(crate) fn replicated_service_id(world: &World, class: &str) -> Option<String> {
+    let game_id = world.nodes.first_live_id_of_class("DataModel")?;
+    world
+        .nodes
+        .matching_class_ids(|node_class| node_class == class)
+        .filter(|id| world.nodes.is_live(id) && world.nodes.server_owned(id) == Some(true))
+        .find(|id| world.nodes.parent(id).flatten().as_deref() == Some(game_id.as_str()))
+        .map(str::to_owned)
+}
+
 pub fn ensure_client_service(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Result<Value> {
     if !local_service_supported(class) {
         return Err(mlua::Error::RuntimeError(format!(
@@ -6606,10 +6633,7 @@ pub fn ensure_client_service(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Re
         // the local node the engine fires events on. Plain containers that
         // the server replicates (StarterPlayer and friends) are the server's
         // instance on a real client, so prefer that over a local copy.
-        let container = matches!(
-            class,
-            "StarterPlayer" | "StarterPack" | "StarterGui" | "Teams" | "ReplicatedFirst" | "JointsService" | "MaterialService"
-        );
+        let container = prefers_replicated_service(class);
         let local = candidates.iter().find(|id| world.nodes.server_owned(id) == Some(false));
         let replicated = candidates.iter().find(|id| {
             world.nodes.server_owned(id) == Some(true)
@@ -9904,7 +9928,11 @@ fn get_service_member(lua: &Lua, this: &InstanceHandle, name: String) -> mlua::R
             receiver_class,
             game_id.as_deref() == Some(&*this.id),
             is_settings,
-            world.services.get(&name).cloned(),
+            if prefers_replicated_service(&name) {
+                replicated_service_id(&world, &name).or_else(|| world.services.get(&name).cloned())
+            } else {
+                world.services.get(&name).cloned()
+            },
         )
     };
     if receiver_is_settings {
@@ -9967,7 +9995,11 @@ fn find_service_member(lua: &Lua, this: &InstanceHandle, name: String) -> mlua::
         })?;
         let is_settings = receiver_class == "UserSettings";
         let game_id = world.nodes.first_live_id_of_class("DataModel");
-        let mapped = world.services.get(&name).cloned();
+        let mapped = if prefers_replicated_service(&name) {
+            replicated_service_id(&world, &name).or_else(|| world.services.get(&name).cloned())
+        } else {
+            world.services.get(&name).cloned()
+        };
         let local_id = if mapped.is_none() && local_service_supported(&name) {
             world.node_order.iter().find_map(|id| {
                 let id_str: &str = id.as_ref();

@@ -314,7 +314,9 @@ impl LocalTextBackend {
             return Err("Invalid text measurement parameters".into());
         }
         let base_size = finite_number(request.get("size"))
-            .filter(|n| (1.0..=1000.0).contains(n))
+            // TextService:GetTextSize measures any positive size on Roblox
+            // (2000 works); metrics scale linearly, so a high bound is cheap.
+            .filter(|n| *n > 0.0 && *n <= 100_000.0)
             .ok_or("Invalid text measurement parameters")?;
         // GUI TextScaled scales the entire styled line, including explicit
         // rich-text sizes. Keep original run sizes intact until shaping.
@@ -624,7 +626,7 @@ impl LocalTextBackend {
                 Some(v) => finite_number(Some(v)).ok_or("Invalid text run size scale")?,
                 None => 1.0,
             };
-            if !(1.0..=1000.0).contains(&run_size) || !(0.5..=1.0).contains(&scale) {
+            if !(run_size > 0.0 && run_size <= 100_000.0) || !(0.5..=1.0).contains(&scale) {
                 return Err("Invalid text run size".into());
             }
             let effective_size = run_size * scale * layout_scale;

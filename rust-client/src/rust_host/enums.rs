@@ -1294,6 +1294,9 @@ fn enum_alias<'a>(enum_name: &str, item_name: &'a str) -> &'a str {
         ("KeyCode", "Unknown") => "None",
         ("RaycastFilterType", "Blacklist") => "Exclude",
         ("RaycastFilterType", "Whitelist") => "Include",
+        // Roblox (checked): ContextActionPriority.Default is Medium (2000),
+        // though GetEnumItems doesn't list it. Tower of Hell uses it.
+        ("ContextActionPriority", "Default") => "Medium",
         _ => item_name,
     }
 }

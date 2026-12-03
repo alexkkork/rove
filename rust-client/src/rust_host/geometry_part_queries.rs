@@ -817,16 +817,9 @@ fn get_parts(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
 
     validate_root(ctx, root, "spatial query")?;
     let id = source_id(ctx, &arg0)?;
-    {
-        let w = ctx.borrow();
-        let mut root_memo = HashMap::new();
-        root_memo.insert(root.to_owned(), true);
-        if !in_root_fast(&w, &id, root, &mut root_memo, &mut 0)? {
-            return Err(err(
-                "GetPartsInPart source must belong to the queried WorldRoot",
-            ));
-        }
-    }
+    // Roblox (checked): the source part may be anywhere (unparented, in
+    // ReplicatedStorage): only its shape and CFrame are used, and the query
+    // still returns the overlapping parts in this WorldRoot.
     let (filter, max_parts, tolerance) = params(ctx, arg1.as_ref(), true)?;
     let mut work = 0;
     let source = Body::load(ctx, &id, None, None, &mut work)?;

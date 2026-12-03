@@ -528,7 +528,7 @@ fn validate_bounds_request(value: &Value) -> Result<(), &'static str> {
         .and_then(Value::as_f64)
         .ok_or("Invalid text measurement parameters")?;
     if !size.is_finite()
-        || !(1.0..=1000.0).contains(&size)
+        || !(size > 0.0 && size <= 100_000.0)
         || !width.is_finite()
         || !(0.0..=32768.0).contains(&width)
     {

@@ -853,9 +853,8 @@ fn read_tags(ctx: &WorldRef, id: &str) -> mlua::Result<Vec<String>> {
             "tag target is not in this world".into(),
         ));
     }
-    if !world.nodes.is_live(id) {
-        return Err(mlua::Error::RuntimeError("tag target is destroyed".into()));
-    }
+    // Roblox (checked): tags still work on a destroyed instance (AddTag,
+    // HasTag, RemoveTag, GetTags all succeed), so no "destroyed" error here.
     if !node_tags_known(&world, id) {
         return Err(mlua::Error::RuntimeError(
             "CollectionService tag state is unknown for this instance".into(),
@@ -1385,11 +1384,9 @@ fn text_service_get_text_size(
             ))
         }
     };
-    if !size.is_finite() || !(1.0..=1000.0).contains(&size) || size.fract() != 0.0 {
-        return Err(mlua::Error::RuntimeError(
-            "fontSize must be an integer in 1..1000".into(),
-        ));
-    }
+    // Roblox (checked): any size measures. 14.5 works, sizes over 1000 work,
+    // and 0, negative or non-finite sizes measure 0, 0 (no error).
+    let zero_size = !size.is_finite() || size <= 0.0;
     let Value::UserData(frame) = &args[3] else {
         return Err(mlua::Error::RuntimeError(
             "frameSize must be Vector2".into(),
@@ -1407,6 +1404,11 @@ fn text_service_get_text_size(
             "frameSize must contain finite values in 0..32768".into(),
         ));
     }
+    if zero_size {
+        let vector = super::numeric::push_vector2(lua, 0.0, 0.0)?;
+        return Ok(MultiValue::from_vec(vec![Value::UserData(vector)]));
+    }
+    let size = size.min(100_000.0);
     let font_table: mlua::Table = lua.globals().get("Font")?;
     let from_enum: mlua::Function = font_table.get("fromEnum")?;
     let font_value: Value = from_enum.call(args[2].clone())?;
@@ -2071,6 +2073,121 @@ fn players_thumbnail(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> m
     ]))
 }
 
+/// TeleportService:GetArrivingTeleportGui(): the gui a teleport brought along
+/// (Roblox, checked: nil when the player didn't arrive by teleport).
+fn tp_get_arriving_gui(_: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::Result<MultiValue> {
+    Ok(MultiValue::from_vec(vec![Value::Nil]))
+}
+
+/// A LocalizationTable's entries as Roblox's GetEntries shape ({Key, Source,
+/// Context, Example, Values}): what SetEntries stored, else the server's
+/// `Contents` JSON (lower-case keys).
+fn localization_entries(ctx: &WorldRef, id: &str) -> Vec<Json> {
+    if let Some(Json::Array(list)) = world::stored_property(ctx, id, "__LocalizationEntries") {
+        return list;
+    }
+    let contents = world::get_property(ctx, id, "Contents").ok();
+    let parsed = contents
+        .as_ref()
+        .and_then(Json::as_str)
+        .and_then(|text| serde_json::from_str::<Json>(text).ok());
+    let Some(Json::Array(raw)) = parsed else { return Vec::new() };
+    raw.into_iter()
+        .filter_map(|e| {
+            let o = e.as_object()?;
+            let pick = |a: &str, b: &str| o.get(a).or_else(|| o.get(b)).cloned().unwrap_or(json!(""));
+            Some(json!({
+                "Key": pick("key", "Key"), "Source": pick("source", "Source"),
+                "Context": pick("context", "Context"), "Example": pick("examples", "Example"),
+                "Values": o.get("values").or_else(|| o.get("Values")).cloned().unwrap_or(json!({})),
+            }))
+        })
+        .collect()
+}
+
+fn translator_locale(ctx: &WorldRef, id: &str) -> String {
+    world::get_property(ctx, id, "LocaleId")
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "en-us".into())
+}
+
+/// The tables a Translator reads: its own LocalizationTable (GetTranslator),
+/// else every LocalizationTable under LocalizationService.
+fn translator_tables(ctx: &WorldRef, id: &str) -> Vec<String> {
+    if let Some(table) = world::stored_property(ctx, id, "__LocalizationTable")
+        .and_then(|v| v.as_str().map(str::to_owned))
+    {
+        return vec![table];
+    }
+    let world = ctx.borrow();
+    let Some(service) = world.nodes.ids().find(|n| world.nodes.class_name(n) == Some("LocalizationService")).map(str::to_owned) else {
+        return Vec::new();
+    };
+    world
+        .nodes
+        .ids()
+        .filter(|n| world.nodes.class_name(n) == Some("LocalizationTable") && world.nodes.is_live(n))
+        .filter(|n| {
+            let mut cur = world.nodes.parent(n).flatten();
+            while let Some(p) = cur {
+                if p == service { return true; }
+                cur = world.nodes.parent(&p).flatten();
+            }
+            false
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The entry's text for `locale`: its translation, or its Source for the
+/// table's source locale (or a missing translation).
+fn localized_value(ctx: &WorldRef, table: &str, entry: &Json, locale: &str) -> Option<String> {
+    let source_locale = world::get_property(ctx, table, "SourceLocaleId")
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_lowercase))
+        .unwrap_or_else(|| "en-us".into());
+    let source = entry.get("Source").and_then(Json::as_str).map(str::to_owned);
+    if locale.to_lowercase() == source_locale {
+        return source;
+    }
+    entry
+        .get("Values")
+        .and_then(|v| v.get(locale).or_else(|| v.get(locale.to_lowercase().as_str())))
+        .and_then(Json::as_str)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .or(source)
+}
+
+/// FormatByKey's `{name}` and `{1}` placeholders.
+fn fill_placeholders(template: &str, args: &Json) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else {
+            out.push_str(&rest[open..]);
+            return out;
+        };
+        let name = &after[..close];
+        let value = match args {
+            Json::Object(map) => map.get(name).cloned(),
+            Json::Array(list) => name.parse::<usize>().ok().and_then(|i| list.get(i.wrapping_sub(1)).cloned()),
+            _ => None,
+        };
+        match value {
+            Some(Json::String(t)) => out.push_str(&t),
+            Some(v) if !v.is_null() => out.push_str(&v.to_string()),
+            _ => { out.push('{'); out.push_str(name); out.push('}'); }
+        }
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// LocalizationService + Translator. Without downloaded translations every
 /// Translate/FormatByKey passes the source text straight through, which is
 /// what the engine does when no localization table matches.
@@ -2107,14 +2224,121 @@ fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: Mu
             out.push_back(Value::Boolean(false));
         }
         ("LocalizationService", "SetRobloxLocaleId" | "StartTextScraper") => {}
-        ("Translator", "Translate" | "FormatByKey") => {
-            if kind == "Translate" {
-                out.push_back(values.first().cloned().unwrap_or(Value::Nil));
-            } else {
-                // FormatByKey(key, args) returns the key when no table matches.
-                out.push_back(values.first().cloned().unwrap_or(Value::Nil));
+        // Roblox (checked): Translate(context, text) returns the matching
+        // entry's value for the translator's locale, or the text unchanged;
+        // FormatByKey(key, args) fills {name} / {1} from args and errors with
+        // "Key <k> not found for locale <l>" when no table has the key.
+        ("Translator", "Translate") => {
+            // Translate(context, text); a lone string is taken as the text.
+            let text = match (values.first(), values.get(1)) {
+                (Some(first @ Value::String(_)), None) => first.clone(),
+                (_, second) => second.cloned().unwrap_or(Value::Nil),
+            };
+            let Value::String(source) = &text else {
+                out.push_back(text);
+                return Ok(out);
+            };
+            let source = source.to_str()?.to_string();
+            let locale = translator_locale(ctx, id);
+            let mut result = None;
+            for table in translator_tables(ctx, id) {
+                if let Some(entry) = localization_entries(ctx, &table)
+                    .into_iter()
+                    .find(|e| e.get("Source").and_then(Json::as_str) == Some(source.as_str()))
+                {
+                    result = localized_value(ctx, &table, &entry, &locale);
+                    break;
+                }
             }
-            out.push_back(values.first().cloned().unwrap_or(Value::Nil));
+            out.push_back(Value::String(lua.create_string(result.unwrap_or(source))?));
+        }
+        ("Translator", "FormatByKey") => {
+            let key = match values.first() {
+                Some(Value::String(k)) => k.to_str()?.to_string(),
+                Some(other) => values::to_json(lua, other)?.to_string(),
+                None => return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into())),
+            };
+            let locale = translator_locale(ctx, id);
+            let mut template = None;
+            for table in translator_tables(ctx, id) {
+                if let Some(entry) = localization_entries(ctx, &table)
+                    .into_iter()
+                    .find(|e| e.get("Key").and_then(Json::as_str) == Some(key.as_str()))
+                {
+                    template = localized_value(ctx, &table, &entry, &locale);
+                    if template.is_some() {
+                        break;
+                    }
+                }
+            }
+            let Some(template) = template else {
+                return Err(mlua::Error::RuntimeError(format!("Key {key} not found for locale {locale}")));
+            };
+            let args = match values.get(1) {
+                Some(v @ Value::Table(_)) => values::to_json(lua, v)?,
+                _ => Json::Null,
+            };
+            out.push_back(Value::String(lua.create_string(fill_placeholders(&template, &args))?));
+        }
+        ("LocalizationService", "GetTranslatorForLocaleAsync") => {
+            let locale = values.first().map(|v| match v {
+                Value::String(s) => s.to_str().map(|s| s.to_string()).unwrap_or_default(),
+                other => values::to_json(lua, other).map(|j| j.to_string()).unwrap_or_default(),
+            }).unwrap_or_default();
+            let translator = world::create_internal_node(
+                lua, ctx, "Translator", None,
+                serde_json::Map::from_iter([("LocaleId".to_owned(), json!(locale))]),
+            )?;
+            out.push_back(translator);
+        }
+        ("LocalizationTable", "GetEntries") => {
+            out.push_back(values::from_json(lua, &Json::Array(localization_entries(ctx, id)))?);
+        }
+        ("LocalizationTable", "SetEntries") => {
+            let Some(Value::Table(entries)) = values.first() else {
+                return Err(mlua::Error::RuntimeError("Unable to cast value to Array".into()));
+            };
+            let mut list = Vec::new();
+            for entry in entries.clone().sequence_values::<Value>() {
+                let Value::Table(entry) = entry? else {
+                    return Err(mlua::Error::RuntimeError("Unable to cast value to Dictionary".into()));
+                };
+                let text = |key: &str| -> mlua::Result<Json> {
+                    Ok(match entry.raw_get::<Value>(key)? {
+                        Value::String(t) => json!(t.to_str()?.to_string()),
+                        _ => json!(""),
+                    })
+                };
+                let mut translations = serde_json::Map::new();
+                if let Value::Table(vals) = entry.raw_get::<Value>("Values")? {
+                    for pair in vals.pairs::<Value, Value>() {
+                        let (k, v) = pair?;
+                        if let (Value::String(k), Value::String(v)) = (k, v) {
+                            translations.insert(k.to_str()?.to_string(), json!(v.to_str()?.to_string()));
+                        }
+                    }
+                }
+                list.push(json!({
+                    "Key": text("Key")?, "Source": text("Source")?, "Context": text("Context")?,
+                    "Example": text("Example")?, "Values": Json::Object(translations),
+                }));
+            }
+            world::set_engine_property(ctx, id, "__LocalizationEntries", Json::Array(list), None)?;
+        }
+        ("LocalizationTable", "GetTranslator") => {
+            let locale = values.first().map(|v| match v {
+                Value::String(s) => s.to_str().map(|s| s.to_string()).unwrap_or_default(),
+                other => values::to_json(lua, other).map(|j| j.to_string()).unwrap_or_default(),
+            }).unwrap_or_default();
+            let translator = world::create_internal_node(
+                lua, ctx, "Translator", None,
+                serde_json::Map::from_iter([
+                    ("LocaleId".to_owned(), json!(locale)),
+                    ("Name".to_owned(), json!("Instance")),
+                    ("__LocalizationTable".to_owned(), json!(id)),
+                ]),
+            )?;
+            out.push_back(translator);
         }
         ("Translator", "RobloxOnlyTranslate") => {
             out.push_back(Value::Boolean(false));
@@ -2141,6 +2365,10 @@ localization_wrapper!(translator_roblox, "RobloxOnlyTranslate");
 localization_wrapper!(loc_translator_async, "GetTranslatorForPlayerAsync");
 localization_wrapper!(translator_translate, "Translate");
 localization_wrapper!(translator_format, "FormatByKey");
+localization_wrapper!(loc_translator_locale, "GetTranslatorForLocaleAsync");
+localization_wrapper!(loctable_get_entries, "GetEntries");
+localization_wrapper!(loctable_set_entries, "SetEntries");
+localization_wrapper!(loctable_get_translator, "GetTranslator");
 
 fn http_method(
     lua: &Lua,
@@ -9159,6 +9387,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         ("GetTeleportSetting", tp_get_setting),
         ("SetTeleportGui", tp_set_gui),
         ("GetTeleportGui", tp_get_gui),
+        ("GetArrivingTeleportGui", tp_get_arriving_gui),
     ] {
         world::register_method(ctx, "TeleportService", name, method);
     }
@@ -9210,8 +9439,16 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         ("GetIsLoadingInternalTranslations", loc_loading),
         ("StartTextScraper", loc_scrape),
         ("SetRobloxLocaleId", loc_locale),
+        ("GetTranslatorForLocaleAsync", loc_translator_locale),
     ] {
         world::register_method(ctx, "LocalizationService", name, method);
+    }
+    for (name, method) in [
+        ("GetEntries", loctable_get_entries as world::Method),
+        ("SetEntries", loctable_set_entries),
+        ("GetTranslator", loctable_get_translator),
+    ] {
+        world::register_method(ctx, "LocalizationTable", name, method);
     }
     for (name, method) in [
         ("Translate", translator_translate as world::Method),
