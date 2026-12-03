@@ -77,34 +77,146 @@ const SYNSAVEINSTANCE_HELPERS: [(&str, &str); 2] = [
 ];
 
 /// Returns a function that loads the bundled UniversalSynSaveInstance (once) and runs
-/// it with its arguments. Its helpers are written to `ussi_cache/`, where the script
-/// reads them when its own download fails, so a save needs no Codeberg or GitHub.
+/// it with its arguments. Its helpers are written to `ussi_cache/`, and while the script
+/// loads, its requests for them (GitHub, then Codeberg) are answered with the bundled
+/// copies, so loading needs no network.
+/// The script's first save in a workspace also downloads the Roblox API dump (several
+/// requests, a few MB) and probes this client (gethiddenproperty per value type, 64
+/// yielded appends to test the file writer), several seconds in all. It keeps both
+/// results in `ussi_cache/` and reads them back before doing that again, so they are
+/// also kept in a cache shared by this machine's sessions (`ussi_cache_path`) and put
+/// back into a new workspace: the dump per client version, the probe results per client
+/// version and Rove build.
 const SYNSAVEINSTANCE_LOADER: &str = r#"
-local source_text, helper_texts = ...
+local source_text, helper_texts, cache_read, cache_write = ...
+local HELPER_BASES = {
+    "https://raw.githubusercontent.com/luau/SomeHub/main/",
+    "https://codeberg.org/phoriah/SomeHub/raw/branch/main/",
+}
+-- File in ussi_cache/ -> what the shared cache last held for it (false: nothing).
+local CACHED = { API_DUMP = false, EXEC_STATE = false }
 local loaded
+local function seed_caches()
+    for kind in CACHED do
+        local path = "ussi_cache/" .. kind .. ".json"
+        local has = pcall(function() assert(isfile(path)) end)
+        local ok, text = pcall(cache_read, kind, version())
+        if ok and type(text) == "string" then
+            CACHED[kind] = text
+            if not has then pcall(writefile, path, text) end
+        end
+    end
+end
 local function load()
     if loaded then return loaded end
     -- The bundled text is fetched from the host on first use, so it doesn't
     -- sit in every VM's heap.
     local source, helpers = source_text(), helper_texts()
     pcall(makefolder, "ussi_cache")
+    local bundled = {}
     for name, text in helpers do
         local path = "ussi_cache/" .. name .. ".luau"
         local ok, cached = pcall(readfile, path)
         if not (ok and cached == text) then
             pcall(writefile, path, text)
         end
+        for _, base in HELPER_BASES do
+            bundled[base .. name .. ".luau"] = text
+        end
     end
+    seed_caches()
     local fn, err = loadstring(source, "saveinstance")
     if not fn then error("UniversalSynSaveInstance did not compile: " .. tostring(err), 2) end
-    loaded = fn()
+    local original = __game_http_get
+    local function serve_bundled(self, url, ...)
+        if type(url) == "string" and bundled[url] and typeof(self) == "Instance" and self.ClassName == "DataModel" then
+            return bundled[url]
+        end
+        return original(self, url, ...)
+    end
+    __game_http_get = serve_bundled
+    local ok, result = pcall(fn)
+    if __game_http_get == serve_bundled then __game_http_get = original end
+    if not ok then error(result, 0) end
+    loaded = result
     if type(loaded) ~= "function" then loaded = nil; error("UniversalSynSaveInstance did not load", 2) end
     return loaded
 end
+-- After a save, keep what the script downloaded or learned for the next session. Both
+-- files are one JSON object keyed by version (the probe results by executor and version).
+local function store_caches()
+    local stored = true
+    for kind, cached in CACHED do
+        pcall(function()
+            local text = readfile("ussi_cache/" .. kind .. ".json")
+            if text == cached or string.sub(text, 1, 2) ~= '{"' or string.sub(text, -1) ~= "}"
+                -- A probe still marked "crashed" is one that never reported back.
+                or (kind == "EXEC_STATE" and string.find(text, '"crashed"', 1, true)) then
+                stored = stored and text == cached
+                return
+            end
+            if kind == "API_DUMP" and string.sub(text, 1, #version() + 4) ~= '{"' .. version() .. '":' then
+                stored = false
+                return
+            end
+            cache_write(kind, version(), text)
+            CACHED[kind] = text
+        end)
+        stored = stored and CACHED[kind] ~= false
+    end
+    return stored
+end
+local watching
 return function(...)
-    return load()(...)
+    local save = load()
+    -- The caller may stop waiting (a timeout cancels its thread) before the first save
+    -- finishes; keep what it has written by then from a thread of its own.
+    if not watching and not store_caches() then
+        watching = true
+        task.spawn(function()
+            for _ = 1, 120 do
+                task.wait(1)
+                if store_caches() then break end
+            end
+        end)
+    end
+    local results = table.pack(save(...))
+    store_caches()
+    return table.unpack(results, 1, results.n)
 end
 "#;
+
+/// Where sessions on this machine keep UniversalSynSaveInstance's `kind` file (see
+/// `SYNSAVEINSTANCE_LOADER`) for client `version`: under $XDG_CACHE_HOME/rove/ussi or
+/// ~/.cache/rove/ussi. The probe results (`EXEC_STATE`) describe this client, so their
+/// name also carries this build (the executable's size and modification time).
+fn ussi_cache_path(kind: &str, version: &str) -> Option<PathBuf> {
+    if version.is_empty()
+        || version.len() > 64
+        || !version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return None;
+    }
+    let name = match kind {
+        "API_DUMP" => format!("API_DUMP-{version}.json"),
+        "EXEC_STATE" => {
+            let meta = std::env::current_exe().ok()?.metadata().ok()?;
+            let modified = meta
+                .modified()
+                .ok()?
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .ok()?
+                .as_secs();
+            format!("EXEC_STATE-{version}-{}-{modified}.json", meta.len())
+        }
+        _ => return None,
+    };
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?;
+    Some(base.join("rove").join("ussi").join(name))
+}
+const USSI_CACHE_LIMIT: u64 = 32 * 1024 * 1024;
 
 /// A folder on disk backing the workspace (`ROVE_WORKSPACE_DIR`). Memory stays
 /// the working copy; every change is written through, and reads pick up edits
@@ -3898,7 +4010,42 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
         }
         Ok(helpers)
     })?;
-    let synsave: Function = synsave_factory.call((source_text, helper_texts))?;
+    let cache_read = lua.create_function(|lua, (kind, version): (String, String)| {
+        let Some(path) = ussi_cache_path(&kind, &version) else {
+            return Ok(None);
+        };
+        let Ok(file) = std::fs::File::open(&path) else {
+            return Ok(None);
+        };
+        if file.metadata().map_or(true, |meta| meta.len() > USSI_CACHE_LIMIT) {
+            return Ok(None);
+        }
+        let mut bytes = Vec::new();
+        if std::io::Read::read_to_end(&mut std::io::Read::take(file, USSI_CACHE_LIMIT), &mut bytes).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(lua.create_string(bytes)?))
+    })?;
+    let cache_write = lua.create_function(|_, (kind, version, text): (String, String, mlua::String)| {
+        let Some(path) = ussi_cache_path(&kind, &version) else {
+            return Ok(());
+        };
+        let bytes = text.as_bytes();
+        // The dump for a version never changes; the probe results may grow.
+        if bytes.len() as u64 > USSI_CACHE_LIMIT || (kind == "API_DUMP" && path.exists()) {
+            return Ok(());
+        }
+        let Some(dir) = path.parent() else { return Ok(()) };
+        if std::fs::create_dir_all(dir).is_err() {
+            return Ok(());
+        }
+        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+        if std::fs::write(&temp, &bytes[..]).is_ok() && std::fs::rename(&temp, &path).is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        Ok(())
+    })?;
+    let synsave: Function = synsave_factory.call((source_text, helper_texts, cache_read, cache_write))?;
     let routed_factory: Function = lua
         .load(
             r#"
@@ -3913,18 +4060,40 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
                     return native(...)
                 end
                 -- The save decompiles scripts one at a time; start them all now on background
-                -- threads so each request finds its source ready.
+                -- threads so each request finds its source ready. Only the scripts it saves:
+                -- the instances passed in (alone or in a list) and their descendants, or the
+                -- whole game when none or the game itself is passed.
                 local skipScripts = options and (options.noscripts == true or options.NoScripts == true)
                 if not skipScripts and type(__rove_decompile_prefetch) == "function" then
                     pcall(function()
+                        local roots = {}
+                        for i = 1, args.n do
+                            local value = args[i]
+                            if typeof(value) == "Instance" then
+                                table.insert(roots, value)
+                            elseif type(value) == "table" and value ~= options then
+                                for _, item in value do
+                                    if typeof(item) == "Instance" then table.insert(roots, item) end
+                                end
+                            end
+                        end
+                        local whole = #roots == 0
+                        for _, root in roots do
+                            if root == game then whole = true end
+                        end
+                        if whole then roots = { game } end
                         local scripts = {}
-                        for _, item in game:GetDescendants() do
+                        local function consider(item)
                             if item:IsA("LocalScript") or item:IsA("ModuleScript")
                                 or (item:IsA("Script") and item.RunContext == Enum.RunContext.Client) then
                                 table.insert(scripts, item)
                             end
                         end
-                        __rove_decompile_prefetch(scripts)
+                        for _, root in roots do
+                            if root ~= game then consider(root) end
+                            for _, item in root:GetDescendants() do consider(item) end
+                        end
+                        if #scripts > 0 then __rove_decompile_prefetch(scripts) end
                     end)
                 end
                 -- Rove's decompile and getscriptbytecode stop on their own (10 s), so the save

@@ -170,6 +170,11 @@ pub(super) fn fingerprint(
     members: &[String],
     poses: bool,
 ) -> mlua::Result<String> {
+    // Sorted sets give the digest its order; the hash sets answer the per-edge lookups
+    // (a scan of every edge in a big world, run for each animated rig every frame).
+    type FastSet<'a> = std::collections::HashSet<&'a str, foldhash::fast::RandomState>;
+    let member_lookup = members.iter().map(String::as_str).collect::<FastSet>();
+    let mut joint_lookup = ids.iter().map(String::as_str).collect::<FastSet>();
     let members = members
         .iter()
         .cloned()
@@ -178,35 +183,47 @@ pub(super) fn fingerprint(
         .iter()
         .cloned()
         .collect::<std::collections::BTreeSet<_>>();
-    let mut edges = Vec::new();
-    for edge in &graph.edges {
-        if joint_ids.contains(&edge.id)
-            || edge.a.as_ref().is_some_and(|id| members.contains(id))
-            || edge.b.as_ref().is_some_and(|id| members.contains(id))
-        {
-            joint_ids.insert(edge.id.clone());
-            edges.push(
-                json!({"id":edge.id,"a":edge.a,"b":edge.b,"active":edge.active,"error":edge.error}),
-            );
+    // Digest the inputs as they are read (one JSON text per item) instead of building one
+    // JSON tree of them first: this runs for every animated rig, in the Actor and again
+    // in the root, every frame.
+    struct Hasher(sha2::Sha256);
+    impl std::io::Write for Hasher {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            sha2::Digest::update(&mut self.0, bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
         }
     }
-    let mut nodes = Vec::new();
+    let mut out = Hasher(<sha2::Sha256 as sha2::Digest>::new());
+    fn put<T: serde::Serialize + ?Sized>(out: &mut Hasher, value: &T) -> mlua::Result<()> {
+        serde_json::to_writer(&mut *out, value).map_err(mlua::Error::external)?;
+        sha2::Digest::update(&mut out.0, b"\n");
+        Ok(())
+    }
+    put(&mut out, &ctx.borrow().sequence)?;
+    for edge in &graph.edges {
+        if joint_lookup.contains(edge.id.as_str())
+            || edge.a.as_deref().is_some_and(|id| member_lookup.contains(id))
+            || edge.b.as_deref().is_some_and(|id| member_lookup.contains(id))
+        {
+            joint_lookup.insert(edge.id.as_str());
+            joint_ids.insert(edge.id.clone());
+            put(&mut out, &("edge", &edge.id, &edge.a, &edge.b, edge.active, &edge.error))?;
+        }
+    }
     for id in members.iter().chain(joint_ids.iter()) {
-        let (class, name, parent, destroyed) = {
-            let w = ctx.borrow();
-            let n = w
-                .nodes
-                .get(id)
-                .ok_or_else(|| err("joint input is missing"))?;
-            (
-                n.class_name.clone(),
-                n.name.clone(),
-                n.parent.clone(),
-                n.destroyed,
-            )
-        };
-        let mut props = serde_json::Map::new();
-        let keys: &[&str] = if joint_ids.contains(id) {
+        // Read without expanding an untouched received record into a cached copy.
+        let header = ctx
+            .borrow()
+            .nodes
+            .with_node(id, |n| {
+                (n.class_name.clone(), n.name.clone(), n.parent.clone(), n.destroyed)
+            })
+            .ok_or_else(|| err("joint input is missing"))?;
+        put(&mut out, &("node", id, &header))?;
+        let keys: &[&str] = if joint_lookup.contains(id.as_str()) {
             &[
                 "C0",
                 "C1",
@@ -228,17 +245,9 @@ pub(super) fn fingerprint(
                     value = f.json();
                 }
             }
-            props.insert((*key).into(), value);
+            put(&mut out, &(key, &value))?;
         }
-        nodes.push(json!({"id":id,"class":class,"name":name,"parent":parent,"destroyed":destroyed,"properties":props,"motor":motor_state(ctx,id)}));
+        put(&mut out, &motor_state(ctx, id))?;
     }
-    Ok(format!(
-        "{:x}",
-        sha2::Sha256::digest(
-            serde_json::to_vec(
-                &json!({"sequence":ctx.borrow().sequence,"nodes":nodes,"edges":edges})
-            )
-            .map_err(mlua::Error::external)?
-        )
-    ))
+    Ok(format!("{:x}", sha2::Digest::finalize(out.0)))
 }

@@ -224,8 +224,31 @@ pub(crate) fn changed(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::R
     Ok(())
 }
 pub(super) fn activations(s: &mut State, graph: &Graph) -> HashSet<String> {
-    let mut active = HashMap::new();
+    // Usually nothing changed (this runs every frame an animated joint moved, over every
+    // edge of a big world): compare first, and only rebuild the map, with its copies of
+    // every id, when some active edge differs or went away.
     let mut pending = HashSet::new();
+    let mut ids = std::collections::HashSet::<&str, foldhash::fast::RandomState>::with_capacity_and_hasher(
+        s.active.len(),
+        Default::default(),
+    );
+    for edge in &graph.edges {
+        if edge.active && edge.class != "WeldConstraint" {
+            let same = s.active.get(&edge.id).is_some_and(|(a, b)| {
+                edge.a.as_ref() == Some(a) && edge.b.as_ref() == Some(b)
+            });
+            if !same {
+                pending.insert(edge.id.clone());
+            }
+            ids.insert(&edge.id);
+        }
+    }
+    if pending.is_empty() && ids.len() == s.active.len() {
+        s.dirty = false;
+        return pending;
+    }
+    pending.clear();
+    let mut active = HashMap::new();
     for edge in &graph.edges {
         if edge.active && edge.class != "WeldConstraint" {
             let pair = (edge.a.clone().unwrap(), edge.b.clone().unwrap());

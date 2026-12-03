@@ -426,7 +426,9 @@ pub(crate) fn note_topology_ids<'a>(world: &mut world::World, ids: impl IntoIter
 pub(crate) fn note_topology_full(world: &mut world::World) {
     world.joint_topology_revision = world.joint_topology_revision.wrapping_add(1);
     let log = &mut world.joint_dirty;
-    let end = log.end();
+    // Move the log one position on, so a graph that had read everything (its cursor at
+    // the old end) is also before `full_before` and rebuilds in full.
+    let end = log.end() + 1;
     log.ids = Vec::new();
     log.base = end;
     log.full_before = end;
