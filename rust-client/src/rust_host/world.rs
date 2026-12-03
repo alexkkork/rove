@@ -597,6 +597,7 @@ impl World {
         let root_topology_changed = self.actor_last_root_topology_revision
             != Some(root.joint_topology_revision);
         let mut topology_merge_changed = false;
+        let mut merge_topology_ids: Vec<Box<str>> = Vec::new();
         let material_root = (!self.material_history.shared_with(&root.material_history))
             .then(|| super::material_history::capture(root, None));
         let unchanged = self.actor_sync_stamp
@@ -608,20 +609,30 @@ impl World {
                 .actor_sync
                 .take()
                 .and_then(|state| self.merge_root_changes(root, state));
-            topology_merge_changed |= match incremental {
-                Some(changed) => changed,
-                None => self.merge_root_nodes(root),
-            };
+            match incremental {
+                Some(ids) => merge_topology_ids = ids,
+                None => topology_merge_changed = self.merge_root_nodes(root),
+            }
             self.actor_sync_stamp =
                 Some((root.nodes.epoch(), root.node_order.len(), self.nodes.epoch(), self.node_order.len()));
         }
         // Root's own topology changes reach the fork's joint graphs as the ids root
-        // logged, so they update instead of rebuilding; a change the merge itself
-        // made, or one root's log cannot name, rebuilds them.
+        // logged, and the incremental merge names the instances whose topology it
+        // changed itself (a dropped stale overlay, a detached orphan), so the graphs
+        // update instead of rebuilding. A full rebuild, or a change root's log cannot
+        // name, rebuilds them.
         let topology = if topology_merge_changed {
             Some(None)
-        } else if root_topology_changed {
-            Some(super::joint_graph::topology_ids_since(root, self.actor_root_joint_cursor))
+        } else if root_topology_changed || !merge_topology_ids.is_empty() {
+            let root_ids = if root_topology_changed {
+                super::joint_graph::topology_ids_since(root, self.actor_root_joint_cursor)
+            } else {
+                Some(Vec::new())
+            };
+            Some(root_ids.map(|mut ids| {
+                ids.extend(merge_topology_ids);
+                ids
+            }))
         } else {
             None
         };
@@ -712,13 +723,14 @@ impl World {
 
         self.nodes = merged;
         let mut order = root.node_order.clone();
-        state.root_order_locals = order
+        let root_order_locals: std::collections::HashSet<&str> = root
+            .node_order
             .iter()
             .filter(|id| id.starts_with(&actor_prefix))
-            .map(|id| Box::from(id.as_ref()))
+            .map(AsRef::as_ref)
             .collect();
         for id in actor_local_ids {
-            if state.root_order_locals.contains(id.as_str()) {
+            if root_order_locals.contains(id.as_str()) {
                 continue;
             }
             state.order_locals.insert(id.as_str().into());
@@ -736,8 +748,9 @@ impl World {
 
     /// Bring the fork up to date from the instances root and the fork changed
     /// since the last refresh, to the same result as `merge_root_nodes`. None,
-    /// before changing anything, when the logs cannot say what changed.
-    fn merge_root_changes(&mut self, root: &World, mut state: Box<ActorSyncState>) -> Option<bool> {
+    /// before changing anything, when the logs cannot say what changed. Returns the
+    /// instances whose joint topology inputs the merge itself changed.
+    fn merge_root_changes(&mut self, root: &World, mut state: Box<ActorSyncState>) -> Option<Vec<Box<str>>> {
         if state.root_uid != root.uid
             || state.root_order_epoch != root.order_epoch
             || root.node_order.len() < state.root_order_len
@@ -767,7 +780,7 @@ impl World {
         }
 
         let actor_prefix = format!("{}:", self.local_namespace);
-        let mut topology_merge_changed = false;
+        let mut topology_ids: Vec<Box<str>> = Vec::new();
         // Whether each merged instance had a parent before this refresh.
         let mut had_parent: HashMap<Box<str>, bool> = HashMap::new();
         let mut gone: Vec<Box<str>> = Vec::new();
@@ -776,7 +789,9 @@ impl World {
             let id = changed[index].clone();
             index += 1;
             had_parent.insert(id.clone(), self.nodes.parent_str(&id).flatten().is_some());
-            topology_merge_changed |= self.merge_root_node(root, &id, &actor_prefix, &mut state);
+            if self.merge_root_node(root, &id, &actor_prefix, &mut state) {
+                topology_ids.push(id.clone());
+            }
             if !self.nodes.contains_key(&id) {
                 gone.push(id);
                 continue;
@@ -819,67 +834,46 @@ impl World {
                 continue;
             }
             // Same test as the full merge: did it have a parent before?
-            topology_merge_changed |= had_parent.get(&id).copied().unwrap_or(true);
+            if had_parent.get(&id).copied().unwrap_or(true) {
+                topology_ids.push(id.clone());
+            }
             state.note_detached(&parent, &id);
             self.nodes.detach_orphan(&id);
         }
         self.nodes.assume_no_orphans();
 
-        // Order: root's order, then the fork's own instances (`merge_root_nodes`).
-        let root_tail = &root.node_order[state.root_order_len..];
-        for id in root_tail.iter().filter(|id| id.starts_with(&actor_prefix)) {
-            state.root_order_locals.insert(Box::from(id.as_ref()));
+        // Order: append only, so every cache keyed on the order keeps its
+        // positions. The fork's own instances stay where they were created; root's
+        // new entries follow (a full rebuild instead puts the fork's own last).
+        // An own instance that left must come back as a new order entry (the
+        // child index only learns of arrivals from order growth).
+        for id in &gone {
+            state.order_locals.remove(id);
         }
-        // The fork's own instances in the order change when one of them came,
-        // went, or was taken into root's order.
-        let locals_changed = changed.iter().filter(|id| id.starts_with(&actor_prefix)).any(|id| {
-            let local = self.nodes.contains_key(id)
+        for id in &self.node_order[state.own_order_len.min(self.node_order.len())..] {
+            if id.starts_with(&actor_prefix) {
+                state.order_locals.insert(Box::from(id.as_ref()));
+            }
+        }
+        for id in changed.iter().filter(|id| id.starts_with(&actor_prefix)) {
+            if self.nodes.contains_key(id)
                 && !root.nodes.contains_key(id)
-                && !state.root_order_locals.contains(id);
-            local != state.order_locals.contains(id)
-        });
-        let own_grew = self.node_order.len() > state.own_order_len;
-        if locals_changed || own_grew {
-            let locals = self
-                .node_order
-                .iter()
-                .filter(|id| id.starts_with(&actor_prefix))
-                .map(|id| Box::<str>::from(id.as_ref()))
-                .chain(changed.iter().filter(|id| id.starts_with(&actor_prefix)).cloned())
-                .collect::<Vec<_>>();
-            let mut order = root.node_order.clone();
-            state.order_locals.clear();
-            for id in locals {
-                if root.nodes.contains_key(&id)
-                    || !self.nodes.contains_key(&id)
-                    || state.root_order_locals.contains(&id)
-                    || state.order_locals.contains(&id)
-                {
-                    continue;
-                }
+                && !state.order_locals.contains(id)
+            {
                 state.order_locals.insert(id.clone());
-                let id = self
-                    .nodes
-                    .shared_id(&id)
-                    .unwrap_or_else(|| Arc::from(&*id));
-                order.push(id);
-            }
-            self.node_order = order;
-            self.order_epoch = self.order_epoch.wrapping_add(1);
-            self.nodes.order_replaced();
-        } else if !root_tail.is_empty() {
-            if self.node_order.len() == state.root_order_len {
-                self.node_order.extend(root_tail.iter().cloned());
-            } else {
-                // Root's new entries go before the fork's own instances.
-                let at = state.root_order_len;
-                self.node_order.splice(at..at, root_tail.iter().cloned());
-                self.order_epoch = self.order_epoch.wrapping_add(1);
-                self.nodes.order_spliced(&self.node_order, at, root_tail.len());
+                let id = self.nodes.shared_id(id).unwrap_or_else(|| Arc::from(&**id));
+                self.node_order.push(id);
             }
         }
+        let root_tail = &root.node_order[state.root_order_len..];
+        self.node_order.extend(
+            root_tail
+                .iter()
+                .filter(|id| !(id.starts_with(&actor_prefix) && state.order_locals.contains(id.as_ref())))
+                .cloned(),
+        );
         self.actor_sync = Some(Box::new(state.positioned(root, self)));
-        Some(topology_merge_changed)
+        Some(topology_ids)
     }
 
     /// Merge one instance as `merge_root_nodes` would: root's record plus the
@@ -2610,9 +2604,8 @@ struct ActorSyncState {
     /// Parent -> instances whose parent comes from the fork: its own instances
     /// and accepted Parent overlays (may be stale).
     fork_parented: HashMap<Box<str>, Vec<Box<str>>>,
-    /// Ids of the fork's own namespace that root's order holds.
-    root_order_locals: std::collections::HashSet<Box<str>>,
-    /// The fork's own instances at the end of its order (after root's).
+    /// The fork's own instances already in its order (root's later order entries
+    /// for them are not added again).
     order_locals: std::collections::HashSet<Box<str>>,
     /// Entries in `detached` and `fork_parented`.
     entries: usize,
@@ -2870,13 +2863,33 @@ pub fn sync_actor_fork_with_lua(
         }
         actor.sync_actor_fork(&root);
     }
-    // Actor sync may merge topology at the same replicated sequence. Evict
-    // only when its committed journal includes a connectivity mutation.
-    if journal.iter().any(|row| {
-        matches!(row["kind"].as_str(), Some("create" | "destroy" | "remove"))
-            || action_topology_fields(row)
-    }) {
+    // Actor sync may merge topology at the same replicated sequence. Mark the
+    // instances of the journal's connectivity mutations, so the Actor's joint
+    // graphs update just those (rebuilding them for every created part made a
+    // busy game's Actors cost hundreds of ms a frame); a row that names no
+    // instance still rebuilds them.
+    let mut topology_ids: Vec<&str> = Vec::new();
+    let mut unnamed = false;
+    for row in journal {
+        if !(matches!(row["kind"].as_str(), Some("create" | "destroy" | "remove"))
+            || action_topology_fields(row))
+        {
+            continue;
+        }
+        let before = topology_ids.len();
+        topology_ids.extend(
+            row["id"]
+                .as_str()
+                .or_else(|| row["node"]["id"].as_str())
+                .into_iter()
+                .chain(row["ids"].as_array().into_iter().flatten().filter_map(Json::as_str)),
+        );
+        unnamed |= topology_ids.len() == before;
+    }
+    if unnamed {
         super::joint_graph::invalidate_cache(actor_world);
+    } else if !topology_ids.is_empty() {
+        super::joint_graph::note_topology_ids(&mut actor_world.borrow_mut(), topology_ids);
     }
     player_events.commit();
     super::geometry::mass_events::synchronize(lua, actor_world, &property_events)?;

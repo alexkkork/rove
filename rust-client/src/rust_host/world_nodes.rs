@@ -671,62 +671,6 @@ impl NodeMap {
                 .unwrap_or_default()
         })
     }
-    /// The order slice was rewritten, not just appended to: positions the
-    /// child index holds may now name other instances.
-    pub(super) fn order_replaced(&mut self) {
-        self.invalidate_child_index();
-        *self.children_cache.get_mut() = std::collections::VecDeque::new();
-    }
-    /// `count` entries were inserted into the order slice at `at` (an Actor
-    /// fork puts root's new instances before its own): move the child index's
-    /// later positions instead of rebuilding it, then index the new entries.
-    pub(super) fn order_spliced<S: AsRef<str>>(&mut self, order: &[S], at: usize, count: usize) {
-        *self.children_cache.get_mut() = std::collections::VecDeque::new();
-        let old_len = order.len().saturating_sub(count);
-        let usable = self.child_index.get_mut().as_ref().is_some_and(|index| {
-            index.order_len == old_len && order.len() <= u32::MAX as usize && at <= old_len
-        });
-        if !usable {
-            self.invalidate_child_index();
-            return;
-        }
-        // Lists that can hold a moved position: the moved instances' parents,
-        // and the parents they were indexed under before a pending change.
-        let mut lists: std::collections::HashSet<Box<str>> = order[at + count..]
-            .iter()
-            .filter_map(|id| self.index_parent(id.as_ref()))
-            .collect();
-        if let Some(index) = self.child_index.get_mut().as_ref() {
-            lists.extend(index.dirty.iter().filter_map(|(_, before)| before.clone()));
-        }
-        let added: Vec<(Box<str>, u32)> = (at..at + count)
-            .filter_map(|position| {
-                let id = order[position].as_ref();
-                let entry = self.records.find(self.hashes.hash_one(id), |entry| entry.id() == id)?;
-                if entry.destroyed() {
-                    return None;
-                }
-                let owner = entry.parent_str()?;
-                Some((owner.into_owned().into_boxed_str(), position as u32))
-            })
-            .collect();
-        let Some(index) = self.child_index.get_mut().as_mut() else { return };
-        for parent in &lists {
-            if let Some(list) = index.parents.get_mut(parent) {
-                for position in list.iter_mut().filter(|position| **position as usize >= at) {
-                    *position += count as u32;
-                }
-            }
-        }
-        for (owner, position) in added {
-            let list = index.parents.entry(owner).or_default();
-            if let Err(slot) = list.binary_search(&position) {
-                list.insert(slot, position);
-            }
-        }
-        index.order_ptr = order.as_ptr() as usize;
-        index.order_len = order.len();
-    }
     /// The caller has just detached every orphan: start the orphan cache empty
     /// instead of rebuilding it from a scan.
     pub(super) fn assume_no_orphans(&mut self) {

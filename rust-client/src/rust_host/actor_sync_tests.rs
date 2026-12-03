@@ -153,7 +153,25 @@ fn fork_state(world: &World) -> (Vec<String>, Vec<String>) {
             .unwrap()
         })
         .collect();
-    let mut order: Vec<String> = world.node_order.iter().map(|id| id.to_string()).collect();
+    // The fork's own instances keep their creation place in an incremental
+    // refresh and go last in a full one: compare root's entries in order and
+    // the fork's own instances (still present) as a set.
+    let own = |id: &str| id.starts_with("local:actor:");
+    let mut order: Vec<String> = world
+        .node_order
+        .iter()
+        .filter(|id| !own(id))
+        .map(|id| id.to_string())
+        .collect();
+    let mut own_ids: Vec<String> = world
+        .node_order
+        .iter()
+        .filter(|id| own(id) && world.nodes.contains_key(id))
+        .map(|id| id.to_string())
+        .collect();
+    own_ids.sort();
+    own_ids.dedup();
+    order.push(format!("own {own_ids:?}"));
     // Child lists through the node map's caches and child index.
     // An id created again has several order entries; a scan and the child
     // index may place it at either. Compare those children as a set.
@@ -165,7 +183,7 @@ fn fork_state(world: &World) -> (Vec<String>, Vec<String>) {
         let children = world.nodes.children(id, &world.node_order);
         let (mut repeated, single): (Vec<String>, Vec<String>) = children
             .into_iter()
-            .partition(|child| occurrences.get(child).copied().unwrap_or(0) > 1);
+            .partition(|child| own(child) || occurrences.get(child).copied().unwrap_or(0) > 1);
         repeated.sort();
         repeated.dedup();
         order.push(format!("children {id}: {single:?} + {repeated:?}"));
