@@ -268,6 +268,24 @@ impl UserData for TweenHandle {
             let s = this.state.borrow();
             super::signals::signal(lua, &s.world, &s.id, "Completed")
         });
+        // A Roblox Tween is an Instance (Tween < TweenBase < Instance): scripts
+        // read these and call Destroy/IsA on it (Steal An Egg: tween:Destroy()).
+        f.add_field_method_get("ClassName", |_, _| Ok("Tween"));
+        f.add_field_method_get("Name", |_, _| Ok("Tween"));
+        f.add_field_method_get("Parent", |_, _| Ok(Value::Nil));
+        f.add_field_method_get("Archivable", |_, _| Ok(true));
+        f.add_field_method_get("Instance", |lua, this| {
+            let s = this.state.borrow();
+            if s.world.borrow().nodes.is_live(&s.target) {
+                world::instance(lua, &s.world, &s.target)
+            } else {
+                Ok(Value::Nil)
+            }
+        });
+        f.add_field_method_get("TweenInfo", |lua, this| {
+            let info = this.state.borrow().info.clone();
+            lua.create_userdata(info).map(Value::UserData)
+        });
     }
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         m.add_method("Play", |lua, this, ()| {
@@ -323,6 +341,16 @@ impl UserData for TweenHandle {
             s.state = if s.elapsed < s.info.delay { 1 } else { 2 };
             Ok(())
         });
+        // Roblox (checked): Destroy on a tween doesn't stop it; a later Play
+        // still runs. It only locks the (already nil) Parent.
+        m.add_method("Destroy", |_, _, ()| Ok(()));
+        m.add_method("IsA", |_, _, class: String| {
+            Ok(matches!(class.as_str(), "Tween" | "TweenBase" | "Instance"))
+        });
+        m.add_method("GetFullName", |_, _, ()| Ok("Tween"));
+        m.add_method("IsDescendantOf", |_, _, _: Value| Ok(false));
+        m.add_method("FindFirstChild", |_, _, _: MultiValue| Ok(Value::Nil));
+        m.add_method("GetChildren", |lua, _, ()| lua.create_table());
         m.add_method("Pause", |_, this, ()| {
             let mut s = this.state.borrow_mut();
             if s.state == 2 {

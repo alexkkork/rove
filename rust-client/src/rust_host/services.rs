@@ -1458,20 +1458,42 @@ fn players(
             result.push_back(Value::Table(table));
         }
         "GetPlayerByUserId" => {
+            // Roblox (checked): the argument is cast to an int64 like any
+            // reflected parameter: 1.5 -> 1, "123" -> 123, true -> 1, and an
+            // unknown id gives nil. Only a missing argument or an uncastable
+            // value errors ("Unable to cast string to User"); extra
+            // arguments are ignored.
             let requested = match values.first() {
+                None | Some(Value::Nil) => {
+                    return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()))
+                }
                 Some(Value::Integer(value)) => *value as f64,
-                Some(Value::Number(value)) if value.is_finite() && value.fract() == 0.0 => *value,
-                _ => {
-                    return Err(mlua::Error::RuntimeError(
-                        "GetPlayerByUserId expects an integer UserId".into(),
-                    ))
+                Some(Value::Number(value)) => value.trunc(),
+                Some(Value::Boolean(value)) => f64::from(u8::from(*value)),
+                Some(Value::String(text)) => match text
+                    .to_str()
+                    .ok()
+                    .and_then(|t| t.trim().parse::<f64>().ok())
+                    .filter(|n| n.is_finite())
+                {
+                    Some(n) => n.trunc(),
+                    None => {
+                        return Err(mlua::Error::RuntimeError(
+                            "Unable to cast string to User".into(),
+                        ))
+                    }
+                },
+                Some(Value::Table(table)) => {
+                    let kind = if table.raw_len() > 0 { "Array" } else { "Dictionary" };
+                    return Err(mlua::Error::RuntimeError(format!("Unable to cast {kind} to User")));
+                }
+                Some(other) => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "Unable to cast {} to User",
+                        world::luau_typeof(lua, other)
+                    )))
                 }
             };
-            if values.len() != 1 {
-                return Err(mlua::Error::RuntimeError(
-                    "GetPlayerByUserId expects one argument".into(),
-                ));
-            }
             let found = list.into_iter().find(|player| {
                 world::get_property(ctx, player, "UserId")
                     .ok()
