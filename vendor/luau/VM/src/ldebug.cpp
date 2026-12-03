@@ -59,7 +59,28 @@ int lua_getargument(lua_State* L, int level, int n)
 
     if (fp && n > 0)
     {
-        if (n <= fp->numparams)
+        if (fp->execflags & PEF_HOOK_FORWARD)
+        {
+            const int nactual = cast_int(ci->base - ci->func) - 1;
+            if (n <= fp->hook_numparams)
+            {
+                if (n <= nactual)
+                {
+                    luaC_threadbarrier(L);
+                    luaA_pushvalue(L, ci->func + n);
+                }
+                else
+                    lua_pushnil(L);
+                res = 1;
+            }
+            else if ((fp->execflags & PEF_HOOK_VARARG) && n <= nactual)
+            {
+                luaC_threadbarrier(L);
+                luaA_pushvalue(L, ci->func + n);
+                res = 1;
+            }
+        }
+        else if (n <= fp->numparams)
         {
             luaC_threadbarrier(L);
             luaA_pushvalue(L, ci->base + (n - 1));
@@ -171,8 +192,17 @@ static Closure* auxgetinfo(lua_State* L, const char* what, lua_Debug* ar, Closur
             }
             else
             {
-                ar->isvararg = (ci != nullptr ? ci->p : f->l.p)->is_vararg;
-                ar->nparams = (ci != nullptr ? ci->p : f->l.p)->numparams;
+                const Proto* fp = ci != nullptr ? ci->p : f->l.p;
+                if (fp->execflags & PEF_HOOK_FORWARD)
+                {
+                    ar->isvararg = (fp->execflags & PEF_HOOK_VARARG) ? 1 : 0;
+                    ar->nparams = fp->hook_numparams;
+                }
+                else
+                {
+                    ar->isvararg = fp->is_vararg;
+                    ar->nparams = fp->numparams;
+                }
             }
             break;
         }

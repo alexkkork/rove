@@ -1415,6 +1415,20 @@ fn install_namecall_query(lua: &Lua) -> mlua::Result<()> {
     ] {
         globals.set(alias, get_namecall.clone())?;
     }
+
+    let set_namecall = if let Some(existing) = globals.get::<Option<Function>>("setnamecallmethod")? {
+        super::mark_executor_closure(lua, &existing)?;
+        existing
+    } else {
+        marked_function(lua, |_, _: Value| -> mlua::Result<()> {
+            Err(mlua::Error::RuntimeError(
+                "setnamecallmethod requires the VM closure bindings".into(),
+            ))
+        })?
+    };
+    for alias in ["setnamecallmethod", "set_namecall_method"] {
+        globals.set(alias, set_namecall.clone())?;
+    }
     Ok(())
 }
 

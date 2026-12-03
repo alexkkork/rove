@@ -3763,6 +3763,37 @@ fn pack_large_value(
     ))
 }
 
+pub(crate) fn resolve_shared_property(
+    key: &str,
+    value: &Value,
+    resolver: &SharedPayloadResolver<'_>,
+) -> Option<SharedPropertyValue> {
+    if !large(value) {
+        return None;
+    }
+    if let Some(decoded) = canonical_hex_bytes(value) {
+        if let Some(shared) = resolver(&decoded).filter(|shared| shared.matches_exact(&decoded)) {
+            return Some(SharedPropertyValue {
+                key: intern_property_key(key),
+                payload: shared,
+                force_bytes: true,
+            });
+        }
+    }
+    if let Some(text) = value.as_str() {
+        if let Some(shared) =
+            resolver(text.as_bytes()).filter(|shared| shared.matches_exact(text.as_bytes()))
+        {
+            return Some(SharedPropertyValue {
+                key: intern_property_key(key),
+                payload: shared,
+                force_bytes: false,
+            });
+        }
+    }
+    None
+}
+
 /// Serializes borrowed `(key, value)` pairs directly without building a second JSON Map.
 struct BorrowedSmallEntries<'a>(&'a [(&'a str, &'a Value)]);
 

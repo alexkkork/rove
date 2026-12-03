@@ -162,26 +162,56 @@ int hook_target(lua_State* L) {
     return lua_callyieldable(L, argc, LUA_MULTRET);
 }
 
-// For a Lua target replaced with a C function, use a small real Luau prototype
-// that calls that function with the original argument list.
+// Forward a hooked Lua closure through a 5-instruction vararg stub while
+// preserving the target's prototype identity (executor marker, source,
+// linedefined, debugname, nups, and original arity/vararg flag in hook_numparams
+// + PEF_HOOK_FORWARD / PEF_HOOK_VARARG). Keeping numparams=0 + is_vararg=1 avoids
+// nil-padding caller-omitted args and handles up to Luau's 200-param limit.
 Proto* forwarding_prototype(lua_State* L, int replacement, Proto* original) {
+    const bool chained = (original->execflags & PEF_HOOK_FORWARD) != 0;
+    const uint8_t orig_numparams = chained ? original->hook_numparams : original->numparams;
+    const bool orig_vararg =
+        chained ? ((original->execflags & PEF_HOOK_VARARG) != 0) : (original->is_vararg != 0);
+
     Proto* p = luaF_newproto(L);
+    p->nups = original->nups;
+    p->numparams = 0;
     p->is_vararg = 1;
     p->maxstacksize = 2;
-    p->code = luaM_newarray(L, 5, Instruction, p->memcat);
-    p->sizecode = 5;
+    p->execflags = uint8_t(PEF_HOOK_FORWARD | (orig_vararg ? PEF_HOOK_VARARG : 0));
+    p->hook_numparams = orig_numparams;
+
+    constexpr int kCodeCount = 5;
+    p->code = luaM_newarray(L, kCodeCount, Instruction, p->memcat);
+    p->sizecode = kCodeCount;
     p->code[0] = LOP_PREPVARARGS;
     p->code[1] = LOP_LOADK;
     p->code[2] = LOP_GETVARARGS | (1u << 8);
     p->code[3] = LOP_CALL;
     p->code[4] = LOP_RETURN;
     p->codeentry = p->code;
+
+    // Minimal 1-interval line table so active-frame debug.info(level, "l")
+    // reports linedefined rather than 0, matching lvmload.cpp allocation layout.
+    p->linegaplog2 = 3;
+    constexpr int kAbsOffset = (kCodeCount + 3) & ~3;
+    constexpr int kIntervals = ((kCodeCount - 1) >> 3) + 1;
+    const int size_lineinfo = kAbsOffset + kIntervals * int(sizeof(int));
+    p->lineinfo = luaM_newarray(L, size_lineinfo, uint8_t, p->memcat);
+    p->sizelineinfo = size_lineinfo;
+    std::memset(p->lineinfo, 0, size_lineinfo);
+    p->abslineinfo = reinterpret_cast<int*>(p->lineinfo + kAbsOffset);
+    p->abslineinfo[0] = original->linedefined;
+
     p->k = luaM_newarray(L, 1, TValue, p->memcat);
     p->sizek = 1;
     setobj(L, &p->k[0], luaA_toobject(L, replacement));
     luaC_barrier(L, p, &p->k[0]);
+
     p->source = original->source;
+    if (p->source) luaC_objbarrier(L, p, p->source);
     p->debugname = original->debugname;
+    if (p->debugname) luaC_objbarrier(L, p, p->debugname);
     p->linedefined = original->linedefined;
     p->userdata = original->userdata;
     return p;
@@ -238,22 +268,13 @@ int hookfunction(lua_State* L) {
         target->c.f = hook_target;
         target->c.cont = continuation;
         deoptimize_safe_environments(L);
-    } else if (!replacement->isC && replacement->nupvalues <= target->nupvalues) {
-        copy_body(L, target, replacement);
     } else {
-        if (!replacement->isC) {
-            push_clone(L, 2);
-            target->l.p = forwarding_prototype(L, -1, target->l.p);
-            lua_pop(L, 1);
-            target->env = replacement->env;
-            luaC_objbarrier(L, target, target->env);
-        } else {
-            target->l.p = forwarding_prototype(L, 2, target->l.p);
-        }
+        push_clone(L, 2);
+        target->l.p = forwarding_prototype(L, -1, target->l.p);
+        lua_pop(L, 1);
         target->stacksize = target->l.p->maxstacksize;
         target->preload = 0;
         luaC_objbarrier(L, target, target->l.p);
-        for (int i = 0; i < target->nupvalues; ++i) setnilvalue(&target->l.uprefs[i]);
     }
     lua_setsafeenv(L, LUA_GLOBALSINDEX, false);
     lua_pushvalue(L, previous);
@@ -352,21 +373,32 @@ void end_nonyieldable(lua_State* L) { L->nCcalls--; }
 
 int instance_namecall(lua_State* L) {
     const int argc = lua_gettop(L);
-    const char* method = lua_namecallatom(L, nullptr);
+    if (argc < 1) {
+        lua_pushliteral(L, "expected ':' not '.' calling member function");
+        lua_error(L);
+        return 0;
+    }
+    TString* method = L->namecall;
     if (!method) {
         lua_pushliteral(L, "namecall method is unavailable");
         lua_error(L);
         return 0;
     }
-    lua_pushstring(L, method);
+    lua_pushlstring(L, getstr(method), method->len);
+    const int method_slot = lua_gettop(L);
+    lua_pushvalue(L, method_slot);
     begin_nonyieldable(L);
     lua_gettable(L, 1);
     end_nonyieldable(L);
     if (!lua_isfunction(L, -1)) {
-        lua_pushfstring(L, "attempt to call missing method '%s'", method);
+        lua_pushliteral(L, "attempt to call missing method '");
+        lua_pushvalue(L, method_slot);
+        lua_pushliteral(L, "'");
+        lua_concat(L, 3);
         lua_error(L);
         return 0;
     }
+    lua_remove(L, method_slot);
     lua_insert(L, 1);
     return lua_callyieldable(L, argc, LUA_MULTRET);
 }
@@ -492,10 +524,18 @@ int executor_env_index(lua_State* L) {
 }
 
 int getnamecallmethod(lua_State* L) {
-    const char* name = lua_namecallatom(L, nullptr);
-    if (name) lua_pushstring(L, name);
+    if (L->namecall) lua_pushlstring(L, getstr(L->namecall), L->namecall->len);
     else lua_pushnil(L);
     return 1;
+}
+
+int setnamecallmethod(lua_State* L) {
+    luaL_checktype(L, 1, LUA_TSTRING);
+    TString* ts = tsvalue(luaA_toobject(L, 1));
+    luaS_updateatom(L, ts);
+    L->namecall = ts;
+    luaC_threadbarrier(L);
+    return 0;
 }
 
 void wrap_coroutine_entry(lua_State* L, int coroutine, const char* name) {
@@ -779,7 +819,8 @@ extern "C" void rove_vm_closures_install(lua_State* L) {
              {"clonefunc", clonefunction}, {"newcclosure", newcclosure},
              {"isnewcclosure", isnewcclosure}, {"iscclosure", iscclosure},
              {"islclosure", islclosure}, {"isexecutorclosure", isexecutorclosure},
-             {"getnamecallmethod", getnamecallmethod}, {"restorefunc", restorefunction},
+             {"getnamecallmethod", getnamecallmethod},
+             {"setnamecallmethod", setnamecallmethod}, {"restorefunc", restorefunction},
              {"isfunctionhooked", isfunctionhooked}}) {
         lua_pushcfunction(L, item.second, item.first);
         rove_vm_closures_mark(L, -1);
@@ -984,7 +1025,8 @@ extern "C" int rove_vm_called_by_namecall(lua_State* L) {
     if (L->ci == L->base_ci) return 0;
     CallInfo* caller = L->ci - 1;
     if (!ttisfunction(caller->func) || clvalue(caller->func)->isC || !caller->savedpc) return 0;
-    const Proto* p = clvalue(caller->func)->l.p;
+    const Proto* p = caller->p;
+    if (!p) return 0;
     const Instruction* pc = caller->savedpc;
     if (pc - p->code < 3 || pc > p->code + p->sizecode) return 0;
     const Instruction call = pc[-1];
@@ -1016,13 +1058,14 @@ extern "C" int rove_vm_index_by_namecall(lua_State* L, const char* key, size_t k
             ci--;  // Instance's native __index around the helper
             continue;
         }
-        const Proto* p = clvalue(ci->func)->l.p;
+        const Proto* p = ci->p;
+        if (!p) return 0;
         if (!p->source || std::strcmp(getstr(p->source), "=__mlua_index") != 0) break;
         ci--;
     }
-    const Proto* p = clvalue(ci->func)->l.p;
+    const Proto* p = ci->p;
     const Instruction* pc = ci->savedpc;
-    if (!pc || pc - p->code < 2 || pc > p->code + p->sizecode) return 0;
+    if (!p || !pc || pc - p->code < 2 || pc > p->code + p->sizecode) return 0;
     const Instruction insn = pc[-2];
     const int op = LUAU_INSN_OP(insn);
     if (op != LOP_NAMECALL && op != LOP_NAMECALLUDATA) return 0;

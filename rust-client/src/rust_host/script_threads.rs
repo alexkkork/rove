@@ -243,16 +243,17 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     })?;
     super::closures::add_coroutine_hook(lua, super::closures::CoroutineHook::Resume, mark_started)?;
 
-    globals.set(
-        "getscriptfromthread",
-        lua.create_function(|lua, thread: Thread| {
-            Ok(script_for_thread(lua, &thread).unwrap_or(Value::Nil))
-        })?,
-    )?;
+    let from_thread = lua.create_function(|lua, thread: Thread| {
+        Ok(script_for_thread(lua, &thread).unwrap_or(Value::Nil))
+    })?;
+    super::closures::mark_executor_closure(lua, &from_thread)?;
+    globals.set("getscriptfromthread", from_thread)?;
     let calling = lua.create_function(|lua, ()| {
         let thread = current_thread(lua)?;
         Ok(script_for_thread(lua, &thread).unwrap_or(Value::Nil))
     })?;
+    super::closures::mark_executor_closure(lua, &calling)?;
+    super::closures::set_cname(lua, &calling, "getcallingscript")?;
     globals.set("getcallingscript", calling.clone())?;
     globals.set("getcaller", calling)?;
     // Ownership instrumentation runs inside the native, yieldable entry points,

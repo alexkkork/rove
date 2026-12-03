@@ -6,18 +6,19 @@ use std::rc::Rc;
 pub(super) fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
     let globals = lua.globals();
     let identify = lua.create_function(|_, ()| Ok((crate::EXECUTOR_NAME, crate::EXECUTOR_VERSION)))?;
+    super::closures::mark_executor_closure(lua, &identify)?;
+    super::closures::set_cname(lua, &identify, "identifyexecutor")?;
     globals.set("identifyexecutor", identify.clone())?;
     globals.set("getexecutorname", identify)?;
     let world = Rc::downgrade(world);
-    globals.set(
-        "gethui",
-        lua.create_function(move |lua, ()| {
-            let world = world
-                .upgrade()
-                .ok_or_else(|| mlua::Error::RuntimeError("runtime world is unavailable".into()))?;
-            world::ensure_client_service(lua, &world, "CoreGui")
-        })?,
-    )?;
+    let gethui = lua.create_function(move |lua, ()| {
+        let world = world
+            .upgrade()
+            .ok_or_else(|| mlua::Error::RuntimeError("runtime world is unavailable".into()))?;
+        world::ensure_client_service(lua, &world, "CoreGui")
+    })?;
+    super::closures::mark_executor_closure(lua, &gethui)?;
+    globals.set("gethui", gethui)?;
     Ok(())
 }
 
