@@ -33,6 +33,15 @@ static NEXT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 pub struct NodeMap {
     /// Changes on every mutation (see `NEXT_EPOCH`); copied by `clone`.
     epoch: u64,
+    /// Changes whenever a header (name, parent, class, lifecycle) or the set of
+    /// records changes; property-only writes (`data_mut`, pruning) keep it. Drawn
+    /// from `NEXT_EPOCH` too, so it is never shared by two maps.
+    header_epoch: std::cell::Cell<u64>,
+    /// Records handed out for a write that may or may not touch the header
+    /// (`get_mut` and friends), with a hash of the header they had before. Most
+    /// such writes change only properties, so `header_epoch` compares them when
+    /// read instead of moving on every received property set.
+    header_pending: RefCell<std::collections::HashMap<Box<str>, u64, foldhash::fast::RandomState>>,
     // Node IDs never change while inserted. Hash by that existing ID instead
     // of allocating a second copy in every hash-table entry.
     // Actor snapshots share immutable wrappers; the first mutation detaches
@@ -188,6 +197,7 @@ impl Clone for NodeMap {
     fn clone(&self) -> Self {
         Self {
             epoch: self.epoch,
+            header_epoch: std::cell::Cell::new(NEXT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
             records: self.records.clone(),
             hashes: self.hashes.clone(),
             orphan_cache: self.orphan_cache.clone(),
@@ -201,6 +211,46 @@ impl NodeMap {
     /// value is the same (copies share it until either side mutates).
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+    /// See `header_epoch`: equal values mean no header or membership change between.
+    pub(crate) fn header_epoch(&self) -> u64 {
+        let pending = std::mem::take(&mut *self.header_pending.borrow_mut());
+        if pending.iter().any(|(id, before)| self.header_hash(id) != *before) {
+            self.header_epoch
+                .set(NEXT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        }
+        self.header_epoch.get()
+    }
+    fn bump_header(&mut self) {
+        self.header_pending.get_mut().clear();
+        self.header_epoch
+            .set(NEXT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    }
+    /// A write to `id` that may change its header: checked when the epoch is read.
+    fn note_header_write(&mut self, id: &str) {
+        const MAX_PENDING: usize = 4096;
+        if self.header_pending.get_mut().contains_key(id) {
+            return;
+        }
+        if self.header_pending.get_mut().len() >= MAX_PENDING {
+            self.bump_header();
+            return;
+        }
+        let before = self.header_hash(id);
+        self.header_pending.get_mut().insert(id.into(), before);
+    }
+    fn header_hash(&self, id: &str) -> u64 {
+        self.records
+            .find(self.hashes.hash_one(id), |entry| entry.id() == id)
+            .map_or(0, |entry| {
+                self.hashes.hash_one((
+                    entry.class_name(),
+                    entry.header_name(),
+                    entry.parent_str(),
+                    entry.destroyed(),
+                    entry.is_parent_detached(),
+                )) | 1
+            })
     }
     fn bump_epoch(&mut self) {
         self.epoch = NEXT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -446,6 +496,7 @@ impl NodeMap {
         )
     }
     pub(super) fn restore_entry(&mut self, id: &str, saved: SavedEntry) {
+        self.bump_header();
         self.bump_epoch_for(id);
         self.tracked_classes.get_mut().clear();
         self.invalidate_child_index();
@@ -478,6 +529,7 @@ impl NodeMap {
         projected: crate::engine_world_projection::ProjectedNode,
         flags: u8,
     ) {
+        self.bump_header();
         self.bump_epoch_for(projected.id());
         if !self.tracked_classes.get_mut().is_empty() {
             let old = self.class_name(projected.id()).map(str::to_owned);
@@ -498,6 +550,7 @@ impl NodeMap {
         projected: crate::engine_world_projection::ProjectedNode,
         flags: u8,
     ) {
+        self.bump_header();
         self.bump_epoch_for(projected.id());
         if self.contains_key(projected.id()) {
             self.mark_child_index_dirty(projected.id());
@@ -531,6 +584,7 @@ impl NodeMap {
         id: &str,
         projected: crate::engine_world_projection::ProjectedNode,
     ) {
+        self.note_header_write(id);
         self.bump_epoch_for(id);
         self.note_mutation(id);
         if let Some(entry) = self
@@ -541,6 +595,7 @@ impl NodeMap {
         }
     }
     pub(super) fn destroy_stub_in_place(&mut self, id: &str) -> bool {
+        self.note_header_write(id);
         self.bump_epoch_for(id);
         let is_stub = self
             .records
@@ -591,6 +646,7 @@ impl NodeMap {
             .and_then(|entry| entry.projected())
     }
     pub fn get_mut(&mut self, id: &str) -> Option<&mut Node> {
+        self.note_header_write(id);
         self.bump_epoch_for(id);
         self.note_mutation(id);
         self.records
@@ -600,6 +656,7 @@ impl NodeMap {
     /// Clear an orphan's parent without expanding its shared record (same
     /// cache bookkeeping as `get_mut`). False when `id` is unknown.
     pub fn detach_orphan(&mut self, id: &str) -> bool {
+        self.note_header_write(id);
         self.bump_epoch_for(id);
         self.note_mutation(id);
         match self.records.find_mut(self.hashes.hash_one(id), |entry| entry.id() == id) {
@@ -724,6 +781,7 @@ impl NodeMap {
         }
     }
     pub fn insert(&mut self, id: String, node: Node) -> Option<Node> {
+        self.bump_header();
         self.bump_epoch_for(&id);
         // A brand-new id joins the child index when the order slice grows
         // (`ensure_child_index` extends it); a replacement may move parents.
@@ -830,6 +888,7 @@ impl NodeMap {
     }
 
     pub fn compact_destroyed(&mut self, id: &str) {
+        self.note_header_write(id);
         self.bump_epoch_for(id);
         if let Some(entry) = self
             .records
@@ -841,6 +900,7 @@ impl NodeMap {
         }
     }
     pub fn remove(&mut self, id: &str) -> Option<Node> {
+        self.bump_header();
         self.bump_epoch_for(id);
         if !self.tracked_classes.get_mut().is_empty() {
             let old = self.class_name(id).map(str::to_owned);
@@ -1182,6 +1242,7 @@ impl NodeMap {
         self.records.iter().map(|entry| entry.node())
     }
     pub fn values_mut(&mut self) -> NodeValuesMut<'_> {
+        self.bump_header();
         self.bump_epoch_all();
         self.tracked_classes.get_mut().clear();
         self.invalidate_child_index();

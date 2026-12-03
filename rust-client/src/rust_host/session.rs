@@ -59,9 +59,34 @@ fn cap_mutation_records(effects: &mut serde_json::Map<String, Json>) -> usize {
     let Some(Json::Array(records)) = effects.get_mut("mutations") else {
         return 0;
     };
-    let mut used = 0usize;
-    let mut keep = records.len();
+    let encoded = |record: &Json| {
+        let mut counter = ByteCounter(0);
+        serde_json::to_writer(&mut counter, record).ok().map(|_| counter.0)
+    };
+    // Pose rows arrive every frame: bound the sizes cheaply while the total
+    // surely fits, and count exact bytes only from where it might not.
+    let mut bounded = 0usize;
+    let mut start = records.len();
     for (index, record) in records.iter_mut().enumerate() {
+        super::world::expand_create_row(record);
+        let remaining = MAX_REPLY_MUTATION_BYTES.saturating_sub(bounded);
+        match crate::json_bounds::upper_bound(record, remaining.saturating_sub(1)) {
+            Some(bound) if remaining > 0 => bounded += bound + 1,
+            _ => {
+                start = index;
+                break;
+            }
+        }
+    }
+    if start == records.len() {
+        return 0;
+    }
+    let mut used = records[..start]
+        .iter()
+        .map(|record| encoded(record).map_or(usize::MAX / 2, |n| n + 1))
+        .fold(0usize, usize::saturating_add);
+    let mut keep = records.len();
+    for (index, record) in records.iter_mut().enumerate().skip(start) {
         super::world::expand_create_row(record);
         let mut counter = ByteCounter(0);
         if serde_json::to_writer(&mut counter, record).is_err() {
@@ -94,17 +119,9 @@ impl std::io::Write for ByteCounter {
 }
 
 pub(super) fn json_fits(value: &Json, limit: usize) -> bool {
-    struct Counter { used: usize, limit: usize }
-    impl std::io::Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.used = self.used.checked_add(bytes.len())
-                .filter(|used| *used <= self.limit)
-                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "JSON byte limit exceeded"))?;
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
-    }
-    serde_json::to_writer(Counter { used: 0, limit }, value).is_ok()
+    // Every request and reply passes here; a size bound settles all but huge ones
+    // without formatting each number and string.
+    crate::json_bounds::encoded_within(value, limit)
 }
 
 fn json_parser_depth(value: &Json, remaining: usize) -> bool {

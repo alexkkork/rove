@@ -18,14 +18,26 @@ pub(super) struct Channel {
     pub path: Vec<String>,
     keys: Vec<Key>,
 }
+/// One pose sample. Default animations hold tens of thousands of these for
+/// the whole session, so it keeps just the pose components (a `CFrameValue`
+/// carries its source JSON) and small integer fields: 128 bytes, not 176.
 pub(super) struct Key {
-    pub frame_index: usize,
     time: f64,
-    pub frame: CFrameValue,
+    pub frame: KeyFrame,
     pub weight: f64,
     pub mask_weight: f64,
-    pub style: i32,
-    pub direction: i32,
+    frame_index: u32,
+    pub style: u8,
+    pub direction: u8,
+}
+pub(super) struct KeyFrame {
+    pub position: [f64; 3],
+    pub rotation: [f64; 9],
+}
+impl KeyFrame {
+    fn value(&self) -> CFrameValue {
+        CFrameValue::new(self.position, self.rotation)
+    }
 }
 pub(super) struct NumberChannel {
     pub path: Vec<String>,
@@ -132,13 +144,15 @@ impl Clip {
                 }
                 let weight = number(&pose["weight"], 1.)?.clamp(0., 1.);
                 let key = Key {
-                    frame_index,
+                    frame_index: u32::try_from(frame_index)
+                        .map_err(|_| err("animation keyframe limit exceeded"))?,
                     time,
-                    frame: CFrameValue::new(position, rotation),
+                    frame: KeyFrame { position, rotation },
                     weight,
                     mask_weight: number(&pose["mask_weight"], 0.)?,
-                    style: enumeration(&pose["easing_style"], 0, 5)?,
-                    direction: enumeration(&pose["easing_direction"], 0, 2)?,
+                    // `enumeration` bounds these to 0..=5 and 0..=2.
+                    style: enumeration(&pose["easing_style"], 0, 5)? as u8,
+                    direction: enumeration(&pose["easing_direction"], 0, 2)? as u8,
                 };
                 let keys = channels.entry(path).or_default();
                 // Roblox keeps the later of two keys at the same time and
@@ -237,7 +251,7 @@ impl Clip {
 impl Channel {
     pub fn key_at_frame(&self, frame_index: usize) -> Option<&Key> {
         self.keys
-            .binary_search_by_key(&frame_index, |key| key.frame_index)
+            .binary_search_by_key(&frame_index, |key| key.frame_index as usize)
             .ok()
             .map(|index| &self.keys[index])
     }
@@ -245,10 +259,10 @@ impl Channel {
         let end = self.keys.partition_point(|k| k.time <= time);
         let a = &self.keys[end.saturating_sub(1)];
         let Some(b) = self.keys.get(end).filter(|_| end > 0) else {
-            return Ok((a.frame.clone(), a.weight));
+            return Ok((a.frame.value(), a.weight));
         };
         let t = ((time - a.time) / (b.time - a.time)).clamp(0., 1.);
-        let eased = pose_ease(a.style, a.direction, t);
+        let eased = pose_ease(i32::from(a.style), i32::from(a.direction), t);
         Ok((
             CFrameValue::new(
                 std::array::from_fn(|i| {

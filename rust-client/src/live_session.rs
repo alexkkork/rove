@@ -55,6 +55,8 @@ const QUEUE_BYTES: usize = 8 * 1024 * 1024;
 /// How long a closing session keeps reading frames the server sent before it
 /// closed (its kick or disconnect reason).
 const LATE_FRAME_WAIT: Duration = Duration::from_millis(500);
+/// Longest idle wait of the world owner between checks for queued script RPCs.
+const IDLE_RECEIVE_WAIT: Duration = Duration::from_millis(4);
 const MAX_STREAMS: usize = 256;
 const MAX_CHANNELS: usize = 64;
 const BYTECODE_RANGE_CAPABILITY: u64 = 0x10_0000;
@@ -2982,6 +2984,9 @@ fn worker(
     // worker waits for that same network to drain replies. Permits bound the
     // nonblocking output queue; saturation fails explicitly.
     let reply_budget = Arc::new(Semaphore::new(128));
+    // This blocking task's runtime (its owner thread drives the timers); none
+    // when the worker is driven directly, which then polls every millisecond.
+    let receive_handle = tokio::runtime::Handle::try_current().ok();
     // The live receiver tolerates partially-decodable ISR packets.
     std::env::set_var("ROVE_LENIENT_ISR", "1");
     let mut world = match ReceivedWorld::with_property_acks(user_id, property_acks) {
@@ -3118,7 +3123,22 @@ fn worker(
                     let _ = outgoing.send(Effect::Failed(error));
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(1));
+                // Sleep until a message arrives, the next physics tick is due, or
+                // (for script RPCs queued meanwhile) a few milliseconds pass,
+                // instead of waking every millisecond to look.
+                let mut wait = IDLE_RECEIVE_WAIT;
+                if physics_enabled {
+                    wait = wait.min(next_physics.saturating_duration_since(Instant::now()));
+                }
+                match receive_handle.as_ref().filter(|_| !wait.is_zero()) {
+                    Some(handle) => match handle.block_on(tokio::time::timeout(wait, incoming.recv())) {
+                        Ok(Some(message)) => held = Some(message),
+                        Ok(None) => break,
+                        Err(_) => {}
+                    },
+                    None if wait.is_zero() => {}
+                    None => std::thread::sleep(Duration::from_millis(1)),
+                }
                 continue;
             }
             Err(mpsc::error::TryRecvError::Disconnected) => break,

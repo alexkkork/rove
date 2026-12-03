@@ -2084,6 +2084,14 @@ fn validate_tags(values: &[Json], known: bool) -> Result<Vec<String>, String> {
     Ok(tags)
 }
 
+/// `node_property(node, key) == Some(value)`, without copying a script-set value.
+pub(crate) fn node_property_is(node: &Node, key: &str, value: &Json) -> bool {
+    match node.local_overrides.get(key) {
+        Some(current) => current == value,
+        None => node_property(node, key).as_ref() == Some(value),
+    }
+}
+
 pub(crate) fn node_property(node: &Node, key: &str) -> Option<Json> {
     if let Some(value) = node.local_overrides.get(key) {
         return Some(value.clone());
@@ -5000,7 +5008,9 @@ pub(crate) fn emit_property_changed_value(
             args.push_back(value_from_json(lua, ctx, value)?);
             super::signals::fire(lua, ctx, id, "Changed", args)?;
         }
-    } else {
+    } else if super::signals::has_receivers(lua, ctx, id, "Changed")? {
+        // Animated joints change every frame and almost nothing listens: build
+        // the argument only for a connection that receives it.
         let mut args = MultiValue::new();
         args.push_back(Value::String(lua.create_string(key)?));
         super::signals::fire(lua, ctx, id, "Changed", args)?;

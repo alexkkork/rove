@@ -200,9 +200,10 @@ fn pose(
                     "easing_style":enumeration(scalar,"EasingStyle")?,
                     "easing_direction":enumeration(scalar,"EasingDirection")?}));
             }
-        } else {
-            return Err("unsupported_pose_child");
         }
+        // Roblox reads only Pose children (and a Head's FaceControls); anything
+        // else an editor left behind (Moon Animator's "Null" IntValue) is
+        // ignored. Checked on a Roblox server with rbxassetid://122257458498464.
     }
     Ok(())
 }
@@ -302,7 +303,8 @@ fn decode_dom(dom: &WeakDom) -> Result<Value, &'static str> {
             continue;
         }
         if node.class.as_str() != "Keyframe" {
-            return Err("unsupported_clip_child");
+            // Not part of the animation; Roblox's GetKeyframes skips it too.
+            continue;
         }
         let time = number(node, "Time", 0.0)?;
         if !(0.0..=86400.0).contains(&time) {
@@ -325,22 +327,20 @@ fn decode_dom(dom: &WeakDom) -> Result<Value, &'static str> {
                     return Err("marker_size_limit");
                 }
                 markers.push(json!({"name":child.name,"value":value}));
-            } else {
-                return Err("unsupported_keyframe_child");
             }
+            // Other children are not poses; Roblox ignores them.
         }
         frames.push(json!({"time":time,"name":node.name,"poses":poses,"number_poses":numbers,"markers":markers}));
     }
-    if frames.is_empty() {
-        return Err("empty_keyframe_sequence");
-    }
+    // A sequence without keyframes loads on Roblox as a zero-length track
+    // (rbxassetid://14618196485: Length 0, plays without error).
     frames.sort_by(|a, b| {
         a["time"]
             .as_f64()
             .unwrap()
             .total_cmp(&b["time"].as_f64().unwrap())
     });
-    let length = frames.last().unwrap()["time"].clone();
+    let length = frames.last().map_or(json!(0.0), |frame| frame["time"].clone());
     Ok(
         json!({"version":1,"kind":"KeyframeSequence","name":clip.name,"looped":looped,
         "authored_hip_height":number(clip,"AuthoredHipHeight",1.35)?,
@@ -677,6 +677,54 @@ mod tests {
         let mut bytes = Vec::new();
         rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
         decode(&bytes)
+    }
+
+    #[test]
+    fn editor_leftovers_and_empty_sequences_load_like_roblox() {
+        // rbxassetid://122257458498464 (MM2 "Groovy idle"): an IntValue "Null" under the
+        // HumanoidRootPart Pose. Roblox loads it (Length 3), ignoring the IntValue.
+        let frame = |time: f32| {
+            InstanceBuilder::new("Keyframe")
+                .with_property("Time", time)
+                .with_child(
+                    InstanceBuilder::new("Pose")
+                        .with_name("HumanoidRootPart")
+                        .with_child(InstanceBuilder::new("IntValue").with_name("Null"))
+                        .with_child(
+                            InstanceBuilder::new("Pose")
+                                .with_name("Torso")
+                                .with_child(InstanceBuilder::new("Folder").with_name("Extra")),
+                        ),
+                )
+                .with_child(InstanceBuilder::new("StringValue"))
+        };
+        let clip = decode_authored(
+            InstanceBuilder::new("KeyframeSequence")
+                .with_child(frame(0.0))
+                .with_child(frame(3.0))
+                .with_child(InstanceBuilder::new("Configuration")),
+        )
+        .unwrap();
+        assert_eq!(clip["length"], 3.0);
+        assert_eq!(clip["keyframes"].as_array().unwrap().len(), 2);
+        let paths: Vec<_> = clip["keyframes"][0]["poses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|pose| pose["path"].clone())
+            .collect();
+        assert_eq!(paths, [json!(["HumanoidRootPart"]), json!(["HumanoidRootPart", "Torso"])]);
+        // rbxassetid://14618196485: only AnimationRigData, no Keyframe. Roblox loads a
+        // zero-length, non-looping track that plays without error.
+        let empty = decode_authored(
+            InstanceBuilder::new("KeyframeSequence")
+                .with_property("Loop", false)
+                .with_child(InstanceBuilder::new("AnimationRigData")),
+        )
+        .unwrap();
+        assert_eq!(empty["length"], 0.0);
+        assert_eq!(empty["looped"], false);
+        assert!(empty["keyframes"].as_array().unwrap().is_empty());
     }
 
     #[test]

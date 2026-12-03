@@ -14,6 +14,7 @@ pub mod bytecode_format;
 pub mod capture_replay;
 pub mod dashboard;
 mod codecs;
+mod json_bounds;
 pub mod connection_probe;
 mod decompiler;
 pub mod executor_identity;

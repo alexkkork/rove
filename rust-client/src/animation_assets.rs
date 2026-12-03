@@ -377,11 +377,8 @@ impl AnimationBackend for AnimationAssetBackend {
         if let Reference::Roblox(id) = parsed {
             clip["asset_id"] = json!(id.to_string());
         }
-        if serde_json::to_vec(&clip)
-            .map_err(|_| AssetError::DecodeFailed("serialization_failed"))?
-            .len()
-            > MAX_CLIP_BYTES
-        {
+        // Sized without a second encoded copy of a clip that may be megabytes.
+        if !crate::json_bounds::encoded_within(&clip, MAX_CLIP_BYTES) {
             return Err(AssetError::TooLarge);
         }
         Ok(clip)

@@ -68,6 +68,14 @@ pub(super) fn motor_state(ctx: &WorldRef, id: &str) -> Option<Json> {
         .flatten()
 }
 
+/// One field of a joint's motor state, copying only that field.
+pub(super) fn motor_field(ctx: &WorldRef, id: &str, field: &str) -> Option<Json> {
+    ctx.borrow()
+        .nodes
+        .with_node(id, |n| n.properties.get(MOTOR).and_then(|v| v.get(field)).cloned())
+        .flatten()
+}
+
 pub(crate) fn remember_received_motor(
     node: &mut world::Node,
     fields: &serde_json::Map<String, Json>,
@@ -133,7 +141,7 @@ pub(crate) fn changed(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::R
     let s = state(lua, ctx)?;
     let mut s = s.borrow_mut();
     if key == "Transform" {
-        if motor_state(ctx, id).is_some_and(|v| v["pending"] == true) {
+        if motor_field(ctx, id, "pending") == Some(Json::Bool(true)) {
             s.pending.insert(id.into());
         }
     } else if key == "Parent" {

@@ -256,6 +256,7 @@ impl Runtime {
         // of CPU to finish a batch without aborting callbacks mid-flight.
         self.poll_with_budget(64)
     }
+    /// How long a live session waits between frames (see `FramePacing`).
     pub(crate) fn idle_poll_interval(&self) -> Duration {
         #[cfg(feature = "rust-host")]
         if let Some(handle) = self.vm.as_ref().and_then(Session::fps_cap_handle) {
@@ -271,7 +272,7 @@ impl Runtime {
             }
         }
         // Roblox's default frame rate is 60.
-        Duration::from_micros(16_667)
+        cpu_saver_interval().unwrap_or(Duration::from_micros(16_667))
     }
     pub(crate) fn poll_with_budget(&mut self, timeout_ms: u32) -> Result<Value, String> {
         if !(1..=2000).contains(&timeout_ms) {
@@ -335,10 +336,8 @@ impl Runtime {
             if let Some(value) = response.get(key) {
                 // Keep a compact diagnostic view; full actor/source catalogs
                 // and snapshots must never become a second retained world.
-                if let Ok(bytes) = serde_json::to_vec(value) {
-                    if bytes.len() <= 16 * 1024 {
-                        self.diagnostics[key] = value.clone();
-                    }
+                if crate::json_bounds::encoded_within(value, 16 * 1024) {
+                    self.diagnostics[key] = value.clone();
                 }
             }
         }
@@ -1074,4 +1073,21 @@ mod tests {
         assert!(runtime.poll_with_budget(0).is_err());
         assert!(runtime.poll_with_budget(2001).is_err());
     }
+}
+
+/// Opt-in CPU saver (`ROVE_CPU_SAVER=1` for 30 frames per second, or a frame
+/// rate from 5 to 59): live sessions run fewer frames when no FPS cap was set.
+/// Scripts then see a slower client (Heartbeat's step grows to match), as on a
+/// low-end device; every frame still runs in full. Off by default.
+fn cpu_saver_interval() -> Option<Duration> {
+    static INTERVAL: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *INTERVAL.get_or_init(|| {
+        let text = std::env::var("ROVE_CPU_SAVER").ok()?;
+        let fps = match text.trim() {
+            "" | "0" | "off" | "false" => return None,
+            "1" | "on" | "true" => 30.0,
+            other => other.parse::<f64>().ok().filter(|fps| (5.0..60.0).contains(fps))?,
+        };
+        Some(Duration::from_secs_f64(1.0 / fps))
+    })
 }

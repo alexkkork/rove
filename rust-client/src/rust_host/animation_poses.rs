@@ -11,13 +11,76 @@ pub(super) struct State {
     owned: BTreeMap<String, CFrameValue>,
     owned_numbers: BTreeMap<(String, String), f64>,
     last_error: Option<String>,
+    /// Each playing Animator's rig from earlier frames (see `CachedRig`).
+    rigs: RefCell<HashMap<String, CachedRig>>,
 }
 struct Rig {
-    bindings: HashMap<(String, String), Vec<String>>,
-    face_controls: HashMap<String, Vec<String>>,
+    /// Part0's name, then Part1's name, to the joints between them.
+    bindings: HashMap<String, HashMap<String, Vec<Rc<str>>>>,
+    face_controls: HashMap<String, Vec<Rc<str>>>,
     guards: BTreeSet<String>,
 }
-fn rig(ctx: &WorldRef, animator: &str) -> mlua::Result<Option<Rig>> {
+/// A rig stays valid while no header (name, parent, lifecycle) or record set in the
+/// world changes and every joint reference it read (Part0/Part1, Attachment0/1) holds
+/// the same stored value. Rebuilding it walked the whole character and read every
+/// joint's references for each playing Animator on every frame.
+struct CachedRig {
+    world: usize,
+    header_epoch: u64,
+    refs: Vec<(String, &'static str, Option<Json>)>,
+    rig: Option<Rc<Rig>>,
+}
+fn stored_ref(ctx: &WorldRef, id: &str, key: &str) -> Option<Json> {
+    ctx.borrow()
+        .nodes
+        .with_node(id, |node| world::node_property(node, key))
+        .flatten()
+}
+fn stored_ref_is(ctx: &WorldRef, id: &str, key: &str, expected: &Option<Json>) -> bool {
+    ctx.borrow()
+        .nodes
+        .with_node(id, |node| match expected {
+            Some(value) => world::node_property_is(node, key, value),
+            None => world::node_property(node, key).is_none(),
+        })
+        .unwrap_or(expected.is_none())
+}
+fn cached_rig(
+    ctx: &WorldRef,
+    cache: &mut HashMap<String, CachedRig>,
+    animator: &str,
+) -> mlua::Result<Option<Rc<Rig>>> {
+    let world_key = Rc::as_ptr(ctx) as usize;
+    let header_epoch = ctx.borrow().nodes.header_epoch();
+    if let Some(entry) = cache.get(animator) {
+        if entry.world == world_key
+            && entry.header_epoch == header_epoch
+            && entry
+                .refs
+                .iter()
+                .all(|(id, key, value)| stored_ref_is(ctx, id, key, value))
+        {
+            return Ok(entry.rig.clone());
+        }
+    }
+    let mut refs = Vec::new();
+    let rig = rig(ctx, animator, &mut refs)?.map(Rc::new);
+    // Building reads nothing that writes, but stay exact if it ever does.
+    if ctx.borrow().nodes.header_epoch() == header_epoch {
+        cache.insert(
+            animator.to_owned(),
+            CachedRig { world: world_key, header_epoch, refs, rig: rig.clone() },
+        );
+    } else {
+        cache.remove(animator);
+    }
+    Ok(rig)
+}
+fn rig(
+    ctx: &WorldRef,
+    animator: &str,
+    refs: &mut Vec<(String, &'static str, Option<Json>)>,
+) -> mlua::Result<Option<Rig>> {
     let workspace = ctx.borrow().services.get("Workspace").cloned();
     let mut current = Some(animator.to_owned());
     let mut model = None;
@@ -49,8 +112,8 @@ fn rig(ctx: &WorldRef, animator: &str) -> mlua::Result<Option<Rig>> {
         return Err(err("animation model traversal limit exceeded"));
     }
     let members = ids.iter().map(String::as_str).collect::<HashSet<_>>();
-    let mut bindings: HashMap<(String, String), Vec<String>> = HashMap::new();
-    let mut face_controls: HashMap<String, Vec<String>> = HashMap::new();
+    let mut bindings: HashMap<String, HashMap<String, Vec<Rc<str>>>> = HashMap::new();
+    let mut face_controls: HashMap<String, Vec<Rc<str>>> = HashMap::new();
     let mut count = 0;
     for id in &ids {
         let Some((class, parent, name)) = ctx
@@ -80,13 +143,14 @@ fn rig(ctx: &WorldRef, animator: &str) -> mlua::Result<Option<Rig>> {
             face_controls
                 .entry(parent_name)
                 .or_default()
-                .push(id.clone());
+                .push(id.as_str().into());
             continue;
         }
         let (a, b, child) = if class == "AnimationConstraint" {
             // The avatar joint upgrade's joint: it connects the parents of
             // Attachment0 and Attachment1 and is posed through Transform.
-            let part_of = |key: &str| -> Option<String> {
+            let mut part_of = |key: &'static str| -> Option<String> {
+                refs.push((id.clone(), key, stored_ref(ctx, id, key)));
                 let attachment = world::get_property(ctx, id, key).ok().and_then(|v| {
                     v.as_str()
                         .or_else(|| v.get("$ref").and_then(Json::as_str))
@@ -115,6 +179,9 @@ fn rig(ctx: &WorldRef, animator: &str) -> mlua::Result<Option<Rig>> {
             };
             (a, b, child)
         } else if class == "Motor6D" {
+            for key in ["Part0", "Part1"] {
+                refs.push((id.clone(), key, stored_ref(ctx, id, key)));
+            }
             let Some(a) = world::get_property(ctx, id, "Part0").ok().and_then(|v| {
                 v.as_str()
                     .or_else(|| v.get("$ref").and_then(Json::as_str))
@@ -166,9 +233,11 @@ fn rig(ctx: &WorldRef, animator: &str) -> mlua::Result<Option<Rig>> {
         guards.insert(a);
         guards.insert(b);
         bindings
-            .entry((parent, child))
+            .entry(parent)
             .or_default()
-            .push(id.clone());
+            .entry(child)
+            .or_default()
+            .push(id.as_str().into());
     }
     Ok(Some(Rig {
         bindings,
@@ -295,16 +364,18 @@ fn current_number_is(ctx: &WorldRef, id: &str, key: &str, expected: f64) -> bool
 struct Plan {
     targets: Vec<(String, CFrameValue)>,
     numbers: Vec<(String, String, f64)>,
-    guards: Vec<String>,
+    /// The rigs whose joint ends guard this evaluation (see `guards`).
+    guard_rigs: Vec<Rc<Rig>>,
     owned: BTreeMap<String, CFrameValue>,
     owned_numbers: BTreeMap<(String, String), f64>,
 }
 fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
-    let mut rigs = HashMap::new();
-    let mut contributions: BTreeMap<String, Vec<Contribution>> = BTreeMap::new();
-    let mut number_contributions: BTreeMap<(String, String), Vec<NumberContribution>> =
-        BTreeMap::new();
-    let mut guards = BTreeSet::new();
+    let mut rigs: HashMap<String, Option<Rc<Rig>>> = HashMap::new();
+    let mut cache = store.animation_poses.rigs.borrow_mut();
+    let mut contributions: HashMap<Rc<str>, Vec<Contribution>> = HashMap::new();
+    let mut number_contributions: HashMap<(Rc<str>, String), Vec<NumberContribution>> =
+        HashMap::new();
+    let mut used_rigs: Vec<Rc<Rig>> = Vec::new();
     let mut work = 0usize;
     for track in &store.tracks {
         let t = track.borrow();
@@ -317,13 +388,14 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
         if clip.channels.is_empty() && clip.numbers.is_empty() {
             continue;
         }
-        if !rigs.contains_key(&t.animator) {
-            rigs.insert(t.animator.clone(), rig(ctx, &t.animator)?);
+        if !rigs.contains_key(t.animator.as_str()) {
+            let rig = cached_rig(ctx, &mut cache, &t.animator)?;
+            used_rigs.extend(rig.clone());
+            rigs.insert(t.animator.clone(), rig);
         }
-        let Some(rig) = rigs.get(&t.animator).and_then(Option::as_ref) else {
+        let Some(rig) = rigs.get(t.animator.as_str()).and_then(Option::as_ref) else {
             continue;
         };
-        guards.extend(rig.guards.iter().cloned());
         for channel in &clip.channels {
             work += 1;
             if work > 65_536 {
@@ -333,8 +405,11 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
             if path.len() < 2 {
                 continue;
             }
-            let key = (path[path.len() - 2].clone(), path[path.len() - 1].clone());
-            let Some(targets) = rig.bindings.get(&key) else {
+            let Some(targets) = rig
+                .bindings
+                .get(&path[path.len() - 2])
+                .and_then(|children| children.get(&path[path.len() - 1]))
+            else {
                 continue;
             };
             let (frame, weight) = channel.sample(t.position)?;
@@ -371,7 +446,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
             let property = path.last().unwrap();
             let (value, weight) = channel.sample(t.position)?;
             for id in targets {
-                let target = (id.clone(), property.clone());
+                let target = (Rc::clone(id), property.clone());
                 if !number_contributions.contains_key(&target) && number_contributions.len() >= 4096
                 {
                     return Err(err("animation frame exceeds 4096 targets"));
@@ -391,13 +466,18 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
             }
         }
     }
+    cache.retain(|animator, _| rigs.contains_key(animator));
+    drop(cache);
+    // Blend in id order, as before (the first error must be the same one).
+    let mut contributions = contributions.into_iter().collect::<Vec<_>>();
+    contributions.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let mut desired = BTreeMap::new();
     for (id, mut contributions) in contributions {
-        desired.insert(id, blend(&mut contributions)?);
+        desired.insert(String::from(&*id), blend(&mut contributions)?);
     }
     let mut desired_numbers = BTreeMap::new();
-    for (target, mut contributions) in number_contributions {
-        desired_numbers.insert(target, blend_numbers(&mut contributions));
+    for ((id, key), mut contributions) in number_contributions {
+        desired_numbers.insert((String::from(&*id), key), blend_numbers(&mut contributions));
     }
     let mut targets = desired
         .iter()
@@ -428,10 +508,24 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
     Ok(Plan {
         targets,
         numbers,
-        guards: guards.into_iter().collect(),
+        guard_rigs: used_rigs,
         owned: desired,
         owned_numbers: desired_numbers,
     })
+}
+/// Every joint end of the evaluated rigs. Only an Actor's journal carries them;
+/// the root VM needs them only for the size limit, which a total within the
+/// limit already satisfies, so it skips building the set.
+fn guards(ctx: &WorldRef, rigs: &[Rc<Rig>]) -> Vec<String> {
+    const LIMIT: usize = 2 * 4096;
+    if !world::uses_actor_namespace(ctx) && rigs.iter().map(|rig| rig.guards.len()).sum::<usize>() <= LIMIT {
+        return Vec::new();
+    }
+    rigs.iter()
+        .flat_map(|rig| rig.guards.iter().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 pub(super) fn step(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let prepared = plan(ctx, &ensure_store(lua));
@@ -443,13 +537,22 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
                 return Err(err("animated FaceControls property must be numeric"));
             }
         }
-        movement::apply_animation_poses(lua, ctx, &plan.targets, &plan.guards)?;
-        for (id, key, value) in &plan.numbers {
+        movement::apply_animation_poses(lua, ctx, &plan.targets, &guards(ctx, &plan.guard_rigs))?;
+        // Face values change nothing derived (attachments, joints, mass), so the
+        // derived refresh runs once after them rather than after each one.
+        let mut emitted = false;
+        let written = plan.numbers.iter().try_for_each(|(id, key, value)| -> mlua::Result<()> {
             if world::get_property(ctx, id, key)?.as_f64() != Some(*value) {
                 world::set_engine_property(ctx, id, key, json!(*value), None)?;
-                world::emit_property_changed(lua, ctx, id, key)?;
+                emitted = true;
+                world::emit_property_changed_direct(lua, ctx, id, key)?;
             }
+            Ok(())
+        });
+        if emitted {
+            world::refresh_derived_properties(lua)?;
         }
+        written?;
         Ok((plan.owned, plan.owned_numbers))
     });
     let mut store = ensure_store(lua);

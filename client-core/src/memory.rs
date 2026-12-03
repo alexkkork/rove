@@ -37,18 +37,19 @@ impl std::error::Error for RssError {}
 pub fn current_process_rss_bytes() -> Result<u64, RssError> {
     #[cfg(target_os = "linux")]
     {
-        let status = fs::read_to_string("/proc/self/status").map_err(RssError::Io)?;
-        let value = status
-            .lines()
-            .find_map(|line| line.strip_prefix("VmRSS:"))
-            .ok_or(RssError::Invalid)?;
-        let kib = value
+        // `statm`'s resident pages are the same counter as `status`'s VmRSS,
+        // without formatting the forty other fields (sampled several times a second).
+        let statm = fs::read_to_string("/proc/self/statm").map_err(RssError::Io)?;
+        let pages = statm
             .split_whitespace()
-            .next()
+            .nth(1)
             .ok_or(RssError::Invalid)?
             .parse::<u64>()
             .map_err(|_| RssError::Invalid)?;
-        return kib.checked_mul(1024).ok_or(RssError::Invalid);
+        // SAFETY: sysconf has no preconditions.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page = u64::try_from(page).ok().filter(|p| *p > 0).ok_or(RssError::Invalid)?;
+        return pages.checked_mul(page).ok_or(RssError::Invalid);
     }
     #[cfg(target_os = "macos")]
     {

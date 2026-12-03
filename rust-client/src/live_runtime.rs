@@ -351,6 +351,39 @@ impl SharedDrainBudget {
     }
 }
 
+/// When the next frame is due. Frames run once per frame interval (60 Hz, or the
+/// FPS cap) whether or not received data arrives in between, and an idle wait ends
+/// at the next frame instead of a full interval after the last request finished.
+struct FramePacing {
+    next: Instant,
+}
+impl FramePacing {
+    /// A request this close to the deadline runs the frame instead of deferring it.
+    const EARLY: Duration = Duration::from_millis(1);
+    fn new() -> Self {
+        Self { next: Instant::now() }
+    }
+    fn due(&self, now: Instant, interval: Duration) -> bool {
+        now + Self::EARLY.min(interval / 2) >= self.next
+    }
+    fn wait(&self, now: Instant, interval: Duration) -> Duration {
+        self.next.saturating_duration_since(now).min(interval)
+    }
+    /// A frame ran at `now`.
+    fn stepped(&mut self, now: Instant, interval: Duration) {
+        if !self.due(now, interval) {
+            // Ran early (data that could not wait): count the interval from here.
+            self.next = now + interval;
+        } else {
+            self.next += interval;
+            if self.next <= now {
+                // More than a frame behind: restart rather than burst.
+                self.next = now + interval;
+            }
+        }
+    }
+}
+
 struct BatchCompletion<'a>(&'a Mailbox);
 impl Drop for BatchCompletion<'_> {
     fn drop(&mut self) { self.0.release_batch(); }
@@ -2135,10 +2168,13 @@ fn vm_loop(
     let mut shared_drain = SharedDrainBudget::default();
     let mut stage_timings = std::collections::BTreeMap::<&'static str, crate::stage_timing::StageTiming>::new();
     let mut milestones = crate::stage_timing::Milestones::default();
+    let mut pacing = FramePacing::new();
+    // A delta applied between frames whose frame has not run yet.
+    let mut deferred_pending = false;
     let result = (|| -> Result<(), String> {
         while let Some(batch) = queue.next_queued_with_wait(
             vm.as_ref()
-                .map_or(Duration::from_millis(20), Runtime::idle_poll_interval),
+                .map_or(Duration::from_millis(20), |vm| pacing.wait(Instant::now(), vm.idle_poll_interval())),
         )? {
             crate::memory_maintenance::between_batches();
             let _completion = (!batch.is_empty()).then(|| BatchCompletion(queue));
@@ -2169,6 +2205,8 @@ fn vm_loop(
                     remote_physics_poses_applied +=
                         deliver_remote_physics_poses(vm, physics_feedback)?;
                     let response = vm.poll_with_budget(VM_SLICE_MS)?;
+                    pacing.stepped(Instant::now(), vm.idle_poll_interval());
+                    deferred_pending = false;
                     shared_drain.observe(false, Instant::now());
                     observe_integrity_response(integrity, &response);
                     forward_remote_io(
@@ -2248,7 +2286,15 @@ fn vm_loop(
                 let mut command = json!({"op":"update","timeout_ms":VM_SLICE_MS});
                 let more_shared = continuable_shared && delta.get("local_player").is_none()
                     && (!final_frame || queue.next_shared_compatible(&delta)?);
-                if cfg!(feature = "rust-host") && more_shared && shared_drain.permits(Instant::now()) {
+                // Received data between two frames is applied now and seen by
+                // scripts at the next frame, as a Roblox client processes it once
+                // per frame: a delta must not run a frame of its own.
+                let between_frames = continuable_shared
+                    && delta.get("local_player").is_none()
+                    && vm.as_ref().is_some_and(|vm| !pacing.due(Instant::now(), vm.idle_poll_interval()));
+                if cfg!(feature = "rust-host")
+                    && ((more_shared && shared_drain.permits(Instant::now())) || between_frames)
+                {
                     command["defer_script_step"] = json!(true);
                 }
                 command["delta"] = delta;
@@ -2260,6 +2306,11 @@ fn vm_loop(
                 };
                 stage_timings.entry("vm_update").or_default().observe(stage);
                 shared_drain.observe(response["script_step_deferred"] == true, stage);
+                deferred_pending = response["script_step_deferred"] == true;
+                if !deferred_pending {
+                    let runtime = vm.as_ref().unwrap();
+                    pacing.stepped(Instant::now(), runtime.idle_poll_interval());
+                }
                 if response["script_runtime"]["local_scripts"].as_u64().is_some_and(|n| n > 0) {
                     milestones.mark("vm_game_scripts_started");
                 }
@@ -2316,6 +2367,15 @@ fn vm_loop(
                 }
             }
             }
+        }
+        // The last delta may have been applied between frames: run its frame
+        // so scripts still see it before the session ends.
+        if let Some(vm) = vm.as_mut().filter(|_| deferred_pending) {
+            let response = vm.poll_with_budget(VM_SLICE_MS)?;
+            successful(&response)?;
+            observe_integrity_response(integrity, &response);
+            forward_remote_io(vm, remote_client_replies, remote_server_events,
+                movement_intents, input_actions, remote_server)?;
         }
         // The last delta may leave the authored coroutine ready after its
         // slice ends. Closing the receive queue must not discard that work.

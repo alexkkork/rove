@@ -199,17 +199,22 @@ pub(crate) fn apply_pose_command(
                     return Err(error("pose field requires a finite Vector3"));
                 }
                 if key != EXPLICIT_PIVOT
-                    && node_property(node, key).as_ref() != Some(value)
+                    && !node_property_is(node, key, value)
                     && !(cframe_only && matches!(key.as_str(), "Position" | "Orientation" | "Rotation"))
                 {
                     changed.push((write.id.clone(), key.clone()));
                 }
                 if !actor {
-                    let mut row = json!({"kind":"set","id":write.id,"property":key,"value":value});
+                    // Built directly: `json!` would copy `value` through a serializer.
+                    let mut row = JsonMap::new();
+                    row.insert("kind".into(), Json::String("set".into()));
+                    row.insert("id".into(), Json::String(write.id.clone()));
+                    row.insert("property".into(), Json::String(key.clone()));
+                    row.insert("value".into(), value.clone());
                     if cframe_only {
-                        row["_pivot_cframe_only"] = json!(true);
+                        row.insert("_pivot_cframe_only".into(), Json::Bool(true));
                     }
-                    rows.push(row);
+                    rows.push(Json::Object(row));
                 }
             }
             if actor && command.is_none() {
@@ -245,8 +250,15 @@ pub(crate) fn apply_pose_command(
                 .map_err(|_| error("pose mutation byte limit exceeded"))?;
         }
     }
-    serde_json::to_writer(&mut size, &rows)
-        .map_err(|_| error("pose mutation byte limit exceeded"))?;
+    // A cheap bound settles the batch's own size unless it is near the limit.
+    let room = max_bytes.saturating_sub(size.bytes);
+    let bounded = rows.iter().try_fold(2usize, |used, row| {
+        crate::json_bounds::upper_bound(row, room.checked_sub(used + 1)?).map(|n| used + n + 1)
+    });
+    if bounded.is_none_or(|used| used > room) {
+        serde_json::to_writer(&mut size, &rows)
+            .map_err(|_| error("pose mutation byte limit exceeded"))?;
+    }
     // No fallible operation remains before every local field is committed.
     for write in writes {
         for (key, value) in &write.fields {

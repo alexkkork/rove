@@ -39,9 +39,7 @@ pub(crate) fn apply(
             continue;
         }
         if motor {
-            let applied = motor_state(ctx, id)
-                .and_then(|v| v.get("applied").cloned())
-                .unwrap_or(old);
+            let applied = motor_field(ctx, id, "applied").unwrap_or(old);
             motors.push((id.clone(), applied));
         }
         writes.push(world::PoseWrite {
@@ -74,14 +72,21 @@ pub(crate) fn apply(
     };
     let changes = world::apply_pose_command(ctx, &writes, false, command)?;
     for (id, applied) in motors {
+        // A private property, never a header field: keep the record's header
+        // (and every rig cached against it) as it was.
         ctx.borrow_mut()
             .nodes
-            .get_mut(&id)
+            .data_mut(&id)
             .unwrap()
             .properties
             .insert(
                 MOTOR.into(),
-                json!({"applied":applied,"pending":true,"source":0}),
+                serde_json::Map::from_iter([
+                    ("applied".to_owned(), applied),
+                    ("pending".to_owned(), Json::Bool(true)),
+                    ("source".to_owned(), Json::from(0)),
+                ])
+                .into(),
             );
         state.borrow_mut().pending.insert(id);
     }

@@ -187,11 +187,24 @@ fn classes() -> &'static [Class] {
 }
 
 pub(super) fn class(name: &str) -> Option<Class> {
-    let classes = classes();
-    classes
-        .binary_search_by(|class| class.name.cmp(name))
-        .ok()
-        .map(|at| classes[at])
+    class_index(name).map(|at| classes()[at])
+}
+
+fn class_index(name: &str) -> Option<usize> {
+    classes().binary_search_by(|class| class.name.cmp(name)).ok()
+}
+
+/// The properties class `index` declares, parsed once and sorted by name (stable, so
+/// the first of two equal names stays first). Property reads ask for these on every
+/// numeric value; parsing the member text each time was ~10% of a live client's CPU.
+fn own_properties(index: usize) -> &'static [Property] {
+    static PARSED: OnceLock<Box<[OnceLock<Box<[Property]>>]>> = OnceLock::new();
+    let slots = PARSED.get_or_init(|| (0..classes().len()).map(|_| OnceLock::new()).collect());
+    slots[index].get_or_init(|| {
+        let mut properties: Vec<Property> = classes()[index].properties().collect();
+        properties.sort_by(|a, b| a.name.cmp(b.name));
+        properties.into_boxed_slice()
+    })
 }
 
 /// A class and its ancestors, nearest first.
@@ -211,12 +224,22 @@ fn lineage(name: &str) -> impl Iterator<Item = Class> {
 
 /// The property `key` of `class_name`, with the class that declares it.
 pub(super) fn property(class_name: &str, key: &str) -> Option<(Class, Property)> {
-    lineage(class_name).find_map(|class| {
-        class
-            .properties()
-            .find(|property| property.name == key)
-            .map(|property| (class, property))
-    })
+    let mut next = class_index(class_name);
+    // Same bound as `lineage`.
+    let mut left = 64;
+    while let Some(at) = next {
+        let class = classes()[at];
+        let own = own_properties(at);
+        let first = own.partition_point(|property| property.name < key);
+        if let Some(property) = own.get(first).filter(|property| property.name == key) {
+            return Some((class, *property));
+        }
+        left -= 1;
+        next = (left > 0 && !class.parent.is_empty())
+            .then(|| class_index(class.parent))
+            .flatten();
+    }
+    None
 }
 
 /// The capability Roblox names when a thread may not read or write a property of this
@@ -353,6 +376,31 @@ pub(super) fn derives_font(class_name: &str) -> bool {
 /// The capability Roblox requires to call `class_name`'s method `key`, with
 /// the method name its error uses (`getDebugId` reports `GetDebugId`).
 pub(super) fn method_capability(class_name: &str, key: &str) -> Option<(&'static str, &'static str)> {
+    // Checked on every method call; a script calls few distinct methods.
+    type Found = Option<(&'static str, &'static str)>;
+    type Memo = std::collections::HashMap<Box<str>, std::collections::HashMap<Box<str>, Found>>;
+    thread_local! {
+        static MEMO: std::cell::RefCell<(Memo, usize)> = std::cell::RefCell::new((Memo::new(), 0));
+    }
+    if let Some(found) = MEMO.with(|memo| {
+        memo.borrow().0.get(class_name).and_then(|keys| keys.get(key)).copied()
+    }) {
+        return found;
+    }
+    let found = method_capability_uncached(class_name, key);
+    MEMO.with(|memo| {
+        let (memo, entries) = &mut *memo.borrow_mut();
+        if *entries >= 4096 {
+            memo.clear();
+            *entries = 0;
+        }
+        memo.entry(class_name.into()).or_default().insert(key.into(), found);
+        *entries += 1;
+    });
+    found
+}
+
+fn method_capability_uncached(class_name: &str, key: &str) -> Option<(&'static str, &'static str)> {
     let table = super::method_security::METHOD_SECURITY;
     let mut upper = key.to_owned();
     if let Some(first) = upper.get_mut(0..1) {
