@@ -1192,7 +1192,11 @@ const PENDING_ID_CHUNK_SIZE: usize = 64;
 #[derive(Clone)]
 struct PendingSetEntry {
     ticket: u64,
-    action: Arc<Value>,
+    sequence: u64,
+    fields: Map<String, Value>,
+    shared_fields: Vec<SharedPropertyValue>,
+    attribute_snapshot: Option<Value>,
+    tag_snapshot: Option<Value>,
 }
 
 type PendingEntryChunk = VecDeque<Arc<PendingSetEntry>>;
@@ -1348,7 +1352,15 @@ impl PendingSets {
         self.order_len += 1;
     }
 
-    fn push(&mut self, id: &str, action: Arc<Value>) {
+    fn push(
+        &mut self,
+        id: &str,
+        sequence: u64,
+        fields: Map<String, Value>,
+        shared_fields: Vec<SharedPropertyValue>,
+        attribute_snapshot: Option<Value>,
+        tag_snapshot: Option<Value>,
+    ) {
         while self.total >= MAX_PENDING_SETS {
             let Some((ticket, evict_id)) = self.pop_front_order() else {
                 break;
@@ -1407,7 +1419,14 @@ impl PendingSets {
             let queue = shard
                 .entry(Arc::clone(&key))
                 .or_insert_with(|| Arc::new(PendingIdQueue::default()));
-            Arc::make_mut(queue).push_back(Arc::new(PendingSetEntry { ticket, action }));
+            Arc::make_mut(queue).push_back(Arc::new(PendingSetEntry {
+                ticket,
+                sequence,
+                fields,
+                shared_fields,
+                attribute_snapshot,
+                tag_snapshot,
+            }));
             key
         };
         self.total += 1;
@@ -1443,6 +1462,10 @@ impl PendingSets {
         self.total -= entries.len;
         self.maybe_shrink();
         Some(entries)
+    }
+
+    fn remove_id(&mut self, id: &str) -> bool {
+        self.take(id).is_some()
     }
 
     fn maybe_shrink(&mut self) {
@@ -1743,36 +1766,19 @@ impl WorldStore {
                                 let mut changed = record.as_ref().clone();
                                 for chunk in &entries.chunks {
                                     for entry in chunk.iter() {
-                                        let Some(fields) =
-                                            entry.action.get("fields").and_then(Value::as_object)
-                                        else {
-                                            continue;
-                                        };
-                                        for (key, value) in fields {
-                                            match key.as_str() {
-                                                "Parent" => {
-                                                    let next_parent = resolve_parent_slot(
-                                                        value,
-                                                        changed.parent.as_ref(),
-                                                        Some(&next),
-                                                        &mut self.pool,
-                                                    )?;
-                                                    changed.set_parent(next_parent);
-                                                }
-                                                "Name" => {
-                                                    let next_name = resolve_name_slot(
-                                                        value,
-                                                        &changed.class_name,
-                                                        changed.name.as_ref(),
-                                                        &mut self.pool,
-                                                    )?;
-                                                    changed.set_name(next_name);
-                                                }
-                                                _ => changed.set_property_ref_with_shared(
-                                                    key, value, shared,
-                                                )?,
-                                            }
-                                        }
+                                        apply_set_to_record(
+                                            &mut changed,
+                                            &next,
+                                            &mut self.pool,
+                                            entry.sequence,
+                                            &entry.fields,
+                                            shared,
+                                            &mut |key| {
+                                                find_shared_field(&entry.shared_fields, key)
+                                            },
+                                            entry.attribute_snapshot.as_ref(),
+                                            entry.tag_snapshot.as_ref(),
+                                        )?;
                                     }
                                 }
                                 next.replace_record(changed);
@@ -1787,106 +1793,98 @@ impl WorldStore {
                         .and_then(Value::as_object)
                         .ok_or("set action fields must be an object")?;
                     let Some(record) = next.get(id).cloned() else {
-                        compact_by_action.retain(|(index, _), _| *index != action_index);
+                        let attribute_snapshot = validate_optional_object_snapshot(
+                            object.get("attribute_snapshot"),
+                            "attribute snapshot must be an object",
+                        )?;
+                        let tag_snapshot = validate_optional_object_snapshot(
+                            object.get("tag_snapshot"),
+                            "tag snapshot must be an object",
+                        )?;
+                        let mut pending_fields = Map::new();
+                        let mut shared_fields = Vec::new();
+                        for (key, value) in fields {
+                            if crate::lightweight::omitted(key) {
+                                compact_by_action.remove(&(action_index, key.as_str()));
+                                continue;
+                            }
+                            let stored_value = match key.as_str() {
+                                "Parent" => {
+                                    validate_parent_slot(value)?;
+                                    value.clone()
+                                }
+                                "Name" => {
+                                    validate_name_slot(value)?;
+                                    value.clone()
+                                }
+                                _ => {
+                                    if let Some((payload, force_bytes)) =
+                                        compact_by_action.remove(&(action_index, key.as_str()))
+                                    {
+                                        shared_fields.push(SharedPropertyValue {
+                                            key: intern_property_key(key),
+                                            payload,
+                                            force_bytes,
+                                        });
+                                        Value::Null
+                                    } else if let Some(resolved) = shared.and_then(|resolver| {
+                                        crate::packed_properties::resolve_shared_property(
+                                            key, value, resolver,
+                                        )
+                                    }) {
+                                        shared_fields.push(resolved);
+                                        Value::Null
+                                    } else {
+                                        value.clone()
+                                    }
+                                }
+                            };
+                            pending_fields.insert(key.clone(), stored_value);
+                        }
+                        PackedProperties::validate_map(&pending_fields)?;
+                        if pending_fields.is_empty()
+                            && attribute_snapshot.is_none()
+                            && tag_snapshot.is_none()
+                        {
+                            continue;
+                        }
                         let pending = next_pending
                             .get_or_insert_with(|| self.pending_sets.as_ref().clone());
-                        pending.push(id, Arc::new(delta["actions"][action_index].clone()));
+                        pending.push(
+                            id,
+                            sequence,
+                            pending_fields,
+                            shared_fields,
+                            attribute_snapshot,
+                            tag_snapshot,
+                        );
                         continue;
                     };
                     let mut changed = record.as_ref().clone();
-                    for (key, value) in fields {
-                        if crate::lightweight::omitted(key) {
-                            compact_by_action.remove(&(action_index,key.as_str()));
-                            continue;
-                        }
-                        match key.as_str() {
-                            "Parent" => {
-                                let next_parent = resolve_parent_slot(
-                                    value,
-                                    changed.parent.as_ref(),
-                                    Some(&next),
-                                    &mut self.pool,
-                                )?;
-                                changed.set_parent(next_parent);
-                                        }
-                            "Name" => {
-                                let next_name = resolve_name_slot(
-                                    value,
-                                    &changed.class_name,
-                                    changed.name.as_ref(),
-                                    &mut self.pool,
-                                )?;
-                                changed.set_name(next_name);
-                            }
-                            _ => {
-                                if let Some((payload, force_bytes)) =
-                                    compact_by_action.remove(&(action_index, key.as_str()))
-                                {
-                                    changed.set_shared_property(key, payload, force_bytes)?;
-                                } else {
-                                    changed.set_property_ref_with_shared(key, value, shared)?;
-                                }
-                            }
-                        }
-                    }
-                    // Motion and mass projections need input revisions to
-                    // expire old observations. Stamp only these dependencies;
-                    // unrelated properties need no new per-field metadata.
-                    let revision_keys: Vec<_> = fields.keys().filter(|key| matches!(key.as_str(),
-                        "CFrame" | "ReplicationPV" | "Position" | "Orientation" | "Rotation"
-                        | "AssemblyLinearVelocity" | "Velocity" | "AssemblyAngularVelocity" | "RotVelocity"
-                        | "Mass" | "Size" | "size" | "Shape" | "Material" | "MaterialVariant"
-                        | "CustomPhysicalProperties" | "CurrentPhysicalProperties"
-                        | "CenterOfMass" | "AssemblyMass" | "AssemblyCenterOfMass"
-                        | "Anchored" | "Massless" | "RootPriority" | "Name" | "WalkSpeed" | "Gravity"
-                        | "Parent" | "NetworkOwnerV3" | "PhysicsRepRootPart" | "PhysicsRepRootRef" | "AssemblyRootPart"
-                    )).collect();
-                    if object.contains_key("attribute_snapshot")
-                        || fields.contains_key("AttributesReplicate")
-                        || fields.contains_key("Tags")
-                        || object.contains_key("tag_snapshot")
-                        || !revision_keys.is_empty()
-                    {
-                        let mut metadata = changed.metadata.unpack();
-                        if fields.contains_key("AttributesReplicate") {
-                            metadata.extend(crate::received_attributes::snapshot(
-                                &changed.property("AttributesReplicate").unwrap_or(Value::Null)));
-                        }
-                        if fields.contains_key("Tags") {
-                            metadata.extend(crate::received_tags::snapshot(
-                                &changed.property("Tags").unwrap_or(Value::Null)));
-                        }
-                        if let Some(value) = object.get("attribute_snapshot") {
-                            let fields = value
-                                .as_object()
-                                .ok_or("attribute snapshot must be an object")?;
-                            for (key, value) in fields {
-                                metadata.insert(key.clone(), value.clone());
-                            }
-                        }
-                        if let Some(value) = object.get("tag_snapshot") {
-                            let fields =
-                                value.as_object().ok_or("tag snapshot must be an object")?;
-                            for (key, value) in fields {
-                                metadata.insert(key.clone(), value.clone());
-                            }
-                        }
-                        if !revision_keys.is_empty() {
-                            let revisions = metadata.entry("property_revisions")
-                                .or_insert_with(|| Value::Object(Map::new()));
-                            if revisions.is_null() { *revisions = Value::Object(Map::new()); }
-                            let revisions = revisions.as_object_mut()
-                                .ok_or("property_revisions must be an object")?;
-                            for key in revision_keys {
-                                revisions.insert(key.clone(), Value::from(sequence));
-                            }
-                        }
-                        changed.metadata = PackedMetadata::new(&metadata)?;
-                    }
+                    apply_set_to_record(
+                        &mut changed,
+                        &next,
+                        &mut self.pool,
+                        sequence,
+                        fields,
+                        shared,
+                        &mut |key| compact_by_action.remove(&(action_index, key)),
+                        object.get("attribute_snapshot"),
+                        object.get("tag_snapshot"),
+                    )?;
                     next.replace_record(changed);
                 }
                 "remove" => {
                     let id = required_str(object.get("id"), "remove id")?;
+                    let has_pending = next_pending
+                        .as_ref()
+                        .unwrap_or_else(|| self.pending_sets.as_ref())
+                        .contains(id);
+                    if has_pending {
+                        let pending = next_pending
+                            .get_or_insert_with(|| self.pending_sets.as_ref().clone());
+                        pending.remove_id(id);
+                    }
                     if next.get(id).is_some() {
                         remove_subtree(&mut next, id);
                         removed_any = true;
@@ -2134,6 +2132,176 @@ impl WorldStore {
         // checks; never mutate buckets directly here.
         state.prune_some();
     }
+}
+
+fn validate_optional_object_snapshot(
+    value: Option<&Value>,
+    error_message: &str,
+) -> Result<Option<Value>, String> {
+    match value {
+        Some(value) => {
+            let object = value.as_object().ok_or_else(|| error_message.to_owned())?;
+            if let Some(revisions) = object.get("property_revisions") {
+                if !revisions.is_null() && !revisions.is_object() {
+                    return Err("property_revisions must be an object".into());
+                }
+            }
+            Ok(Some(value.clone()))
+        }
+        None => Ok(None),
+    }
+}
+
+fn find_shared_field(
+    shared_fields: &[SharedPropertyValue],
+    key: &str,
+) -> Option<(Arc<SharedPayload>, bool)> {
+    let entry = shared_fields
+        .iter()
+        .find(|entry| entry.key.as_ref() == key)?;
+    Some((Arc::clone(&entry.payload), entry.force_bytes))
+}
+
+fn is_revision_tracked_property(key: &str) -> bool {
+    matches!(
+        key,
+        "CFrame"
+            | "ReplicationPV"
+            | "Position"
+            | "Orientation"
+            | "Rotation"
+            | "AssemblyLinearVelocity"
+            | "Velocity"
+            | "AssemblyAngularVelocity"
+            | "RotVelocity"
+            | "Mass"
+            | "Size"
+            | "size"
+            | "Shape"
+            | "Material"
+            | "MaterialVariant"
+            | "CustomPhysicalProperties"
+            | "CurrentPhysicalProperties"
+            | "CenterOfMass"
+            | "AssemblyMass"
+            | "AssemblyCenterOfMass"
+            | "Anchored"
+            | "Massless"
+            | "RootPriority"
+            | "Name"
+            | "WalkSpeed"
+            | "Gravity"
+            | "Parent"
+            | "NetworkOwnerV3"
+            | "PhysicsRepRootPart"
+            | "PhysicsRepRootRef"
+            | "AssemblyRootPart"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_set_to_record<'a>(
+    changed: &mut NodeRecord,
+    next: &WorldData,
+    pool: &mut InternPool,
+    sequence: u64,
+    fields: &'a Map<String, Value>,
+    shared: Option<&SharedPayloadResolver<'_>>,
+    take_compact: &mut dyn FnMut(&'a str) -> Option<(Arc<SharedPayload>, bool)>,
+    attribute_snapshot: Option<&Value>,
+    tag_snapshot: Option<&Value>,
+) -> Result<(), String> {
+    for (key, value) in fields {
+        if crate::lightweight::omitted(key) {
+            take_compact(key);
+            continue;
+        }
+        match key.as_str() {
+            "Parent" => {
+                let next_parent =
+                    resolve_parent_slot(value, changed.parent.as_ref(), Some(next), pool)?;
+                changed.set_parent(next_parent);
+            }
+            "Name" => {
+                let next_name = resolve_name_slot(
+                    value,
+                    &changed.class_name,
+                    changed.name.as_ref(),
+                    pool,
+                )?;
+                changed.set_name(next_name);
+            }
+            _ => {
+                if let Some((payload, force_bytes)) = take_compact(key) {
+                    changed.set_shared_property(key, payload, force_bytes)?;
+                } else {
+                    changed.set_property_ref_with_shared(key, value, shared)?;
+                }
+            }
+        }
+    }
+    // Motion and mass projections need input revisions to expire old observations.
+    // Stamp only non-omitted tracked dependencies; unrelated properties need no
+    // new per-field metadata.
+    let mut revision_keys = Vec::new();
+    for key in fields.keys() {
+        if !crate::lightweight::omitted(key) && is_revision_tracked_property(key) {
+            revision_keys.push(key);
+        }
+    }
+    let has_attrs = fields.contains_key("AttributesReplicate")
+        && !crate::lightweight::omitted("AttributesReplicate");
+    let has_tags = fields.contains_key("Tags") && !crate::lightweight::omitted("Tags");
+    if attribute_snapshot.is_some()
+        || has_attrs
+        || has_tags
+        || tag_snapshot.is_some()
+        || !revision_keys.is_empty()
+    {
+        let mut metadata = changed.metadata.unpack();
+        if has_attrs {
+            metadata.extend(crate::received_attributes::snapshot(
+                &changed.property("AttributesReplicate").unwrap_or(Value::Null),
+            ));
+        }
+        if has_tags {
+            metadata.extend(crate::received_tags::snapshot(
+                &changed.property("Tags").unwrap_or(Value::Null),
+            ));
+        }
+        if let Some(value) = attribute_snapshot {
+            let fields = value
+                .as_object()
+                .ok_or("attribute snapshot must be an object")?;
+            for (key, value) in fields {
+                metadata.insert(key.clone(), value.clone());
+            }
+        }
+        if let Some(value) = tag_snapshot {
+            let fields = value
+                .as_object()
+                .ok_or("tag snapshot must be an object")?;
+            for (key, value) in fields {
+                metadata.insert(key.clone(), value.clone());
+            }
+        }
+        if !revision_keys.is_empty() {
+            let revisions = metadata
+                .entry("property_revisions")
+                .or_insert_with(|| Value::Object(Map::new()));
+            if revisions.is_null() {
+                *revisions = Value::Object(Map::new());
+            }
+            let revisions = revisions
+                .as_object_mut()
+                .ok_or("property_revisions must be an object")?;
+            for key in revision_keys {
+                revisions.insert(key.clone(), Value::from(sequence));
+            }
+        }
+        changed.metadata = PackedMetadata::new(&metadata)?;
+    }
+    Ok(())
 }
 
 /// each actor gets its own edits on top of a shared base.
@@ -4770,8 +4938,21 @@ mod tests {
         assert!(store.pending_sets.contains("queued"));
         assert!(!store.contains("queued"));
 
+        let bad_remove = store.apply_delta(&json!({
+            "version": 1,
+            "delta": true,
+            "sequence": 3,
+            "actions": [
+                {"kind": "remove", "sequence": 2, "id": "queued"},
+                {"kind": "unsupported_kind", "sequence": 3, "id": "live"}
+            ]
+        }));
+        assert!(bad_remove.is_err());
+        assert!(Arc::ptr_eq(&store.pending_sets, &before.pending_sets));
+        assert!(store.pending_sets.contains("queued"));
+
         let unused_binding = [CompactSharedProperty {
-            action_index: 1,
+            action_index: 0,
             property: "NonExistentField".into(),
             payload: SharedPayload::from_raw(b"orphan".to_vec()),
             force_bytes: false,
@@ -4780,10 +4961,9 @@ mod tests {
             &json!({
                 "version": 1,
                 "delta": true,
-                "sequence": 3,
+                "sequence": 2,
                 "actions": [
-                    {"kind": "set", "sequence": 2, "id": "missing-new", "fields": {"Anchored": true}},
-                    {"kind": "set", "sequence": 3, "id": "live", "fields": {"Transparency": 0.1}}
+                    {"kind": "set", "sequence": 2, "id": "missing-new", "fields": {"Anchored": true}}
                 ]
             }),
             None,
@@ -5015,5 +5195,523 @@ mod tests {
             single_queue.chunks[0].capacity(),
             PENDING_ID_CHUNK_SIZE
         );
+    }
+
+    #[test]
+    fn pending_sets_preserve_compact_shared_payloads_metadata_revisions_and_same_delta_order() {
+        use crate::packed_properties::CompactSharedProperty;
+        use crate::shared_payload::SharedPayload;
+        use serde_json::json;
+
+        let light = crate::lightweight::enabled();
+        let script_payload =
+            SharedPayload::from_raw("return 'deferred-shared-script' ".repeat(16).into_bytes());
+        let asset_payload = SharedPayload::from_raw("asset-blob-".repeat(40).into_bytes());
+        let resolver_text = "resolver-dedup-shared-text-".repeat(16);
+        let resolver_payload = SharedPayload::from_raw(resolver_text.as_bytes().to_vec());
+        let resolver = |raw: &[u8]| (raw == resolver_text.as_bytes()).then(|| Arc::clone(&resolver_payload));
+
+        let mut store = WorldStore::from_snapshot(&json!({
+            "version": 1,
+            "sequence": 0,
+            "nodes": [{"id": "root", "class_name": "Folder", "properties": {}}]
+        }))
+        .unwrap();
+
+        // 1. Two deferred set actions in one delta envelope (seq 1 and seq 2) before "delayed" is created,
+        //    plus a resolver-backed string for cross-delta create flush.
+        let deferred = json!({
+            "version": 1,
+            "delta": true,
+            "sequence": 2,
+            "actions": [
+                {
+                    "kind": "set",
+                    "sequence": 1,
+                    "id": "delayed",
+                    "fields": {
+                        "Parent": "root",
+                        "Source": null,
+                        "SoundId": null,
+                        "CFrame": [1.0, 2.0, 3.0],
+                        "Anchored": true,
+                        "Value": resolver_text,
+                        "AttributesReplicate": null
+                    },
+                    "attribute_snapshot": {"attributes": {"CustomAttr": 42}, "attributes_known": true}
+                },
+                {
+                    "kind": "set",
+                    "sequence": 2,
+                    "id": "delayed",
+                    "fields": {
+                        "Transparency": 0.25,
+                        "Tags": null
+                    },
+                    "tag_snapshot": {"collection_tags": ["Tagged"], "collection_tags_known": true}
+                }
+            ]
+        });
+        let bindings = [
+            CompactSharedProperty {
+                action_index: 0,
+                property: "Source".into(),
+                payload: Arc::clone(&script_payload),
+                force_bytes: false,
+            },
+            CompactSharedProperty {
+                action_index: 0,
+                property: "SoundId".into(),
+                payload: Arc::clone(&asset_payload),
+                force_bytes: false,
+            },
+        ];
+        store
+            .apply_compact_delta(&deferred, Some(&resolver), &bindings)
+            .unwrap();
+        assert_eq!(store.pending_sets.total, 2);
+
+        // 2. Binary AttributesReplicate and Tags WITHOUT explicit attribute_snapshot / tag_snapshot.
+        let mut attr_blob = Vec::new();
+        attr_blob.extend_from_slice(&1u32.to_le_bytes()); // count = 1
+        attr_blob.extend_from_slice(&3u32.to_le_bytes()); // name len = 3
+        attr_blob.extend_from_slice(b"Lvl");
+        attr_blob.push(4); // i32 attribute kind
+        attr_blob.extend_from_slice(&7i32.to_le_bytes());
+        let tags_blob = b"TagA\0TagB".to_vec();
+        let binary_meta_deferred = json!({
+            "version": 1,
+            "delta": true,
+            "sequence": 3,
+            "actions": [{
+                "kind": "set",
+                "sequence": 3,
+                "id": "binary-meta",
+                "fields": {
+                    "AttributesReplicate": null,
+                    "Tags": null,
+                    "Value": resolver_text
+                }
+            }]
+        });
+        let binary_bindings = [
+            CompactSharedProperty {
+                action_index: 0,
+                property: "AttributesReplicate".into(),
+                payload: SharedPayload::from_raw(attr_blob),
+                force_bytes: true,
+            },
+            CompactSharedProperty {
+                action_index: 0,
+                property: "Tags".into(),
+                payload: SharedPayload::from_raw(tags_blob),
+                force_bytes: true,
+            },
+        ];
+        store
+            .apply_compact_delta(&binary_meta_deferred, None, &binary_bindings)
+            .unwrap();
+
+        // Deferred action containing ONLY a lightweight-omitted field must not panic on compact bindings
+        // and skips enqueueing in lightweight mode.
+        let asset_only = json!({
+            "version": 1,
+            "delta": true,
+            "sequence": 4,
+            "actions": [{
+                "kind": "set",
+                "sequence": 4,
+                "id": "asset-only",
+                "fields": {"TextureID": null}
+            }]
+        });
+        let asset_only_bindings = [CompactSharedProperty {
+            action_index: 0,
+            property: "TextureID".into(),
+            payload: Arc::clone(&asset_payload),
+            force_bytes: false,
+        }];
+        store
+            .apply_compact_delta(&asset_only, None, &asset_only_bindings)
+            .unwrap();
+        assert_eq!(store.pending_sets.contains("asset-only"), !light);
+
+        // 3. Same delta: action 0 (seq 5) creates "delayed" and action 1 (seq 6) sets newer CFrame,
+        //    plus create "binary-meta" (seq 7), plus same-delta defer (seq 8) -> create (seq 9)
+        //    exercising SharedPayloadResolver dedup during create flush.
+        let create_and_update = json!({
+            "version": 1,
+            "delta": true,
+            "sequence": 9,
+            "actions": [
+                {
+                    "kind": "create",
+                    "sequence": 5,
+                    "id": "delayed",
+                    "node": {
+                        "id": "delayed",
+                        "class_name": "Script",
+                        "properties": {"CFrame": [0.0, 0.0, 0.0]},
+                        "received_creation_complete": true
+                    }
+                },
+                {
+                    "kind": "set",
+                    "sequence": 6,
+                    "id": "delayed",
+                    "fields": {"CFrame": [9.0, 8.0, 7.0]}
+                },
+                {
+                    "kind": "create",
+                    "sequence": 7,
+                    "id": "binary-meta",
+                    "node": {
+                        "id": "binary-meta",
+                        "class_name": "Part",
+                        "properties": {},
+                        "received_creation_complete": true
+                    }
+                },
+                {
+                    "kind": "set",
+                    "sequence": 8,
+                    "id": "same-delta-shared",
+                    "fields": {"Value": resolver_text}
+                },
+                {
+                    "kind": "create",
+                    "sequence": 9,
+                    "id": "same-delta-shared",
+                    "node": {
+                        "id": "same-delta-shared",
+                        "class_name": "StringValue",
+                        "properties": {}
+                    }
+                }
+            ]
+        });
+        store
+            .apply_delta_with_shared(&create_and_update, Some(&resolver))
+            .unwrap();
+        assert!(!store.pending_sets.contains("delayed"));
+        assert!(!store.pending_sets.contains("binary-meta"));
+        assert!(!store.pending_sets.contains("same-delta-shared"));
+
+        let record = store.data.get("delayed").unwrap();
+        let mut retained_script = false;
+        let mut retained_resolver_cross = false;
+        record.properties.for_each_shared_payload(|p| {
+            retained_script |= Arc::ptr_eq(p, &script_payload);
+            retained_resolver_cross |= Arc::ptr_eq(p, &resolver_payload);
+        });
+        assert!(retained_script, "replayed compact shared payload must retain original Arc");
+        assert!(
+            retained_resolver_cross,
+            "cross-delta create flush must pass shared resolver for SharedPayload dedup"
+        );
+        let mut retained_resolver_same = false;
+        store
+            .data
+            .get("same-delta-shared")
+            .unwrap()
+            .properties
+            .for_each_shared_payload(|p| {
+                retained_resolver_same |= Arc::ptr_eq(p, &resolver_payload);
+            });
+        assert!(
+            retained_resolver_same,
+            "same-delta create flush must pass shared resolver for SharedPayload dedup"
+        );
+        assert_eq!(
+            store.get_property("delayed", "Source"),
+            Some(json!("return 'deferred-shared-script' ".repeat(16)))
+        );
+        assert_eq!(
+            store.get_property("delayed", "SoundId"),
+            (!light).then(|| json!("asset-blob-".repeat(40)))
+        );
+        assert_eq!(store.get_property("delayed", "Anchored"), Some(json!(true)));
+        assert_eq!(store.get_property("delayed", "Transparency"), Some(json!(0.25)));
+        assert_eq!(
+            store.get_property("delayed", "CFrame"),
+            Some(json!([9.0, 8.0, 7.0])),
+            "newer same-delta set must not be clobbered by older deferred set"
+        );
+
+        let view = store.view();
+        let handle = view.read_only_node("delayed").unwrap();
+        assert_eq!(handle.parent(), ReadOnlyField::Value("root"));
+        assert_eq!(handle.metadata_field("property_revisions", "Parent"), Some(json!(1)));
+        assert_eq!(handle.metadata_field("property_revisions", "Anchored"), Some(json!(1)));
+        assert_eq!(handle.metadata_field("property_revisions", "CFrame"), Some(json!(6)));
+        assert_eq!(handle.metadata_field("attributes", "CustomAttr"), Some(json!(42)));
+        assert_eq!(handle.record_field("collection_tags"), Some(json!(["Tagged"])));
+
+        let binary_handle = view.read_only_node("binary-meta").unwrap();
+        assert_eq!(binary_handle.metadata_field("attributes", "Lvl"), Some(json!(7)));
+        assert_eq!(
+            binary_handle.record_field("attributes_known"),
+            Some(json!(true))
+        );
+        assert_eq!(
+            binary_handle.record_field("collection_tags"),
+            Some(json!(["TagA", "TagB"]))
+        );
+        assert_eq!(
+            binary_handle.record_field("collection_tags_known"),
+            Some(json!(true))
+        );
+
+        // 4. Defer with SharedPayloadResolver (both large string and $bytes_hex), verify placeholder
+        //    Null is stored while pending, and create via apply_delta (shared: None) preserving Arc dedup.
+        let cross_bytes: Vec<u8> = (0..160u8).map(|i| i ^ 0x5a).collect();
+        let cross_hex: String = cross_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let cross_hex_payload = SharedPayload::from_raw(cross_bytes.clone());
+        let cross_resolver = |raw: &[u8]| {
+            if raw == resolver_text.as_bytes() {
+                Some(Arc::clone(&resolver_payload))
+            } else if raw == cross_bytes.as_slice() {
+                Some(Arc::clone(&cross_hex_payload))
+            } else {
+                None
+            }
+        };
+        store
+            .apply_delta_with_shared(
+                &json!({
+                    "version": 1,
+                    "delta": true,
+                    "sequence": 10,
+                    "actions": [{
+                        "kind": "set",
+                        "sequence": 10,
+                        "id": "defer-resolved",
+                        "fields": {
+                            "Value": resolver_text,
+                            "Blob": {"$bytes_hex": cross_hex}
+                        }
+                    }]
+                }),
+                Some(&cross_resolver),
+            )
+            .unwrap();
+        let defer_shard = &store.pending_sets.shards[PendingSets::shard_index("defer-resolved")];
+        let queued = defer_shard.get("defer-resolved").unwrap();
+        let queued_entry = queued.chunks.front().unwrap().front().unwrap();
+        assert_eq!(queued_entry.fields.get("Value"), Some(&Value::Null));
+        assert_eq!(queued_entry.fields.get("Blob"), Some(&Value::Null));
+
+        store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 11,
+                "actions": [{
+                    "kind": "create",
+                    "sequence": 11,
+                    "id": "defer-resolved",
+                    "node": {"id": "defer-resolved", "class_name": "StringValue", "properties": {}}
+                }]
+            }))
+            .unwrap();
+        let mut got_text_arc = false;
+        let mut got_hex_arc = false;
+        store
+            .data
+            .get("defer-resolved")
+            .unwrap()
+            .properties
+            .for_each_shared_payload(|p| {
+                got_text_arc |= Arc::ptr_eq(p, &resolver_payload);
+                got_hex_arc |= Arc::ptr_eq(p, &cross_hex_payload);
+            });
+        assert!(
+            got_text_arc && got_hex_arc,
+            "deferred SharedPayloadResolver hits must survive create with shared: None"
+        );
+        assert_eq!(store.get_property("defer-resolved", "Value"), Some(json!(resolver_text)));
+    }
+
+    #[test]
+    fn remove_clears_pending_sets_and_keeps_unrelated_cow_shared() {
+        use serde_json::json;
+
+        let mut store = WorldStore::from_snapshot(&json!({
+            "version": 1,
+            "sequence": 0,
+            "nodes": [{"id": "live", "class_name": "Part", "properties": {}}]
+        }))
+        .unwrap();
+
+        store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 1,
+                "actions": [{"kind": "set", "sequence": 1, "id": "ghost", "fields": {"Transparency": 0.75}}]
+            }))
+            .unwrap();
+        assert!(store.pending_sets.contains("ghost"));
+
+        // Removing an unrelated live node must not clone pending_sets.
+        let cloned = store.clone();
+        store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 2,
+                "actions": [{"kind": "remove", "sequence": 2, "id": "live"}]
+            }))
+            .unwrap();
+        assert!(Arc::ptr_eq(&store.pending_sets, &cloned.pending_sets));
+        drop(cloned);
+
+        // Removing the uncreated "ghost" clears its pending set so a later create stays clean.
+        store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 3,
+                "actions": [{"kind": "remove", "sequence": 3, "id": "ghost"}]
+            }))
+            .unwrap();
+        assert!(!store.pending_sets.contains("ghost"));
+        assert_eq!(store.pending_sets.total, 0);
+
+        store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 4,
+                "actions": [{
+                    "kind": "create",
+                    "sequence": 4,
+                    "id": "ghost",
+                    "node": {"id": "ghost", "class_name": "Part", "properties": {}}
+                }]
+            }))
+            .unwrap();
+        assert_eq!(store.get_property("ghost", "Transparency"), None);
+    }
+
+    #[test]
+    fn deferred_malformed_set_rejects_atomically_without_poisoning_create() {
+        use serde_json::json;
+
+        let mut store = WorldStore::from_snapshot(&json!({
+            "version": 1,
+            "sequence": 0,
+            "nodes": [{"id": "live", "class_name": "Part", "properties": {}}]
+        }))
+        .unwrap();
+
+        // Pre-seed one valid deferred set so rollback also verifies PtrEq.
+        store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 1,
+                "actions": [{
+                    "kind": "set",
+                    "sequence": 1,
+                    "id": "target",
+                    "fields": {"Anchored": true, "Parent": "future-root"}
+                }]
+            }))
+            .unwrap();
+        let before = store.clone();
+
+        // Malformed Parent (numeric) must fail before entering pending_sets.
+        assert!(store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 2,
+                "actions": [{"kind": "set", "sequence": 2, "id": "target", "fields": {"Parent": 123}}]
+            }))
+            .is_err());
+        assert!(Arc::ptr_eq(&store.pending_sets, &before.pending_sets));
+
+        // Malformed Name (object) must fail before entering pending_sets.
+        assert!(store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 2,
+                "actions": [{"kind": "set", "sequence": 2, "id": "target", "fields": {"Name": {}}}]
+            }))
+            .is_err());
+        assert!(Arc::ptr_eq(&store.pending_sets, &before.pending_sets));
+
+        // Over-depth (>96) JSON property must fail before entering pending_sets.
+        let mut deep = json!(1);
+        for _ in 0..100 {
+            deep = json!({"nested": deep});
+        }
+        assert!(store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 2,
+                "actions": [{"kind": "set", "sequence": 2, "id": "target", "fields": {"Deep": deep}}]
+            }))
+            .is_err());
+        assert!(Arc::ptr_eq(&store.pending_sets, &before.pending_sets));
+
+        // Malformed property_revisions inside deferred attribute_snapshot / tag_snapshot must fail
+        // before entering pending_sets.
+        assert!(store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 2,
+                "actions": [{
+                    "kind": "set",
+                    "sequence": 2,
+                    "id": "target",
+                    "fields": {"CFrame": [1.0, 2.0, 3.0]},
+                    "attribute_snapshot": {"property_revisions": 123}
+                }]
+            }))
+            .is_err());
+        assert!(Arc::ptr_eq(&store.pending_sets, &before.pending_sets));
+
+        assert!(store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 2,
+                "actions": [{
+                    "kind": "set",
+                    "sequence": 2,
+                    "id": "target",
+                    "fields": {"CFrame": [1.0, 2.0, 3.0]},
+                    "tag_snapshot": {"property_revisions": "bad"}
+                }]
+            }))
+            .is_err());
+        assert!(Arc::ptr_eq(&store.pending_sets, &before.pending_sets));
+        drop(before);
+
+        // Subsequent valid create for "target" succeeds cleanly with the earlier valid set.
+        store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 2,
+                "actions": [{
+                    "kind": "create",
+                    "sequence": 2,
+                    "id": "target",
+                    "node": {"id": "target", "class_name": "Part", "properties": {}}
+                }]
+            }))
+            .unwrap();
+        assert_eq!(store.get_property("target", "Anchored"), Some(json!(true)));
+        assert_eq!(
+            store.view().read_only_node("target").unwrap().parent(),
+            ReadOnlyField::Value("future-root")
+        );
+        assert!(!store.pending_sets.contains("target"));
     }
 }
