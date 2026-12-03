@@ -16,24 +16,28 @@ pub(super) struct Clip {
 /// arrays), so the fields are kept as values and the rest only when present.
 pub(super) struct KeyframeMeta {
     pub time: f64,
-    /// `name` when it is text (it is in every received clip).
-    pub name: Option<Box<str>>,
+    /// `name` when it is text (it is in every received clip). Shared by the
+    /// clip's keyframes of the same name (most are "Keyframe").
+    pub name: Option<Rc<str>>,
     /// Any other field, except empty `number_poses` and `markers` arrays.
     rest: Option<Box<serde_json::Map<String, Json>>>,
     /// `number_poses`, as the clip's number channels in their original order,
     /// when those channels hold exactly what the keyframe had (see `compile`).
-    numbers: Option<Box<[u32]>>,
+    /// Shared by keyframes with the same list (facial clips repeat one list).
+    numbers: Option<Rc<[u32]>>,
     empty_numbers: bool,
     empty_markers: bool,
 }
 impl KeyframeMeta {
-    fn new(frame: &serde_json::Map<String, Json>, time: f64) -> Self {
+    fn new(frame: &serde_json::Map<String, Json>, time: f64, names: &mut HashMap<String, Rc<str>>) -> Self {
         let mut meta = Self { time, name: None, rest: None, numbers: None, empty_numbers: false, empty_markers: false };
         let mut rest = serde_json::Map::new();
         for (key, value) in frame {
             match (key.as_str(), value) {
                 ("poses" | "time", _) => {}
-                ("name", Json::String(name)) => meta.name = Some(name.as_str().into()),
+                ("name", Json::String(name)) => {
+                    meta.name = Some(names.entry(name.clone()).or_insert_with(|| name.as_str().into()).clone())
+                }
                 ("number_poses", Json::Array(rows)) if rows.is_empty() => meta.empty_numbers = true,
                 ("markers", Json::Array(rows)) if rows.is_empty() => meta.empty_markers = true,
                 _ => {
@@ -507,6 +511,7 @@ impl Clip {
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect(),
         );
+        let mut names = HashMap::new();
         let mut keyframes = input["keyframes"]
             .as_array()
             .unwrap()
@@ -514,7 +519,7 @@ impl Clip {
             .map(|frame| {
                 let fields = frame.as_object().ok_or_else(|| err("invalid animation keyframe"))?;
                 let time = frame["time"].as_f64().ok_or_else(|| err("invalid animation time"))?;
-                Ok(KeyframeMeta::new(fields, time))
+                Ok(KeyframeMeta::new(fields, time, &mut names))
             })
             .collect::<mlua::Result<Vec<_>>>()?;
         // Facial animation repeats ~50 number poses in every keyframe; as JSON they
@@ -525,6 +530,7 @@ impl Clip {
         if !numbers_replaced {
             let index: HashMap<&Vec<String>, u32> =
                 numbers.keys().enumerate().map(|(i, path)| (path, i as u32)).collect();
+            let mut lists: HashMap<Vec<u32>, Rc<[u32]>> = HashMap::new();
             for (meta, paths) in keyframes.iter_mut().zip(&number_paths) {
                 if paths.is_empty() {
                     continue;
@@ -536,7 +542,11 @@ impl Clip {
                     continue;
                 }
                 rest.remove("number_poses");
-                meta.numbers = Some(paths.iter().map(|path| index[path]).collect());
+                let list: Vec<u32> = paths.iter().map(|path| index[path]).collect();
+                meta.numbers = Some(match lists.get(&list) {
+                    Some(shared) => shared.clone(),
+                    None => lists.entry(list.clone()).or_insert_with(|| list.into()).clone(),
+                });
                 if rest.is_empty() {
                     meta.rest = None;
                 }

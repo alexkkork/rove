@@ -2580,3 +2580,53 @@ fn service_names_are_read_as_reflection_strings() {
         end
     "#).exec().unwrap();
 }
+
+/// Clones of one source share the values they got from it; every clone still
+/// reads, writes and remaps references exactly as an independent copy.
+#[test]
+fn clones_share_source_values_and_stay_independent() {
+    let snapshot = json!({"version":1,"nodes":[
+        {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{}},
+        {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{}},
+        {"id":"m","class_name":"Model","name":"Template","parent":"ws","properties":{}},
+        {"id":"p","class_name":"Part","name":"Body","parent":"m","properties":{
+            "Transparency":0.25,"Reflectance":0.5,"Anchored":true,"Size":{"$vector3":[3,4,5]}}},
+        {"id":"v","class_name":"ObjectValue","name":"Link","parent":"m","properties":{"Value":{"$ref":"p"}}}
+    ],"services":{"Workspace":"ws"}});
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    super::world::install(&lua, &world).unwrap();
+    super::services::install(&lua, &world).unwrap();
+    lua.load(
+        r#"
+        local template = workspace.Template
+        local a, b, c = template:Clone(), template:Clone(), template:Clone()
+        for _, m in {a, b, c} do
+            m.Parent = workspace
+            assert(m.Body.Transparency == 0.25 and m.Body.Reflectance == 0.5 and m.Body.Anchored == true)
+            assert(m.Body.Size.X == 3 and m.Body.Size.Y == 4 and m.Body.Size.Z == 5)
+            assert(m.Link.Value == m.Body, "reference remapped to the clone's own part")
+        end
+        a.Body.Transparency = 0.75
+        template.Body.Reflectance = 0
+        assert(a.Body.Transparency == 0.75 and b.Body.Transparency == 0.25 and c.Body.Transparency == 0.25)
+        assert(template.Body.Reflectance == 0 and a.Body.Reflectance == 0.5 and b.Body.Reflectance == 0.5)
+        local d = template:Clone()
+        assert(d.Body.Reflectance == 0 and d.Body.Transparency == 0.25)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    let w = world.borrow();
+    let parts: Vec<_> = w
+        .nodes
+        .iter()
+        .filter(|(id, n)| n.name == "Body" && id.as_str() != "p")
+        .map(|(_, n)| n.data.as_ref().unwrap().properties.clone())
+        .collect();
+    assert_eq!(parts.len(), 4);
+    // The three clones made before the template changed share one map; the
+    // one made after holds the template's new values.
+    let sharing = parts.iter().filter(|p| parts.iter().filter(|q| p.shares_with(q)).count() >= 3).count();
+    assert_eq!(sharing, 3);
+}

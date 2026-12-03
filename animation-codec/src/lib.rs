@@ -253,6 +253,9 @@ fn decode_plain(data: &[u8], packer: &mut Option<Packer>) -> Result<Value, &'sta
         rbx_binary::from_reader(data).map_err(|_| "model_decode_failed")?
     } else {
         validate_xml(data)?;
+        if let Some(tree) = lean::read_xml(data) {
+            return decode_dom(&tree, packer);
+        }
         rbx_xml::from_reader_default(data).map_err(|_| "model_decode_failed")?
     };
     decode_dom(&dom, packer)
@@ -725,6 +728,11 @@ mod tests {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         encoder.write_all(xml).unwrap();
         assert_eq!(decode(&encoder.finish().unwrap()).unwrap(), plain);
+        // Read by the lean XML reader, with what rbx_xml's tree gives.
+        let tree = lean::read_xml(xml).unwrap();
+        let reference = decode_dom(&rbx_xml::from_reader_default(&xml[..]).unwrap(), &mut None);
+        assert_eq!(decode_dom(&tree, &mut None), reference);
+        assert_eq!(Ok(plain.clone()), reference);
         let (clip, len) = decode_packed(xml).unwrap();
         assert!(clip["keyframes"][1]["poses"].is_string());
         assert_eq!(packed::expand(&clip).unwrap(), plain);

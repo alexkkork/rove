@@ -4088,7 +4088,7 @@ pub(crate) fn stored_parts(world: &World, id: &str, key: &str) -> (Option<Json>,
             let data = node.data.as_ref();
             let set = data.and_then(|data| data.local_overrides.get(key)).cloned();
             let held = data
-                .and_then(|data| data.properties.own().get(key))
+                .and_then(|data| data.properties.local(key))
                 .cloned()
                 .or_else(|| {
                     node.projected
@@ -5995,7 +5995,7 @@ pub(crate) fn write_row_properties(
     properties: &super::property_map::PropertyMap,
 ) {
     if properties.defaults().is_some() {
-        node.insert("properties".into(), Json::Object(properties.own().to_map()));
+        node.insert("properties".into(), Json::Object(properties.local_map()));
         node.insert(CONSTRUCTOR_DEFAULTS_MARKER.into(), Json::Bool(true));
         if !properties.hidden().is_empty() {
             node.insert(HIDDEN_DEFAULTS_MARKER.into(), json!(properties.hidden()));
@@ -6912,6 +6912,55 @@ fn is_archivable(ctx: &WorldRef, id: &str) -> mlua::Result<bool> {
     }
 }
 
+/// The values a clone of `source` may share with earlier clones of it: those
+/// that are not class defaults and hold no instance reference (references are
+/// remapped per clone). The previous clones' map is reused when it holds
+/// exactly these values; it is kept only while some clone uses it.
+fn clone_shared_values(
+    source: &str,
+    properties: &JsonMap<String, Json>,
+    defaults: Option<&'static JsonMap<String, Json>>,
+) -> Option<std::sync::Arc<super::small_map::SmallMap>> {
+    use std::{cell::RefCell, collections::HashMap, sync::{Arc, Weak}};
+    fn has_reference(value: &Json) -> bool {
+        match value {
+            Json::Object(object) => {
+                object.contains_key("$ref") || object.contains_key("$instance_handle") || object.values().any(has_reference)
+            }
+            Json::Array(items) => items.iter().any(has_reference),
+            _ => false,
+        }
+    }
+    thread_local! {
+        static SHARED: RefCell<HashMap<String, Weak<super::small_map::SmallMap>>> = RefCell::new(HashMap::new());
+    }
+    let default = |key: &str| defaults.and_then(|d| d.get(key)).and_then(|record| record.get("value"));
+    let candidate: Vec<(&String, &Json)> = properties
+        .iter()
+        .filter(|(key, value)| default(key) != Some(*value) && !has_reference(value))
+        .collect();
+    if candidate.is_empty() {
+        return None;
+    }
+    SHARED.with(|cell| {
+        let mut shared = cell.borrow_mut();
+        if let Some(existing) = shared.get(source).and_then(Weak::upgrade) {
+            if existing.len() == candidate.len()
+                && candidate.iter().all(|(key, value)| existing.get(key) == Some(*value))
+            {
+                return Some(existing);
+            }
+        }
+        if shared.len() >= 4096 {
+            shared.retain(|_, held| held.strong_count() > 0);
+        }
+        let values: Arc<super::small_map::SmallMap> =
+            Arc::new(candidate.into_iter().map(|(key, value)| (key.clone(), value.clone())).collect());
+        shared.insert(source.to_owned(), Arc::downgrade(&values));
+        Some(values)
+    })
+}
+
 fn remap_clone_refs(
     value: &mut Json,
     id_map: &HashMap<String, String>,
@@ -7059,8 +7108,13 @@ pub fn clone_instance_tree(
             .map(|data| std::mem::take(&mut data.collection_tags))
             .unwrap_or_default();
         // A clone of a local instance shares its class defaults again instead
-        // of keeping the full map built above (identical contents).
-        let properties = super::property_map::PropertyMap::from_full(properties, original.properties.defaults());
+        // of keeping the full map built above (identical contents), and the
+        // values it got from its source with the other clones of that source.
+        let defaults = original.properties.defaults();
+        let properties = match clone_shared_values(source_id, &properties, defaults) {
+            Some(shared) => super::property_map::PropertyMap::from_full_sharing(properties, defaults, shared),
+            None => super::property_map::PropertyMap::from_full(properties, defaults),
+        };
         let node = Node {
             id: clone_id,
             class_name: original.class_name,
