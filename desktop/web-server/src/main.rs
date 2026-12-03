@@ -258,6 +258,8 @@ struct App {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     created: Mutex<HashMap<IpAddr, Vec<Instant>>>,
     reports: reports::Reports,
+    /// Per-client-IP limit on /api/roblox/public (cache hits are free).
+    public_limit: PublicLimit,
 }
 
 impl App {
@@ -678,7 +680,10 @@ fn to_value<T: serde::Serialize>(v: T) -> Res<Value> {
 /// How long a public lookup stays fresh in the shared cache.
 fn cache_ttl(cmd: &str) -> Option<Duration> {
     match cmd {
-        "games_search" | "game_details" => Some(Duration::from_secs(24 * 3600)),
+        "games_search" => Some(Duration::from_secs(3600)),
+        // Player counts and votes change; the universe lookup and images
+        // underneath stay cached longer in Rbx's own cache.
+        "game_details" => Some(Duration::from_secs(600)),
         "user_lookup" => Some(Duration::from_secs(3600)),
         "servers_list" => Some(Duration::from_secs(20)),
         _ => None,
@@ -1411,6 +1416,153 @@ async fn event_stream(app: Arc<App>, mut socket: WebSocket, hops: u32) {
     session.touch();
 }
 
+
+// ---------- Rove API for public Roblox lookups ----------
+
+/// Per-client-IP token bucket for /api/roblox/public: bursts of up to
+/// `per_min` requests, refilling at `per_min` a minute. IPv6 clients are
+/// grouped by /64 (one home or VPS gets a whole /64).
+struct PublicLimit {
+    per_min: f64,
+    buckets: Mutex<HashMap<IpAddr, (f64, Instant)>>,
+}
+
+impl PublicLimit {
+    fn new(per_min: usize) -> Self {
+        Self { per_min: per_min.max(1) as f64, buckets: Mutex::new(HashMap::new()) }
+    }
+
+    fn key(ip: IpAddr) -> IpAddr {
+        match ip {
+            IpAddr::V6(v6) if v6.to_ipv4_mapped().is_none() => {
+                let s = v6.segments();
+                IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+            IpAddr::V6(v6) => IpAddr::V4(v6.to_ipv4_mapped().unwrap()),
+            v4 => v4,
+        }
+    }
+
+    /// Takes one request, or says how many seconds until one is allowed.
+    fn take(&self, ip: IpAddr, now: Instant) -> Result<(), u64> {
+        let cap = self.per_min;
+        let mut buckets = self.buckets.lock().unwrap();
+        let b = buckets.entry(Self::key(ip)).or_insert((cap, now));
+        b.0 = (b.0 + now.saturating_duration_since(b.1).as_secs_f64() * cap / 60.0).min(cap);
+        b.1 = now;
+        if b.0 >= 1.0 {
+            b.0 -= 1.0;
+            Ok(())
+        } else {
+            Err((((1.0 - b.0) * 60.0 / cap).ceil() as u64).max(1))
+        }
+    }
+
+    /// Forgets clients whose bucket has refilled.
+    fn prune(&self, now: Instant) {
+        let cap = self.per_min;
+        self.buckets
+            .lock()
+            .unwrap()
+            .retain(|_, (tokens, at)| *tokens + now.saturating_duration_since(*at).as_secs_f64() * cap / 60.0 < cap);
+    }
+}
+
+/// Headers that mean a caller tried to send credentials along.
+const CREDENTIAL_HEADERS: &[&str] = &["cookie", "authorization", "proxy-authorization", "x-csrf-token"];
+
+/// GET /api/roblox/public?url=<https URL>: a public, cookie-less Roblox GET
+/// through Rove (residential proxy, shared cache, 429 retries). Allowlisted
+/// hosts and paths only; Roblox's status and JSON body come back as is, with
+/// x-rove-roblox-status set (absent on Rove's own refusals) and x-rove-via
+/// saying how it was answered (proxy, direct or cache).
+async fn roblox_public(
+    AxState(app): AxState<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if CREDENTIAL_HEADERS.iter().any(|h| headers.contains_key(*h)) {
+        return fail(StatusCode::BAD_REQUEST, "Public Roblox calls can't carry cookies or credentials");
+    }
+    let Some(url) = q.get("url").filter(|u| !u.is_empty()) else {
+        return fail(StatusCode::BAD_REQUEST, "Pass ?url=<https Roblox API URL>");
+    };
+    if !roblox::may_use_public_route(&reqwest::Method::GET, url, false, false) {
+        return fail(StatusCode::FORBIDDEN, "Only public Roblox endpoints are allowed");
+    }
+    let reply = match app.rbx.public_cached(url) {
+        Some(hit) => hit,
+        None => {
+            if let Err(wait) = app.public_limit.take(client_ip(&headers, peer), Instant::now()) {
+                let mut r = fail(StatusCode::TOO_MANY_REQUESTS, "Too many Roblox lookups; slow down");
+                r.headers_mut().insert("retry-after", HeaderValue::from(wait));
+                return r;
+            }
+            match app.rbx.public_get(url).await {
+                Ok(reply) => reply,
+                Err(e) => return fail(StatusCode::BAD_GATEWAY, e),
+            }
+        }
+    };
+    if reply.body.len() > roblox::PUBLIC_MAX_BODY {
+        return fail(StatusCode::BAD_GATEWAY, "Roblox's reply was too large");
+    }
+    if serde_json::from_slice::<serde::de::IgnoredAny>(&reply.body).is_err() {
+        return fail(StatusCode::BAD_GATEWAY, format!("Roblox sent a non-JSON reply (HTTP {})", reply.status));
+    }
+    let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .header("x-rove-roblox-status", reply.status.to_string())
+        .header("x-rove-via", reply.via.as_str())
+        .header("cache-control", "no-store")
+        .body(axum::body::Body::from(reply.body.as_ref().clone()))
+        .unwrap_or_else(|_| fail(StatusCode::BAD_GATEWAY, "bad reply"))
+}
+
+#[cfg(test)]
+mod public_api_tests {
+    use super::*;
+
+    #[test]
+    fn limit_is_100_a_minute_per_ip() {
+        let limit = PublicLimit::new(100);
+        let t0 = Instant::now();
+        let a: IpAddr = "203.0.113.7".parse().unwrap();
+        let b: IpAddr = "203.0.113.8".parse().unwrap();
+        for i in 0..100 {
+            assert!(limit.take(a, t0).is_ok(), "request {i} of the burst");
+        }
+        // The 101st in the same minute waits; Retry-After is 60/100 s, rounded up.
+        assert_eq!(limit.take(a, t0), Err(1));
+        // Another client is unaffected.
+        assert!(limit.take(b, t0).is_ok());
+        // Refills at 100/min: one more after 0.6 s, not before.
+        assert!(limit.take(a, t0 + Duration::from_millis(500)).is_err());
+        assert!(limit.take(a, t0 + Duration::from_millis(1200)).is_ok());
+        // A full minute later the whole burst is back, and no more than that.
+        let t1 = t0 + Duration::from_secs(120);
+        for _ in 0..100 {
+            assert!(limit.take(a, t1).is_ok());
+        }
+        assert!(limit.take(a, t1).is_err());
+        // Sustained: 100 spread over a minute all pass after the burst is used.
+        let t2 = t1 + Duration::from_millis(600);
+        assert!(limit.take(a, t2).is_ok());
+        // IPv6 clients share a /64.
+        let v6a: IpAddr = "2001:db8::1".parse().unwrap();
+        let v6b: IpAddr = "2001:db8::ffff".parse().unwrap();
+        let small = PublicLimit::new(2);
+        assert!(small.take(v6a, t0).is_ok() && small.take(v6b, t0).is_ok());
+        assert!(small.take(v6a, t0).is_err());
+        // Prune forgets refilled clients only.
+        limit.prune(t2 + Duration::from_secs(61));
+        assert!(limit.buckets.lock().unwrap().is_empty());
+    }
+}
+
 // ---------- main ----------
 
 #[tokio::main]
@@ -1430,12 +1582,13 @@ async fn main() {
     );
     let app = Arc::new(App {
         cfg,
-        rbx: Arc::new(Rbx::new()),
+        rbx: Arc::new(Rbx::for_server()),
         sessions: Mutex::new(HashMap::new()),
         created: Mutex::new(HashMap::new()),
         reports: reports::Reports::from_env(),
         cache: Mutex::new(HashMap::new()),
         pending: tokio::sync::Mutex::new(HashMap::new()),
+        public_limit: PublicLimit::new(env_num("ROVE_ROBLOX_PUBLIC_RPM", 100)),
     });
 
     let reaper = app.clone();
@@ -1445,6 +1598,7 @@ async fn main() {
         loop {
             tick.tick().await;
             reaper.reap();
+            reaper.public_limit.prune(Instant::now());
             n += 1;
             if n % 120 == 1 {
                 reaper.prune_profiles();
@@ -1462,6 +1616,7 @@ async fn main() {
         .route("/api/status", get(status))
         .route("/api/session", post(new_session))
         .route("/api/rpc/:cmd", post(rpc))
+        .route("/api/roblox/public", get(roblox_public))
         .route("/api/events", get(events))
         .route("/api/files/download", get(file_download))
         .route("/api/report", post(report_send))

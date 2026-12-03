@@ -2,7 +2,14 @@
 //! endpoints send only that account's own cookie, only to *.roblox.com.
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
 
 const MAX_BODY: usize = 4 * 1024 * 1024;
 const MAX_SAFE_ID: u64 = 9_007_199_254_740_991;
@@ -14,7 +21,14 @@ pub const FRIENDS_PAGE: usize = 50;
 const FRIENDS_MAX: usize = 1000;
 
 pub struct Rbx {
+    /// Direct to Roblox. Every call that carries a cookie or a CSRF token
+    /// uses only this client.
     http: reqwest::Client,
+    /// Where cookie-less public calls go (see `may_use_public_route`).
+    public: PublicVia,
+    /// Shared cache for public GETs (rove-web; off in the desktop app, whose
+    /// public calls are cached by rove-web instead).
+    cache: Option<PublicCache>,
 }
 
 #[derive(Serialize, Clone)]
@@ -105,15 +119,602 @@ fn unreachable_reason(url: &str, e: &reqwest::Error) -> String {
     }
 }
 
-impl Rbx {
-    pub fn new() -> Self {
+// ---------- public (cookie-less) calls: proxy, Rove API, cache ----------
+//
+// Invariant: a request goes through the residential proxy or the Rove API only
+// when `may_use_public_route` says so, and that is never true for a request
+// with a cookie, a CSRF token or other credentials. Roblox ties sessions to
+// IPs; an authenticated call from a rotating IP could get the account signed
+// out. Those calls always use `Rbx::http`, straight to Roblox.
+
+/// Largest public reply passed on (servers lists are ~100 KB).
+pub const PUBLIC_MAX_BODY: usize = 2 * 1024 * 1024;
+/// Default Rove API (rove-web) the desktop app asks for public lookups.
+const DEFAULT_ROVE_API: &str = "https://149-28-67-232.sslip.io";
+/// Proxy clients kept warm; each holds its own connections (exit IPs).
+const PROXY_SLOTS: usize = 16;
+/// Tries per public call through the proxy: the first, then fresh
+/// connections (new IPs) after a 429 or a proxy failure.
+const PROXY_TRIES: usize = 4;
+/// Proxied requests in flight at once.
+const PROXY_CONCURRENCY: usize = 64;
+
+fn direct_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent("Rove-Desktop/0.1")
+        .timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(8))
+        .build()
+        .expect("HTTP client")
+}
+
+fn is_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The allowlist of public Roblox GETs, with how long each stays fresh.
+/// `None` means the URL is not a public endpoint we pass on: other hosts,
+/// presence, friends, economy balances, anything account-specific, any URL
+/// with credentials, a port, a fragment or plain http.
+pub fn public_get_ttl(url: &str) -> Option<Duration> {
+    let u = url::Url::parse(url).ok()?;
+    if u.scheme() != "https" || !u.username().is_empty() || u.password().is_some() || u.port().is_some() || u.fragment().is_some() {
+        return None;
+    }
+    if url.len() > 4096 {
+        return None;
+    }
+    let host = u.host_str()?;
+    let path = u.path();
+    if path.contains("//") || path.contains("..") || path.contains('%') {
+        return None;
+    }
+    let segs: Vec<&str> = path.trim_end_matches('/').split('/').skip(1).collect();
+    let secs: u64 = match (host, segs.as_slice()) {
+        // Game details, votes, public server lists, a user's/group's games.
+        ("games.roblox.com", ["v1", "games"]) => 60,
+        ("games.roblox.com", ["v1", "games", "votes"]) => 300,
+        ("games.roblox.com", ["v1", "games", id, "servers", "Public"]) if is_id(id) => 15,
+        ("games.roblox.com", ["v1", "games", "recommendations", "game", id]) if is_id(id) => 600,
+        ("games.roblox.com", ["v2", "users" | "groups", id, "games"]) if is_id(id) => 600,
+        // Thumbnails are all public.
+        ("thumbnails.roblox.com", ["v1", rest @ ..]) if !rest.is_empty() => 3600,
+        // Public user lookups (not /v1/users/authenticated: that needs a cookie).
+        ("users.roblox.com", ["v1", "users", id]) if is_id(id) => 3600,
+        ("users.roblox.com", ["v1", "users", "search"]) => 600,
+        // Public universe lookups and search.
+        ("apis.roblox.com", ["universes", "v1", "places", id, "universe"]) if is_id(id) => 24 * 3600,
+        ("apis.roblox.com", ["search-api", "omni-search"]) => 300,
+        ("apis.roblox.com", ["explore-api", "v1", "get-sorts" | "get-sort-content"]) => 300,
+        // Catalog search and public item details.
+        ("catalog.roblox.com", ["v1" | "v2", "search", rest @ ..]) if !rest.is_empty() => 300,
+        ("catalog.roblox.com", ["v1", "assets", id, "bundles"]) if is_id(id) => 600,
+        ("catalog.roblox.com", ["v1", "bundles", id, "details"]) if is_id(id) => 600,
+        ("economy.roblox.com", ["v2", "assets", id, "details"]) if is_id(id) => 600,
+        // Public asset locations (JSON, not the asset bytes).
+        ("assetdelivery.roblox.com", ["v1" | "v2", "assetId", id]) if is_id(id) => 3600,
+        _ => return None,
+    };
+    Some(Duration::from_secs(secs))
+}
+
+/// Cookie-less POSTs that are public lookups (user names by id or name).
+/// Only rove-web's proxy takes these; the Rove API endpoint is GET-only.
+fn public_post(url: &str) -> bool {
+    let Ok(u) = url::Url::parse(url) else { return false };
+    u.scheme() == "https"
+        && u.username().is_empty()
+        && u.password().is_none()
+        && u.port().is_none()
+        && u.query().is_none()
+        && u.host_str() == Some("users.roblox.com")
+        && matches!(u.path(), "/v1/users" | "/v1/usernames/users")
+}
+
+/// THE gate between a request and the proxy / Rove API. False for anything
+/// carrying a cookie or other credentials (CSRF token, auth header), whatever
+/// the URL; otherwise true only for allowlisted public endpoints.
+pub fn may_use_public_route(method: &reqwest::Method, url: &str, has_cookie: bool, has_credentials: bool) -> bool {
+    if has_cookie || has_credentials {
+        return false;
+    }
+    if *method == reqwest::Method::GET {
+        public_get_ttl(url).is_some()
+    } else if *method == reqwest::Method::POST {
+        public_post(url)
+    } else {
+        false
+    }
+}
+
+/// Cache key: the URL without per-call noise (omni-search's random sessionId).
+pub fn cache_key(url: &str) -> String {
+    let Ok(mut u) = url::Url::parse(url) else { return url.to_owned() };
+    let pairs: Vec<(String, String)> = u
+        .query_pairs()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("sessionId"))
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if pairs.is_empty() {
+        u.set_query(None);
+    } else {
+        u.query_pairs_mut().clear().extend_pairs(pairs);
+    }
+    u.to_string()
+}
+
+/// Which way a public reply came.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Via {
+    Direct,
+    Proxy,
+    RoveApi,
+    Cache,
+}
+
+impl Via {
+    #[allow(dead_code)]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Via::Direct => "direct",
+            Via::Proxy => "proxy",
+            Via::RoveApi => "rove-api",
+            Via::Cache => "cache",
+        }
+    }
+}
+
+/// Roblox's answer to a public call: status and raw body.
+#[derive(Clone, Debug)]
+pub struct PublicReply {
+    pub status: u16,
+    pub body: Arc<Vec<u8>>,
+    #[allow(dead_code)]
+    pub via: Via,
+    /// Roblox sent an x-csrf-token (a 403 asking for one).
+    pub csrf: bool,
+}
+
+async fn read_reply(response: reqwest::Response, via: Via) -> Option<PublicReply> {
+    let status = response.status().as_u16();
+    let csrf = response.headers().contains_key("x-csrf-token");
+    if response.content_length().is_some_and(|n| n as usize > MAX_BODY) {
+        return Some(PublicReply { status: 502, body: Arc::new(br#"{"errors":[{"message":"reply too large"}]}"#.to_vec()), via, csrf: false });
+    }
+    let bytes = response.bytes().await.ok()?;
+    Some(PublicReply { status, body: Arc::new(bytes.to_vec()), via, csrf })
+}
+
+/// A Roblox reply as the app's result.
+fn interpret(status: u16, bytes: &[u8]) -> Result<Value, String> {
+    if bytes.len() > MAX_BODY {
+        return Err("Roblox's reply was too large".into());
+    }
+    if status == 401 {
+        return Err("signed-out".into());
+    }
+    if status == 429 {
+        return Err("Roblox is rate limiting; try again in a moment".into());
+    }
+    if !(200..300).contains(&status) {
+        return Err(roblox_error(bytes).unwrap_or_else(|| format!("Roblox returned HTTP {status}")));
+    }
+    serde_json::from_slice(bytes).map_err(|_| "Roblox sent an unreadable reply".into())
+}
+
+enum PublicVia {
+    Direct,
+    Proxy(ProxyPool),
+    RoveApi(RoveApi),
+}
+
+// ----- shared cache -----
+
+type Pending = tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Result<PublicReply, String>>>>>;
+
+/// Public GET replies shared by every caller, plus coalescing: identical
+/// requests in flight wait for the first instead of asking Roblox again.
+#[derive(Default)]
+pub struct PublicCache {
+    map: Mutex<(HashMap<String, (Instant, Duration, PublicReply)>, usize)>,
+    pending: Pending,
+}
+
+const CACHE_MAX_ENTRIES: usize = 20_000;
+const CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+impl PublicCache {
+    pub fn peek(&self, key: &str) -> Option<PublicReply> {
+        let map = self.map.lock().unwrap();
+        let (at, ttl, reply) = map.0.get(key)?;
+        (at.elapsed() < *ttl).then(|| PublicReply { via: Via::Cache, ..reply.clone() })
+    }
+
+    fn insert(&self, key: String, ttl: Duration, reply: PublicReply) {
+        let mut guard = self.map.lock().unwrap();
+        let (map, bytes) = &mut *guard;
+        if map.len() >= CACHE_MAX_ENTRIES || *bytes + reply.body.len() > CACHE_MAX_BYTES {
+            map.retain(|_, (at, ttl, _)| at.elapsed() < *ttl);
+            *bytes = map.values().map(|(_, _, r)| r.body.len()).sum();
+            if map.len() >= CACHE_MAX_ENTRIES || *bytes + reply.body.len() > CACHE_MAX_BYTES {
+                map.clear();
+                *bytes = 0;
+            }
+        }
+        *bytes += reply.body.len();
+        if let Some((_, _, old)) = map.insert(key, (Instant::now(), ttl, reply)) {
+            *bytes -= old.body.len();
+        }
+    }
+
+    pub async fn get_or_fetch<F, Fut>(&self, key: String, ttl: Duration, fetch: F) -> Result<PublicReply, String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<PublicReply, String>>,
+    {
+        if let Some(hit) = self.peek(&key) {
+            return Ok(hit);
+        }
+        let cell = self.pending.lock().await.entry(key.clone()).or_default().clone();
+        let mut fetched = false;
+        let result = cell
+            .get_or_init(|| {
+                fetched = true;
+                fetch()
+            })
+            .await
+            .clone();
+        if !fetched {
+            // Someone else's request answered this one.
+            return result.map(|r| PublicReply { via: Via::Cache, ..r });
+        }
+        self.pending.lock().await.remove(&key);
+        if let Ok(reply) = &result {
+            // Only successes; errors and rate limits are asked again.
+            if reply.status == 200 && reply.body.len() <= PUBLIC_MAX_BODY {
+                self.insert(key, ttl, reply.clone());
+            }
+        }
+        result
+    }
+}
+
+// ----- retry policy -----
+
+/// One try at a public call.
+pub enum Attempt {
+    Reply(PublicReply),
+    /// The proxy or the connection failed; Roblox never answered.
+    Failed,
+}
+
+fn backoff(try_index: usize) -> Duration {
+    Duration::from_millis(150u64 << try_index.min(4))
+}
+
+/// Runs `attempt(0)`, then on a 429 or a failure tries again (the caller
+/// uses a fresh connection, so a new IP, for every try after the first) with
+/// a small backoff, up to `tries` times. Returns the first non-429 reply,
+/// else the last 429, else None (every try failed).
+pub async fn retry_fresh<F, Fut>(tries: usize, mut attempt: F) -> Option<PublicReply>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = Attempt>,
+{
+    let mut limited = None;
+    for i in 0..tries {
+        if i > 0 {
+            tokio::time::sleep(backoff(i - 1)).await;
+        }
+        match attempt(i).await {
+            Attempt::Reply(r) if r.status == 429 => limited = Some(r),
+            Attempt::Reply(r) => return Some(r),
+            Attempt::Failed => {}
+        }
+    }
+    limited
+}
+
+// ----- the residential proxy -----
+
+/// Replaces the proxy URL, its credentials and its password in `text`.
+pub fn redact(text: &str, secret: &str) -> String {
+    let mut out = text.to_owned();
+    let mut needles = vec![secret.to_owned()];
+    if let Ok(u) = url::Url::parse(secret) {
+        if let Some(pass) = u.password() {
+            needles.push(format!("{}:{}", u.username(), pass));
+            needles.push(pass.to_owned());
+        }
+        if !u.username().is_empty() {
+            needles.push(u.username().to_owned());
+        }
+    }
+    for n in needles.into_iter().filter(|n| n.len() >= 3) {
+        out = out.replace(&n, "[proxy]");
+    }
+    out
+}
+
+/// A rotating residential HTTP proxy: every new connection exits from a
+/// different IP. Clients are kept in slots and replaced (new connection, new
+/// IP) whenever one is rate limited or fails. Never Debug, never printed.
+pub struct ProxyPool {
+    url: String,
+    slots: Vec<Mutex<reqwest::Client>>,
+    next: AtomicUsize,
+    down_until: Mutex<Option<Instant>>,
+    gate: tokio::sync::Semaphore,
+}
+
+impl ProxyPool {
+    /// From ROVE_ROBLOX_PROXY, or the file named by ROVE_ROBLOX_PROXY_FILE.
+    pub fn from_env() -> Option<Result<Self, String>> {
+        let raw = match std::env::var("ROVE_ROBLOX_PROXY") {
+            Ok(v) if !v.trim().is_empty() => v,
+            _ => {
+                let path = std::env::var_os("ROVE_ROBLOX_PROXY_FILE").filter(|p| !p.is_empty())?;
+                match std::fs::read_to_string(&path) {
+                    Ok(v) => v,
+                    Err(_) => return Some(Err("ROVE_ROBLOX_PROXY_FILE can't be read".into())),
+                }
+            }
+        };
+        Some(Self::new(raw.trim()))
+    }
+
+    /// Errors never include the URL.
+    pub fn new(url: &str) -> Result<Self, String> {
+        let parsed = url::Url::parse(url).map_err(|_| "the Roblox proxy setting is not a URL".to_owned())?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err("the Roblox proxy must be an http:// proxy URL".into());
+        }
+        let first = Self::client(url)?;
+        let slots = (0..PROXY_SLOTS)
+            .map(|i| Ok(Mutex::new(if i == 0 { first.clone() } else { Self::client(url)? })))
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(Self {
+            url: url.to_owned(),
+            slots,
+            next: AtomicUsize::new(0),
+            down_until: Mutex::new(None),
+            gate: tokio::sync::Semaphore::new(PROXY_CONCURRENCY),
+        })
+    }
+
+    fn client(url: &str) -> Result<reqwest::Client, String> {
+        let proxy = reqwest::Proxy::all(url).map_err(|_| "the Roblox proxy setting is invalid".to_owned())?;
+        reqwest::Client::builder()
+            .proxy(proxy)
+            .user_agent("Rove/0.1")
+            .timeout(Duration::from_secs(12))
+            .connect_timeout(Duration::from_secs(6))
+            // An allowlisted URL can't redirect anywhere else.
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_idle_timeout(Duration::from_secs(20))
+            .pool_max_idle_per_host(4)
+            .build()
+            .map_err(|e| redact(&format!("the Roblox proxy client failed: {e}"), url))
+    }
+
+    fn is_down(&self) -> bool {
+        self.down_until.lock().unwrap().is_some_and(|t| Instant::now() < t)
+    }
+
+    /// The next slot's client; with `fresh`, that slot gets a new client
+    /// first (a new connection, so a new exit IP).
+    fn pick(&self, fresh: bool) -> reqwest::Client {
+        let i = self.next.fetch_add(1, Ordering::Relaxed) % self.slots.len();
+        let mut slot = self.slots[i].lock().unwrap();
+        if fresh {
+            if let Ok(c) = Self::client(&self.url) {
+                *slot = c;
+            }
+        }
+        slot.clone()
+    }
+
+    /// A public call through the proxy, retrying on fresh IPs. None when the
+    /// proxy itself kept failing (the caller then goes direct).
+    async fn fetch(&self, method: &reqwest::Method, url: &str, body: Option<&Value>) -> Option<PublicReply> {
+        let _permit = self.gate.acquire().await.ok()?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let result = retry_fresh(PROXY_TRIES, |i| async move {
+            if Instant::now() > deadline {
+                return Attempt::Failed;
+            }
+            let mut request = self.pick(i > 0).request(method.clone(), url).header("Accept", "application/json");
+            if let Some(body) = body {
+                request = request.json(body);
+            }
+            match request.send().await {
+                Ok(response) => read_reply(response, Via::Proxy).await.map(Attempt::Reply).unwrap_or(Attempt::Failed),
+                Err(_) => Attempt::Failed,
+            }
+        })
+        .await;
+        if result.is_none() {
+            *self.down_until.lock().unwrap() = Some(Instant::now() + Duration::from_secs(30));
+            eprintln!("roblox: the proxy kept failing; public calls go direct for 30 s");
+        }
+        result
+    }
+}
+
+// ----- the Rove API (desktop app) -----
+
+/// rove-web's /api/roblox/public, which forwards public lookups through the
+/// proxy and caches them. Used only for allowlisted cookie-less GETs.
+pub struct RoveApi {
+    base: String,
+    http: reqwest::Client,
+    down_until: Mutex<Option<Instant>>,
+}
+
+impl RoveApi {
+    pub fn from_env() -> Option<Self> {
+        let base = std::env::var("ROVE_API_BASE").unwrap_or_else(|_| DEFAULT_ROVE_API.into());
+        Self::new(&base)
+    }
+
+    pub fn new(base: &str) -> Option<Self> {
+        let base = base.trim().trim_end_matches('/');
+        let u = url::Url::parse(base).ok()?;
+        let local = matches!(u.host_str(), Some("127.0.0.1" | "localhost"));
+        if !(u.scheme() == "https" || (u.scheme() == "http" && local)) {
+            return None;
+        }
         let http = reqwest::Client::builder()
             .user_agent("Rove-Desktop/0.1")
-            .timeout(Duration::from_secs(15))
-            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(25))
+            .connect_timeout(Duration::from_secs(4))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
-            .expect("HTTP client");
-        Self { http }
+            .ok()?;
+        Some(Self { base: base.to_owned(), http, down_until: Mutex::new(None) })
+    }
+
+    fn is_down(&self) -> bool {
+        self.down_until.lock().unwrap().is_some_and(|t| Instant::now() < t)
+    }
+
+    fn rest(&self, secs: u64) {
+        *self.down_until.lock().unwrap() = Some(Instant::now() + Duration::from_secs(secs));
+    }
+
+    /// Roblox's reply via rove-web, or None (unreachable, or rove-web refused:
+    /// the caller then asks Roblox directly).
+    async fn fetch(&self, url: &str) -> Option<PublicReply> {
+        let endpoint = url::Url::parse_with_params(&format!("{}/api/roblox/public", self.base), &[("url", url)]).ok()?;
+        let response = match self.http.get(endpoint).header("Accept", "application/json").send().await {
+            Ok(r) => r,
+            Err(_) => {
+                self.rest(60);
+                return None;
+            }
+        };
+        let Some(status) = response
+            .headers()
+            .get("x-rove-roblox-status")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u16>().ok())
+        else {
+            // rove-web's own answer (rate limit, not allowed, Roblox unreachable).
+            if response.status().as_u16() == 429 {
+                let wait = response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(30)
+                    .clamp(1, 300);
+                self.rest(wait);
+            }
+            return None;
+        };
+        let mut reply = read_reply(response, Via::RoveApi).await?;
+        reply.status = status;
+        Some(reply)
+    }
+}
+
+impl Rbx {
+    /// Every call straight to Roblox, nothing cached.
+    #[allow(dead_code)]
+    pub fn new() -> Self {
+        Self { http: direct_client(), public: PublicVia::Direct, cache: None }
+    }
+
+    /// rove-web: public calls through the residential proxy when
+    /// ROVE_ROBLOX_PROXY / ROVE_ROBLOX_PROXY_FILE is set, with a shared cache.
+    #[allow(dead_code)]
+    pub fn for_server() -> Self {
+        let public = match ProxyPool::from_env() {
+            None => {
+                println!("roblox: public calls go direct (no ROVE_ROBLOX_PROXY)");
+                PublicVia::Direct
+            }
+            Some(Err(e)) => {
+                eprintln!("roblox: {e}; public calls go direct");
+                PublicVia::Direct
+            }
+            Some(Ok(pool)) => {
+                println!("roblox: public calls go through the residential proxy ({} slots)", pool.slots.len());
+                PublicVia::Proxy(pool)
+            }
+        };
+        Self { http: direct_client(), public, cache: Some(PublicCache::default()) }
+    }
+
+    /// Desktop app: public calls through the Rove API (rove-web) when it
+    /// answers, straight to Roblox when it doesn't. ROVE_API_BASE overrides
+    /// the server; ROVE_API_BASE=off sends everything direct.
+    #[allow(dead_code)]
+    pub fn for_desktop() -> Self {
+        let public = RoveApi::from_env().map(PublicVia::RoveApi).unwrap_or(PublicVia::Direct);
+        Self { http: direct_client(), public, cache: None }
+    }
+
+    /// Which way public calls go: "proxy", "rove-api" or "direct".
+    #[allow(dead_code)]
+    pub fn public_route_name(&self) -> &'static str {
+        match self.public {
+            PublicVia::Direct => "direct",
+            PublicVia::Proxy(_) => "proxy",
+            PublicVia::RoveApi(_) => "rove-api",
+        }
+    }
+
+    /// A fresh cached answer for a public GET, if there is one.
+    #[allow(dead_code)]
+    pub fn public_cached(&self, url: &str) -> Option<PublicReply> {
+        public_get_ttl(url)?;
+        self.cache.as_ref()?.peek(&cache_key(url))
+    }
+
+    /// A public (allowlisted, cookie-less) GET, cached when this Rbx caches.
+    pub async fn public_get(&self, url: &str) -> Result<PublicReply, String> {
+        let Some(ttl) = public_get_ttl(url) else {
+            return Err("Only public Roblox endpoints are allowed".into());
+        };
+        match &self.cache {
+            Some(cache) => cache.get_or_fetch(cache_key(url), ttl, || self.public_fetch(reqwest::Method::GET, url, None)).await,
+            None => self.public_fetch(reqwest::Method::GET, url, None).await,
+        }
+    }
+
+    /// One public request. Deliberately has no cookie or token parameter:
+    /// nothing that reaches the proxy or the Rove API can carry one.
+    async fn public_fetch(&self, method: reqwest::Method, url: &str, body: Option<&Value>) -> Result<PublicReply, String> {
+        debug_assert!(may_use_public_route(&method, url, false, false));
+        match &self.public {
+            PublicVia::Proxy(pool) if !pool.is_down() => {
+                if let Some(reply) = pool.fetch(&method, url, body).await {
+                    return Ok(reply);
+                }
+            }
+            PublicVia::RoveApi(api) if method == reqwest::Method::GET && !api.is_down() => {
+                if let Some(reply) = api.fetch(url).await {
+                    return Ok(reply);
+                }
+            }
+            _ => {}
+        }
+        // No proxy, or it failed: straight to Roblox, as before.
+        let mut request = self.http.request(method, url).header("Accept", "application/json");
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let retry = request.try_clone();
+        let response = match request.send().await {
+            Err(e) if e.is_connect() && retry.is_some() => {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                retry.unwrap().send().await
+            }
+            other => other,
+        }
+        .map_err(|e| unreachable_reason(url, &e))?;
+        read_reply(response, Via::Direct).await.ok_or_else(|| "Roblox's reply was interrupted".into())
     }
 
     async fn call(
@@ -129,6 +730,19 @@ impl Rbx {
             .unwrap_or(false);
         if !host_ok {
             return Err("Refusing a request outside roblox.com".into());
+        }
+        // Public, cookie-less calls may take the proxy / Rove API. Anything
+        // with a cookie never enters this branch.
+        if cookie.is_none() && may_use_public_route(&method, url, false, false) {
+            let reply = if method == reqwest::Method::GET {
+                self.public_get(url).await?
+            } else {
+                self.public_fetch(method.clone(), url, body).await?
+            };
+            // Roblox asking for a CSRF token: that exchange stays direct (below).
+            if !(reply.status == 403 && reply.csrf) {
+                return interpret(reply.status, &reply.body);
+            }
         }
         let mut csrf: Option<String> = None;
         for _ in 0..2 {
@@ -168,20 +782,7 @@ impl Rbx {
                 }
             }
             let bytes = response.bytes().await.map_err(|_| "Roblox's reply was interrupted")?;
-            if bytes.len() > MAX_BODY {
-                return Err("Roblox's reply was too large".into());
-            }
-            if status.as_u16() == 401 {
-                return Err("signed-out".into());
-            }
-            if status.as_u16() == 429 {
-                return Err("Roblox is rate limiting; try again in a moment".into());
-            }
-            if !status.is_success() {
-                return Err(roblox_error(&bytes)
-                    .unwrap_or_else(|| format!("Roblox returned HTTP {}", status.as_u16())));
-            }
-            return serde_json::from_slice(&bytes).map_err(|_| "Roblox sent an unreadable reply".into());
+            return interpret(status.as_u16(), &bytes);
         }
         Err("Roblox refused the request".into())
     }
@@ -834,6 +1435,294 @@ mod tests {
 
     fn pres(id: u64, kind: u64, place: Option<u64>, job: Option<&str>) -> Presence {
         Presence { user_id: id, kind, location: String::new(), place_id: place, job_id: job.map(str::to_owned), universe_id: None }
+    }
+
+    // ---------- public routing ----------
+
+    const PUBLIC_GETS: &[&str] = &[
+        "https://games.roblox.com/v1/games?universeIds=65241",
+        "https://games.roblox.com/v1/games/votes?universeIds=65241",
+        "https://games.roblox.com/v1/games/189707/servers/Public?sortOrder=Desc&excludeFullGames=false&limit=100",
+        "https://thumbnails.roblox.com/v1/games/icons?universeIds=65241&size=256x256&format=Png&isCircular=false",
+        "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=1&size=150x150&format=Png",
+        "https://users.roblox.com/v1/users/1",
+        "https://apis.roblox.com/universes/v1/places/189707/universe",
+        "https://apis.roblox.com/search-api/omni-search?searchQuery=natural&sessionId=x&pageType=all",
+        "https://catalog.roblox.com/v1/search/items?keyword=hat",
+        "https://assetdelivery.roblox.com/v2/assetId/1818",
+    ];
+
+    #[test]
+    fn allowlist_accepts_public_endpoints() {
+        for url in PUBLIC_GETS {
+            assert!(public_get_ttl(url).is_some(), "{url}");
+            assert!(may_use_public_route(&reqwest::Method::GET, url, false, false), "{url}");
+        }
+        assert_eq!(public_get_ttl(PUBLIC_GETS[2]), Some(Duration::from_secs(15)));
+        assert_eq!(public_get_ttl(PUBLIC_GETS[6]), Some(Duration::from_secs(24 * 3600)));
+        assert!(may_use_public_route(&reqwest::Method::POST, "https://users.roblox.com/v1/usernames/users", false, false));
+    }
+
+    #[test]
+    fn allowlist_rejects_everything_else() {
+        for url in [
+            // Other hosts and look-alikes.
+            "https://example.com/v1/games?universeIds=1",
+            "https://games.roblox.com.evil.com/v1/games?universeIds=1",
+            "https://evilroblox.com/v1/games",
+            "https://roblox.com/v1/games?universeIds=1",
+            "https://www.roblox.com/games/189707",
+            // Account-specific or cookie-only.
+            "https://presence.roblox.com/v1/presence/users",
+            "https://users.roblox.com/v1/users/authenticated",
+            "https://economy.roblox.com/v1/users/1/currency",
+            "https://friends.roblox.com/v1/users/1/friends",
+            "https://games.roblox.com/v1/games/189707/servers/VIP",
+            "https://games.roblox.com/v1/games/189707/servers/Friends",
+            "https://games.roblox.com/v1/games/multiget-place-details?placeIds=1",
+            "https://games.roblox.com/v1/private-servers/my-private-servers",
+            "https://auth.roblox.com/v1/authentication-ticket",
+            "https://apis.roblox.com/universes/v1/1/configuration",
+            "https://assetdelivery.roblox.com/v1/asset/?id=1",
+            // Shapes we never pass on.
+            "http://games.roblox.com/v1/games?universeIds=1",
+            "https://user:pass@games.roblox.com/v1/games?universeIds=1",
+            "https://games.roblox.com:8443/v1/games?universeIds=1",
+            "https://games.roblox.com/v1/games#x",
+            "https://games.roblox.com/v1/games/../../v1/users/authenticated",
+            "https://games.roblox.com/v1/games/%2e%2e/x",
+            "https://games.roblox.com/v1/games/abc/servers/Public",
+            "not a url",
+        ] {
+            assert!(public_get_ttl(url).is_none(), "{url}");
+            assert!(!may_use_public_route(&reqwest::Method::GET, url, false, false), "{url}");
+        }
+        // GET-allowlisted URLs with any other method.
+        for m in [reqwest::Method::POST, reqwest::Method::PATCH, reqwest::Method::DELETE, reqwest::Method::PUT] {
+            assert!(!may_use_public_route(&m, PUBLIC_GETS[0], false, false));
+        }
+        assert!(!may_use_public_route(&reqwest::Method::POST, "https://presence.roblox.com/v1/presence/users", false, false));
+        assert!(!may_use_public_route(&reqwest::Method::POST, "https://users.roblox.com/v1/users?x=1", false, false));
+    }
+
+    /// The invariant: a request with a cookie or credentials is never routed
+    /// through the proxy or the Rove API, whatever the URL or method.
+    #[test]
+    fn credentials_never_take_the_public_route() {
+        let mut urls: Vec<&str> = PUBLIC_GETS.to_vec();
+        urls.extend(["https://users.roblox.com/v1/usernames/users", "https://users.roblox.com/v1/users", "https://presence.roblox.com/v1/presence/users"]);
+        for url in urls {
+            for m in [reqwest::Method::GET, reqwest::Method::POST, reqwest::Method::PATCH] {
+                for (cookie, creds) in [(true, false), (false, true), (true, true)] {
+                    assert!(!may_use_public_route(&m, url, cookie, creds), "{m} {url}");
+                }
+            }
+        }
+    }
+
+    /// A fake proxy / fake rove-web that counts connections and drops them.
+    fn counting_listener() -> (u16, Arc<AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                seen.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        (port, count)
+    }
+
+    /// End to end through `call`: with a proxy configured, cookie-bearing
+    /// calls never open a connection to it; cookie-less public ones do (and
+    /// fall back direct when it fails). Roblox's own answers don't matter.
+    #[tokio::test]
+    async fn cookie_calls_never_reach_the_proxy() {
+        let (port, proxied) = counting_listener();
+        let pool = ProxyPool::new(&format!("http://u:p@127.0.0.1:{port}")).unwrap();
+        let rbx = Rbx { http: direct_client(), public: PublicVia::Proxy(pool), cache: Some(PublicCache::default()) };
+        let cookie = Some("not-a-real-cookie");
+        let _ = rbx.get("https://users.roblox.com/v1/users/authenticated", cookie).await;
+        let _ = rbx.get("https://users.roblox.com/v1/users/1", cookie).await;
+        let _ = rbx.get("https://games.roblox.com/v1/games?universeIds=65241", cookie).await;
+        let _ = rbx.post("https://users.roblox.com/v1/usernames/users", cookie, &json!({"usernames": ["Roblox"]})).await;
+        let _ = rbx.post("https://presence.roblox.com/v1/presence/users", cookie, &json!({"userIds": [1]})).await;
+        assert_eq!(proxied.load(Ordering::SeqCst), 0, "a cookie-bearing request reached the proxy");
+        let _ = rbx.get("https://users.roblox.com/v1/users/1", None).await;
+        assert!(proxied.load(Ordering::SeqCst) > 0, "a public request should try the proxy");
+
+        let (port, api) = counting_listener();
+        let rove = RoveApi::new(&format!("http://127.0.0.1:{port}")).unwrap();
+        let rbx = Rbx { http: direct_client(), public: PublicVia::RoveApi(rove), cache: None };
+        let _ = rbx.get("https://users.roblox.com/v1/users/1", cookie).await;
+        let _ = rbx.get("https://games.roblox.com/v1/games?universeIds=65241", cookie).await;
+        assert_eq!(api.load(Ordering::SeqCst), 0, "a cookie-bearing request reached the Rove API");
+        let _ = rbx.get("https://users.roblox.com/v1/users/1", None).await;
+        assert_eq!(api.load(Ordering::SeqCst), 1);
+    }
+
+    fn reply(status: u16) -> PublicReply {
+        PublicReply { status, body: Arc::new(b"{}".to_vec()), via: Via::Proxy, csrf: false }
+    }
+
+    #[tokio::test]
+    async fn retries_429_on_fresh_connections() {
+        let tries = AtomicUsize::new(0);
+        let got = retry_fresh(4, |_| {
+            let n = tries.fetch_add(1, Ordering::SeqCst);
+            async move { if n < 2 { Attempt::Reply(reply(429)) } else { Attempt::Reply(reply(200)) } }
+        })
+        .await;
+        assert_eq!((got.unwrap().status, tries.load(Ordering::SeqCst)), (200, 3));
+        // Always limited: the last 429 comes back after every try.
+        let tries = AtomicUsize::new(0);
+        let got = retry_fresh(4, |_| {
+            tries.fetch_add(1, Ordering::SeqCst);
+            async { Attempt::Reply(reply(429)) }
+        })
+        .await;
+        assert_eq!((got.unwrap().status, tries.load(Ordering::SeqCst)), (429, 4));
+        // Proxy failures then success; all failures gives None (caller goes direct).
+        let tries = AtomicUsize::new(0);
+        let got = retry_fresh(4, |i| {
+            tries.fetch_add(1, Ordering::SeqCst);
+            async move { if i == 0 { Attempt::Failed } else { Attempt::Reply(reply(200)) } }
+        })
+        .await;
+        assert_eq!(got.unwrap().status, 200);
+        assert!(retry_fresh(3, |_| async { Attempt::Failed }).await.is_none());
+        // A 404 is an answer, not retried.
+        let tries = AtomicUsize::new(0);
+        let got = retry_fresh(4, |_| {
+            tries.fetch_add(1, Ordering::SeqCst);
+            async { Attempt::Reply(reply(404)) }
+        })
+        .await;
+        assert_eq!((got.unwrap().status, tries.load(Ordering::SeqCst)), (404, 1));
+    }
+
+    #[tokio::test]
+    async fn cache_hits_and_coalescing() {
+        let cache = PublicCache::default();
+        let fetches = AtomicUsize::new(0);
+        let counter = &fetches;
+        let fetch = move || async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            Ok(reply(200))
+        };
+        let key = cache_key("https://apis.roblox.com/search-api/omni-search?searchQuery=a&sessionId=1");
+        assert_eq!(key, cache_key("https://apis.roblox.com/search-api/omni-search?searchQuery=a&sessionId=2"));
+        // Ten identical requests at once: one fetch.
+        let all = futures_join(&cache, &key, fetch).await;
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+        assert_eq!(all.iter().filter(|v| **v == Via::Proxy).count(), 1);
+        // Later: a hit, no fetch.
+        let again = cache.get_or_fetch(key.clone(), Duration::from_secs(60), fetch).await.unwrap();
+        assert_eq!((again.via, fetches.load(Ordering::SeqCst)), (Via::Cache, 1));
+        assert!(cache.peek(&key).is_some());
+        // Expired entries and non-200 replies are fetched again.
+        cache.get_or_fetch("k2".into(), Duration::from_millis(1), fetch).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(cache.peek("k2").is_none());
+        cache.get_or_fetch("k3".into(), Duration::from_secs(60), || async { Ok(reply(429)) }).await.unwrap();
+        assert!(cache.peek("k3").is_none());
+    }
+
+    async fn futures_join<F, Fut>(cache: &PublicCache, key: &str, fetch: F) -> Vec<Via>
+    where
+        F: Fn() -> Fut + Copy,
+        Fut: std::future::Future<Output = Result<PublicReply, String>>,
+    {
+        let calls = (0..10).map(|_| cache.get_or_fetch(key.to_owned(), Duration::from_secs(60), fetch));
+        let mut out = Vec::new();
+        for r in join_all(calls).await {
+            out.push(r.unwrap().via);
+        }
+        out
+    }
+
+    /// Minimal join_all (src-tauri doesn't depend on `futures`).
+    async fn join_all<T, Fut: std::future::Future<Output = T>>(futs: impl Iterator<Item = Fut>) -> Vec<T> {
+        let futs: Vec<_> = futs.map(Box::pin).collect();
+        let mut done: Vec<Option<T>> = futs.iter().map(|_| None).collect();
+        let mut futs: Vec<Option<_>> = futs.into_iter().map(Some).collect();
+        std::future::poll_fn(|cx| {
+            let mut pending = false;
+            for (i, f) in futs.iter_mut().enumerate() {
+                if let Some(fut) = f {
+                    match fut.as_mut().poll(cx) {
+                        std::task::Poll::Ready(v) => {
+                            done[i] = Some(v);
+                            *f = None;
+                        }
+                        std::task::Poll::Pending => pending = true,
+                    }
+                }
+            }
+            if pending { std::task::Poll::Pending } else { std::task::Poll::Ready(()) }
+        })
+        .await;
+        done.into_iter().map(Option::unwrap).collect()
+    }
+
+    /// Live, never run by default: each fresh proxy connection exits from a
+    /// different IP. Prints only counts.
+    /// ROVE_ROBLOX_PROXY_FILE=<file> cargo test live_proxy -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn live_proxy_exit_ips() {
+        let pool = ProxyPool::from_env().expect("ROVE_ROBLOX_PROXY(_FILE)").unwrap();
+        let mut ips = std::collections::HashSet::new();
+        let mut ok = 0;
+        for i in 0..20 {
+            if let Ok(r) = pool.pick(i > 0).get("https://api.ipify.org").send().await {
+                if let Ok(ip) = r.text().await {
+                    ok += 1;
+                    ips.insert(ip);
+                }
+            }
+        }
+        let direct = direct_client().get("https://api.ipify.org").send().await.unwrap().text().await.unwrap();
+        println!("{ok}/20 proxied requests answered from {} distinct IPs; this machine's own IP among them: {}", ips.len(), ips.contains(&direct));
+        let rbx = Rbx { http: direct_client(), public: PublicVia::Proxy(pool), cache: None };
+        let reply = rbx.public_get("https://games.roblox.com/v1/games?universeIds=65241").await.unwrap();
+        println!("games.roblox.com via {:?}: HTTP {}", reply.via, reply.status);
+        assert!(ips.len() > 10 && !ips.contains(&direct));
+    }
+
+    /// Live, never run by default: the desktop app's public calls through a
+    /// rove-web, and straight to Roblox when it is unreachable.
+    /// ROVE_API_BASE=http://127.0.0.1:8771 cargo test live_desktop -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn live_desktop_rove_api() {
+        let rbx = Rbx::for_desktop();
+        assert_eq!(rbx.public_route_name(), "rove-api");
+        let reply = rbx.public_get("https://apis.roblox.com/universes/v1/places/189707/universe").await.unwrap();
+        println!("universe lookup via {:?}: HTTP {}", reply.via, reply.status);
+        assert_eq!(reply.via, Via::RoveApi);
+        let d = rbx.game_details(189707).await.unwrap();
+        let (servers, _) = rbx.servers(189707, None).await.unwrap();
+        println!("game_details: {} playing {}; servers: {}", d.name, d.playing, servers.len());
+        // Unreachable Rove API: same answers, direct.
+        let dead = Rbx { http: direct_client(), public: PublicVia::RoveApi(RoveApi::new("http://127.0.0.1:9").unwrap()), cache: None };
+        let reply = dead.public_get("https://apis.roblox.com/universes/v1/places/189707/universe").await.unwrap();
+        println!("with the Rove API down: via {:?}: HTTP {}", reply.via, reply.status);
+        assert_eq!(reply.via, Via::Direct);
+        assert!(dead.game_details(189707).await.is_ok());
+    }
+
+    #[test]
+    fn proxy_secret_is_redacted() {
+        let secret = "http://someuser:s3cretpw@proxy.example:8080";
+        let text = format!("failed via {secret} (someuser:s3cretpw) pw=s3cretpw");
+        let out = redact(&text, secret);
+        assert!(!out.contains("s3cretpw") && !out.contains("someuser"), "{out}");
+        assert!(ProxyPool::new("not a url").err().is_some_and(|e| !e.contains("not a url")));
+        assert!(ProxyPool::new("ftp://a:b@h:1").is_err());
     }
 
     #[test]

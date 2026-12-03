@@ -911,7 +911,7 @@ pub fn run() {
                 vault_error: Mutex::new(vault_error),
                 library: Mutex::new(library),
                 manager,
-                rbx: Arc::new(Rbx::new()),
+                rbx: Arc::new(Rbx::for_desktop()),
                 data_dir,
                 batches: Mutex::new(HashMap::new()),
                 #[cfg(target_os = "macos")]
