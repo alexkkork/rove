@@ -1,0 +1,410 @@
+//! Actor fork synchronisation: cost in a large world, and the fork's state
+//! after many syncs against what a full rebuild gives.
+
+use super::*;
+use serde_json::json;
+
+fn big_root(parts: usize, root_overrides: usize) -> World {
+    let mut nodes = vec![
+        json!({"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{},"server_owned":true}),
+        json!({"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{},"server_owned":true}),
+    ];
+    for i in 0..parts {
+        let parent = if i % 10 == 0 { "ws".to_owned() } else { format!("p{}", i - i % 10) };
+        nodes.push(json!({"id":format!("p{i}"),"class_name":"Part","name":format!("Part{i}"),
+            "parent":parent,"properties":{"Anchored":false,"Transparency":0.0},"server_owned":true}));
+    }
+    let mut root = World::from_snapshot(
+        &json!({"version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":nodes}),
+        None,
+    )
+    .unwrap();
+    // Root scripts' own writes: overlays the root keeps on many instances.
+    for i in 0..root_overrides {
+        let node = root.nodes.get_mut(&format!("p{}", i * 7 % parts)).unwrap();
+        node.local_overrides.insert("Transparency".into(), json!(0.5));
+    }
+    root
+}
+
+/// Replication-like receipt: property sets, a few creations and removals.
+fn replicate(root: &mut World, step: usize, parts: usize) {
+    let mut sequence = root.sequence;
+    let mut actions = Vec::new();
+    for k in 0..200 {
+        sequence += 1;
+        let id = format!("p{}", (step * 211 + k * 13) % parts);
+        actions.push(json!({"kind":"set","sequence":sequence,"id":id,"property":"Transparency","value":(k as f64) / 1000.0}));
+    }
+    if step % 5 == 0 {
+        for k in 0..10 {
+            sequence += 1;
+            actions.push(json!({"kind":"create","sequence":sequence,"node":{"id":format!("n{step}_{k}"),
+                "class_name":"Part","parent":"ws"}}));
+        }
+        if step >= 5 {
+            for k in 0..5 {
+                sequence += 1;
+                actions.push(json!({"kind":"remove","sequence":sequence,"id":format!("n{}_{k}", step - 5)}));
+            }
+        }
+    }
+    root.apply_delta(
+        &json!({"version":1,"delta":true,"sequence":sequence,"actions":actions}),
+        None,
+    )
+    .unwrap_or_else(|error| panic!("receipt {step}: {error}"));
+}
+
+fn actor_writes(actor: &mut World, step: usize, parts: usize) {
+    for k in 0..5 {
+        let id = format!("p{}", (step * 31 + k * 101) % parts);
+        if let Some(node) = actor.nodes.get_mut(&id) {
+            node.local_overrides.insert("Anchored".into(), json!(true));
+        }
+    }
+}
+
+/// Run with `--ignored --nocapture` to print the per-step Actor sync cost.
+#[test]
+#[ignore]
+fn bench_actor_sync_large_world() {
+    for &(parts, actors) in &[(20_000usize, 4usize), (100_000, 4)] {
+        for full in [false, true] {
+            let mut root = big_root(parts, parts / 10);
+            let mut forks: Vec<World> = (0..actors)
+                .map(|i| root.fork_for_actor(&format!("actor{i}")))
+                .collect();
+            for fork in &mut forks {
+                fork.sync_actor_fork(&root);
+            }
+            let steps = 60;
+            let mut sync_time = std::time::Duration::ZERO;
+            for step in 0..steps {
+                replicate(&mut root, step, parts);
+                for fork in &mut forks {
+                    actor_writes(fork, step, parts);
+                }
+                let started = std::time::Instant::now();
+                for fork in &mut forks {
+                    if full {
+                        fork.sync_actor_fork_full(&root);
+                    } else {
+                        fork.sync_actor_fork(&root);
+                    }
+                    // What a joint graph build reads each frame.
+                    let _ = fork.nodes.class_count(crate::rust_host::joint_graph::LEAF_CLASSES);
+                }
+                sync_time += started.elapsed();
+            }
+            eprintln!(
+                "actor sync ({}): {parts} instances, {actors} actors: {:.3} ms per step",
+                if full { "full rebuild" } else { "incremental" },
+                sync_time.as_secs_f64() * 1000.0 / steps as f64
+            );
+        }
+    }
+}
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+    fn chance(&mut self, percent: u64) -> bool {
+        self.next() % 100 < percent
+    }
+}
+
+/// Everything a script could read from a fork's instances and order.
+fn fork_state(world: &World) -> (Vec<String>, Vec<String>) {
+    let mut ids = world.nodes.ids().map(str::to_owned).collect::<Vec<_>>();
+    ids.sort();
+    let nodes = ids
+        .iter()
+        .map(|id| {
+            world.nodes.with_node(id, |node| {
+                let sorted = |pairs: Vec<(String, String)>| {
+                    let mut pairs = pairs;
+                    pairs.sort();
+                    pairs
+                };
+                format!(
+                    "{id} {} {:?} {:?} d={} so={} rev={} ov={:?} props={:?} attrs={:?} revs={:?} tags={:?}",
+                    node.class_name,
+                    node.name,
+                    node.parent,
+                    node.destroyed,
+                    node.server_owned,
+                    node.local_revision,
+                    sorted(node.local_overrides.iter().map(|(k, v)| (k.clone(), v.to_string())).collect()),
+                    sorted(node.properties.iter().map(|(k, v)| (k.clone(), v.to_string())).collect()),
+                    sorted(node.attributes.iter().map(|(k, v)| (k.clone(), v.to_string())).collect()),
+                    sorted(node.revisions.iter().map(|(k, v)| (k.clone(), v.to_string())).collect()),
+                    node.collection_tags,
+                )
+            })
+            .unwrap()
+        })
+        .collect();
+    let mut order: Vec<String> = world.node_order.iter().map(|id| id.to_string()).collect();
+    // Child lists through the node map's caches and child index.
+    // An id created again has several order entries; a scan and the child
+    // index may place it at either. Compare those children as a set.
+    let mut occurrences = std::collections::HashMap::new();
+    for id in &world.node_order {
+        *occurrences.entry(id.to_string()).or_insert(0usize) += 1;
+    }
+    for id in &ids {
+        let children = world.nodes.children(id, &world.node_order);
+        let (mut repeated, single): (Vec<String>, Vec<String>) = children
+            .into_iter()
+            .partition(|child| occurrences.get(child).copied().unwrap_or(0) > 1);
+        repeated.sort();
+        repeated.dedup();
+        order.push(format!("children {id}: {single:?} + {repeated:?}"));
+    }
+    (nodes, order)
+}
+
+fn orphan_count(world: &World) -> usize {
+    world
+        .nodes
+        .ids()
+        .filter(|id| {
+            world
+                .nodes
+                .parent_str(id)
+                .flatten()
+                .is_some_and(|parent| !world.nodes.contains_key(&parent))
+        })
+        .count()
+}
+
+fn random_root_change(root: &mut World, rng: &mut Rng, ids: &mut Vec<String>, locals: &[String], next: &mut usize) {
+    let sequence = root.sequence + 1;
+    let pick = |rng: &mut Rng, ids: &Vec<String>| ids[rng.below(ids.len())].clone();
+    let action = match rng.below(10) {
+        0..=2 => {
+            let id = pick(rng, ids);
+            json!({"kind":"set","sequence":sequence,"id":id,"property":"Transparency","value":rng.below(100)})
+        }
+        3 => {
+            // A root script's own write, sometimes a newer local revision.
+            let id = pick(rng, ids);
+            let bump = rng.chance(50);
+            if let Some(node) = root.nodes.get_mut(&id) {
+                node.local_overrides.insert("Anchored".into(), json!(rng.chance(50)));
+                if bump {
+                    node.local_revision += 1;
+                }
+            }
+            return;
+        }
+        4 | 5 => {
+            *next += 1;
+            let id = format!("c{next}");
+            let parent = match rng.below(4) {
+                0 => format!("ghost{}", rng.below(8)),
+                _ => pick(rng, ids),
+            };
+            ids.push(id.clone());
+            json!({"kind":"create","sequence":sequence,"node":{"id":id,"class_name":"Part","parent":parent}})
+        }
+        6 => {
+            if ids.len() < 20 {
+                return;
+            }
+            let index = 2 + rng.below(ids.len() - 2);
+            let id = ids.swap_remove(index);
+            json!({"kind":"remove","sequence":sequence,"id":id})
+        }
+        7 => {
+            // A missing parent arrives.
+            let id = format!("ghost{}", rng.below(8));
+            if root.nodes.contains_key(&id) {
+                return;
+            }
+            ids.push(id.clone());
+            json!({"kind":"create","sequence":sequence,"node":{"id":id,"class_name":"Folder","parent":"ws"}})
+        }
+        8 => {
+            let id = pick(rng, ids);
+            let parent = pick(rng, ids);
+            if id == parent || id == "game" || id == "ws" {
+                return;
+            }
+            json!({"kind":"set","sequence":sequence,"id":id,"fields":{"Parent":{"$ref":parent}}})
+        }
+        _ => {
+            // Root accepts (or later drops) one of the Actor's own instances.
+            if locals.is_empty() {
+                return;
+            }
+            let id = locals[rng.below(locals.len())].clone();
+            if root.nodes.contains_key(&id) {
+                let _ = root.nodes.remove(&id);
+                return;
+            }
+            root.nodes.insert(
+                id.clone(),
+                Node {
+                    id: id.clone(),
+                    class_name: "Folder".into(),
+                    name: "Committed".into(),
+                    parent: Some("ws".into()),
+                    destroyed: false,
+                    server_owned: false,
+                    received_creation_complete: true,
+                    attributes_known: true,
+                    collection_tags_known: true,
+                    projected: None,
+                    data: None,
+                },
+            );
+            root.record_order(&id);
+            return;
+        }
+    };
+    let _ = root.apply_delta(
+        &json!({"version":1,"delta":true,"sequence":sequence,"actions":[action]}),
+        None,
+    );
+}
+
+fn random_actor_change(forks: &mut [&mut World], rng: &mut Rng, ids: &[String], locals: &mut Vec<String>, next: &mut usize) {
+    let namespace = forks[0].local_namespace.clone();
+    let choice = rng.below(8);
+    let target = if !locals.is_empty() && rng.chance(30) {
+        locals[rng.below(locals.len())].clone()
+    } else {
+        ids[rng.below(ids.len())].clone()
+    };
+    let parent = match rng.below(5) {
+        0 => format!("ghost{}", rng.below(8)),
+        1 if !locals.is_empty() => locals[rng.below(locals.len())].clone(),
+        _ => ids[rng.below(ids.len())].clone(),
+    };
+    let revision_step = rng.below(3) as i64 - 1;
+    let created = format!("{namespace}:{}", *next + 1);
+    if choice == 5 {
+        *next += 1;
+        locals.push(created.clone());
+    }
+    for fork in forks.iter_mut() {
+        match choice {
+            0..=2 => {
+                if let Some(node) = fork.nodes.get_mut(&target) {
+                    node.local_overrides.insert("Transparency".into(), json!(0.25));
+                    node.local_revision = (node.local_revision as i64 + revision_step).max(0) as u64;
+                }
+            }
+            3 => {
+                if let Some(node) = fork.nodes.get_mut(&target) {
+                    node.local_overrides.insert("Parent".into(), json!({"$ref": parent}));
+                    node.parent = Some(parent.clone());
+                    node.local_overrides.insert("Name".into(), json!("Moved"));
+                    node.name = "Moved".into();
+                }
+            }
+            4 => {
+                if let Some(node) = fork.nodes.get_mut(&target) {
+                    node.local_overrides.clear();
+                }
+            }
+            5 => {
+                fork.nodes.insert(
+                    created.clone(),
+                    Node {
+                        id: created.clone(),
+                        class_name: "Folder".into(),
+                        name: "Local".into(),
+                        parent: Some(parent.clone()),
+                        destroyed: false,
+                        server_owned: false,
+                        received_creation_complete: true,
+                        attributes_known: true,
+                        collection_tags_known: true,
+                        projected: None,
+                        data: None,
+                    },
+                );
+                fork.record_order(&created);
+            }
+            6 => {
+                if target.starts_with(&namespace) {
+                    let _ = fork.nodes.remove(&target);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// An incremental refresh must leave a fork exactly as a full rebuild from root.
+#[test]
+fn incremental_actor_sync_matches_full_rebuild() {
+    for seed in 1..=12u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut root = big_root(200, 30);
+        let mut ids: Vec<String> = root.nodes.ids().map(str::to_owned).collect();
+        ids.sort();
+        let mut full = root.fork_for_actor("worker");
+        let mut incremental = root.fork_for_actor("worker");
+        full.sync_actor_fork_full(&root);
+        incremental.sync_actor_fork(&root);
+        let mut locals = Vec::new();
+        let (mut next_root, mut next_local) = (0usize, 0usize);
+        let mut incremental_merges = 0;
+        for step in 0..400 {
+            for _ in 0..rng.below(6) {
+                random_root_change(&mut root, &mut rng, &mut ids, &locals, &mut next_root);
+            }
+            for _ in 0..rng.below(4) {
+                random_actor_change(&mut [&mut full, &mut incremental], &mut rng, &ids, &mut locals, &mut next_local);
+            }
+            let topology_before = (full.joint_topology_revision, incremental.joint_topology_revision);
+            full.sync_actor_fork_full(&root);
+            let full_before = FULL_ACTOR_MERGES.with(|count| count.get());
+            incremental.sync_actor_fork(&root);
+            if FULL_ACTOR_MERGES.with(|count| count.get()) == full_before {
+                incremental_merges += 1;
+            }
+            let (full_nodes, full_order) = fork_state(&full);
+            let (inc_nodes, inc_order) = fork_state(&incremental);
+            if full_nodes != inc_nodes {
+                for (a, b) in full_nodes.iter().zip(inc_nodes.iter()) {
+                    if a != b {
+                        panic!("seed {seed} step {step}: node differs\n full: {a}\n incr: {b}");
+                    }
+                }
+                panic!("seed {seed} step {step}: node sets differ ({} vs {})", full_nodes.len(), inc_nodes.len());
+            }
+            if full_order != inc_order {
+                let at = full_order.iter().zip(&inc_order).position(|(a, b)| a != b);
+                panic!(
+                    "seed {seed} step {step}: order differs at {at:?} (lengths {} / {})\n full: {:?}\n incr: {:?}",
+                    full_order.len(),
+                    inc_order.len(),
+                    at.map(|i| &full_order[i]),
+                    at.map(|i| &inc_order[i])
+                );
+            }
+            assert_eq!(
+                full.joint_topology_revision - topology_before.0,
+                incremental.joint_topology_revision - topology_before.1,
+                "seed {seed} step {step}: topology change reported differently"
+            );
+            assert_eq!(orphan_count(&incremental), 0, "seed {seed} step {step}");
+            assert!(incremental.nodes.orphan_ids().is_empty(), "seed {seed} step {step}");
+        }
+        assert!(incremental_merges > 350, "seed {seed}: only {incremental_merges} of 400 refreshes were incremental");
+    }
+}
+

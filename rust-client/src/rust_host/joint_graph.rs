@@ -383,6 +383,27 @@ impl JointDirtyLog {
     }
 }
 
+/// `world`'s joint log position, for `topology_ids_since`: (world uid, position).
+pub(crate) fn topology_cursor(world: &world::World) -> (u64, u64) {
+    (world.uid, world.joint_dirty.end())
+}
+
+/// The ids `world` logged as joint topology changes since `cursor`, or None when the
+/// log cannot say (another world, a trimmed log, or a change it did not log).
+pub(crate) fn topology_ids_since(world: &world::World, cursor: Option<(u64, u64)>) -> Option<Vec<Box<str>>> {
+    let (uid, position) = cursor?;
+    let log = &world.joint_dirty;
+    if uid != world.uid
+        || log.logged_revision != world.joint_topology_revision
+        || position < log.full_before
+        || position < log.base
+        || position > log.end()
+    {
+        return None;
+    }
+    Some(log.ids[(position - log.base) as usize..].to_vec())
+}
+
 /// Record a joint topology change confined to `ids` (instances created, removed,
 /// reparented, or whose joint fields, Enabled or Anchored changed).
 pub(crate) fn note_topology_ids<'a>(world: &mut world::World, ids: impl IntoIterator<Item = &'a str>) {

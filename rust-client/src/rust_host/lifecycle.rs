@@ -1218,11 +1218,14 @@ fn status_json(state: &Lifecycle) -> Json {
 pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
     // Read only the keys needed; never clone the whole snapshot. The builtin
     // bundle moves out of the snapshot into shared entries (one copy).
-    let bundle = ctx
-        .borrow_mut()
-        .snapshot
-        .as_object_mut()
-        .and_then(|o| o.remove("builtin_player_scripts"));
+    let bundle = {
+        let mut world = ctx.borrow_mut();
+        world.note_snapshot_write();
+        world
+            .snapshot
+            .as_object_mut()
+            .and_then(|o| o.remove("builtin_player_scripts"))
+    };
     let builtins: Vec<Arc<Json>> = match bundle {
         Some(value) => {
             validate_builtin_bundle(&value)?;

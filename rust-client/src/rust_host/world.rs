@@ -300,6 +300,15 @@ pub struct World {
     /// order length) right after the last node merge. When neither side has
     /// changed, the merge would rebuild an identical map, so it is skipped.
     actor_sync_stamp: Option<(u64, usize, u64, usize)>,
+    /// Actor forks: where the last refresh from root left both sides.
+    actor_sync: Option<Box<ActorSyncState>>,
+    /// Bumped by `note_snapshot_write` whenever `snapshot` metadata is written
+    /// after construction (see `finish_actor_sync`).
+    pub(crate) snapshot_revision: u64,
+    /// Actor forks: (root uid, root `snapshot_revision`) at the last refresh.
+    actor_snapshot_seen: Option<(u64, u64)>,
+    /// Actor forks: root's joint log position at the last refresh.
+    actor_root_joint_cursor: Option<(u64, u64)>,
     lightweight_assets: bool,
     pub effects: JsonMap<String, Json>,
     pub focused_textbox: Option<String>,
@@ -537,6 +546,10 @@ impl World {
             variant_order: Default::default(),
             attribute_holders: std::cell::RefCell::new(None),
             actor_sync_stamp: None,
+            actor_sync: None,
+            snapshot_revision: 0,
+            actor_snapshot_seen: None,
+            actor_root_joint_cursor: None,
             lightweight_assets: self.lightweight_assets,
             effects: JsonMap::new(),
             focused_textbox: self.focused_textbox.clone(),
@@ -560,9 +573,15 @@ impl World {
         }
     }
 
+    /// Call before writing `snapshot` metadata (other than at construction).
+    pub(crate) fn note_snapshot_write(&mut self) {
+        self.snapshot_revision = self.snapshot_revision.wrapping_add(1);
+    }
+
     pub fn fork_for_actor(&self, actor_id: &str) -> World {
         let mut fork = self.fork_for_vm();
         fork.actor_last_root_topology_revision = Some(self.joint_topology_revision);
+        fork.actor_root_joint_cursor = Some(super::joint_graph::topology_cursor(self));
         let mut encoded = String::with_capacity(actor_id.len() * 2);
         for byte in actor_id.as_bytes() {
             use std::fmt::Write as _;
@@ -577,31 +596,72 @@ impl World {
     pub fn sync_actor_fork(&mut self, root: &World) {
         let root_topology_changed = self.actor_last_root_topology_revision
             != Some(root.joint_topology_revision);
-        let mut topology_merge_changed = root_topology_changed;
+        let mut topology_merge_changed = false;
         let material_root = (!self.material_history.shared_with(&root.material_history))
             .then(|| super::material_history::capture(root, None));
         let unchanged = self.actor_sync_stamp
             == Some((root.nodes.epoch(), root.node_order.len(), self.nodes.epoch(), self.node_order.len()));
         if !unchanged {
-            topology_merge_changed |= self.merge_root_nodes(root);
+            // Usually only the instances either side changed since the last
+            // refresh need merging; otherwise rebuild from root in full.
+            let incremental = self
+                .actor_sync
+                .take()
+                .and_then(|state| self.merge_root_changes(root, state));
+            topology_merge_changed |= match incremental {
+                Some(changed) => changed,
+                None => self.merge_root_nodes(root),
+            };
             self.actor_sync_stamp =
                 Some((root.nodes.epoch(), root.node_order.len(), self.nodes.epoch(), self.node_order.len()));
         }
-        self.finish_actor_sync(root, topology_merge_changed, material_root);
+        // Root's own topology changes reach the fork's joint graphs as the ids root
+        // logged, so they update instead of rebuilding; a change the merge itself
+        // made, or one root's log cannot name, rebuilds them.
+        let topology = if topology_merge_changed {
+            Some(None)
+        } else if root_topology_changed {
+            Some(super::joint_graph::topology_ids_since(root, self.actor_root_joint_cursor))
+        } else {
+            None
+        };
+        self.finish_actor_sync(root, topology, material_root);
+    }
+
+    /// `sync_actor_fork` with a full rebuild from root, for comparing results.
+    #[cfg(test)]
+    pub(crate) fn sync_actor_fork_full(&mut self, root: &World) {
+        self.actor_sync = None;
+        self.actor_sync_stamp = None;
+        self.sync_actor_fork(root);
     }
 
     /// The expensive half of an Actor sync: rebuild this fork's node map and
     /// order from root plus the fork's own overlays and local instances.
     /// Returns whether the merge changed joint topology inputs.
     fn merge_root_nodes(&mut self, root: &World) -> bool {
+        #[cfg(test)]
+        FULL_ACTOR_MERGES.with(|count| count.set(count.get() + 1));
         let mut topology_merge_changed = false;
+        let mut state = ActorSyncState::default();
         let actor_prefix = format!("{}:", self.local_namespace);
-        let actor_local_ids = self
+        let mut actor_local_ids = self
             .nodes
             .ids()
             .filter(|id| id.starts_with(&actor_prefix) && !root.nodes.contains_key(*id))
             .map(str::to_owned)
             .collect::<Vec<_>>();
+        // Keep the fork's own instances in the order it created them.
+        if actor_local_ids.len() > 1 {
+            let position = self
+                .node_order
+                .iter()
+                .enumerate()
+                .filter(|(_, id)| id.starts_with(&actor_prefix))
+                .map(|(index, id)| (id.as_ref(), index))
+                .collect::<HashMap<_, _>>();
+            actor_local_ids.sort_by_key(|id| position.get(id.as_str()).copied().unwrap_or(usize::MAX));
+        }
 
         // Warm the root's bounded header cache before forking it. Each Actor
         // then revalidates only its own overlay edits and local instances.
@@ -612,49 +672,24 @@ impl World {
             if !root.nodes.contains_key(id) || actor_node.local_overrides.is_empty() {
                 continue;
             }
+            let Some(root_revision) = merged.local_revision(id) else {
+                continue;
+            };
+            if let Some(stale_topology) = stale_actor_overlay(actor_node, root_revision) {
+                topology_merge_changed |= stale_topology;
+                continue;
+            }
             let Some(node) = merged.get_mut(id) else {
                 continue;
             };
-            // If another VM has committed a newer local write to this node,
-            // keep the root version. Equal revisions are the same already-
-            // merged state; greater Actor revisions are applied by its journal.
-            if actor_node.local_revision < node.local_revision {
-                topology_merge_changed |= actor_node
-                    .local_overrides
-                    .keys()
-                    .any(|key| joint_topology_property(key));
-                continue;
-            }
-            for (key, value) in &actor_node.local_overrides {
-                // Physics observations are root-owned. In particular, a newer
-                // received state can remove the old feedback override entirely.
-                if matches!(
-                    key.as_str(),
-                    "__HumanoidStateFeedback" | "__HumanoidRunningFeedback"
-                ) {
-                    continue;
-                }
-                if node.class_name == "Humanoid"
-                    && matches!(
-                        key.as_str(),
-                        "MoveDirection" | "__HumanoidMoveInput" | "__HumanoidMoveSequence"
-                    )
-                {
-                    continue;
-                }
-                node.local_overrides.insert(key.clone(), value.clone());
-            }
-            if actor_node.local_overrides.contains_key("Name") {
-                node.name = actor_node.name.clone();
-            }
+            apply_actor_overlay(node, actor_node);
             if actor_node.local_overrides.contains_key("Parent") {
-                node.parent = actor_node.parent.clone();
+                state.note_fork_parent(id, node.parent.as_deref());
             }
-            node.local_revision = actor_node.local_revision;
-            compact_node_data(node);
         }
         for id in &actor_local_ids {
             if let Some(node) = self.nodes.get(id) {
+                state.note_fork_parent(id, node.parent.as_deref());
                 merged.insert(id.clone(), node.clone());
             }
         }
@@ -668,43 +703,250 @@ impl World {
             .any(|id| self.nodes.parent(id).flatten().is_some());
         // Flag the orphans instead of expanding each into a full copy.
         for id in orphaned {
+            if let Some(Some(parent)) = merged.parent_str(&id) {
+                state.note_detached(&parent, &id);
+            }
             merged.detach_orphan(&id);
         }
+        merged.assume_no_orphans();
 
         self.nodes = merged;
         let mut order = root.node_order.clone();
-        if !actor_local_ids.is_empty() {
-            let mut ordered = order
-                .iter()
-                .cloned()
-                .collect::<std::collections::HashSet<_>>();
-            for id in actor_local_ids {
-                let id = self
-                    .nodes
-                    .shared_id(&id)
-                    .unwrap_or_else(|| Arc::from(id.as_str()));
-                if ordered.insert(id.clone()) {
-                    order.push(id);
-                }
+        state.root_order_locals = order
+            .iter()
+            .filter(|id| id.starts_with(&actor_prefix))
+            .map(|id| Box::from(id.as_ref()))
+            .collect();
+        for id in actor_local_ids {
+            if state.root_order_locals.contains(id.as_str()) {
+                continue;
             }
+            state.order_locals.insert(id.as_str().into());
+            let id = self
+                .nodes
+                .shared_id(&id)
+                .unwrap_or_else(|| Arc::from(id.as_str()));
+            order.push(id);
         }
         self.node_order = order;
         self.order_epoch = self.order_epoch.wrapping_add(1);
+        self.actor_sync = Some(Box::new(state.positioned(root, self)));
         topology_merge_changed
+    }
+
+    /// Bring the fork up to date from the instances root and the fork changed
+    /// since the last refresh, to the same result as `merge_root_nodes`. None,
+    /// before changing anything, when the logs cannot say what changed.
+    fn merge_root_changes(&mut self, root: &World, mut state: Box<ActorSyncState>) -> Option<bool> {
+        if state.root_uid != root.uid
+            || state.root_order_epoch != root.order_epoch
+            || root.node_order.len() < state.root_order_len
+            || state.own_order_epoch != self.order_epoch
+            || self.node_order.len() < state.own_order_len
+            || state.entries > ActorSyncState::MAX_ENTRIES.max(self.nodes.len())
+        {
+            return None;
+        }
+        let mut seen: std::collections::HashSet<Box<str>, foldhash::fast::RandomState> =
+            Default::default();
+        let mut changed: Vec<Box<str>> = Vec::new();
+        let mut note = |id: &str| {
+            if !seen.contains(id) {
+                seen.insert(id.into());
+                changed.push(id.into());
+            }
+        };
+        if !root.nodes.changes_since(state.root_cursor, &mut note)
+            || !self.nodes.changes_since(state.own_cursor, &mut note)
+        {
+            return None;
+        }
+        // Past this, copying root's map costs less than merging record by record.
+        if changed.len() > 4_096usize.max(self.nodes.len() / 4) {
+            return None;
+        }
+
+        let actor_prefix = format!("{}:", self.local_namespace);
+        let mut topology_merge_changed = false;
+        // Whether each merged instance had a parent before this refresh.
+        let mut had_parent: HashMap<Box<str>, bool> = HashMap::new();
+        let mut gone: Vec<Box<str>> = Vec::new();
+        let mut index = 0;
+        while index < changed.len() {
+            let id = changed[index].clone();
+            index += 1;
+            had_parent.insert(id.clone(), self.nodes.parent_str(&id).flatten().is_some());
+            topology_merge_changed |= self.merge_root_node(root, &id, &actor_prefix, &mut state);
+            if !self.nodes.contains_key(&id) {
+                gone.push(id);
+                continue;
+            }
+            // Instances detached while this one was missing get their parent back.
+            if let Some(children) = state.detached.remove(&id) {
+                state.entries = state.entries.saturating_sub(children.len());
+                for child in children {
+                    if seen.insert(child.clone()) {
+                        changed.push(child);
+                    }
+                }
+            }
+        }
+
+        // New orphans: merged instances, and the children of instances that
+        // left, whose parent is not here. Every other instance kept its parent.
+        let mut candidates: Vec<Box<str>> = changed.clone();
+        for id in &gone {
+            candidates.extend(
+                root.nodes
+                    .orphans_naming(id)
+                    .into_iter()
+                    .map(String::into_boxed_str),
+            );
+            if let Some(children) = state.fork_parented.get(id) {
+                candidates.extend(children.iter().cloned());
+            }
+        }
+        let mut checked: std::collections::HashSet<Box<str>, foldhash::fast::RandomState> =
+            Default::default();
+        for id in candidates {
+            if !checked.insert(id.clone()) {
+                continue;
+            }
+            let Some(Some(parent)) = self.nodes.parent_str(&id).map(|parent| parent.map(|p| p.into_owned())) else {
+                continue;
+            };
+            if self.nodes.contains_key(&parent) {
+                continue;
+            }
+            // Same test as the full merge: did it have a parent before?
+            topology_merge_changed |= had_parent.get(&id).copied().unwrap_or(true);
+            state.note_detached(&parent, &id);
+            self.nodes.detach_orphan(&id);
+        }
+        self.nodes.assume_no_orphans();
+
+        // Order: root's order, then the fork's own instances (`merge_root_nodes`).
+        let root_tail = &root.node_order[state.root_order_len..];
+        for id in root_tail.iter().filter(|id| id.starts_with(&actor_prefix)) {
+            state.root_order_locals.insert(Box::from(id.as_ref()));
+        }
+        // The fork's own instances in the order change when one of them came,
+        // went, or was taken into root's order.
+        let locals_changed = changed.iter().filter(|id| id.starts_with(&actor_prefix)).any(|id| {
+            let local = self.nodes.contains_key(id)
+                && !root.nodes.contains_key(id)
+                && !state.root_order_locals.contains(id);
+            local != state.order_locals.contains(id)
+        });
+        let own_grew = self.node_order.len() > state.own_order_len;
+        if locals_changed || own_grew {
+            let locals = self
+                .node_order
+                .iter()
+                .filter(|id| id.starts_with(&actor_prefix))
+                .map(|id| Box::<str>::from(id.as_ref()))
+                .chain(changed.iter().filter(|id| id.starts_with(&actor_prefix)).cloned())
+                .collect::<Vec<_>>();
+            let mut order = root.node_order.clone();
+            state.order_locals.clear();
+            for id in locals {
+                if root.nodes.contains_key(&id)
+                    || !self.nodes.contains_key(&id)
+                    || state.root_order_locals.contains(&id)
+                    || state.order_locals.contains(&id)
+                {
+                    continue;
+                }
+                state.order_locals.insert(id.clone());
+                let id = self
+                    .nodes
+                    .shared_id(&id)
+                    .unwrap_or_else(|| Arc::from(&*id));
+                order.push(id);
+            }
+            self.node_order = order;
+            self.order_epoch = self.order_epoch.wrapping_add(1);
+            self.nodes.order_replaced();
+        } else if !root_tail.is_empty() {
+            if self.node_order.len() == state.root_order_len {
+                self.node_order.extend(root_tail.iter().cloned());
+            } else {
+                // Root's new entries go before the fork's own instances.
+                let at = state.root_order_len;
+                self.node_order.splice(at..at, root_tail.iter().cloned());
+                self.order_epoch = self.order_epoch.wrapping_add(1);
+                self.nodes.order_spliced(&self.node_order, at, root_tail.len());
+            }
+        }
+        self.actor_sync = Some(Box::new(state.positioned(root, self)));
+        Some(topology_merge_changed)
+    }
+
+    /// Merge one instance as `merge_root_nodes` would: root's record plus the
+    /// fork's accepted overlays, or the fork's own instance. Returns whether a
+    /// stale overlay touched joint topology.
+    fn merge_root_node(
+        &mut self,
+        root: &World,
+        id: &str,
+        actor_prefix: &str,
+        state: &mut ActorSyncState,
+    ) -> bool {
+        if self.nodes.same_entry(id, &root.nodes) {
+            return false;
+        }
+        if !root.nodes.contains_key(id) {
+            if id.starts_with(actor_prefix) {
+                if let Some(parent) = self.nodes.parent_str(id) {
+                    let parent = parent.map(|parent| parent.into_owned());
+                    state.note_fork_parent(id, parent.as_deref());
+                }
+            } else {
+                self.nodes.adopt_entry(id, &root.nodes);
+            }
+            return false;
+        }
+        let actor_entry = self.nodes.save_entry(id);
+        self.nodes.adopt_entry(id, &root.nodes);
+        let Some(actor_node) = actor_entry
+            .peek_node()
+            .filter(|node| !node.local_overrides.is_empty())
+        else {
+            return false;
+        };
+        let root_revision = root.nodes.local_revision(id).unwrap_or(0);
+        if let Some(stale_topology) = stale_actor_overlay(actor_node, root_revision) {
+            return stale_topology;
+        }
+        if let Some(node) = self.nodes.get_mut(id) {
+            apply_actor_overlay(node, actor_node);
+            if actor_node.local_overrides.contains_key("Parent") {
+                state.note_fork_parent(id, node.parent.as_deref());
+            }
+        }
+        false
     }
 
     fn finish_actor_sync(
         &mut self,
         root: &World,
-        topology_merge_changed: bool,
+        topology: Option<Option<Vec<Box<str>>>>,
         material_root: Option<super::material_history::Snapshot>,
     ) {
         self.services = root.services.clone();
+        // Large metadata (event signature tables) is written only through
+        // `note_snapshot_write`; comparing it on every refresh cost more than
+        // the rest of the refresh. Small values are compared every time.
+        let large_unchanged =
+            self.actor_snapshot_seen == Some((root.uid, root.snapshot_revision));
         if let (Some(current), Some(next)) =
             (self.snapshot.as_object_mut(), root.snapshot.as_object())
         {
             current.retain(|key, _| next.contains_key(key));
             for (key, value) in next {
+                if large_unchanged && large_metadata(value) && current.contains_key(key) {
+                    continue;
+                }
                 if current.get(key) != Some(value) {
                     current.insert(key.clone(), value.clone());
                 }
@@ -712,6 +954,7 @@ impl World {
         } else {
             self.snapshot = root.snapshot.clone();
         }
+        self.actor_snapshot_seen = Some((root.uid, root.snapshot_revision));
         self.script_catalog_generation = root.script_catalog_generation.clone();
         self.script_catalog = root.script_catalog.clone();
         self.camera_state
@@ -721,10 +964,13 @@ impl World {
         self.curve_state
             .sync_from_root(&root.curve_state, &self.local_namespace);
         self.sequence = root.sequence;
-        if topology_merge_changed {
-            super::joint_graph::note_topology_full(self);
+        match topology {
+            Some(Some(ids)) => super::joint_graph::note_topology_ids(self, ids.iter().map(AsRef::as_ref)),
+            Some(None) => super::joint_graph::note_topology_full(self),
+            None => {}
         }
         self.actor_last_root_topology_revision = Some(root.joint_topology_revision);
+        self.actor_root_joint_cursor = Some(super::joint_graph::topology_cursor(root));
         self.material_history = root.material_history.clone();
         self.assembly_history = root.assembly_history.clone();
         if let Some(before) = material_root {
@@ -786,6 +1032,10 @@ impl World {
             variant_order: Default::default(),
             attribute_holders: std::cell::RefCell::new(None),
             actor_sync_stamp: None,
+            actor_sync: None,
+            snapshot_revision: 0,
+            actor_snapshot_seen: None,
+            actor_root_joint_cursor: None,
             lightweight_assets: root
                 .get("lightweight_assets")
                 .and_then(Json::as_bool)
@@ -1227,6 +1477,7 @@ impl World {
             self.script_catalog = before_catalog;
             self.node_order.truncate(before_order_len);
             self.order_epoch = self.order_epoch.wrapping_add(1);
+            self.note_snapshot_write();
             if let Some(snapshot) = self.snapshot.as_object_mut() {
                 snapshot.insert("sequence".into(), json!(before_sequence));
                 for (key, value) in before_metadata {
@@ -1913,6 +2164,7 @@ impl World {
             }
         }
         self.sequence = target;
+        self.note_snapshot_write();
         self.snapshot["sequence"] = json!(target);
         for (key, value) in root {
             if matches!(key.as_str(), "actions" | "sequence" | "version" | "delta") {
@@ -1971,6 +2223,7 @@ impl World {
             });
         }
         if let Some(display) = display {
+            self.note_snapshot_write();
             self.snapshot["display"] = display;
         }
         Ok(())
@@ -2333,6 +2586,117 @@ fn action_affects_actor_runnable(action: &Json) -> bool {
         .as_str()
         .or_else(|| action["key"].as_str())
         .is_some_and(|key| KEYS.contains(&key))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Full Actor fork rebuilds (`merge_root_nodes`) on this thread.
+    pub(crate) static FULL_ACTOR_MERGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What an Actor fork keeps between refreshes from root so the next one merges
+/// only the instances either side changed (`World::merge_root_changes`).
+#[derive(Default)]
+struct ActorSyncState {
+    root_uid: u64,
+    root_cursor: world_nodes::SyncCursor,
+    own_cursor: world_nodes::SyncCursor,
+    root_order_epoch: u64,
+    root_order_len: usize,
+    own_order_epoch: u64,
+    own_order_len: usize,
+    /// Missing parent -> instances detached as its orphans (may be stale).
+    detached: HashMap<Box<str>, Vec<Box<str>>>,
+    /// Parent -> instances whose parent comes from the fork: its own instances
+    /// and accepted Parent overlays (may be stale).
+    fork_parented: HashMap<Box<str>, Vec<Box<str>>>,
+    /// Ids of the fork's own namespace that root's order holds.
+    root_order_locals: std::collections::HashSet<Box<str>>,
+    /// The fork's own instances at the end of its order (after root's).
+    order_locals: std::collections::HashSet<Box<str>>,
+    /// Entries in `detached` and `fork_parented`.
+    entries: usize,
+}
+
+impl ActorSyncState {
+    /// Entries past which (and past the world size) the next refresh is a full one.
+    const MAX_ENTRIES: usize = 65_536;
+
+    fn note_detached(&mut self, parent: &str, id: &str) {
+        self.detached.entry(parent.into()).or_default().push(id.into());
+        self.entries += 1;
+    }
+    fn note_fork_parent(&mut self, id: &str, parent: Option<&str>) {
+        if let Some(parent) = parent {
+            self.fork_parented.entry(parent.into()).or_default().push(id.into());
+            self.entries += 1;
+        }
+    }
+    /// Record where both sides stand once `fork` matches `root`.
+    fn positioned(mut self, root: &World, fork: &World) -> Self {
+        self.root_uid = root.uid;
+        self.root_cursor = root.nodes.sync_cursor();
+        self.own_cursor = fork.nodes.sync_cursor();
+        self.root_order_epoch = root.order_epoch;
+        self.root_order_len = root.node_order.len();
+        self.own_order_epoch = fork.order_epoch;
+        self.own_order_len = fork.node_order.len();
+        self
+    }
+}
+
+/// A snapshot value big enough that comparing it on every Actor refresh shows.
+fn large_metadata(value: &Json) -> bool {
+    match value {
+        Json::Object(map) => map.len() > 16,
+        Json::Array(items) => items.len() > 16,
+        _ => false,
+    }
+}
+
+/// `Some(touches joint topology)` when root holds a newer local write than the
+/// Actor's overlay on this instance: root's version is kept.
+fn stale_actor_overlay(actor_node: &Node, root_revision: u64) -> Option<bool> {
+    // If another VM has committed a newer local write to this node, keep the
+    // root version. Equal revisions are the same already-merged state;
+    // greater Actor revisions are applied by its journal.
+    (actor_node.local_revision < root_revision).then(|| {
+        actor_node
+            .local_overrides
+            .keys()
+            .any(|key| joint_topology_property(key))
+    })
+}
+
+/// Lay an Actor's overlay onto root's copy of the instance.
+fn apply_actor_overlay(node: &mut Node, actor_node: &Node) {
+    for (key, value) in &actor_node.local_overrides {
+        // Physics observations are root-owned. In particular, a newer
+        // received state can remove the old feedback override entirely.
+        if matches!(
+            key.as_str(),
+            "__HumanoidStateFeedback" | "__HumanoidRunningFeedback"
+        ) {
+            continue;
+        }
+        if node.class_name == "Humanoid"
+            && matches!(
+                key.as_str(),
+                "MoveDirection" | "__HumanoidMoveInput" | "__HumanoidMoveSequence"
+            )
+        {
+            continue;
+        }
+        node.local_overrides.insert(key.clone(), value.clone());
+    }
+    if actor_node.local_overrides.contains_key("Name") {
+        node.name = actor_node.name.clone();
+    }
+    if actor_node.local_overrides.contains_key("Parent") {
+        node.parent = actor_node.parent.clone();
+    }
+    node.local_revision = actor_node.local_revision;
+    compact_node_data(node);
 }
 
 fn joint_topology_property(key: &str) -> bool {
@@ -9079,6 +9443,10 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     globals.set("client", client)?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "actor_sync_tests.rs"]
+mod actor_sync_tests;
 
 #[cfg(test)]
 mod nodemap_fast_path_tests {
