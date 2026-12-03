@@ -421,8 +421,13 @@ pub(super) fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         if !received {
             return Err(error(local_signal_details(lua, &ctx, &id, &class)));
         }
-        if ctx.borrow().snapshot["persistent"] != true {
-            return Err(error("persistent client session required"));
+        // A live session (its world has applied server updates) sends the
+        // queued row like any remote; only a one-shot snapshot run has no sender.
+        {
+            let world = ctx.borrow();
+            if world.snapshot["persistent"] != true && world.sequence == 0 {
+                return Err(error("persistent client session required"));
+            }
         }
         let types = signature(&ctx, &class, &event)?;
         if types.len() != args.len() {
