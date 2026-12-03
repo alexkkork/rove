@@ -996,7 +996,11 @@ impl PacketParser<'_> {
         }
         let zstd_mode = expanded_list0.is_some();
         for list in 0..lists {
-            let compressed = lists == 2 && expanded_list0.is_none();
+            // Only the first of the two lists is read compressed (the New
+            // Instance item reads list 0 with compressed=1 and list 1 with
+            // compressed=0: sub_104E97EC0 -> sub_104E96B98(.., 2, 1) then
+            // (.., 1, 0)). It only changes ContentId and Content.Uri values.
+            let compressed = lists == 2 && list == 0 && expanded_list0.is_none();
             if zstd_mode && list == 1 {
                 // Zstd variant: the frame holds ALL instance properties;
                 // no plain second list follows.
@@ -2007,7 +2011,15 @@ impl PacketParser<'_> {
                 bytes_or_text(r.take(len)?)
             }
             7 => json!(r.varuint(32)?),
-            8 | 33 => read_content_id_value(r, self.schema, compressed)?,
+            // BinaryString is a plain length-prefixed string in every list;
+            // only ContentId (33) uses the schema prefix table when compressed
+            // (Replicator::readPropertyValue sub_104EB0C64: case 8 reads a
+            // varuint32 string, case 0x21 calls readContentId sub_104EAFE90).
+            8 => {
+                let len = r.count(16 * 1024 * 1024)?;
+                bytes_or_text(r.take(len)?)
+            }
+            33 => read_content_id_value(r, self.schema, compressed)?,
             9 => {
                 let b = r.u8()?;
                 if b > 1 {
@@ -2433,10 +2445,14 @@ impl PacketParser<'_> {
             }
             61 => match r.varuint(32)? {
                 0 => Value::Null,
-                // Content's Uri is a plain length-prefixed string, not the
-                // prefix-compressed ContentId form (live MeshPart.MeshContent:
-                // 0x38 then 56 bytes of "https://assetdelivery...").
-                1 => read_content_id_value(r, self.schema, false)?,
+                // Content's Uri is read by readContentId with the list's
+                // compressed flag (sub_104EB0C64 case 0x3D -> sub_104EAFE90):
+                // plain length-prefixed text in uncompressed lists (live
+                // MeshPart.MeshContent: 0x38 then 56 bytes of
+                // "https://assetdelivery..."), the schema prefix form in
+                // property changes (live MM2 ImageLabel.ImageContent change:
+                // 01 03 b488c8f917 = "rbxassetid://3214475802").
+                1 => read_content_id_value(r, self.schema, compressed)?,
                 2 => key_to_value(read_key(r)?),
                 3 => {
                     let len = r.count(16 * 1024 * 1024)?;
@@ -4358,6 +4374,92 @@ mod tests {
         );
     }
 
+    /// Schema whose global property table puts `name` (type `type_id`) at
+    /// `index`, as in the live MM2 schema the captured items were read with.
+    fn schema_with_property_at(index: usize, name: &str, type_id: u8) -> Schema {
+        let mut s = schema(false);
+        s.strings = vec!["".into(), "rbxassetid://".into()];
+        s.properties = (0..=index)
+            .map(|id| PropertyDesc {
+                id,
+                class: 0,
+                name: if id == index { name.into() } else { format!("P{id}") },
+                type_id: if id == index { type_id } else { 9 },
+                enum_id: None,
+                lr_type: None,
+            })
+            .collect();
+        s.parent_property_id = index + 1;
+        s
+    }
+
+    #[test]
+    fn mm2_binary_string_property_change_is_a_plain_length_prefixed_string() {
+        // Captured from Murder Mystery 2 (place 142823291, 2 Dec 2026): the
+        // PlayerGui.InputBindingMappingsRaw change (property 6302, type 8)
+        // that shares a packet with the local character's HumanoidRootPart.
+        // Reading it as a prefix-compressed ContentId (marker 0x67 -> prefix
+        // 51 of 27) rejected the whole packet, so the HRP was never created.
+        let item = decode_hex(
+            "03 01 cc2b9e00 9e18 01 67
+             07000000
+             06000000 323835333737 04 b4549e00
+             05000000 3338373930 04 01409e00
+             05000000 3338373931 04 22409e00
+             05000000 3338373932 04 2c409e00
+             05000000 3338383539 04 c4549e00
+             05000000 3338383630 04 c8549e00
+             05000000 3338383631 04 d2549e00",
+        );
+        let mut packet = vec![131];
+        packet.extend_from_slice(&item);
+        packet.push(0);
+        let dec = ReplicationDecoder::new(schema_with_property_at(
+            6302,
+            "InputBindingMappingsRaw",
+            8,
+        ));
+        let tx = dec.packet(&packet).unwrap();
+        let action = &tx.world_delta["actions"][0];
+        assert_eq!(action["kind"], "set");
+        assert_eq!(action["id"], "1:10365900");
+        assert_eq!(
+            action["fields"]["InputBindingMappingsRaw"],
+            bytes_or_text(&item[10..])
+        );
+        assert_eq!(item.len() - 10, 0x67);
+    }
+
+    #[test]
+    fn mm2_content_uri_property_change_uses_the_schema_prefix_table() {
+        // Captured from MM2: ImageLabel.ImageContent (property 4277, type 61)
+        // changed to source 1 (Uri), written as a compressed ContentId:
+        // prefix 1 ("rbxassetid://") with a zigzag number. Reading the Uri as
+        // a plain string took 3 bytes as the text and hit "opcode" 0xf9,
+        // which dropped the rest of the packet.
+        let packet = decode_hex(
+            "83 03 01 ccab0000 b510 01 01 03 b488c8f917
+             03 01 a3550400 fd1f 01 01
+             03 01 1e770400 7022 01 07 42696f204c6162
+             00",
+        );
+        let mut s = schema_with_property_at(8816, "Text", 2);
+        s.properties[4277].name = "ImageContent".into();
+        s.properties[4277].type_id = 61;
+        s.properties[8189].name = "Visible".into();
+        let tx = ReplicationDecoder::new(s).packet(&packet).unwrap();
+        let actions = tx.world_delta["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 3);
+        assert_eq!(
+            actions[0]["fields"]["ImageContent"],
+            json!("rbxassetid://3214475802")
+        );
+        assert_eq!(actions[1]["fields"]["Visible"], json!(true));
+        assert_eq!(actions[2]["id"], "1:292638");
+        assert_eq!(actions[2]["fields"]["Text"], json!("Bio Lab"));
+        assert!(tx.metadata.is_empty(), "no skipped tail: {:?}", tx.metadata);
+    }
+
     #[test]
     fn ida_verified_property_wire_types_decode_exact_field_widths_and_reject_unused_ids() {
         let mut s = schema(false);
@@ -4381,41 +4483,50 @@ mod tests {
             );
         }
 
-        // Type 6 (ProtectedString cached = 16-byte hash + ContextTrail) & Type 8 (ContentId) in NewObjectItem list 0 & list 1!
+        // Type 6 (ProtectedString cached = 16-byte hash + ContextTrail), 33
+        // (ContentId) and 8 (BinaryString) in NewObjectItem lists. Only list 0
+        // is read compressed (sub_104E97EC0 -> sub_104E96B98(.., 2, 1), then
+        // (.., 1, 0)); BinaryString is always a plain varuint32 string
+        // (sub_104EB0C64 case 8). The previous form of this test read type 8
+        // as a compressed ContentId in list 1, which live MM2 packets refuted.
         let mut create_schema = schema(false);
         create_schema.strings = vec!["".into(), "rbxassetid://".into()];
-        create_schema.classes[0].properties = vec![0, 1];
+        create_schema.classes[0].properties = vec![0, 1, 2, 3];
+        let desc = |id: usize, name: &str, type_id: u8| PropertyDesc {
+            id,
+            class: 0,
+            name: name.into(),
+            type_id,
+            enum_id: None,
+            lr_type: None,
+        };
         create_schema.properties = vec![
-            PropertyDesc {
-                id: 0,
-                class: 0,
-                name: "CachedProtected".into(),
-                type_id: 6,
-                enum_id: None,
-                lr_type: None,
-            },
-            PropertyDesc {
-                id: 1,
-                class: 0,
-                name: "MeshId".into(),
-                type_id: 8,
-                enum_id: None,
-                lr_type: None,
-            },
+            desc(0, "CachedProtected", 6),
+            desc(1, "MeshId", 33),
+            desc(2, "TextureId", 33),
+            desc(3, "PhysicsData", 8),
         ];
-        create_schema.parent_property_id = 2;
+        create_schema.parent_property_id = 4;
         let protected_raw = b"protected source bytes";
         let mut create_pkt = vec![131, 2];
         append_instance_key(50, &mut create_pkt);
         create_pkt.extend_from_slice(&0u16.to_le_bytes());
-        // Group 2 (list 0): prop 0 (type 6 -> 16B hash)
+        // list 0 (compressed): prop 0 (type 6 -> 16B hash), prop 1 (ContentId
+        // prefix 1 "rbxassetid://" + zigzag 24690 = 12345)
         create_pkt.push(0);
         create_pkt.extend_from_slice(&digest_raw(protected_raw));
-        create_pkt.push(255);
-        // Group 1 (list 1): prop 1 (type 8 -> compressed ContentId!)
         create_pkt.push(1);
-        create_pkt.push((1 << 1) | 1); // prefix 1 ("rbxassetid://") + signed64 decimal 12345 (zigzag 24690)
+        create_pkt.push((1 << 1) | 1);
         append_varuint(24690, &mut create_pkt);
+        create_pkt.push(255);
+        // list 1 (uncompressed): prop 2 plain ContentId text, prop 3 binary
+        // string whose length byte (0x07) would be an odd prefix marker
+        create_pkt.push(2);
+        append_varuint(18, &mut create_pkt);
+        create_pkt.extend_from_slice(b"rbxassetid://67890");
+        create_pkt.push(3);
+        create_pkt.push(7);
+        create_pkt.extend_from_slice(&[1, 0, 0xff, 0, 2, 0, 0]);
         create_pkt.push(255);
         append_shared_entry(protected_raw, &mut create_pkt);
         create_pkt.push(0); // nil parent
@@ -4423,14 +4534,11 @@ mod tests {
         let create_dec = ReplicationDecoder::new(create_schema);
         let eager_tx = create_dec.packet(&create_pkt).unwrap();
         let compact_tx = create_dec.packet_compact(&create_pkt).unwrap();
-        assert_eq!(
-            eager_tx.world_delta["actions"][0]["node"]["properties"]["CachedProtected"],
-            bytes_value(protected_raw)
-        );
-        assert_eq!(
-            eager_tx.world_delta["actions"][0]["node"]["properties"]["MeshId"],
-            json!("rbxassetid://12345")
-        );
+        let created = &eager_tx.world_delta["actions"][0]["node"]["properties"];
+        assert_eq!(created["CachedProtected"], bytes_value(protected_raw));
+        assert_eq!(created["MeshId"], json!("rbxassetid://12345"));
+        assert_eq!(created["TextureId"], json!("rbxassetid://67890"));
+        assert_eq!(created["PhysicsData"], bytes_value(&[1, 0, 0xff, 0, 2, 0, 0]));
         assert_eq!(
             compact_tx.into_eager().unwrap().world_delta,
             eager_tx.world_delta
@@ -4932,7 +5040,8 @@ mod tests {
                 id: 3,
                 class: 0,
                 name: "MeshId".into(),
-                type_id: 8,
+                // ContentId (33); type 8 is BinaryString, never prefix-compressed.
+                type_id: 33,
                 enum_id: None,
                 lr_type: None,
             },

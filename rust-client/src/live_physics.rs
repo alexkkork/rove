@@ -1,16 +1,18 @@
 //! predict our character locally from snapshots we actually received.
 //! this only changes a detached prediction. it does not edit the received world
 //! or send packets, and a prediction is not proof the server accepted anything.
-//! collision support is the aabb ground sweep in `rove_client_core::physics`.
+//! collision and the Humanoid state machine are `humanoid_motion` over `collision_world`.
 
 use std::{collections::HashMap, fmt, hash::{Hash, Hasher}, sync::Arc};
 
 use crate::{
+    collision_world::{Collider, CollisionWorld, ShapeKind},
+    humanoid_motion,
     physics_properties as received,
     session_integrity::{PhysicsIntegrityCheck, SessionIntegrity},
 };
 use rove_client_core::{
-    physics::{Aabb, BodyState, PhysicsError, PhysicsStepper},
+    physics::{Aabb, BodyState, PhysicsError},
     session::SessionRecord,
     world::{ReadOnlyNode, WorldView},
 };
@@ -171,6 +173,18 @@ pub struct PredictionFrame {
     pub server_acceptance_confirmed: bool,
     /// This tick applied a script's CFrame write: the pose is new even with no step.
     pub pivoted: bool,
+    /// The Humanoid state (HumanoidStateType value) the frame reports.
+    pub humanoid_state: u8,
+    /// A one-step state (Jumping, Landed) the Humanoid passed through since the
+    /// previous frame; the sent frame reports it so the server sees it too.
+    pub passed_state: Option<u8>,
+}
+
+impl PredictionFrame {
+    /// The state byte for the sent physics frame.
+    pub fn wire_humanoid_state(&self) -> u8 {
+        self.passed_state.unwrap_or(self.humanoid_state)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -371,8 +385,10 @@ impl PhysicsJobScheduler {
     }
 }
 
+#[cfg(test)]
 const NEARBY_COLLIDER_THRESHOLD: usize = 32;
-const NEARBY_COLLIDER_WINDOW_PADDING: f64 = 64.0;
+/// Humanoid state changes each feedback repeats (more than fit between two VM frames).
+const STATE_LOG_LEN: usize = 16;
 /// Half the width of the level floor `step_once` keeps under the server's
 /// last ground pose: wider than any distance walked within one reconcile.
 const FLOOR_HALF_EXTENT: f64 = 256.0;
@@ -400,20 +416,21 @@ pub struct LivePhysicsSimulator {
     velocity_pending: bool,
     gravity: f64,
     walk_speed: f64,
-    surfaces: Arc<[Aabb]>,
-    nearby_surfaces: Vec<Aabb>,
-    nearby_window_xz: Option<[f64; 4]>,
-    stepper: PhysicsStepper,
+    /// Collision geometry (oriented primitive shapes in a spatial grid).
+    surfaces: Arc<CollisionWorld>,
+    /// The Humanoid controller's state machine and floor contact.
+    motion: humanoid_motion::Motion,
+    /// Hip height below the root (HipHeight; R6 adds its leg length).
+    leg_height: f64,
+    max_slope_angle: f64,
+    scratch: Vec<u32>,
+    stepper: humanoid_motion::Stepper,
     integrity: Option<SessionIntegrity>,
     job_statistics: PhysicsJobStatistics,
     job_scheduler: PhysicsJobScheduler,
     last_call_at: Option<f64>,
     last_frame_at: Option<f64>,
     invalidated: bool,
-    /// Server-authority prediction: the nearby colliders plus the server's
-    /// floor (see `step_once`), rebuilt when either changes.
-    floor_surfaces: Vec<Aabb>,
-    floor_key: Option<(usize, [u64; 4], [u64; 3])>,
 }
 
 impl LivePhysicsSimulator {
@@ -426,7 +443,7 @@ impl LivePhysicsSimulator {
             snapshot.walk_speed,
             snapshot.surfaces.len(),
         )?;
-        let surfaces: Arc<[Aabb]> = snapshot.surfaces.into();
+        let surfaces = Arc::new(CollisionWorld::from_aabbs(&snapshot.surfaces));
         Self::from_received_arc(
             snapshot.evidence,
             snapshot.revision,
@@ -445,7 +462,7 @@ impl LivePhysicsSimulator {
         body: BodyState,
         gravity: f64,
         walk_speed: f64,
-        surfaces: Arc<[Aabb]>,
+        surfaces: Arc<CollisionWorld>,
     ) -> Result<Self, LivePhysicsError> {
         validate_snapshot_parts(
             &body,
@@ -457,8 +474,8 @@ impl LivePhysicsSimulator {
         if !evidence.eligible() {
             return Err(LivePhysicsError::MissingOrUntrustedAuthorityEvidence);
         }
-        let stepper =
-            PhysicsStepper::new(gravity, 512.0, 1.0 / 240.0, 64).map_err(map_physics_error)?;
+        let stepper = humanoid_motion::Stepper::new(gravity);
+        let motion = humanoid_motion::Motion::new(body.center, body.velocity, body.grounded);
         Ok(Self {
             binding: evidence.binding,
             received_revision: revision,
@@ -475,8 +492,10 @@ impl LivePhysicsSimulator {
             gravity,
             walk_speed,
             surfaces,
-            nearby_surfaces: Vec::new(),
-            nearby_window_xz: None,
+            motion,
+            leg_height: 0.0,
+            max_slope_angle: humanoid_motion::DEFAULT_MAX_SLOPE_ANGLE,
+            scratch: Vec::new(),
             stepper,
             integrity: None,
             job_statistics: PhysicsJobStatistics::default(),
@@ -484,8 +503,6 @@ impl LivePhysicsSimulator {
             last_call_at: None,
             last_frame_at: None,
             invalidated: false,
-            floor_surfaces: Vec::new(),
-            floor_key: None,
         })
     }
 
@@ -493,55 +510,72 @@ impl LivePhysicsSimulator {
         self.integrity = Some(observer);
     }
 
-    fn set_surfaces(&mut self, surfaces: Arc<[Aabb]>) {
+    fn set_surfaces(&mut self, surfaces: Arc<CollisionWorld>) {
         if !Arc::ptr_eq(&self.surfaces, &surfaces) {
             self.surfaces = surfaces;
-            self.nearby_window_xz = None;
-            if self.surfaces.len() <= NEARBY_COLLIDER_THRESHOLD {
-                self.nearby_surfaces = Vec::new();
-            }
         }
     }
 
-    fn surfaces_for_xz(&mut self, x_lo: f64, x_hi: f64, z_lo: f64, z_hi: f64) -> &[Aabb] {
-        if self.surfaces.len() <= NEARBY_COLLIDER_THRESHOLD
-            || ![x_lo, x_hi, z_lo, z_hi].into_iter().all(f64::is_finite)
-        {
-            return &self.surfaces;
+    /// The Humanoid's leg zone (HipHeight, plus the leg length for R6) and MaxSlopeAngle.
+    fn set_humanoid_shape(&mut self, leg_height: f64, max_slope_angle: f64) {
+        if leg_height.is_finite() && (0.0..=1_000.0).contains(&leg_height) {
+            self.leg_height = leg_height.min(self.state.half_size[1] * 2.0);
         }
-        let covered = self.nearby_window_xz.is_some_and(|w| {
-            x_lo >= w[0] && x_hi <= w[1] && z_lo >= w[2] && z_hi <= w[3]
+        if max_slope_angle.is_finite() {
+            self.max_slope_angle = max_slope_angle;
+        }
+    }
+
+    fn dimensions(&self) -> humanoid_motion::Dimensions {
+        let leg = self.leg_height.min((self.state.half_size[1] - 1e-3).max(0.0));
+        humanoid_motion::Dimensions {
+            root_half: [self.state.half_size[0], self.state.half_size[1] - leg, self.state.half_size[2]],
+            leg,
+        }
+    }
+
+    /// The controller's input for one step: the move direction and the
+    /// Humanoid settings and states that shape it.
+    fn motion_input(&self, direction: [f64; 3], floor_hint: Option<(f64, [f64; 2], f64)>) -> humanoid_motion::Input {
+        // A state held from outside: Lua/ChangeState (active_state), Sit, PlatformStand.
+        let forced = self.active_state.filter(|state| *state != humanoid_motion::JUMPING).or_else(|| {
+            if self.facing.sit {
+                Some(humanoid_motion::SEATED)
+            } else if self.facing.platform_stand {
+                Some(humanoid_motion::PLATFORM_STANDING)
+            } else {
+                None
+            }
         });
-        if !covered {
-            let window = [
-                x_lo - NEARBY_COLLIDER_WINDOW_PADDING,
-                x_hi + NEARBY_COLLIDER_WINDOW_PADDING,
-                z_lo - NEARBY_COLLIDER_WINDOW_PADDING,
-                z_hi + NEARBY_COLLIDER_WINDOW_PADDING,
-            ];
-            if ![window[0], window[1], window[2], window[3]]
-                .into_iter()
-                .all(f64::is_finite)
-            {
-                return &self.surfaces;
-            }
-            self.nearby_surfaces.clear();
-            for surface in self.surfaces.iter() {
-                if surface.maximum[0] > window[0]
-                    && surface.minimum[0] < window[1]
-                    && surface.maximum[2] > window[2]
-                    && surface.minimum[2] < window[3]
-                {
-                    self.nearby_surfaces.push(*surface);
-                }
-            }
-            if self.nearby_surfaces.capacity() > self.nearby_surfaces.len().saturating_mul(4).max(64)
-            {
-                self.nearby_surfaces.shrink_to_fit();
-            }
-            self.nearby_window_xz = Some(window);
+        let facing = {
+            let (x, z) = (-self.rotation[2], -self.rotation[8]);
+            let l = x.hypot(z);
+            if l > 1e-9 { [x / l, z / l] } else { [0.0, -1.0] }
+        };
+        humanoid_motion::Input {
+            move_dir: crate::movement_math::horizontal_input(direction),
+            may_walk: self.facing.may_walk(self.active_state),
+            forced,
+            mover_velocity: self.mover_velocity,
+            no_gravity: self.flying,
+            keep_velocity: self.free_motion || self.velocity_pending,
+            facing,
+            floor_hint,
         }
-        &self.nearby_surfaces
+    }
+
+    fn motion_params(&self) -> humanoid_motion::Params {
+        humanoid_motion::Params::new(self.walk_speed, self.stepper.gravity, self.max_slope_angle)
+    }
+
+    /// The Humanoid state the controller is in.
+    pub(crate) fn humanoid_state(&self) -> u8 {
+        self.motion.state
+    }
+
+    /// The controller's state changes since the last call, oldest first.
+    pub(crate) fn take_state_transitions(&mut self) -> Vec<u8> {
+        self.motion.take_transitions()
     }
 
     /// Reconcile only a newer received pose with the same own-character binding.
@@ -557,7 +591,7 @@ impl LivePhysicsSimulator {
             snapshot.walk_speed,
             snapshot.surfaces.len(),
         )?;
-        let surfaces: Arc<[Aabb]> = snapshot.surfaces.into();
+        let surfaces = Arc::new(CollisionWorld::from_aabbs(&snapshot.surfaces));
         self.reconcile_received_arc(
             snapshot.evidence,
             snapshot.revision,
@@ -578,7 +612,7 @@ impl LivePhysicsSimulator {
         body: BodyState,
         gravity: f64,
         walk_speed: f64,
-        surfaces: Arc<[Aabb]>,
+        surfaces: Arc<CollisionWorld>,
     ) -> Result<(), LivePhysicsError> {
         validate_snapshot_parts(
             &body,
@@ -609,8 +643,8 @@ impl LivePhysicsSimulator {
         self.gravity = gravity;
         self.walk_speed = walk_speed;
         self.set_surfaces(surfaces);
-        self.stepper =
-            PhysicsStepper::new(gravity, 512.0, 1.0 / 240.0, 64).map_err(map_physics_error)?;
+        self.stepper = humanoid_motion::Stepper::new(gravity);
+        self.sync_motion_from_body();
         self.last_call_at = None;
         self.last_frame_at = None;
         Ok(())
@@ -665,56 +699,30 @@ impl LivePhysicsSimulator {
                 self.stepper.gravity == self.gravity,
             );
         }
-        let horizontal = crate::movement_math::horizontal_input(intent.direction);
-        let mut next_state = self.state;
-        if let Some(mv) = self.mover_velocity {
-            next_state.velocity = mv;
-            if mv[1] > 0.0 {
-                next_state.grounded = false;
-            }
-        } else if !self.free_motion && !self.velocity_pending {
-            if self.facing.may_walk(self.active_state) {
-                next_state.velocity[0] = horizontal[0] * self.walk_speed;
-                next_state.velocity[2] = horizontal[2] * self.walk_speed;
-            } else {
-                // Seated or PlatformStand: the Humanoid applies no walk force,
-                // so move input does not carry the body. (Rove's grounded
-                // flag is not reliable enough on real maps to keep airborne
-                // momentum here: a PlatformStand body then slid at WalkSpeed.)
-                next_state.velocity[0] = 0.0;
-                next_state.velocity[2] = 0.0;
-            }
+        let input = self.motion_input(intent.direction, None);
+        let clock = self.stepper.advance(capped_delta);
+        let dims = self.dimensions();
+        let params = self.motion_params();
+        self.sync_motion_from_body();
+        self.motion.contacts = 0;
+        for _ in 0..clock.fixed_steps {
+            self.motion.step(&self.surfaces, &dims, &params, &input, self.stepper.step_seconds, &mut self.scratch);
         }
         if self.flying {
-            next_state.grounded = false;
+            self.motion.grounded = false;
         }
-        let max_time = (self.stepper.max_catch_up_steps as f64) * self.stepper.step_seconds;
-        let dx = next_state.velocity[0] * max_time;
-        let dz = next_state.velocity[2] * max_time;
-        let x_lo = next_state.center[0].min(next_state.center[0] + dx) - next_state.half_size[0] - 1e-3;
-        let x_hi = next_state.center[0].max(next_state.center[0] + dx) + next_state.half_size[0] + 1e-3;
-        let z_lo = next_state.center[2].min(next_state.center[2] + dz) - next_state.half_size[2] - 1e-3;
-        let z_hi = next_state.center[2].max(next_state.center[2] + dz) + next_state.half_size[2] + 1e-3;
-        let suppress_gravity = self.flying || self.mover_velocity.is_some();
-        let saved_gravity = self.stepper.gravity;
-        if suppress_gravity {
-            self.stepper.gravity = 0.0;
-        }
-        let step_result = if self.surfaces.len() <= NEARBY_COLLIDER_THRESHOLD
-            || ![x_lo, x_hi, z_lo, z_hi].into_iter().all(f64::is_finite)
-        {
-            self.stepper.step(&mut next_state, capped_delta, &self.surfaces)
-        } else {
-            let _ = self.surfaces_for_xz(x_lo, x_hi, z_lo, z_hi);
-            self.stepper
-                .step(&mut next_state, capped_delta, &self.nearby_surfaces)
+        self.state.center = self.motion.position;
+        self.state.velocity = self.motion.velocity;
+        self.state.grounded = self.motion.grounded;
+        let report = rove_client_core::physics::StepReport {
+            fixed_steps: clock.fixed_steps,
+            simulated_seconds: clock.simulated_seconds,
+            dropped_seconds: clock.dropped_seconds,
+            contacts: self.motion.contacts,
         };
-        self.stepper.gravity = saved_gravity;
-        let report = step_result.map_err(map_physics_error)?;
-        self.state = next_state;
         // AutoRotate: the Humanoid turns its root toward the move direction.
         self.rotation = self.facing.turn(self.rotation, intent.direction, capped_delta,
-            self.active_state, self.free_motion);
+            self.active_state.or(Some(self.motion.state)), self.free_motion);
         if report.fixed_steps > 0 { self.velocity_pending=false; }
         self.job_statistics
             .completed(now_monotonic, self.integrity.as_ref());
@@ -734,10 +742,11 @@ impl LivePhysicsSimulator {
     /// `jump` is the jump speed when the step's input asks for a jump; it
     /// takes effect only on the ground, as a Humanoid's Jump does. `floor` is
     /// the height and position where the server last stood the character:
-    /// a level surface there is added to the colliders, so the prediction
-    /// stays on the ground the server reported even where Rove's simplified
-    /// colliders have no top (rotated parts, meshes, terrain). Returns true
-    /// when the step jumped.
+    /// it counts as a floor for the controller (`Input::floor_hint`), so the
+    /// prediction stays on the ground the server reported where Rove's
+    /// colliders have none (meshes, terrain) or where the server's controller
+    /// stands higher (Crossroads: 0.4-0.5 studs). Returns true when the step
+    /// jumped.
     fn step_once(
         &mut self,
         direction: [f64; 3],
@@ -751,6 +760,7 @@ impl LivePhysicsSimulator {
             return Err(LivePhysicsError::InvalidIntent);
         }
         let dt = self.stepper.step_seconds;
+        self.sync_motion_from_body();
         let mut jumped = false;
         if let Some(speed) = jump.filter(|s| s.is_finite() && *s > 0.0 && *s <= 100_000.0) {
             if self.state.grounded
@@ -759,85 +769,34 @@ impl LivePhysicsSimulator {
                 && self.mover_velocity.is_none()
                 && self.facing.may_walk(self.active_state)
             {
-                self.state.velocity[1] = speed;
-                self.state.grounded = false;
+                self.motion.jump(speed);
                 jumped = true;
             }
         }
-        let horizontal = crate::movement_math::horizontal_input(direction);
-        let mut next_state = self.state;
-        if let Some(mv) = self.mover_velocity {
-            next_state.velocity = mv;
-            if mv[1] > 0.0 {
-                next_state.grounded = false;
-            }
-        } else if !self.free_motion && !self.velocity_pending {
-            if self.facing.may_walk(self.active_state) {
-                next_state.velocity[0] = horizontal[0] * self.walk_speed;
-                next_state.velocity[2] = horizontal[2] * self.walk_speed;
-            } else {
-                next_state.velocity[0] = 0.0;
-                next_state.velocity[2] = 0.0;
-            }
-        }
-        if self.flying {
-            next_state.grounded = false;
-        }
-        let pad = 1.0;
-        let x_lo = next_state.center[0] - next_state.half_size[0] - pad;
-        let x_hi = next_state.center[0] + next_state.half_size[0] + pad;
-        let z_lo = next_state.center[2] - next_state.half_size[2] - pad;
-        let z_hi = next_state.center[2] + next_state.half_size[2] + pad;
-        let nearby = self.surfaces.len() > NEARBY_COLLIDER_THRESHOLD
-            && [x_lo, x_hi, z_lo, z_hi].into_iter().all(f64::is_finite);
-        if nearby {
-            let _ = self.surfaces_for_xz(x_lo, x_hi, z_lo, z_hi);
-        }
-        let suppress_gravity = self.flying || self.mover_velocity.is_some();
-        let saved_gravity = self.stepper.gravity;
-        if suppress_gravity {
-            self.stepper.gravity = 0.0;
-        }
+        let floor = floor.filter(|(top, xz)| top.is_finite() && xz.iter().all(|v| v.is_finite()));
         if let Some((top, _)) = floor {
-            let foot = next_state.center[1] - next_state.half_size[1];
-            if !next_state.grounded
+            // A pose taken from the server can sit a hair under its floor's top.
+            let foot = self.motion.position[1] - self.state.half_size[1];
+            if !self.motion.grounded
                 && !jumped
-                && (-4.0..=0.0).contains(&next_state.velocity[1])
+                && (-4.0..=0.0).contains(&self.motion.velocity[1])
                 && (top - FLOOR_SNAP..top).contains(&foot)
             {
-                next_state.center[1] = top + next_state.half_size[1];
-                next_state.velocity[1] = 0.0;
-                next_state.grounded = true;
+                self.motion.position[1] = top + self.state.half_size[1];
+                self.motion.velocity[1] = 0.0;
+                self.motion.grounded = true;
             }
         }
-        let base: &[Aabb] = if nearby { &self.nearby_surfaces } else { &self.surfaces };
-        let surfaces: &[Aabb] = match floor.filter(|(top, xz)| top.is_finite() && xz.iter().all(|v| v.is_finite())) {
-            Some((top, xz)) => {
-                let window = self.nearby_window_xz.filter(|_| nearby).unwrap_or([0.0; 4]).map(f64::to_bits);
-                let key = (self.surfaces.as_ptr() as usize, window, [top.to_bits(), xz[0].to_bits(), xz[1].to_bits()]);
-                if self.floor_key != Some(key) {
-                    self.floor_surfaces.clear();
-                    self.floor_surfaces.extend_from_slice(base);
-                    if let Ok(slab) = Aabb::new(
-                        [xz[0] - FLOOR_HALF_EXTENT, top - 4.0, xz[1] - FLOOR_HALF_EXTENT],
-                        [xz[0] + FLOOR_HALF_EXTENT, top, xz[1] + FLOOR_HALF_EXTENT],
-                    ) {
-                        self.floor_surfaces.push(slab);
-                    }
-                    self.floor_key = Some(key);
-                }
-                &self.floor_surfaces
-            }
-            None => base,
-        };
-        let step_result = self.stepper.step(&mut next_state, dt, surfaces);
-        self.stepper.gravity = saved_gravity;
-        let report = step_result.map_err(map_physics_error)?;
-        self.state = next_state;
-        self.rotation = self.facing.turn(self.rotation, direction, dt, self.active_state, self.free_motion);
-        if report.fixed_steps > 0 {
-            self.velocity_pending = false;
-        }
+        let input = self.motion_input(direction, floor.map(|(top, xz)| (top, xz, FLOOR_HALF_EXTENT)));
+        let dims = self.dimensions();
+        let params = self.motion_params();
+        self.motion.step(&self.surfaces, &dims, &params, &input, dt, &mut self.scratch);
+        self.state.center = self.motion.position;
+        self.state.velocity = self.motion.velocity;
+        self.state.grounded = self.motion.grounded && !self.flying;
+        self.rotation = self.facing.turn(self.rotation, direction, dt,
+            self.active_state.or(Some(self.motion.state)), self.free_motion);
+        self.velocity_pending = false;
         Ok(jumped)
     }
 
@@ -848,44 +807,23 @@ impl LivePhysicsSimulator {
         if !speed.is_finite() || speed <= 0.0 || speed > 100_000.0 {
             return Err(LivePhysicsError::InvalidIntent);
         }
-        if !self.state.grounded {
-            // Spawning and brief free-fall leave the body a few studs above
-            // the floor. Accept a jump that is close to a support surface by
-            // settling onto it first; far-away bodies and bodies still rising
-            // (double jump) reject.
-            if self.state.velocity[1] > 0.0 {
-                return Ok(false);
-            }
-            let foot = self.state.center[1] - self.state.half_size[1];
-            let x_lo = self.state.center[0] - self.state.half_size[0] - 1e-3;
-            let x_hi = self.state.center[0] + self.state.half_size[0] + 1e-3;
-            let z_lo = self.state.center[2] - self.state.half_size[2] - 1e-3;
-            let z_hi = self.state.center[2] + self.state.half_size[2] + 1e-3;
-            let center = self.state.center;
-            let half_size = self.state.half_size;
-            let candidates = self.surfaces_for_xz(x_lo, x_hi, z_lo, z_hi);
-            let mut best: Option<f64> = None;
-            for surface in candidates {
-                let gap = foot - surface.maximum[1];
-                if !(0.0..=2.5).contains(&gap) {
-                    continue;
-                }
-                let overlaps = (0..3).step_by(2).all(|axis| {
-                    center[axis] + half_size[axis] > surface.minimum[axis]
-                        && center[axis] - half_size[axis] < surface.maximum[axis]
-                });
-                if overlaps && best.is_none_or(|value| gap < value) {
-                    best = Some(gap);
-                }
-            }
-            match best {
-                Some(_) => self.state.grounded = true,
-                None => return Ok(false),
-            }
+        self.sync_motion_from_body();
+        let dims = self.dimensions();
+        let params = self.motion_params();
+        let jumped = self.motion.request_jump(&self.surfaces, &dims, &params, speed, &mut self.scratch);
+        if jumped {
+            self.state.velocity[1] = speed;
+            self.state.grounded = false;
         }
-        self.state.velocity[1] = speed;
-        self.state.grounded = false;
-        Ok(true)
+        Ok(jumped)
+    }
+
+    /// The controller follows writes to the body (received poses, velocity
+    /// writes, pivots) before it steps.
+    fn sync_motion_from_body(&mut self) {
+        self.motion.position = self.state.center;
+        self.motion.velocity = self.state.velocity;
+        self.motion.grounded = self.state.grounded;
     }
 
     /// Move only the detached, already-authorized local root. A later received
@@ -900,7 +838,8 @@ impl LivePhysicsSimulator {
         self.state.center=position;
         self.state.grounded=false;
         self.rotation=rotation;
-        self.stepper=PhysicsStepper::new(self.gravity,512.,1./240.,64).map_err(map_physics_error)?;
+        self.stepper=humanoid_motion::Stepper::new(self.gravity);
+        self.sync_motion_from_body();
         self.last_frame_at=Some(now);
         Ok(())
     }
@@ -919,6 +858,8 @@ impl LivePhysicsSimulator {
             dropped_seconds: 0.0,
             ground_contacts: 0,
             server_acceptance_confirmed: false,
+            humanoid_state: self.motion.state,
+            passed_state: None,
         }
     }
 
@@ -960,6 +901,7 @@ impl LivePhysicsSimulator {
             if v[1] > 0.0 {
                 self.state.grounded = false;
             }
+            self.sync_motion_from_body();
         }
         self.mover_velocity = velocity;
         Ok(())
@@ -1283,7 +1225,10 @@ struct ResolvedSnapshotParts {
     body: BodyState,
     gravity: f64,
     walk_speed: f64,
-    surfaces: Arc<[Aabb]>,
+    surfaces: Arc<CollisionWorld>,
+    /// HipHeight (+ R6 leg length): how far the root stands above its floor.
+    leg_height: f64,
+    max_slope_angle: f64,
     root_id: String,
     workspace_id: String,
     received_rotation: Option<[f64; 9]>,
@@ -1315,7 +1260,7 @@ pub fn received_snapshot(
         |character, root| {
             let (surfaces, server_owner_id) =
                 received_surfaces_excluding_and_terrain(view, class_parents, Some(character), Some(root), None);
-            (surfaces.into(), server_owner_id)
+            (Arc::new(CollisionWorld::new(surfaces)), server_owner_id)
         },
     )?;
     Some(ReceivedPhysicsSnapshot {
@@ -1325,7 +1270,7 @@ pub fn received_snapshot(
         body: parts.body,
         gravity: parts.gravity,
         walk_speed: parts.walk_speed,
-        surfaces: parts.surfaces.as_ref().to_vec(),
+        surfaces: parts.surfaces.aabbs().to_vec(),
     })
 }
 
@@ -1339,7 +1284,7 @@ fn resolve_snapshot_parts(
     streaming_region_confirmed: bool,
     humanoid_hint: Option<&str>,
     character_children: Option<&[String]>,
-    resolve_colliders: impl FnOnce(&str, &str) -> (Arc<[Aabb]>, Option<u64>),
+    resolve_colliders: impl FnOnce(&str, &str) -> (Arc<CollisionWorld>, Option<u64>),
 ) -> Option<ResolvedSnapshotParts> {
     if view.class_name(player_id) != Some("Player")
         || view
@@ -1417,6 +1362,7 @@ fn resolve_snapshot_parts(
     let position = received_vector_ref(frame.get("position"))?;
     let received_rotation = parse_frame_rotation_for_character(&frame);
     let mut half_size = read_node_vec3_with_default(view, &root_node, "Size")?.map(|v| v / 2.0);
+    let mut leg_height = 0.0;
     let humanoid_node = view.read_only_node(&humanoid)?;
     if let Some(hip) = if humanoid_node.has_property("HipHeight") {
         humanoid_node.property_f64("HipHeight")
@@ -1429,13 +1375,13 @@ fn resolve_snapshot_parts(
             .property("RigType")
             .or_else(|| received::property(view, &humanoid, "RigType"))
             .and_then(|v| v.as_u64().or_else(|| v["$enum"]["value"].as_u64()));
-        let mut leg_height = None;
+        let mut r6_leg = None;
         if rig == Some(0) {
             let mut visit = |id: &str| {
                 if view.parent(id) == Some(character.as_str())
                     && received::name_is(view, id, "Left Leg")
                 {
-                    leg_height = received_vector(
+                    r6_leg = received_vector(
                         view.get_property(id, "Size")
                             .or_else(|| view.get_property(id, "size")),
                     )
@@ -1450,8 +1396,10 @@ fn resolve_snapshot_parts(
                 view.for_each_node(|node| visit(node.id()));
             }
         }
-        if rig == Some(1) || leg_height.is_some() {
-            half_size[1] += hip + leg_height.unwrap_or(0.);
+        if rig == Some(1) || r6_leg.is_some() {
+            half_size[1] += hip + r6_leg.unwrap_or(0.);
+            // The legs below the root don't collide; the Humanoid stands this far up.
+            leg_height = hip + r6_leg.unwrap_or(0.);
         }
     }
     let velocity = root_node
@@ -1471,6 +1419,13 @@ fn resolve_snapshot_parts(
     let walk_speed_revision = humanoid_node
         .metadata_u64("property_revisions", "WalkSpeed")
         .unwrap_or(0);
+    let max_slope_angle = if humanoid_node.has_property("MaxSlopeAngle") {
+        humanoid_node.property_f64("MaxSlopeAngle")
+    } else {
+        received::property(view, &humanoid, "MaxSlopeAngle").and_then(|v| v.as_f64())
+    }
+    .filter(|v| v.is_finite())
+    .unwrap_or(humanoid_motion::DEFAULT_MAX_SLOPE_ANGLE);
     let network_owner_scope = read_node_owner_id(&root_node);
     // Workspace.AuthorityMode (Enum.AuthorityMode.Server = 0): the server
     // simulates every character from the players' InputActions
@@ -1506,39 +1461,34 @@ fn resolve_snapshot_parts(
     let character_key = received_instance_key(&character)?;
     let root_part_key = received_instance_key(&root)?;
     let (surfaces, server_owner_id) = resolve_colliders(&character, &root);
-    // Gravity keeps the body slightly above the surface while falling; accept
-    // a small gap so jumps from a settled stance work. Larger XZ overlap is
-    // also allowed for edge landings.
-    // A body that starts embedded in geometry (spawn inside terrain) is lifted
-    // to the surface top so the stepper starts supported instead of sinking.
+    // A root that starts inside geometry (spawn inside terrain) is lifted onto
+    // that collider's top so the controller starts supported instead of sinking.
     let received_center = position;
     let mut position = position;
-    for bounds in surfaces.iter() {
-        let inside = (0..3).all(|axis| {
-            position[axis] + half_size[axis] > bounds.minimum[axis]
-                && position[axis] - half_size[axis] < bounds.maximum[axis]
-        });
-        if inside {
-            let top = bounds.maximum[1] + half_size[1];
+    let mut scratch = Vec::new();
+    let dims = humanoid_motion::Dimensions {
+        root_half: [half_size[0], (half_size[1] - leg_height).max(1e-3), half_size[2]],
+        leg: leg_height.min(half_size[1] - 1e-3).max(0.0),
+    };
+    let mut embedded = false;
+    surfaces.query(position, position, &mut scratch);
+    let containing = scratch.iter().copied().find(|i| surfaces.collider(*i).contains(position));
+    if let Some(index) = containing {
+        let collider = *surfaces.collider(index);
+        let above = [position[0], collider.maximum[1] + 1.0, position[2]];
+        if let Some((distance, _)) = collider.raycast(above, [0.0, -1.0, 0.0], collider.maximum[1] - collider.minimum[1] + 2.0) {
+            let top = above[1] - distance + dims.leg + dims.root_half[1];
             if position[1] < top {
                 position[1] = top;
             }
+            embedded = true;
         }
     }
-    let grounded = surfaces.iter().any(|bounds| {
-        let gap = position[1] - half_size[1] - bounds.maximum[1];
-        let overlaps = [0, 2].into_iter().all(|axis| {
-            position[axis] + half_size[axis] > bounds.minimum[axis]
-                && position[axis] - half_size[axis] < bounds.maximum[axis]
-        });
-        if !overlaps {
-            return false;
-        }
-        // Standing on the surface, or sunk into it (spawned inside terrain).
-        (gap.abs() <= 0.35 && gap >= -0.35)
-            || (position[1] + half_size[1] > bounds.minimum[1]
-                && position[1] - half_size[1] < bounds.maximum[1])
-    });
+    // Standing on (or just above) a walkable floor.
+    let params = humanoid_motion::Params::new(walk_speed, gravity, max_slope_angle);
+    let grounded = embedded
+        || humanoid_motion::probe_floor(&surfaces, position, &dims, &params, dims.leg + 0.35, &mut scratch)
+            .is_some_and(|floor| position[1] - dims.root_half[1] - dims.leg - floor.height >= -0.35);
     let raw_assembly = root_node.property("AssemblyRootPart");
     let assembly = received_reference(raw_assembly.clone());
     let raw_physics_rep = root_node.property("PhysicsRepRootPart");
@@ -1584,6 +1534,8 @@ fn resolve_snapshot_parts(
         gravity,
         walk_speed,
         surfaces,
+        leg_height: dims.leg,
+        max_slope_angle,
         root_id: root,
         workspace_id: workspace,
         received_rotation,
@@ -1654,7 +1606,7 @@ fn is_descendant_of(view: &WorldView, id: &str, ancestor: &str) -> bool {
 }
 
 #[allow(dead_code)]
-fn received_surfaces(view: &WorldView, parents: &HashMap<String, String>) -> Vec<Aabb> {
+fn received_surfaces(view: &WorldView, parents: &HashMap<String, String>) -> Vec<Collider> {
     received_surfaces_excluding(view, parents, None, None)
 }
 
@@ -1663,7 +1615,7 @@ fn received_surfaces_excluding(
     parents: &HashMap<String, String>,
     exclude_character: Option<&str>,
     exclude_root: Option<&str>,
-) -> Vec<Aabb> {
+) -> Vec<Collider> {
     received_surfaces_excluding_and_terrain(view, parents, exclude_character, exclude_root, None).0
 }
 
@@ -1677,7 +1629,7 @@ fn received_surfaces_excluding(
 #[derive(Default)]
 pub(crate) struct ColliderMemo {
     /// id -> (record the result came from, collider, build stamp)
-    parts: HashMap<Arc<str>, (rove_client_core::world::ReadOnlyNode, Option<Aabb>, u32), foldhash::fast::RandomState>,
+    parts: HashMap<Arc<str>, (rove_client_core::world::ReadOnlyNode, Option<(Collider, bool)>, u32), foldhash::fast::RandomState>,
     class_is_part: HashMap<Box<str>, bool, foldhash::fast::RandomState>,
     stamp: u32,
 }
@@ -1701,28 +1653,28 @@ fn is_base_part_class<'a>(parents: &'a HashMap<String, String>, mut class: &'a s
     false
 }
 
-/// The collider an anchored, collidable part contributes, from its own record.
-fn part_collider(view: &WorldView, node: &rove_client_core::world::ReadOnlyNode) -> Option<Aabb> {
-    if read_node_bool_with_default(view, node, "Anchored") != Some(true)
-        || read_node_bool_with_default(view, node, "CanCollide") != Some(true)
-    {
+/// The collider a collidable part contributes, from its own record: its real
+/// primitive shape (Block, Wedge, CornerWedge, Cylinder, Ball) at its CFrame.
+/// Mesh and union parts use their oriented bounding box. The flag is Anchored.
+fn part_collider(view: &WorldView, node: &rove_client_core::world::ReadOnlyNode) -> Option<(Collider, bool)> {
+    if read_node_bool_with_default(view, node, "CanCollide") != Some(true) {
         return None;
     }
+    let anchored = read_node_bool_with_default(view, node, "Anchored") == Some(true);
     let frame = read_node_frame(node)?;
     let rotation = parse_frame_rotation(&frame)?;
     let position = received_vector_ref(frame.get("position"))?;
     let size = read_node_vec3_with_default(view, node, "Size")?;
-    let half = [size[0] / 2.0, size[1] / 2.0, size[2] / 2.0];
-    let world_half: [f64; 3] = std::array::from_fn(|i| {
-        (0..3)
-            .map(|j| rotation[i * 3 + j].abs() * half[j])
-            .sum::<f64>()
-    });
-    Aabb::new(
-        std::array::from_fn(|i| position[i] - world_half[i]),
-        std::array::from_fn(|i| position[i] + world_half[i]),
-    )
-    .ok()
+    let class = node.class_name();
+    let part_type = (class == "Part")
+        .then(|| {
+            let value = node.property("Shape").or_else(|| node.property("shape"))
+                .or_else(|| received::property(view, node.id(), "Shape"))?;
+            value.as_i64().or_else(|| value["$enum"].as_i64()).or_else(|| value["$enum"]["value"].as_i64())
+        })
+        .flatten();
+    Collider::new(ShapeKind::of(class, part_type), position, rotation, size, class == "TrussPart")
+        .map(|collider| (collider, anchored))
 }
 
 fn received_surfaces_excluding_and_terrain(
@@ -1731,7 +1683,7 @@ fn received_surfaces_excluding_and_terrain(
     exclude_character: Option<&str>,
     exclude_root: Option<&str>,
     terrain_floor_top: Option<f64>,
-) -> (Vec<Aabb>, Option<u64>) {
+) -> (Vec<Collider>, Option<u64>) {
     received_surfaces_memo(view, parents, exclude_character, exclude_root, terrain_floor_top, &mut ColliderMemo::default())
 }
 
@@ -1742,7 +1694,7 @@ fn received_surfaces_memo(
     exclude_root: Option<&str>,
     terrain_floor_top: Option<f64>,
     memo: &mut ColliderMemo,
-) -> (Vec<Aabb>, Option<u64>) {
+) -> (Vec<Collider>, Option<u64>) {
     let mut surfaces = Vec::new();
     let mut terrain_owner = None;
     memo.stamp = memo.stamp.wrapping_add(1);
@@ -1750,7 +1702,20 @@ fn received_surfaces_memo(
     let parts = &mut memo.parts;
     let class_is_part = &mut memo.class_is_part;
     let mut in_character_known = HashMap::with_hasher(foldhash::fast::RandomState::default());
+    // Only parts in the Workspace collide (not ReplicatedStorage, Lighting, ...).
+    let workspace = exclude_root.and_then(|root| received_workspace_id(view, root));
+    let mut in_workspace_known = HashMap::with_hasher(foldhash::fast::RandomState::default());
+    // Unanchored parts collide too (Natural Disaster Survival's maps are mostly
+    // unanchored), except those of characters: a Model holding a Humanoid.
+    let mut humanoid_models = std::collections::HashSet::<Arc<str>, foldhash::fast::RandomState>::default();
+    let mut unanchored: Vec<(Collider, Arc<str>)> = Vec::new();
     view.for_each_node(|node| {
+        if node.class_name() == "Humanoid" {
+            if let rove_client_core::world::ReadOnlyField::Value(parent) = node.parent() {
+                humanoid_models.insert(Arc::from(parent));
+            }
+            return;
+        }
         // The server's session-local network id: Terrain is always server-owned.
         if node.class_name() == "Terrain" {
             if terrain_owner.is_none() {
@@ -1780,7 +1745,7 @@ fn received_surfaces_memo(
                     }
                     (None, _) => None,
                 };
-                if let Some(bounds) = bounds {
+                if let Some(bounds) = bounds.and_then(Collider::from_aabb) {
                     surfaces.push(bounds);
                 }
             }
@@ -1816,18 +1781,38 @@ fn received_surfaces_memo(
                 collider
             }
         };
-        if let Some(bounds) = collider {
+        if let Some((bounds, anchored)) = collider {
             // Membership in the character can change through an ancestor, so
             // it is checked on every build (only for colliders).
             let in_character = exclude_character.is_some_and(|char_id| {
                 matches!(node.parent(), rove_client_core::world::ReadOnlyField::Value(p) if p == char_id)
                     || is_descendant_memo(view, node.id(), char_id, &mut in_character_known)
             });
-            if !in_character && surfaces.len() < 65_536 {
-                surfaces.push(bounds);
+            let in_workspace = workspace.is_none_or(|ws| is_descendant_memo(view, node.id(), ws, &mut in_workspace_known));
+            if !in_character && in_workspace && surfaces.len() + unanchored.len() < 65_536 {
+                if anchored {
+                    surfaces.push(bounds);
+                } else {
+                    unanchored.push((bounds, node.shared_id()));
+                }
             }
         }
     });
+    for (bounds, id) in unanchored {
+        let mut current = view.parent(&id);
+        let mut character = false;
+        for _ in 0..16 {
+            let Some(parent) = current else { break };
+            if humanoid_models.contains(parent) {
+                character = true;
+                break;
+            }
+            current = view.parent(parent);
+        }
+        if !character {
+            surfaces.push(bounds);
+        }
+    }
     // Parts that are gone (or no longer parts) were not visited this build.
     memo.parts.retain(|_, entry| entry.2 == stamp);
     (surfaces, terrain_owner)
@@ -1988,7 +1973,7 @@ struct CachedColliderSet {
     character_id: u64,
     root_part_id: u64,
     player_shared_id: Arc<str>,
-    surfaces: Arc<[Aabb]>,
+    surfaces: Arc<CollisionWorld>,
     server_owner_id: Option<u64>,
     built_at: f64,
 }
@@ -2040,9 +2025,11 @@ pub struct LocalPrediction {
     last_received_walk_speed: Option<(f64, u64)>,
     gravity_setting: prediction_gravity::GravitySetting,
     accepted_jumps: u64,
-    /// A jump was accepted and the body hasn't touched ground since: the
-    /// humanoid reports Jumping while it rises, then Freefall.
-    jumping: bool,
+    /// The controller's Humanoid state changes, numbered, newest last. Each
+    /// feedback carries the recent ones so Lua and the server see every state
+    /// in order even when feedback frames are coalesced.
+    state_log: std::collections::VecDeque<(u64, u8)>,
+    state_sequence: u64,
     rejected_jumps: u64,
     move_to: Option<MoveToState>,
     completed_move_to: u64,
@@ -2056,7 +2043,7 @@ pub struct LocalPrediction {
     received_pose_revision: u64,
     observed_world_revision: u64,
     character_children: crate::character_children::CharacterChildren,
-    geometry: Arc<[Aabb]>,
+    geometry: Arc<CollisionWorld>,
     cached_colliders: Option<CachedColliderSet>,
     cached_world: Option<CachedWorldState>,
     collider_builds: u64,
@@ -2103,7 +2090,8 @@ impl Default for LocalPrediction {
             last_received_walk_speed: None,
             gravity_setting: prediction_gravity::GravitySetting::default(),
             accepted_jumps: 0,
-            jumping: false,
+            state_log: std::collections::VecDeque::new(),
+            state_sequence: 0,
             rejected_jumps: 0,
             move_to: None,
             completed_move_to: 0,
@@ -2117,7 +2105,7 @@ impl Default for LocalPrediction {
             received_pose_revision: 0,
             observed_world_revision: 0,
             character_children: crate::character_children::CharacterChildren::default(),
-            geometry: Arc::from([]),
+            geometry: Arc::new(CollisionWorld::default()),
             cached_colliders: None,
             cached_world: None,
             collider_builds: 0,
@@ -2543,7 +2531,7 @@ impl LocalPrediction {
                         collider_memo,
                     );
                     *collider_builds = collider_builds.saturating_add(1);
-                    let surfaces: Arc<[Aabb]> = vec_surfaces.into();
+                    let surfaces = Arc::new(CollisionWorld::new(vec_surfaces));
                     if let Some(shared) = player_shared_id.clone() {
                         *cached_colliders = Some(CachedColliderSet {
                             world_generation: client_scope,
@@ -2711,6 +2699,7 @@ impl LocalPrediction {
         self.last_received_pose = Some(received_pose);
         self.last_received_velocity = Some(received_velocity);
         let simulator = self.simulator.as_mut().unwrap();
+        simulator.set_humanoid_shape(snapshot.leg_height, snapshot.max_slope_angle);
         if let Some(speed) = self.walk_speed_override { simulator.walk_speed = speed; }
         if let Some(gravity) = local_gravity {
             simulator.gravity = gravity;
@@ -2844,7 +2833,7 @@ impl LocalPrediction {
                         Some(speed) if speed>0. && !simulator.free_motion => simulator.apply_jump(speed)?,
                         _=>false,
                     };
-                    if accepted {self.accepted_jumps+=1; self.jumping|=!server_authority;} else {
+                    if accepted {self.accepted_jumps+=1;} else {
                         self.rejected_jumps+=1;
                     }
                 }
@@ -2895,7 +2884,6 @@ impl LocalPrediction {
                         jump,
                     });
                     let steps = self.rewind.advance(simulator, target, server_pose, tick_seconds)?;
-                    self.jumping = self.rewind.jumping;
                     self.jump_hold = match self.jump_hold {
                         _ if self.rewind.jumped => None,
                         Some((speed, ticks)) if ticks > 1 => Some((speed, ticks - 1)),
@@ -2934,8 +2922,37 @@ impl LocalPrediction {
             .ground_contacts
             .saturating_add(frame.ground_contacts as u64);
         self.last_reason = "active";
-        if frame.grounded && frame.velocity[1] <= 0.0 {
-            self.jumping = false;
+        let mut transitions = simulator.take_state_transitions();
+        if server_authority {
+            // Reconciles replay steps, and their state changes, again and again:
+            // report the presented timeline instead (a jump this tick, a
+            // landing, the current state).
+            let now = simulator.humanoid_state();
+            let mut last = self.state_log.back().map(|(_, state)| *state);
+            transitions.clear();
+            if self.rewind.jumped && !matches!(last, Some(humanoid_motion::JUMPING | humanoid_motion::FREEFALL)) {
+                transitions.push(humanoid_motion::JUMPING);
+                last = Some(humanoid_motion::JUMPING);
+            }
+            if last != Some(now) {
+                if now == humanoid_motion::RUNNING
+                    && matches!(last, Some(humanoid_motion::FREEFALL | humanoid_motion::JUMPING))
+                {
+                    transitions.push(humanoid_motion::LANDED);
+                }
+                transitions.push(now);
+            }
+        }
+        frame.humanoid_state = simulator.humanoid_state();
+        frame.passed_state = transitions.iter().rev().copied()
+            .find(|state| matches!(*state, humanoid_motion::JUMPING | humanoid_motion::LANDED))
+            .filter(|state| *state != frame.humanoid_state);
+        for state in transitions {
+            self.state_sequence += 1;
+            if self.state_log.len() >= STATE_LOG_LEN {
+                self.state_log.pop_front();
+            }
+            self.state_log.push_back((self.state_sequence, state));
         }
         self.frame = Some(frame);
         Ok(self.frame)
@@ -2959,18 +2976,15 @@ impl LocalPrediction {
             frame.binding.root_part_id >> 32,
             frame.binding.root_part_id as u32
         );
-        let (state_name, state_val) = match self.simulator.as_ref().and_then(|s| s.active_state) {
-            Some(code) => (
-                humanoid_state_name(u64::from(code)).unwrap_or("Running"),
-                i32::from(code),
-            ),
-            None if self.jumping && frame.velocity[1] > 0.0 => ("Jumping", 3),
-            None if frame.grounded => ("Running", 8),
-            None => ("Freefall", 5),
-        };
+        let code = self.simulator.as_ref().map_or(humanoid_motion::RUNNING, |s| s.humanoid_state());
+        let (state_name, state_val) = (
+            humanoid_state_name(u64::from(code)).unwrap_or("Running"),
+            i32::from(code),
+        );
         let mut feedback = serde_json::json!({
             "humanoid_id":humanoid,
             "state":{"name":state_name,"value":state_val},
+            "state_transitions":self.state_log.iter().map(|(sequence, state)| serde_json::json!([sequence, state])).collect::<Vec<_>>(),
             "running_speed":frame.velocity[0].hypot(frame.velocity[2]),
             "move_input":crate::movement_math::horizontal_input(self.intent.direction),
             "move_sequence":self.cursor,
@@ -3015,7 +3029,9 @@ impl LocalPrediction {
             "ground_contacts":self.ground_contacts,
             "ground_collider_count":self.geometry.len(),
             "character_header_scans":self.character_children.scans(),
-            "collision_model":"static_axis_aligned_basepart_bounds",
+            "collision_model":"oriented_primitive_shapes_humanoid_controller",
+            "humanoid_state":self.simulator.as_ref().map(|s| s.humanoid_state()),
+            "state_transitions":self.state_sequence,
             "server_acceptance_confirmed":false,
             "movement_cursor":self.cursor,
             "rejected_intents":self.rejected_intents,
@@ -3133,6 +3149,33 @@ mod tests {
             ]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn jump_and_landing_states_reach_the_sent_frames_and_feedback_in_order() {
+        let world = received_world(7.0);
+        let parents = test_parents();
+        let mut prediction = LocalPrediction::default();
+        let jump = [serde_json::json!({"sequence":1,"kind":"Jump","instance_id":"1:5",
+            "jump_settings":{"JumpPower":50}})];
+        prediction.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.0).unwrap();
+        let mut wire = Vec::new();
+        for tick in 1..=90 {
+            let now = 1.0 + tick as f64 / 60.0;
+            let intents: &[serde_json::Value] = if tick == 20 { &jump } else { &[] };
+            let frame = prediction.advance(&world.view(), &parents, "1:2", 42, 7, true, intents, now).unwrap().unwrap();
+            if wire.last() != Some(&frame.wire_humanoid_state()) {
+                wire.push(frame.wire_humanoid_state());
+            }
+        }
+        // Standing, then the jump: Jumping and Landed each last one 240 Hz step, yet
+        // the sent frames report both, in order.
+        assert_eq!(wire, vec![8, 3, 5, 7, 8]);
+        let feedback = prediction.feedback().unwrap();
+        let states: Vec<u64> = feedback["state_transitions"].as_array().unwrap().iter()
+            .map(|row| row[1].as_u64().unwrap()).collect();
+        assert_eq!(states, vec![3, 5, 7, 8]);
+        assert_eq!(feedback["state"]["value"], 8);
     }
 
     #[test]
@@ -4318,8 +4361,6 @@ mod tests {
         let uncached_initial = received_snapshot(&view, &parents, "1:2", 42, 7, true, 1.0).unwrap();
         assert!(uncached_initial.surfaces.len() > NEARBY_COLLIDER_THRESHOLD);
         let mut uncached_sim = LivePhysicsSimulator::from_received(uncached_initial).unwrap();
-        // Force uncached_sim to evaluate against all colliders without windowing by comparison:
-        let full_surfaces = uncached_sim.surfaces.as_ref().to_vec();
 
         let mut prediction = LocalPrediction::default();
         let move_intent = [serde_json::json!({
@@ -4340,6 +4381,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(first_cached.position, first_ref.position);
+        let cached_sim = prediction.simulator.as_ref().unwrap();
+        uncached_sim.set_humanoid_shape(cached_sim.leg_height, cached_sim.max_slope_angle);
         assert_eq!(prediction.collider_builds, 1);
         let initial_arc = Arc::clone(&prediction.geometry);
         assert!(Arc::ptr_eq(
@@ -4347,27 +4390,22 @@ mod tests {
             &prediction.simulator.as_ref().unwrap().surfaces
         ));
 
-        // Step across >120 60Hz ticks (crossing local spatial windows) with unchanged world sequence.
-        let mut stepper_ref = PhysicsStepper::new(196.2, 512.0, 1.0 / 240.0, 64).unwrap();
-        let mut state_ref = uncached_sim.state;
+        // Step across >120 60Hz ticks (crossing grid cells) with unchanged world sequence:
+        // the cached geometry gives exactly the uncached simulator's motion.
         for tick in 1..=120_u32 {
             let now = 1.0 + (tick as f64) / 60.0;
             let cached_frame = prediction
                 .advance(&view, &parents, "1:2", 42, 7, true, &[], now)
                 .unwrap()
                 .unwrap();
-            let dir = crate::movement_math::horizontal_input([1.0, 0.0, 0.25]);
-            state_ref.velocity[0] = dir[0] * 16.0;
-            state_ref.velocity[2] = dir[2] * 16.0;
-            let prev = 1.0 + ((tick - 1) as f64) / 60.0;
-            let report = stepper_ref
-                .step(&mut state_ref, (now - prev).min(MAX_DELTA_SECONDS), &full_surfaces)
+            let reference = uncached_sim
+                .advance_with_policy(now, MovementIntent { direction: [1.0, 0.0, 0.25] }, true)
                 .unwrap();
-            assert_eq!(cached_frame.position, state_ref.center);
-            assert_eq!(cached_frame.velocity, state_ref.velocity);
-            assert_eq!(cached_frame.grounded, state_ref.grounded);
-            assert_eq!(cached_frame.fixed_steps, report.fixed_steps);
-            assert_eq!(cached_frame.ground_contacts, report.contacts);
+            assert_eq!(cached_frame.position, reference.position);
+            assert_eq!(cached_frame.velocity, reference.velocity);
+            assert_eq!(cached_frame.grounded, reference.grounded);
+            assert_eq!(cached_frame.fixed_steps, reference.fixed_steps);
+            assert_eq!(cached_frame.ground_contacts, reference.ground_contacts);
         }
         assert_eq!(prediction.collider_builds, 1);
         assert!(Arc::ptr_eq(

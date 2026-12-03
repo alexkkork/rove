@@ -39,6 +39,8 @@ pub mod join_cli;
 pub mod join_coordinator;
 mod character_children;
 pub mod live_physics;
+pub(crate) mod collision_world;
+pub(crate) mod humanoid_motion;
 mod live_ping;
 pub mod live_runtime;
 pub mod live_session;

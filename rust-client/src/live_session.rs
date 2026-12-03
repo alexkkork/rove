@@ -3079,7 +3079,12 @@ fn worker(
                 if let Err(error)=result {failure=Some(error);let _=outgoing.send(Effect::Failed(error));break;}
             }
             if let Ok(mut output) = physics_output.lock() {
-                if let Some(frame) = frame {
+                if let Some(mut frame) = frame {
+                    // A one-step Humanoid state not yet sent stays on the newer frame.
+                    if frame.passed_state.is_none() {
+                        frame.passed_state = output.latest.as_ref().and_then(|(old, _)| old.passed_state)
+                            .filter(|state| *state != frame.humanoid_state);
+                    }
                     output.coalesced += u64::from(output.latest.is_some());
                     output.produced += 1;
                     output.latest = Some((frame, Instant::now()));
@@ -3649,12 +3654,12 @@ pub fn run_with_options(
                                 physics_stale_frames+=1;
                             } else {
                                 physics_sequence=physics_sequence.checked_add(1).ok_or("physics-sequence-overflow")?;
-                                let payload=physics_sender::encode_root_frame_with_rotation(frame.binding.root_part_id,
+                                let payload=physics_sender::encode_root_frame_with_state(frame.binding.root_part_id,
                                     // Stamped with the frame's own time, as Roblox does, so
                                     // tick-loop jitter does not shift the pose in time.
                                     clock.physics_milliseconds_ago(u64::try_from(produced_at.elapsed().as_nanos()).unwrap_or(u64::MAX))
                                         .map_err(|_| "physics-clock-unavailable")?,
-                                    physics_sequence,frame.position,frame.rotation,frame.velocity,frame.grounded)?;
+                                    physics_sequence,frame.position,frame.rotation,frame.velocity,frame.wire_humanoid_state())?;
                                 if !physics_announced {
                                     let announcement=control_open(physics_sender::APPLICATION,physics_sender::CHANNEL,physics_sender::WIRE_ID)
                                         .map_err(|_| "physics-channel-invalid")?;

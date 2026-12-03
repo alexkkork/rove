@@ -763,7 +763,7 @@ fn physics_feedback_replicates_state_and_move_direction_and_takeoff_clears_jump(
     assert_eq!(world::get_property(&world, "hum", "Jump").unwrap(), json!(false));
     let rows: Vec<serde_json::Value> = world.borrow().effects["remote_server_events"].as_array().unwrap()
         .iter().filter(|r| r.get("property").is_some()).cloned().collect();
-    let value = |p: &str| rows.iter().find(|r| r["property"] == p).map(|r| r["value"].clone());
+    let value = |p: &str| rows.iter().rev().find(|r| r["property"] == p).map(|r| r["value"].clone());
     assert_eq!(value("NetworkHumanoidState"), Some(json!(3)));
     assert_eq!(value("JumpReplicate"), Some(json!(false)));
     assert_eq!(value("MoveDirectionInternal"), Some(json!({"$vector3":[0.0,0.0,-1.0]})));
@@ -810,4 +810,36 @@ fn real_move_input_ends_a_move_to_for_move_direction() {
         h:MoveTo(Vector3.new(0, 0, -50))
         h:Move(Vector3.new(0, 0, 1)) assert(h.MoveDirection == Vector3.new(0, 0, 1))
         h:Move(Vector3.zero) assert(h.MoveDirection == Vector3.zero)").exec().unwrap();
+}
+
+#[test]
+fn physics_feedback_applies_every_state_transition_in_order_once() {
+    let lua = Lua::new();
+    let world = fixture();
+    let sched = std::rc::Rc::new(std::cell::RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &sched).unwrap();
+    signals::install(&lua, &world).unwrap();
+    world::install(&lua, &world).unwrap();
+    numeric::install(&lua).unwrap();
+    enums::install(&lua).unwrap();
+    cframe::install(&lua).unwrap();
+    install(&lua, &world).unwrap();
+    let pump = || { super::super::scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_secs(1)); };
+    lua.load("_G.seen = {}; local h=game:GetService('Players'):FindFirstChild('LocalPlayer').Character:FindFirstChildOfClass('Humanoid'); \
+        h.StateChanged:Connect(function(o, n) table.insert(_G.seen, o.Name .. '>' .. n.Name) end)").exec().unwrap();
+    let feedback = |state: i32, name: &str, rows: serde_json::Value| json!({"humanoid_id":"hum","state":{"name":name,"value":state},
+        "state_transitions":rows});
+    super::apply_physics_feedback(&lua, &world, &feedback(8, "Running", json!([]))).unwrap();
+    pump();
+    // One coalesced feedback frame passed through Jumping, Freefall, Landed and Running.
+    super::apply_physics_feedback(&lua, &world, &feedback(8, "Running", json!([[1,3],[2,5],[3,7],[4,8]]))).unwrap();
+    // The next frame repeats the recent log: nothing fires twice.
+    super::apply_physics_feedback(&lua, &world, &feedback(8, "Running", json!([[1,3],[2,5],[3,7],[4,8]]))).unwrap();
+    pump();
+    let seen: Vec<String> = lua.load("return _G.seen").eval::<mlua::Table>().unwrap().sequence_values::<String>().map(|v| v.unwrap()).collect();
+    let tail: Vec<&str> = seen.iter().map(String::as_str).skip_while(|s| *s != "Running>Jumping").collect();
+    assert_eq!(tail, ["Running>Jumping", "Jumping>Freefall", "Freefall>Landed", "Landed>Running"]);
+    let states: Vec<serde_json::Value> = world.borrow().effects["remote_server_events"].as_array().unwrap()
+        .iter().filter(|r| r["property"] == "NetworkHumanoidState").map(|r| r["value"].clone()).collect();
+    assert_eq!(&states[states.len() - 4..], &[json!(3), json!(5), json!(7), json!(8)]);
 }

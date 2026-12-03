@@ -7,6 +7,9 @@ struct Observation<'a> {
     old_speed: Option<f64>,
     state: Option<i32>,
     old_state: Option<i32>,
+    /// State changes not yet applied, oldest first, ending in `state`.
+    path: Vec<i32>,
+    path_cursor: Option<u64>,
     motion: Option<(&'a str, Json)>,
     move_input: Option<([f64; 3], u64)>,
     move_to_finished: Vec<(u64, bool)>,
@@ -71,7 +74,33 @@ fn prepare<'a>(ctx: &WorldRef, feedback: &'a Json) -> mlua::Result<Option<Observ
     // A seated humanoid stays Seated while the simulation reports it standing
     // or falling in place (Humanoid.Sit is the client's own state).
     let seated = property(ctx, id, "Sit").ok().and_then(|v| v.as_bool()).unwrap_or(false);
-    let state = state.map(|state| if seated && matches!(state, 5 | 8) { 13 } else { state });
+    let seat = |state: i32| if seated && matches!(state, 5 | 7 | 8) { 13 } else { state };
+    let state = state.map(seat);
+    // The simulation's numbered state changes since the last applied one, so a
+    // short state (Jumping, Landed) is not lost when feedback frames coalesce.
+    let mut path = Vec::new();
+    let mut path_cursor = None;
+    if let (Some(rows), Some(last)) = (feedback.get("state_transitions"), state) {
+        let rows = rows.as_array().filter(|rows| rows.len() <= 64)
+            .ok_or_else(|| err("invalid physics state transitions"))?;
+        let cursor = ctx.borrow().nodes.get(id)
+            .and_then(|n| n.local_overrides.get("__HumanoidStateSequence"))
+            .and_then(Json::as_u64).unwrap_or(0);
+        let mut previous = 0;
+        for row in rows {
+            let sequence = row[0].as_u64().filter(|n| *n > previous)
+                .ok_or_else(|| err("physics state transitions must be ordered"))?;
+            let value = humanoid_state::decode(&row[1])?;
+            previous = sequence;
+            if sequence > cursor {
+                path.push(seat(value));
+                path_cursor = Some(sequence);
+            }
+        }
+        if path.last() != Some(&last) {
+            path.push(last);
+        }
+    }
     let old_state = if state.is_some() {
         humanoid_state::observed(ctx, id)?
     } else {
@@ -146,6 +175,8 @@ fn prepare<'a>(ctx: &WorldRef, feedback: &'a Json) -> mlua::Result<Option<Observ
         old_speed,
         state,
         old_state,
+        path,
+        path_cursor,
         motion,
         move_input,
         move_to_finished,
@@ -157,6 +188,9 @@ fn commit(lua: &Lua, ctx: &WorldRef, o: &Observation<'_>) -> mlua::Result<()> {
     }
     if let Some(state) = o.state {
         world::set_engine_property(ctx, o.id, "__HumanoidStateFeedback", json!(state), None)?;
+    }
+    if let Some(cursor) = o.path_cursor {
+        world::set_engine_property(ctx, o.id, "__HumanoidStateSequence", json!(cursor), None)?;
     }
     if let Some((root, velocity)) = &o.motion {
         if ctx.borrow().nodes.is_live(root) {
@@ -173,14 +207,24 @@ fn commit(lua: &Lua, ctx: &WorldRef, o: &Observation<'_>) -> mlua::Result<()> {
     // Roblox order: the state change (StateChanged, FreeFalling(false) ...)
     // first, then Running, so the Animate script ends on idle/walk after a
     // landing instead of re-entering its fall pose.
-    if let Some(state) = o.state {
-        humanoid_state::emit(lua, ctx, o.id, o.old_state, state)?;
+    // Every state change in order (StateChanged and NetworkHumanoidState each).
+    let mut previous = o.old_state;
+    let mut took_off = false;
+    let mut entered_running = false;
+    let path: &[i32] = if o.path.is_empty() { o.state.as_slice() } else { &o.path };
+    for &state in path {
+        if previous != Some(state) {
+            took_off |= state == 3;
+            entered_running = state == 8 && previous.is_some_and(|old| old != 13);
+        }
+        world::set_engine_property(ctx, o.id, "__HumanoidStateFeedback", json!(state), None)?;
+        humanoid_state::emit(lua, ctx, o.id, previous, state)?;
+        previous = Some(state);
     }
     // The jump consumes Jump: Roblox clears it when the humanoid takes off (a
     // script's `Jump = true` jumps once; the PlayerModule sets it again each
     // frame the key is held), and the client replicates the false as well.
-    if o.state == Some(3)
-        && o.old_state != Some(3)
+    if took_off
         && property(ctx, o.id, "Jump").ok().and_then(|v| v.as_bool()) == Some(true)
     {
         world::set_property(lua, ctx, o.id, "Jump", json!(false))?;
@@ -189,7 +233,7 @@ fn commit(lua: &Lua, ctx: &WorldRef, o: &Observation<'_>) -> mlua::Result<()> {
     // Running fires when the speed changes and, like Roblox, whenever the
     // humanoid enters the Running state (landing at speed 0 after a jump),
     // which is what returns the Animate script from its fall pose.
-    let entered_running = o.state == Some(8) && o.old_state.is_some_and(|old| old != 8 && old != 13);
+    let entered_running = entered_running && o.state == Some(8);
     let running_speed = o.speed.filter(|v| Some(*v) != o.old_speed).or_else(|| {
         entered_running.then(|| o.speed.or(o.old_speed).unwrap_or(0.0))
     });

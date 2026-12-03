@@ -52,6 +52,26 @@ pub fn encode_root_frame_into(
     velocity: [f64; 3],
     grounded: bool,
 ) -> Result<(), &'static str> {
+    // Running / Freefall.
+    encode_root_frame_state_into(output, root, timestamp_ms, sequence, position, orientation, velocity, if grounded { 8 } else { 5 })
+}
+
+/// As `encode_root_frame_into`, with the Humanoid state (HumanoidStateType value)
+/// the frame reports. The server takes the character's state from these frames.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_root_frame_state_into(
+    output: &mut Vec<u8>,
+    root: u64,
+    timestamp_ms: u64,
+    sequence: u64,
+    position: [f64; 3],
+    orientation: [f64; 9],
+    velocity: [f64; 3],
+    humanoid_state: u8,
+) -> Result<(), &'static str> {
+    if humanoid_state > 18 {
+        return Err("physics-humanoid-state-invalid");
+    }
     output.clear();
     let packed_rotation = if orientation == IDENTITY {
         None
@@ -73,7 +93,7 @@ pub fn encode_root_frame_into(
     output.push(0x85);
     reference(output, scope, root as u32)?;
     output.extend_from_slice(&[0, 1]); // No cached block; current body present.
-    output.push(if grounded { 8 } else { 5 }); // Running / Freefall.
+    output.push(humanoid_state);
     output.push(0); // Empty motor block for the supported own-root branch.
     output.push(if packed_rotation.is_some() { 0 } else { 1 });
     output.extend_from_slice(&pos);
@@ -119,6 +139,21 @@ pub fn encode_root_frame_with_rotation(
         velocity,
         grounded,
     )?;
+    Ok(output)
+}
+
+/// A root frame reporting the given Humanoid state.
+pub fn encode_root_frame_with_state(
+    root: u64,
+    timestamp_ms: u64,
+    sequence: u64,
+    position: [f64; 3],
+    orientation: [f64; 9],
+    velocity: [f64; 3],
+    humanoid_state: u8,
+) -> Result<Vec<u8>, &'static str> {
+    let mut output = Vec::new();
+    encode_root_frame_state_into(&mut output, root, timestamp_ms, sequence, position, orientation, velocity, humanoid_state)?;
     Ok(output)
 }
 
@@ -254,6 +289,15 @@ mod tests {
         let airborne = encode_root_frame(root, 1, 1, [1.0, 2.0, 3.0], [0.0; 3], false).unwrap();
         assert_eq!(airborne[25], 5, "Freefall");
         assert!(encode_root_frame(root, 1, 0, [0.0; 3], [0.0; 3], true).is_err());
+        // The frame carries the Humanoid's actual state (Jumping, Landed, Climbing ...).
+        for state in [3u8, 7, 12, 13, 15] {
+            let frame = encode_root_frame_with_state(root, 1, 1, [1.0, 2.0, 3.0], IDENTITY, [0.0; 3], state).unwrap();
+            assert_eq!(frame[25], state);
+            let mut grounded = frame.clone();
+            grounded[25] = 8;
+            assert_eq!(grounded, encode_root_frame(root, 1, 1, [1.0, 2.0, 3.0], [0.0; 3], true).unwrap());
+        }
+        assert!(encode_root_frame_with_state(root, 1, 1, [0.0; 3], IDENTITY, [0.0; 3], 0x20).is_err());
     }
 
     #[test]

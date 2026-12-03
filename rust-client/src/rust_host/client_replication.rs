@@ -71,12 +71,19 @@ fn queue(ctx: &WorldRef, humanoid: &str, property: &str, value: Json) {
     let mut world = ctx.borrow_mut();
     let rows = world.effects.entry(QUEUE).or_insert_with(|| Json::Array(vec![]));
     let Json::Array(rows) = rows else { return };
+    // Every Humanoid state change is sent, in order (a frame can pass through
+    // a short state such as Jumping or Landed); other properties send only
+    // their newest value.
+    let keep_each = property == "NetworkHumanoidState";
     if let Some(row) = rows
         .iter_mut()
+        .rev()
         .find(|row| row["property"] == property && row["node"] == humanoid)
     {
-        row["value"] = value;
-        return;
+        if !keep_each || row["value"] == value {
+            row["value"] = value;
+            return;
+        }
     }
     if rows.len() >= QUEUE_ROWS {
         return;
@@ -257,7 +264,7 @@ mod tests {
     }
 
     #[test]
-    fn local_humanoid_changes_queue_one_row_per_property() {
+    fn local_humanoid_changes_queue_one_row_per_property_but_every_state() {
         let (_lua, ctx) = world();
         move_direction(&ctx, "hum", &json!({"$vector3":[1.0,0.0,0.0]}));
         state(&ctx, "hum", 3);
@@ -267,14 +274,18 @@ mod tests {
         sit(&ctx, "hum", true);
         // Another player's Humanoid is never sent.
         state(&ctx, "other_hum", 8);
+        state(&ctx, "hum", 5);
         let queued = rows(&ctx);
-        assert_eq!(queued.len(), 4);
+        assert_eq!(queued.len(), 5);
         assert_eq!(queued[0], json!({"node":"hum","property":"MoveDirectionInternal","value":{"$vector3":[0.0,0.0,-1.0]},"best_effort":true}));
+        // Jumping then Freefall within one tick: both reach the server, in order.
         assert_eq!(queued[1]["property"], "NetworkHumanoidState");
-        assert_eq!(queued[1]["value"], 5);
-        assert_eq!(queued[2]["property"], "JumpReplicate");
-        assert_eq!(queued[2]["value"], true);
-        assert_eq!(queued[3]["property"], "Sit");
+        assert_eq!(queued[1]["value"], 3);
+        assert_eq!(queued[2]["property"], "NetworkHumanoidState");
+        assert_eq!(queued[2]["value"], 5);
+        assert_eq!(queued[3]["property"], "JumpReplicate");
+        assert_eq!(queued[3]["value"], true);
+        assert_eq!(queued[4]["property"], "Sit");
     }
 
     #[test]

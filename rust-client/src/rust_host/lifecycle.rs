@@ -1785,6 +1785,7 @@ fn mirror_children(
     state: &Rc<RefCell<Lifecycle>>,
     source: Option<String>,
     target: Option<String>,
+    respect_archivable: bool,
 ) -> Result<()> {
     let (Some(source), Some(target)) = (source, target) else {
         return Ok(());
@@ -1800,7 +1801,7 @@ fn mirror_children(
         if find_named_child(ctx, &target, &name).is_some() {
             continue;
         }
-        match world::clone_instance(lua, ctx, &child) {
+        match world::clone_instance_tree(lua, ctx, &child, respect_archivable) {
             Ok(Value::UserData(clone)) => {
                 let clone_value = Value::UserData(clone);
                 let clone_id = world::instance_id(&clone_value)
@@ -1955,7 +1956,15 @@ fn prepare_templates(lua: &Lua, ctx: &WorldRef, state: &Rc<RefCell<Lifecycle>>) 
     let starter_character = starter_player
         .as_ref()
         .and_then(|id| find_named_child(ctx, id, "StarterCharacterScripts"));
-    mirror_children(lua, ctx, state, starter_scripts, player_scripts.clone())?;
+    // StarterPlayerScripts is copied whole, Archivable or not: the server
+    // installs the default PlayerModule and PlayerScriptsLoader there with
+    // Archivable false and merges a game's forked modules into that tree.
+    // Live MM2: its forked CameraModule (Archivable, with a ScriptGuid) sits
+    // in the non-archivable PlayerModule and returns the CameraModule object,
+    // which its MouseLockLoader indexes (`cameras.activeMouseLockController`).
+    // Skipping non-archivable children replaced that tree with the pinned
+    // builtin copy (whose CameraModule returns {}) and broke such games.
+    mirror_children(lua, ctx, state, starter_scripts, player_scripts.clone(), false)?;
     // Roblox docs: StarterPlayerScripts is copied into PlayerScripts by the client when
     // the player joins, but StarterGui, StarterPack and StarterCharacterScripts are
     // copied when the character spawns, by the server, which replicates the copies.
@@ -1964,9 +1973,9 @@ fn prepare_templates(lua: &Lua, ctx: &WorldRef, state: &Rc<RefCell<Lifecycle>>) 
     // twice; a real client starts with an empty PlayerGui until the server fills it.
     let server_player = ctx.borrow().nodes.server_owned(&player) == Some(true);
     if !server_player {
-        mirror_children(lua, ctx, state, starter_character, character)?;
-        mirror_children(lua, ctx, state, starter_gui, player_gui)?;
-        mirror_children(lua, ctx, state, starter_pack, backpack)?;
+        mirror_children(lua, ctx, state, starter_character, character, true)?;
+        mirror_children(lua, ctx, state, starter_gui, player_gui, true)?;
+        mirror_children(lua, ctx, state, starter_pack, backpack, true)?;
     }
     if let Some(target) = player_scripts {
         install_builtins(lua, ctx, state, &target)?;

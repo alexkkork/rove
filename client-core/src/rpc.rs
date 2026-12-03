@@ -280,7 +280,11 @@ fn typed_signal_value(
             let bytes = text_or_bytes(value, "Expected remote string")?;
             string_bytes(&bytes)
         }
-        8 | 33 => {
+        8 => {
+            let bytes = text_or_bytes(value, "Expected remote string")?;
+            string_bytes(&bytes)
+        }
+        33 => {
             let bytes = text_or_bytes(value, "Expected remote string")?;
             compressed_content_id(schema, &bytes)
         }

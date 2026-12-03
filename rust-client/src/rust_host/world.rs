@@ -6531,12 +6531,23 @@ fn remap_clone_refs(
 }
 
 pub fn clone_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Result<Value> {
+    clone_instance_tree(lua, ctx, root_id, true)
+}
+
+/// Clone a subtree; `respect_archivable` false also copies non-Archivable
+/// instances (the engine's StarterPlayerScripts -> PlayerScripts copy).
+pub fn clone_instance_tree(
+    lua: &Lua,
+    ctx: &WorldRef,
+    root_id: &str,
+    respect_archivable: bool,
+) -> mlua::Result<Value> {
     if !ctx.borrow().nodes.contains_key(root_id) {
         return Err(mlua::Error::RuntimeError(
             "instance is not in this world".into(),
         ));
     }
-    if !is_archivable(ctx, root_id)? {
+    if respect_archivable && !is_archivable(ctx, root_id)? {
         return Ok(Value::Nil);
     }
     let mut selected = Vec::new();
@@ -6546,7 +6557,7 @@ pub fn clone_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Result<
         if !seen.insert(id.clone()) {
             continue;
         }
-        if !is_archivable(ctx, &id)? {
+        if respect_archivable && !is_archivable(ctx, &id)? {
             continue;
         }
         let kids = children(ctx, &id);
