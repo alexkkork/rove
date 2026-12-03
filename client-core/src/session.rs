@@ -241,6 +241,7 @@ impl From<JournalError> for SessionError {
 pub struct SessionCore {
     decoder: Option<ReplicationDecoder>,
     instance_state: crate::instance_state::Receiver,
+    legacy_pv: bool,
     world: Option<WorldStore>,
     journal: ReplayJournal<SessionRecord>,
     max_records: usize,
@@ -269,6 +270,7 @@ impl SessionCore {
                 }
                 receiver
             },
+            legacy_pv: false,
             world: None,
             journal: ReplayJournal::with_limits(max_records, max_bytes)?,
             max_records,
@@ -299,6 +301,7 @@ impl SessionCore {
         let journal = ReplayJournal::with_limits(self.max_records, self.max_bytes)?;
         if let Some(decoder) = self.decoder.as_mut() {
             decoder.reset_state();
+            decoder.set_adaptive_pv(!self.legacy_pv);
         }
         self.world = None;
         self.instance_state.reset();
@@ -323,7 +326,9 @@ impl SessionCore {
         max_bytes: usize,
     ) -> Result<Self, JournalError> {
         let mut session = Self::with_limits(max_records, max_bytes)?;
-        session.decoder = Some(ReplicationDecoder::new(schema));
+        let mut decoder = ReplicationDecoder::new(schema);
+        decoder.set_adaptive_pv(!session.legacy_pv);
+        session.decoder = Some(decoder);
         Ok(session)
     }
 
@@ -354,7 +359,9 @@ impl SessionCore {
             .map_err(|error| SessionError::InvalidSchema(error.to_string()))?;
         let classes = schema.classes.len();
         let properties = schema.properties.len();
-        self.decoder = Some(ReplicationDecoder::new(schema));
+        let mut decoder = ReplicationDecoder::new(schema);
+        decoder.set_adaptive_pv(!self.legacy_pv);
+        self.decoder = Some(decoder);
         Ok(IngestOutcome::SchemaInstalled {
             classes,
             properties,
@@ -419,7 +426,11 @@ impl SessionCore {
     }
 
     pub fn set_instance_state_legacy_pv(&mut self, enabled: bool) {
+        self.legacy_pv = enabled;
         self.instance_state.configure(enabled);
+        if let Some(decoder) = self.decoder.as_mut() {
+            decoder.set_adaptive_pv(!enabled);
+        }
     }
 
     pub fn instance_state_report(&self) -> Value {
@@ -1257,5 +1268,119 @@ mod tests {
         session.reset().unwrap();
         assert!(!session.schema_installed());
         assert_eq!(session.committed_packets(), 0);
+    }
+
+    fn adaptive_pv_schema_packet() -> Vec<u8> {
+        let mut expanded = Vec::new();
+        append_varuint(3, &mut expanded); // version
+        expanded.extend_from_slice(&0u64.to_le_bytes()); // flags
+        append_varuint(0, &mut expanded); // enums
+        append_varuint(1, &mut expanded); // class_count
+        append_varuint(1, &mut expanded); // expected_properties
+        append_varuint(0, &mut expanded); // expected_events
+        append_varuint(4, &mut expanded);
+        expanded.extend_from_slice(b"Part");
+        append_varuint(1, &mut expanded); // properties on Part
+        append_varuint(13, &mut expanded);
+        expanded.extend_from_slice(b"ReplicationPV");
+        expanded.push(57); // PropertyType 57 = ReplicationPV
+        expanded.extend_from_slice(&0u16.to_le_bytes()); // unknown_u16
+        append_varuint(0, &mut expanded); // events on Part
+
+        let compressed = zstd::encode_all(expanded.as_slice(), 0).unwrap();
+        let mut packet = vec![PACKET_SCHEMA];
+        packet.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        packet.extend_from_slice(&(expanded.len() as u32).to_le_bytes());
+        packet.extend_from_slice(&compressed);
+        packet
+    }
+
+    fn adaptive_pv_create_packet(peer_id: u32) -> Vec<u8> {
+        let mut bytes = vec![131, 2, 1];
+        bytes.extend_from_slice(&peer_id.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // Part
+        bytes.push(0); // ReplicationPV
+        bytes.push(0x61); // 1-byte AdaptivePV frame
+        bytes.extend_from_slice(&[255, 255, 0, 0]);
+        bytes
+    }
+
+    #[test]
+    fn adaptive_pv_in_replication_data_respects_legacy_pv_across_schema_and_reset() {
+        let schema_pkt = adaptive_pv_schema_packet();
+        let adaptive_pkt = adaptive_pv_create_packet(7);
+
+        // 1. Default SessionCore matches Receiver::default() (legacy_pv = false -> adaptive_pv = true).
+        let mut default_session = SessionCore::with_limits(16, 4 * 1024 * 1024).unwrap();
+        default_session.ingest(&schema_pkt).unwrap();
+        assert!(default_session.decoder.as_ref().unwrap().adaptive_pv);
+        default_session.ingest(&empty_globals()).unwrap();
+        default_session.ingest(&adaptive_pkt).unwrap();
+        let pv = default_session
+            .world_view()
+            .unwrap()
+            .read_only_node("1:7")
+            .unwrap()
+            .property("ReplicationPV")
+            .unwrap();
+        assert_eq!(pv["wire_format"], "adaptive_pv");
+
+        // 2. Calling set_instance_state_legacy_pv(false) before ingest(schema) enables AdaptivePV.
+        let mut configured_before_schema =
+            SessionCore::with_limits(16, 4 * 1024 * 1024).unwrap();
+        configured_before_schema.set_instance_state_legacy_pv(false);
+        configured_before_schema.ingest(&schema_pkt).unwrap();
+        assert!(configured_before_schema.decoder.as_ref().unwrap().adaptive_pv);
+        configured_before_schema.ingest(&empty_globals()).unwrap();
+        configured_before_schema.ingest(&adaptive_pkt).unwrap();
+
+        // 3. Toggling set_instance_state_legacy_pv after ingest(schema) updates the live decoder.
+        configured_before_schema.set_instance_state_legacy_pv(true);
+        assert!(!configured_before_schema.decoder.as_ref().unwrap().adaptive_pv);
+        assert!(
+            configured_before_schema
+                .ingest(&adaptive_pv_create_packet(8))
+                .is_err(),
+            "1-byte AdaptivePV payload must not decode as LegacyPV"
+        );
+        configured_before_schema.set_instance_state_legacy_pv(false);
+        assert!(configured_before_schema.decoder.as_ref().unwrap().adaptive_pv);
+        configured_before_schema
+            .ingest(&adaptive_pv_create_packet(8))
+            .unwrap();
+
+        // 4. reset_world() preserves !legacy_pv on the decoder.
+        configured_before_schema.reset_world().unwrap();
+        assert!(configured_before_schema.decoder.as_ref().unwrap().adaptive_pv);
+        configured_before_schema.ingest(&empty_globals()).unwrap();
+        configured_before_schema.ingest(&adaptive_pkt).unwrap();
+
+        // 5. reset() preserves legacy_pv so re-ingesting schema restores the configured PV mode.
+        configured_before_schema.set_instance_state_legacy_pv(true);
+        configured_before_schema.reset().unwrap();
+        configured_before_schema.ingest(&schema_pkt).unwrap();
+        assert!(!configured_before_schema.decoder.as_ref().unwrap().adaptive_pv);
+
+        // 6. SessionCore::with_schema propagates !legacy_pv and supports set_instance_state_legacy_pv(false).
+        let parsed_schema = parse_schema(&schema_pkt).unwrap();
+        let mut with_schema_session =
+            SessionCore::with_schema(parsed_schema, 16, 4 * 1024 * 1024).unwrap();
+        assert!(with_schema_session.decoder.as_ref().unwrap().adaptive_pv);
+        with_schema_session.set_instance_state_legacy_pv(true);
+        assert!(!with_schema_session.decoder.as_ref().unwrap().adaptive_pv);
+        with_schema_session.set_instance_state_legacy_pv(false);
+        assert!(with_schema_session.decoder.as_ref().unwrap().adaptive_pv);
+        with_schema_session.ingest(&empty_globals()).unwrap();
+        with_schema_session.ingest(&adaptive_pkt).unwrap();
+        assert_eq!(
+            with_schema_session
+                .world_view()
+                .unwrap()
+                .read_only_node("1:7")
+                .unwrap()
+                .property("ReplicationPV")
+                .unwrap()["wire_format"],
+            "adaptive_pv"
+        );
     }
 }
