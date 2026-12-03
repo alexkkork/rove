@@ -326,7 +326,7 @@ export function applyAppearance(settings: Settings) {
 
 export function accountLabel(a: Account | undefined | null): string {
   if (!a) return "unknown";
-  return a.alias || a.display_name || a.name;
+  return a.alias || a.display_name || a.name || (a.user_id ? `user ${a.user_id}` : `account ${a.id}`);
 }
 
 export const live = (i: Instance) => !i.ended_at;

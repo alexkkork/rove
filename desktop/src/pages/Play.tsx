@@ -11,6 +11,7 @@ import type { Account, Friend, GameCard, GameRef, Presence, PrivateServerLink, S
 import { FriendsPanel, PrivateServerPanel } from "./PlayExtras";
 import { tourEmit } from "../tour/bus";
 import { modKey } from "../lib/platform";
+import { type OwnerPick, OwnerLaunchPicker } from "./OwnerLaunch";
 
 interface Follow {
   user_id: number;
@@ -33,6 +34,9 @@ export function Play() {
   const toast = useStore((s) => s.toast);
   const go = useStore((s) => s.go);
   const batch = useStore((s) => s.batch);
+  // Owner vault (rovesource /play): the server resolves who launches.
+  const owner = useStore((s) => !!s.info?.web?.owner);
+  const [ownerPick, setOwnerPick] = useState<OwnerPick | null>(null);
 
   const [text, setText] = useState("");
   const detected = useMemo(() => detect(text), [text]);
@@ -131,18 +135,20 @@ export function Play() {
 
   const usable = accounts.filter((a) => a.status !== "expired");
   const groups = [...new Set(usable.map((a) => a.group).filter(Boolean))];
-  const ready = (!!game || !!privateLink) && picked.length > 0 && (mode !== "job" || /^[0-9a-f-]{36}$/i.test(jobId));
+  const pickedCount = owner ? ownerPick?.count ?? 0 : picked.length;
+  const ready = (!!game || !!privateLink) && pickedCount > 0 && (mode !== "job" || /^[0-9a-f-]{36}$/i.test(jobId));
   const busy = !!batch && !batch.done;
   useEffect(() => {
-    tourEmit({ type: "play-state", game: !!game || !!privateLink, accounts: picked.length, ready });
-  }, [game, privateLink, picked.length, ready]);
+    tourEmit({ type: "play-state", game: !!game || !!privateLink, accounts: pickedCount, ready });
+  }, [game, privateLink, pickedCount, ready]);
 
   const doLaunch = async () => {
     if (!ready) return;
     // launch in list order, whatever order they were ticked in
     const order = new Map(usable.map((a, i) => [a.id, i]));
     const ok = await launch({
-      accounts: [...picked].sort((a, b) => (order.get(a) ?? 1e9) - (order.get(b) ?? 1e9)),
+      accounts: owner ? [] : [...picked].sort((a, b) => (order.get(a) ?? 1e9) - (order.get(b) ?? 1e9)),
+      ...(owner && ownerPick ? { selection: ownerPick.selection } : {}),
       sandbox: 0,
       target: privateLink
         ? { private_link: privateLink, game_name: game?.name ?? "Private server" }
@@ -153,7 +159,7 @@ export function Play() {
     });
     if (ok) {
       tourEmit({ type: "launched", sandbox: false });
-      toast("ok", `Launching ${picked.length} client${picked.length > 1 ? "s" : ""}`, privateLink ? "Private server" : game?.name);
+      toast("ok", `Launching ${pickedCount} client${pickedCount > 1 ? "s" : ""}`, privateLink ? "Private server" : game?.name);
       go("home");
     }
   };
@@ -334,7 +340,7 @@ export function Play() {
 
         <aside className="card launch-panel" data-tour="launch-panel">
           <div className="lp-scroll">
-          <div className="lp-section">
+          {owner ? <OwnerLaunchPicker onChange={setOwnerPick} /> : <div className="lp-section">
             <div className="lp-head">
               <span className="label">accounts</span>
               <span className="row" style={{ gap: 4 }}>
@@ -375,7 +381,7 @@ export function Play() {
                 );
               })}
             </div>
-          </div>
+          </div>}
           <div className="lp-section">
             <div className="lp-head"><span className="label">server</span></div>
             <Segmented<ServerMode> value={mode} onChange={setMode} options={[
@@ -398,13 +404,13 @@ export function Play() {
             <div className="opt col"><span>Luau memory <b className="mono">{opts.lua_memory_mib} MB</b></span><Range value={opts.lua_memory_mib} min={8} max={512} step={8} onChange={(v) => setOpts({ ...opts, lua_memory_mib: v })} /></div>
             <div className="opt"><span>Stay until I leave<small>no timer, leaves only when you say</small></span><Switch on={opts.endless} onChange={(v) => setOpts({ ...opts, endless: v })} /></div>
             {!opts.endless && (<div className="opt col"><span>Session <b className="mono">{opts.minutes} min</b></span><Range value={opts.minutes} min={1} max={60} onChange={(v) => setOpts({ ...opts, minutes: v })} /></div>)}
-            {picked.length > 1 && <div className="opt col"><span>Stagger <b className="mono">{opts.stagger} s</b></span><Range value={opts.stagger} min={0} max={30} onChange={(v) => setOpts({ ...opts, stagger: v })} /></div>}
+            {pickedCount > 1 && <div className="opt col"><span>Stagger <b className="mono">{opts.stagger} s</b></span><Range value={opts.stagger} min={0} max={30} onChange={(v) => setOpts({ ...opts, stagger: v })} /></div>}
           </div>
           </div>
           <div className="lp-foot">
             <button className="btn primary lg launch-btn" disabled={!ready || busy} onClick={doLaunch}>
               <Icon name="play" size={14} />
-              {busy ? "launching…" : picked.length > 1 ? `launch ${picked.length} clients` : "launch"}
+              {busy ? "launching…" : pickedCount > 1 ? `launch ${pickedCount.toLocaleString()} clients` : "launch"}
               <span className="k">⌘↵</span>
             </button>
             {busy && batch && (

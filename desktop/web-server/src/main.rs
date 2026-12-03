@@ -13,6 +13,9 @@
 
 #[path = "../../src-tauri/src/files.rs"]
 mod files;
+mod owner;
+mod owner_check;
+mod owner_rpc;
 mod reports;
 #[path = "../../src-tauri/src/instances.rs"]
 mod instances;
@@ -74,6 +77,11 @@ struct Config {
     /// running while every new visitor gets this version.
     /// ROVE_PEER, comma-separated, e.g. http://127.0.0.1:8798,http://127.0.0.1:8790.
     peers: Vec<String>,
+    /// ROVE_WEB_OWNER_VAULT: a private, single-owner rove-web
+    /// (rovesource /play). Accounts, settings, scripts, files and games live
+    /// on this machine in this directory, in one owner profile and one
+    /// session that never expires. Off (unset) on play.rove.wtf.
+    owner_vault: Option<PathBuf>,
 }
 
 fn env_num(name: &str, default: usize) -> usize {
@@ -112,6 +120,7 @@ impl Config {
                 .map(|p| p.trim().trim_end_matches('/').to_owned())
                 .filter(|p| p.starts_with("http://127.0.0.1:"))
                 .collect(),
+            owner_vault: std::env::var_os("ROVE_WEB_OWNER_VAULT").filter(|v| !v.is_empty()).map(PathBuf::from),
         }
     }
 }
@@ -136,6 +145,8 @@ struct Session {
     /// The profile's workspace (writefile/readfile), shared by its clients.
     workspace: files::Workspace,
     seen_saved: Mutex<Instant>,
+    /// Owner mode: the on-disk vault replaces `vault`.
+    owner: Option<Arc<owner::OwnerVault>>,
 }
 
 impl Session {
@@ -212,6 +223,30 @@ fn profile_hash(key: &str) -> String {
     digest.iter().take(16).map(|b| format!("{b:02x}")).collect()
 }
 
+fn valid_key(key: Option<String>) -> Option<String> {
+    key.filter(|k| k.len() == 64 && k.chars().all(|c| c.is_ascii_hexdigit())).map(|k| k.to_ascii_lowercase())
+}
+
+fn random_key() -> String {
+    format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
+}
+
+/// Copies a profile folder (files and subfolders; links are skipped).
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    util::private_dir(to).map_err(std::io::Error::other)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let kind = e.file_type()?;
+        let dest = to.join(e.file_name());
+        if kind.is_dir() {
+            copy_tree(&e.path(), &dest)?;
+        } else if kind.is_file() {
+            std::fs::copy(e.path(), &dest)?;
+        }
+    }
+    Ok(())
+}
+
 /// Account labels the visitor set (alias, note, group, colour, favourite,
 /// order), saved in their profile by Roblox user id. Never the cookie.
 fn save_labels(s: &Session) {
@@ -260,6 +295,9 @@ struct App {
     reports: reports::Reports,
     /// Per-client-IP limit on /api/roblox/public (cache hits are free).
     public_limit: PublicLimit,
+    /// Owner mode: the vault, and the one session every tab shares.
+    owner: Option<Arc<owner::OwnerVault>>,
+    owner_session: Mutex<Option<Arc<Session>>>,
 }
 
 impl App {
@@ -278,6 +316,9 @@ impl App {
     /// `hwid_hint`: a HWID this visitor's browser kept, used only when the
     /// profile has none yet (a new profile key, but the same browser).
     fn create_session(self: &Arc<Self>, ip: IpAddr, key: Option<String>, hwid_hint: Option<String>) -> Res<(Arc<Session>, String)> {
+        if self.owner.is_some() {
+            return self.owner_session(ip, key, hwid_hint);
+        }
         {
             let sessions = self.sessions.lock().unwrap();
             if sessions.len() >= self.cfg.max_sessions {
@@ -297,16 +338,59 @@ impl App {
             }
             list.push(Instant::now());
         }
-        let id = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-        let dir = self.cfg.data_root.join(&id[..16]);
-        let dir = util::private_dir(&dir)?;
         // The visitor's saved profile: keyed by a hash of their secret key, so
         // the key itself is never stored here.
-        let key = key
-            .filter(|k| k.len() == 64 && k.chars().all(|c| c.is_ascii_hexdigit()))
-            .map(|k| k.to_ascii_lowercase())
-            .unwrap_or_else(|| format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple()));
+        let key = valid_key(key).unwrap_or_else(random_key);
         let profile = util::private_dir(&self.cfg.profile_root.join(profile_hash(&key)))?;
+        let session = self.build_session(ip, profile, &key, hwid_hint, None)?;
+        Ok((session, key))
+    }
+
+    /// Owner mode: every tab (and every device signed in to rovesource)
+    /// shares one session and one profile, kept beside the vault. It never
+    /// expires, so clients keep running with no tab open.
+    fn owner_session(self: &Arc<Self>, ip: IpAddr, key: Option<String>, hwid_hint: Option<String>) -> Res<(Arc<Session>, String)> {
+        let vault = self.owner.clone().ok_or("no owner vault")?;
+        let mut slot = self.owner_session.lock().unwrap();
+        if let Some(s) = slot.as_ref() {
+            return Ok((s.clone(), String::new()));
+        }
+        let profile = vault.dir().join("profile");
+        let id_file = vault.dir().join("owner.id");
+        let browser_key = valid_key(key);
+        let owner_key = match std::fs::read_to_string(&id_file).ok().and_then(|k| valid_key(Some(k.trim().to_owned()))) {
+            Some(k) => k,
+            None => {
+                // First run: bring along the profile this browser already had
+                // (settings, scripts, workspace files, saved games, account
+                // labels) and keep its identity, so nothing changes for the
+                // owner's clients.
+                let k = browser_key.clone().unwrap_or_else(random_key);
+                let old = self.cfg.profile_root.join(profile_hash(&k));
+                if browser_key.is_some() && old.is_dir() && !profile.exists() {
+                    copy_tree(&old, &profile).map_err(|e| format!("Could not copy your profile: {e}"))?;
+                }
+                util::write_private_atomic(&id_file, k.as_bytes())?;
+                k
+            }
+        };
+        let profile = util::private_dir(&profile)?;
+        let session = self.build_session(ip, profile, &owner_key, hwid_hint, Some(vault))?;
+        *slot = Some(session.clone());
+        Ok((session, String::new()))
+    }
+
+    fn build_session(
+        self: &Arc<Self>,
+        ip: IpAddr,
+        profile: PathBuf,
+        key: &str,
+        hwid_hint: Option<String>,
+        owner: Option<Arc<owner::OwnerVault>>,
+    ) -> Res<Arc<Session>> {
+        let id = random_key();
+        let dir = self.cfg.data_root.join(&id[..16]);
+        let dir = util::private_dir(&dir)?;
         let _ = std::fs::write(profile.join(".seen"), util::now_ms().to_string());
         let library = Library::open(profile.clone())?;
         let (tx, _) = broadcast::channel(512);
@@ -324,9 +408,9 @@ impl App {
         // same value on any computer, key not revealed) and the HWID is the
         // profile's saved one: picked once (from the browser's kept copy if
         // the profile is new) and changed only by the visitor in Settings.
-        let user_identifier = identity_hash("rove-user-identifier", &key);
+        let user_identifier = identity_hash("rove-user-identifier", key);
         let mut library = library;
-        library.ensure_hwid(hwid_hint.as_deref(), || identity_hash("rove-fingerprint", &key))?;
+        library.ensure_hwid(hwid_hint.as_deref(), || identity_hash("rove-fingerprint", key))?;
         let session = Arc::new(Session {
             id: id.clone(),
             ip,
@@ -343,13 +427,14 @@ impl App {
             bucket: Mutex::new((60.0, Instant::now())),
             workspace,
             seen_saved: Mutex::new(Instant::now()),
+            owner,
         });
         // "Stay until I leave" still ends with the session: when the visitor
         // has been gone for the idle window, their clients are stopped.
         session.sync_autoexec();
         session.sync_identity();
         self.sessions.lock().unwrap().insert(id, session.clone());
-        Ok((session, key))
+        Ok(session)
     }
 
     /// Profiles nobody has opened for 60 days are deleted, and their
@@ -377,7 +462,7 @@ impl App {
             let mut sessions = self.sessions.lock().unwrap();
             let ids: Vec<String> = sessions
                 .values()
-                .filter(|s| *s.sockets.lock().unwrap() == 0 && s.last_seen.lock().unwrap().elapsed() > self.cfg.idle)
+                .filter(|s| s.owner.is_none() && *s.sockets.lock().unwrap() == 0 && s.last_seen.lock().unwrap().elapsed() > self.cfg.idle)
                 .map(|s| s.id.clone())
                 .collect();
             ids.iter().filter_map(|id| sessions.remove(id)).collect()
@@ -426,7 +511,7 @@ async fn new_session(
         Ok((s, key)) => {
             let hwid = s.library.lock().unwrap().hwid();
             ok(json!({"session": s.id, "profile": key, "hwid": hwid, "idle_minutes": app.cfg.idle.as_secs() / 60,
-                "max_clients": app.cfg.max_clients_per_session}))
+                "max_clients": app.cfg.max_clients_per_session, "owner": s.owner.is_some()}))
         }
         Err(e) => fail(StatusCode::TOO_MANY_REQUESTS, e),
     }
@@ -630,14 +715,15 @@ async fn rpc(
         Ok(s) => s,
         Err(e) => return fail(StatusCode::UNAUTHORIZED, e),
     };
-    if !session.allow_request() {
+    // The owner's own server: its virtual lists page quickly, no limit.
+    if session.owner.is_none() && !session.allow_request() {
         return fail(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
     }
     session.touch();
     let _ = util::private_dir(&session.dir);
     let args = snake_keys(body.map(|b| b.0).unwrap_or(Value::Null));
     let result = dispatch(&app, &session, &cmd, args).await;
-    if result.is_ok() && matches!(cmd.as_str(), "accounts_add" | "accounts_update" | "accounts_reorder" | "accounts_remove") {
+    if session.owner.is_none() && result.is_ok() && matches!(cmd.as_str(), "accounts_add" | "accounts_update" | "accounts_reorder" | "accounts_remove") {
         save_labels(&session);
     }
     match result {
@@ -809,6 +895,16 @@ async fn dispatch(app: &Arc<App>, s: &Arc<Session>, cmd: &str, args: Value) -> R
 
 /// An account's user id and cookie, for calls made as that account.
 fn account_cookie(s: &Session, account_id: &str) -> Res<(u64, String)> {
+    if let Some(v) = &s.owner {
+        let (user_id, display, status, cookie) = v.cookie_of(account_id)?;
+        if status == "expired" {
+            return Err(format!("{display}'s sign-in has expired; add it again"));
+        }
+        if user_id == 0 {
+            return Err("Check this account's sign-in first (Rove doesn't know its user id yet)".into());
+        }
+        return Ok((user_id, cookie));
+    }
     let vault = s.vault.lock().unwrap();
     let a = vault.get(account_id).ok_or("That account is gone")?;
     if a.status == "expired" {
@@ -818,6 +914,11 @@ fn account_cookie(s: &Session, account_id: &str) -> Res<(u64, String)> {
 }
 
 async fn run(app: &Arc<App>, s: &Arc<Session>, cmd: &str, args: Value) -> Res<Value> {
+    if let Some(vault) = s.owner.clone() {
+        if let Some(result) = owner_rpc::run(app, s, &vault, cmd, &args).await {
+            return result;
+        }
+    }
     match cmd {
         "app_info" => Ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
@@ -827,7 +928,8 @@ async fn run(app: &Arc<App>, s: &Arc<Session>, cmd: &str, args: Value) -> Res<Va
             "vault_error": null,
             "platform": "web",
             "arch": std::env::consts::ARCH,
-            "web": {"idle_minutes": app.cfg.idle.as_secs() / 60, "max_clients": app.cfg.max_clients_per_session},
+            "web": {"idle_minutes": app.cfg.idle.as_secs() / 60, "max_clients": app.cfg.max_clients_per_session,
+                "owner": s.owner.is_some()},
         })),
         "open_data_dir" | "read_text_file" => Err("That isn't available in Rove on the web".into()),
         "vault_retry" => Ok(Value::Null),
@@ -912,7 +1014,10 @@ async fn run(app: &Arc<App>, s: &Arc<Session>, cmd: &str, args: Value) -> Res<Va
         }
         "user_follow" => {
             let (id, name, display) = app.rbx.user_by_name(&arg::<String>(&args, "name")?).await?;
-            let cookie = s.vault.lock().unwrap().accounts.iter().find(|a| a.status != "expired").map(|a| a.cookie.clone());
+            let cookie = match &s.owner {
+                Some(v) => v.any_valid_cookie(None),
+                None => s.vault.lock().unwrap().accounts.iter().find(|a| a.status != "expired").map(|a| a.cookie.clone()),
+            };
             let presence = match cookie {
                 Some(cookie) => app.rbx.presence(&cookie, &[id]).await.into_iter().next(),
                 None => None,
@@ -1205,7 +1310,11 @@ struct LaunchTarget {
 
 #[derive(Deserialize)]
 struct LaunchRequest {
+    #[serde(default)]
     accounts: Vec<String>,
+    /// Owner mode: launch by filter or "first N" instead of listing ids.
+    #[serde(default)]
+    selection: Option<owner::Selection>,
     sandbox: u32,
     target: LaunchTarget,
     server_mode: String,
@@ -1226,8 +1335,32 @@ fn launch(app: &Arc<App>, s: &Arc<Session>, request: LaunchRequest) -> Res<Value
         }
     }
     // Capacity: per visitor and for the whole server.
-    let wanted = if request.sandbox > 0 { request.sandbox as usize } else { request.accounts.len() };
     let mine = s.active_clients();
+    // Owner mode: accounts come from the on-disk vault, by id or selection,
+    // as many as there is room for.
+    let picked: Option<Vec<owner::Picked>> = match (&s.owner, request.sandbox) {
+        (Some(v), 0) => {
+            let sel = if request.accounts.is_empty() {
+                request.selection.clone().ok_or("Pick at least one account")?
+            } else {
+                owner::Selection { ids: Some(request.accounts.clone()), ..Default::default() }
+            };
+            let room = app.cfg.max_clients_per_session.saturating_sub(mine).min(app.cfg.max_clients.saturating_sub(app.total_clients()));
+            let list = v.pick_for_launch(&sel, room.max(1) + 1)?;
+            if list.is_empty() {
+                return Err("None of those accounts can sign in (expired, or none match)".into());
+            }
+            Some(list)
+        }
+        _ => None,
+    };
+    let wanted = if request.sandbox > 0 {
+        request.sandbox as usize
+    } else if let Some(list) = &picked {
+        list.len()
+    } else {
+        request.accounts.len()
+    };
     if mine + wanted > app.cfg.max_clients_per_session {
         return Err(format!(
             "Rove on the web runs up to {} clients per visitor; you have {mine} running",
@@ -1264,11 +1397,27 @@ fn launch(app: &Arc<App>, s: &Arc<Session>, request: LaunchRequest) -> Res<Value
         if target.place_id.is_none() && target.private_link.is_none() {
             return Err("Pick a game first".into());
         }
-        if request.accounts.is_empty() {
+        if let Some(list) = picked {
+            for a in list {
+                specs.push((
+                    LaunchSpec {
+                        account_id: Some(a.id.clone()),
+                        label: a.label.clone(),
+                        sandbox: false,
+                        place_id: target.place_id,
+                        job_id: target.job_id.clone(),
+                        private_link: target.private_link.clone(),
+                        game_name: target.game_name.clone(),
+                        options: request.options.clone(),
+                    },
+                    Some(a.cookie),
+                ));
+            }
+        } else if request.accounts.is_empty() {
             return Err("Pick at least one account".into());
         }
         let vault = s.vault.lock().unwrap();
-        for id in &request.accounts {
+        for id in request.accounts.iter().filter(|_| s.owner.is_none()) {
             let a = vault.get(id).ok_or("An account in this launch was removed")?;
             if a.status == "expired" {
                 return Err(format!("{}'s sign-in has expired; add it again", a.display_name));
@@ -1652,6 +1801,9 @@ mod public_api_tests {
 
 // ---------- main ----------
 
+/// Largest piece of an account file the browser sends at once.
+const OWNER_IMPORT_CHUNK: usize = 16 * 1024 * 1024 + 1024;
+
 #[tokio::main]
 async fn main() {
     let cfg = Config::from_env();
@@ -1667,7 +1819,21 @@ async fn main() {
         cfg.max_clients_per_session,
         cfg.idle.as_secs() / 60
     );
+    // Owner mode (private server only): the account vault on disk.
+    let owner = cfg.owner_vault.as_ref().map(|dir| {
+        let started = Instant::now();
+        let v = owner::OwnerVault::open(dir).unwrap_or_else(|e| panic!("owner vault: {e}"));
+        println!(
+            "owner vault: {} accounts in {} ({} ms); one shared owner session, never idles out",
+            v.total().unwrap_or(0),
+            dir.display(),
+            started.elapsed().as_millis()
+        );
+        Arc::new(v)
+    });
     let app = Arc::new(App {
+        owner,
+        owner_session: Mutex::new(None),
         cfg,
         rbx: Arc::new(Rbx::for_server()),
         sessions: Mutex::new(HashMap::new()),
@@ -1713,6 +1879,13 @@ async fn main() {
         .route("/api/reports/priority", post(reports_priority))
         .route("/api/reports/delete", post(reports_delete))
         .layer(RequestBodyLimitLayer::new(2 * 1024 * 1024))
+        .route("/api/vault/export", get(owner_rpc::export))
+        .merge(
+            Router::new()
+                .route("/api/vault/import", post(owner_rpc::import))
+                .layer(axum::extract::DefaultBodyLimit::max(OWNER_IMPORT_CHUNK))
+                .layer(RequestBodyLimitLayer::new(OWNER_IMPORT_CHUNK)),
+        )
         .merge(
             Router::new()
                 .route("/api/files/upload", post(file_upload))

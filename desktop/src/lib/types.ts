@@ -9,7 +9,7 @@ export interface AppInfo {
   platform: string;
   arch: string;
   /** Rove on the web only. */
-  web?: { idle_minutes: number; max_clients: number };
+  web?: { idle_minutes: number; max_clients: number; owner?: boolean };
 }
 
 export interface Account {
@@ -165,6 +165,8 @@ export type Accent = "lavender" | "teal" | "rose" | "amber" | "ice";
 
 export interface LaunchRequest {
   accounts: string[];
+  /** Rove on the web, owner vault: launch by filter / first N instead of ids. */
+  selection?: { ids?: string[]; filter?: object; first?: number; exclude?: string[] };
   sandbox: number;
   target: {
     place_id?: number | null;

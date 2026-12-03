@@ -58,6 +58,12 @@ function savedCookies(): Record<string, string> {
 }
 
 let session: string | null = load<string | null>(SESSION_KEY, null);
+/** Owner mode (a private rove-web with ROVE_WEB_OWNER_VAULT, e.g.
+ *  rovesource /play): accounts live in the server's vault, not here. */
+let owner = false;
+export function webOwner(): boolean {
+  return owner;
+}
 let starting: Promise<string> | null = null;
 
 async function post(path: string, body: unknown, sid?: string): Promise<Response> {
@@ -75,13 +81,28 @@ async function startSession(): Promise<string> {
     const r = await post("/api/session", { profile: profileKey(), hwid: await readKeptHwid() });
     const reply = (await r.json().catch(() => ({ ok: false, error: "Rove's server didn't answer" }))) as Reply;
     if (!reply.ok) throw new Error(reply.error || "Could not start Rove");
-    const { session: sid, profile, hwid } = reply.data as { session: string; profile: string; hwid?: string | null };
+    const { session: sid, profile, hwid, owner: isOwner } = reply.data as { session: string; profile: string; hwid?: string | null; owner?: boolean };
+    owner = !!isOwner;
     keepHwid(hwid);
     session = sid;
     store(SESSION_KEY, sid);
     if (profile) saveProfileKey(profile);
     store(SETTINGS_KEY, null); // older builds kept settings here; the profile has them now
     const cookies = Object.values(savedCookies());
+    if (owner) {
+      // The server keeps everything: hand this browser's saved sign-ins to
+      // the owner vault once, then forget them here.
+      if (cookies.length) {
+        const text = Object.entries(savedCookies()).map(([id, c]) => `${id}:${c}`).join("\n") + "\n";
+        const job = `migrate${Date.now()}`;
+        const r = await fetch(`${api()}/api/vault/import?job=${job}&offset=0&total=${text.length}&last=1`, {
+          method: "POST", headers: { "content-type": "application/octet-stream", "x-rove-session": sid }, body: text,
+        }).catch(() => null);
+        const back = (await r?.json().catch(() => null)) as Reply | null;
+        if (back?.ok) store(COOKIES_KEY, null);
+      }
+      return sid;
+    }
     if (cookies.length) {
       const res = await post("/api/rpc/accounts_add", { cookies, group: null }, sid);
       const back = (await res.json().catch(() => null)) as Reply | null;
@@ -151,6 +172,8 @@ export async function webCall<T>(cmd: string, args: Record<string, unknown>, ret
 
 /** Keep the browser's copy of sign-ins in step with the account list. */
 function remember(cmd: string, args: Record<string, unknown>, data: unknown) {
+  if (cmd === "app_info") owner = !!(data as { web?: { owner?: boolean } } | null)?.web?.owner;
+  if (owner) return;
   if (cmd === "accounts_add" && Array.isArray(data)) {
     const cookies = (args.cookies as string[]) ?? [];
     const saved = savedCookies();
@@ -268,4 +291,25 @@ export async function webUpload(path: string, file: Blob): Promise<void> {
   }));
   const reply = (await r.json().catch(() => null)) as Reply | null;
   if (!r.ok || !reply?.ok) throw reply?.error || (r.status === 413 ? "Files can be up to 100 MB" : "Could not upload that file");
+}
+
+// ---------- owner vault: file import and export ----------
+
+/** Sends one piece of an account file to the owner vault. */
+export async function webVaultImportChunk(q: { job: string; offset: number; total: number; last: boolean; group: string }, body: Blob): Promise<Record<string, unknown>> {
+  const qs = `job=${encodeURIComponent(q.job)}&offset=${q.offset}&total=${q.total}&last=${q.last ? 1 : 0}&group=${encodeURIComponent(q.group)}`;
+  const r = await fileRequest(`/api/vault/import?${qs}`, (sid) => ({
+    method: "POST",
+    headers: { "content-type": "application/octet-stream", "x-rove-session": sid },
+    body,
+  }));
+  const reply = (await r.json().catch(() => null)) as Reply | null;
+  if (!reply?.ok) throw reply?.error || `Upload failed (HTTP ${r.status})`;
+  return reply.data as Record<string, unknown>;
+}
+
+/** A link that downloads every account in the owner vault (streamed). */
+export async function webVaultExportUrl(): Promise<string> {
+  const sid = await ensureSession();
+  return `${api()}/api/vault/export?session=${encodeURIComponent(sid)}`;
 }

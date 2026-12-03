@@ -7,10 +7,18 @@ import { call, errorText } from "../lib/ipc";
 import { accountLabel, useStore } from "../lib/store";
 import type { Account } from "../lib/types";
 import { cookieProblem, tourEmit } from "../tour/bus";
+import { OwnerAccounts } from "./OwnerAccounts";
 
 const PRESENCE = ["offline", "online", "in game", "in Studio", "invisible"];
 
 export function Accounts() {
+  // A private Rove server with an owner vault holds the accounts itself
+  // (up to a million): a paged, virtual list instead of this one.
+  const owner = useStore((s) => !!s.info?.web?.owner);
+  return owner ? <OwnerAccounts /> : <LocalAccounts />;
+}
+
+function LocalAccounts() {
   const accounts = useStore((s) => s.accounts);
   const avatars = useStore((s) => s.avatars);
   const presence = useStore((s) => s.presence);
@@ -200,7 +208,7 @@ export function Accounts() {
   );
 }
 
-function AddAccounts({ open, onClose, groups }: { open: boolean; onClose: () => void; groups: string[] }) {
+export function AddAccounts({ open, onClose, groups }: { open: boolean; onClose: () => void; groups: string[] }) {
   const setAccounts = useStore((s) => s.setAccounts);
   const refreshInfo = useStore((s) => s.refreshAccountInfo);
   const [text, setText] = useState("");

@@ -30,6 +30,7 @@ url = "2"
 sha2 = "0.10"
 # Client side of the WebSocket relay to the previous rove-web (rolling deploys).
 tokio-tungstenite = "0.24"
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 [profile.release]
 codegen-units = 4
