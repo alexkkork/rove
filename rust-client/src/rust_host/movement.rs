@@ -686,6 +686,9 @@ fn queue_intent(lua: &Lua, ctx: &WorldRef, mut value: Json) -> mlua::Result<()> 
         .map_or(0, |items| items.len());
     value["sequence"] = json!(sequence);
     value["mutation_cursor"] = json!(mutation_cursor);
+    if value["kind"].as_str() == Some("PivotTo") && value.get("received_sequence").is_none() {
+        value["received_sequence"] = json!(world.sequence);
+    }
     let intents = world
         .effects
         .entry("movement_intents")

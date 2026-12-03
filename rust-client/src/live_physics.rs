@@ -983,7 +983,7 @@ fn received_instance_key(id: &str) -> Option<u64> {
     Some((scope.parse::<u64>().ok()? << 32) | index.parse::<u64>().ok()?)
 }
 
-fn read_node_frame(node: &ReadOnlyNode) -> Option<serde_json::Value> {
+fn read_node_frame_source(node: &ReadOnlyNode) -> Option<(serde_json::Value, bool)> {
     let cf = node.property("CFrame");
     let pv = node.property("ReplicationPV");
     let accept = |v: serde_json::Value| -> Option<serde_json::Value> {
@@ -999,18 +999,26 @@ fn read_node_frame(node: &ReadOnlyNode) -> Option<serde_json::Value> {
         })
     };
     match (cf, pv) {
-        (Some(cf), None) => accept(cf),
-        (None, Some(pv)) => accept(pv),
+        (Some(cf), None) => accept(cf).map(|v| (v, true)),
+        (None, Some(pv)) => accept(pv).map(|v| (v, false)),
         (None, None) => None,
         (Some(cf), Some(pv)) => {
             let rev = |key| node.metadata_u64("property_revisions", key).unwrap_or(0);
             if rev("CFrame") > rev("ReplicationPV") {
-                accept(cf).or_else(|| accept(pv))
+                accept(cf)
+                    .map(|v| (v, true))
+                    .or_else(|| accept(pv).map(|v| (v, false)))
             } else {
-                accept(pv).or_else(|| accept(cf))
+                accept(pv)
+                    .map(|v| (v, false))
+                    .or_else(|| accept(cf).map(|v| (v, true)))
             }
         }
     }
+}
+
+fn read_node_frame(node: &ReadOnlyNode) -> Option<serde_json::Value> {
+    read_node_frame_source(node).map(|(frame, _)| frame)
 }
 
 fn read_node_bool_with_default(view: &WorldView, node: &ReadOnlyNode, key: &str) -> Option<bool> {
@@ -1236,6 +1244,8 @@ struct ResolvedSnapshotParts {
     /// of a collider the body starts inside).
     received_center: [f64; 3],
     walk_speed_revision: u64,
+    pose_revision: u64,
+    cframe_won: bool,
 }
 
 /// Build a detached prediction snapshot only from properties in this received view.
@@ -1257,7 +1267,7 @@ pub fn received_snapshot(
         streaming_region_confirmed,
         None,
         None,
-        |character, root| {
+        |character, root, _, _, _| {
             let (surfaces, server_owner_id) =
                 received_surfaces_excluding_and_terrain(view, class_parents, Some(character), Some(root), None);
             (Arc::new(CollisionWorld::new(surfaces)), server_owner_id)
@@ -1284,7 +1294,7 @@ fn resolve_snapshot_parts(
     streaming_region_confirmed: bool,
     humanoid_hint: Option<&str>,
     character_children: Option<&[String]>,
-    resolve_colliders: impl FnOnce(&str, &str) -> (Arc<CollisionWorld>, Option<u64>),
+    resolve_colliders: impl FnOnce(&str, &str, [f64; 3], Option<[f64; 9]>, bool) -> (Arc<CollisionWorld>, Option<u64>),
 ) -> Option<ResolvedSnapshotParts> {
     if view.class_name(player_id) != Some("Player")
         || view
@@ -1358,7 +1368,7 @@ fn resolve_snapshot_parts(
     }
     let root = root?;
     let root_node = view.read_only_node(&root)?;
-    let frame = read_node_frame(&root_node)?;
+    let (frame, cframe_won) = read_node_frame_source(&root_node)?;
     let position = received_vector_ref(frame.get("position"))?;
     let received_rotation = parse_frame_rotation_for_character(&frame);
     let mut half_size = read_node_vec3_with_default(view, &root_node, "Size")?.map(|v| v / 2.0);
@@ -1458,9 +1468,28 @@ fn resolve_snapshot_parts(
                     source: EvidenceSource::VerifiedConstructorDefault,
                 })
         });
+    let reliable_pose_revision = root_node
+        .metadata_u64("property_revisions", "CFrame")
+        .unwrap_or(0)
+        .max(root_node.created_sequence().unwrap_or(0));
+    let pose_revision = if server_authority.is_some_and(|flag| flag.value) {
+        reliable_pose_revision
+    } else {
+        reliable_pose_revision.max(
+            root_node
+                .metadata_u64("property_revisions", "ReplicationPV")
+                .unwrap_or(0),
+        )
+    };
     let character_key = received_instance_key(&character)?;
     let root_part_key = received_instance_key(&root)?;
-    let (surfaces, server_owner_id) = resolve_colliders(&character, &root);
+    let (surfaces, server_owner_id) = resolve_colliders(
+        &character,
+        &root,
+        position,
+        received_rotation,
+        server_authority.is_some_and(|flag| flag.value),
+    );
     // A root that starts inside geometry (spawn inside terrain) is lifted onto
     // that collider's top so the controller starts supported instead of sinking.
     let received_center = position;
@@ -1541,6 +1570,8 @@ fn resolve_snapshot_parts(
         received_rotation,
         received_center,
         walk_speed_revision,
+        pose_revision,
+        cframe_won,
     })
 }
 
@@ -1972,6 +2003,7 @@ struct CachedColliderSet {
     class_parents_hash: u64,
     character_id: u64,
     root_part_id: u64,
+    received_center: [f64; 3],
     player_shared_id: Arc<str>,
     surfaces: Arc<CollisionWorld>,
     server_owner_id: Option<u64>,
@@ -1998,6 +2030,9 @@ struct CachedWorldState {
     player_shared_id: Arc<str>,
     character_id: Option<Box<str>>,
     humanoid_id: Option<Box<str>>,
+    received_pose_revision: u64,
+    terrain_voxels_received: bool,
+    colliders_throttled: bool,
     snapshot_computed: bool,
     snapshot: Option<ResolvedSnapshotParts>,
 }
@@ -2006,9 +2041,10 @@ struct CachedWorldState {
 pub struct LocalPrediction {
     /// Set by the session when the server sent terrain cluster data.
     pub terrain_voxels_received: bool,
-    /// Fallback terrain floor per character: just under where the server
-    /// first placed it (never above the old y=256 guess).
-    terrain_floor: Option<(String, f64)>,
+    /// Fallback terrain floor per `(character_id, root_part_id)`: just under
+    /// where the server placed it (never above the old y=256 guess), refreshed
+    /// on received teleports or root changes.
+    terrain_floor: Option<(String, String, f64, [f64; 3])>,
     collider_memo: ColliderMemo,
     simulator: Option<LivePhysicsSimulator>,
     intent: MovementIntent,
@@ -2041,6 +2077,7 @@ pub struct LocalPrediction {
     last_received_velocity: Option<([f64; 3], u64)>,
     received_velocity_revision: u64,
     received_pose_revision: u64,
+    received_reliable_pose_revision: u64,
     observed_world_revision: u64,
     character_children: crate::character_children::CharacterChildren,
     geometry: Arc<CollisionWorld>,
@@ -2061,6 +2098,7 @@ pub struct LocalPrediction {
     /// Set by the session before each ISR record: the packet's server step.
     pub isr_step: Option<u32>,
     received_pose_step: Option<Option<u32>>,
+    received_reliable_pose: bool,
     /// A Jump request (speed, ticks left): like Humanoid.Jump it stays
     /// until the character jumps, for at most `JUMP_HOLD_TICKS`.
     jump_hold: Option<(f64, u32)>,
@@ -2103,6 +2141,7 @@ impl Default for LocalPrediction {
             last_received_velocity: None,
             received_velocity_revision: 0,
             received_pose_revision: 0,
+            received_reliable_pose_revision: 0,
             observed_world_revision: 0,
             character_children: crate::character_children::CharacterChildren::default(),
             geometry: Arc::new(CollisionWorld::default()),
@@ -2119,6 +2158,7 @@ impl Default for LocalPrediction {
             input_target: None,
             isr_step: None,
             received_pose_step: None,
+            received_reliable_pose: false,
             jump_hold: None,
             last_tick_at: None,
         }
@@ -2145,19 +2185,35 @@ impl LocalPrediction {
             && action["fields"].get("HumanoidStateType").is_some()) {
             self.received_state_dirty=true;
         }
-        let changed = actions.iter().any(|action| {
+        let mut changed = false;
+        let mut reliable_cframe = false;
+        for action in actions {
             if !fresh(action) || action["id"].as_str() != Some(root_key) {
-                return false;
+                continue;
             }
             match action["kind"].as_str() {
-                Some("create" | "remove") => true,
-                Some("set") => {
-                    action["fields"].get("CFrame").is_some()
-                        || action["fields"].get("ReplicationPV").is_some()
+                Some("create") => {
+                    changed = true;
+                    if record.packet_kind != 161 {
+                        reliable_cframe = true;
+                    }
                 }
-                _ => false,
+                Some("remove") => {
+                    changed = true;
+                }
+                Some("set") => {
+                    let has_cframe = action["fields"].get("CFrame").is_some();
+                    let has_pv = action["fields"].get("ReplicationPV").is_some();
+                    if has_cframe || has_pv {
+                        changed = true;
+                        if record.packet_kind != 161 && has_cframe {
+                            reliable_cframe = true;
+                        }
+                    }
+                }
+                _ => {}
             }
-        });
+        }
         if actions.iter().any(|action| fresh(action) && action["id"].as_str()==Some(root_key)
             && action["fields"].get("AssemblyLinearVelocity").is_some()) {
             self.received_velocity_revision=self.received_velocity_revision.max(record.world_sequence);
@@ -2165,6 +2221,11 @@ impl LocalPrediction {
         self.observed_world_revision=self.observed_world_revision.max(record.world_sequence);
         if changed {
             self.received_pose_revision = self.received_pose_revision.max(record.world_sequence);
+            if reliable_cframe {
+                self.received_reliable_pose = true;
+                self.received_reliable_pose_revision =
+                    self.received_reliable_pose_revision.max(record.world_sequence);
+            }
             // ISR poses carry the server step they are for; a pose from
             // ordinary replication (spawn, teleport) has none.
             self.received_pose_step = Some(if record.packet_kind == 161 { self.isr_step } else { None });
@@ -2211,6 +2272,9 @@ impl LocalPrediction {
                     && cached.class_parents_hash == parents_hash
                     && cached.user_id == user_id
                     && cached.player_id.as_ref() == player_id
+                    && cached.received_pose_revision == self.received_pose_revision
+                    && cached.terrain_voxels_received == self.terrain_voxels_received
+                    && !self.received_reliable_pose
                     && Arc::ptr_eq(&cached.player_shared_id, shared)
             })
         });
@@ -2238,6 +2302,9 @@ impl LocalPrediction {
                     player_shared_id: shared,
                     character_id: character.map(String::into_boxed_str),
                     humanoid_id: humanoid.map(String::into_boxed_str),
+                    received_pose_revision: self.received_pose_revision,
+                    terrain_voxels_received: self.terrain_voxels_received,
+                    colliders_throttled: false,
                     snapshot_computed: false,
                     snapshot: None,
                 });
@@ -2270,6 +2337,14 @@ impl LocalPrediction {
             self.simulator = None;
             self.frame = None;
             self.last_received_pose = None;
+            self.last_received_velocity = None;
+            self.received_pose_revision = 0;
+            self.received_reliable_pose_revision = 0;
+            if let Some(cached) = self.cached_world.as_mut() {
+                cached.received_pose_revision = 0;
+            }
+            self.received_velocity_revision = 0;
+            self.received_reliable_pose = false;
             self.intent = MovementIntent { direction: [0.; 3] };
             self.move_to = None;
             self.received_state_dirty = true;
@@ -2294,7 +2369,7 @@ impl LocalPrediction {
             self.humanoid = Some(humanoid.clone());
         }
         self.observed_world_revision = view.sequence();
-        let mut pending_pivot = None;
+        let mut pending_pivots = Vec::new();
         let mut controls = Vec::new();
         for intent in intents {
             let sequence = intent["sequence"].as_u64().unwrap();
@@ -2349,8 +2424,12 @@ impl LocalPrediction {
                 if !crate::physics_sender::validate_rotation(matrix) || position.iter().any(|v|v.abs()>=1e9) {
                     return Err(LivePhysicsError::InvalidIntent);
                 }
+                let observed = match intent.get("received_sequence") {
+                    None => None,
+                    Some(value) => Some(value.as_u64().ok_or(LivePhysicsError::InvalidIntent)?),
+                };
                 let root=intent["root_id"].as_str().ok_or(LivePhysicsError::InvalidIntent)?.to_owned();
-                pending_pivot=Some((root,position,matrix,sequence));
+                pending_pivots.push((root,position,matrix,sequence,observed));
                 continue;
             }
             if kind == Some("AssemblyLinearVelocity") {
@@ -2465,10 +2544,15 @@ impl LocalPrediction {
         let char_children = character
             .as_deref()
             .and_then(|id| self.character_children.get(view, id));
-        let cached_ready = self
-            .cached_world
-            .as_ref()
-            .is_some_and(|cached| cached.snapshot_computed);
+        let collider_throttle_expired = self.cached_colliders.as_ref().is_none_or(|entry| {
+            let age = now_monotonic - entry.built_at;
+            !((0.0..COLLIDER_REUSE_SECONDS).contains(&age)
+                && (entry.world_node_count == world_node_count
+                    || (0.0..COLLIDER_REBUILD_MIN_SECONDS).contains(&age)))
+        });
+        let cached_ready = self.cached_world.as_ref().is_some_and(|cached| {
+            cached.snapshot_computed && (!cached.colliders_throttled || !collider_throttle_expired)
+        });
         let resolved = if cached_ready {
             self.cached_world
                 .as_ref()
@@ -2479,6 +2563,9 @@ impl LocalPrediction {
             let terrain_voxels_received = self.terrain_voxels_received;
             let terrain_floor = &mut self.terrain_floor;
             let collider_memo = &mut self.collider_memo;
+            let last_received_pose = self.last_received_pose;
+            let received_pose_revision = self.received_pose_revision;
+            let mut colliders_throttled = false;
             let computed = resolve_snapshot_parts(
                 view,
                 class_parents,
@@ -2488,37 +2575,70 @@ impl LocalPrediction {
                 streaming_region_confirmed,
                 Some(&humanoid),
                 char_children,
-                |char_str, root_str| {
+                |char_str, root_str, received_center, received_rotation, is_server_authority| {
                     let char_key = received_instance_key(char_str).unwrap_or(u64::MAX);
                     let root_key = received_instance_key(root_str).unwrap_or(u64::MAX);
-                    if let Some(shared) = player_shared_id.as_ref() {
-                        if let Some(entry) = cached_colliders.as_ref().filter(|entry| {
-                            let age = now_monotonic - entry.built_at;
-                            entry.world_generation == client_scope
-                                && (entry.world_sequence == view.sequence()
-                                    || ((0.0..COLLIDER_REUSE_SECONDS).contains(&age)
-                                        && (entry.world_node_count == world_node_count
-                                            || (0.0..COLLIDER_REBUILD_MIN_SECONDS).contains(&age))))
-                                && entry.class_parents_hash == parents_hash
-                                && entry.character_id == char_key
-                                && entry.root_part_id == root_key
-                                && Arc::ptr_eq(&entry.player_shared_id, shared)
-                        }) {
-                            return (Arc::clone(&entry.surfaces), entry.server_owner_id);
+                    let terrain_floor_stale = terrain_voxels_received
+                        && terrain_floor.as_ref().is_none_or(
+                            |(owner_char, owner_root, _, origin_center)| {
+                                owner_char != char_str
+                                    || owner_root != root_str
+                                    || (last_received_pose.is_none()
+                                        && *origin_center != received_center)
+                            },
+                        );
+                    let pose_changed = terrain_floor_stale
+                        || match last_received_pose {
+                            None => cached_colliders.as_ref().is_none_or(|entry| {
+                                entry.character_id != char_key
+                                    || entry.root_part_id != root_key
+                                    || entry.received_center != received_center
+                            }),
+                            Some((prev_center, prev_rot, prev_rev)) => {
+                                !is_server_authority
+                                    && (prev_center, prev_rot, prev_rev)
+                                        != (received_center, received_rotation, received_pose_revision)
+                            }
+                        };
+                    if !pose_changed {
+                        if let Some(shared) = player_shared_id.as_ref() {
+                            if let Some(entry) = cached_colliders.as_ref().filter(|entry| {
+                                let age = now_monotonic - entry.built_at;
+                                entry.world_generation == client_scope
+                                    && (entry.world_sequence == view.sequence()
+                                        || ((0.0..COLLIDER_REUSE_SECONDS).contains(&age)
+                                            && (entry.world_node_count == world_node_count
+                                                || (0.0..COLLIDER_REBUILD_MIN_SECONDS).contains(&age))))
+                                    && entry.class_parents_hash == parents_hash
+                                    && entry.character_id == char_key
+                                    && entry.root_part_id == root_key
+                                    && Arc::ptr_eq(&entry.player_shared_id, shared)
+                            }) {
+                                if entry.world_sequence != view.sequence() {
+                                    colliders_throttled = true;
+                                }
+                                return (Arc::clone(&entry.surfaces), entry.server_owner_id);
+                            }
                         }
                     }
                     let terrain_top = terrain_voxels_received
                         .then(|| {
-                            if let Some((owner, top)) = terrain_floor.as_ref() {
-                                if owner == char_str {
-                                    return Some(*top);
+                            if !pose_changed {
+                                if let Some((owner_char, owner_root, top, _)) =
+                                    terrain_floor.as_ref()
+                                {
+                                    if owner_char == char_str && owner_root == root_str {
+                                        return Some(*top);
+                                    }
                                 }
                             }
-                            let node = view.read_only_node(root_str)?;
-                            let frame = read_node_frame(&node)?;
-                            let y = received_vector_ref(frame.get("position"))?[1];
-                            let top = (y - 3.5).min(256.);
-                            *terrain_floor = Some((char_str.to_owned(), top));
+                            let top = (received_center[1] - 3.5).min(256.);
+                            *terrain_floor = Some((
+                                char_str.to_owned(),
+                                root_str.to_owned(),
+                                top,
+                                received_center,
+                            ));
                             Some(top)
                         })
                         .flatten();
@@ -2540,6 +2660,7 @@ impl LocalPrediction {
                             class_parents_hash: parents_hash,
                             character_id: char_key,
                             root_part_id: root_key,
+                            received_center,
                             player_shared_id: shared,
                             surfaces: Arc::clone(&surfaces),
                             server_owner_id,
@@ -2552,6 +2673,7 @@ impl LocalPrediction {
                 },
             );
             if let Some(cached) = self.cached_world.as_mut() {
+                cached.colliders_throttled = colliders_throttled;
                 cached.snapshot_computed = true;
                 cached.snapshot = computed.clone();
             }
@@ -2561,6 +2683,14 @@ impl LocalPrediction {
             self.simulator = None;
             self.frame = None;
             self.last_received_pose = None;
+            self.last_received_velocity = None;
+            self.received_pose_revision = 0;
+            self.received_reliable_pose_revision = 0;
+            if let Some(cached) = self.cached_world.as_mut() {
+                cached.received_pose_revision = 0;
+            }
+            self.received_velocity_revision = 0;
+            self.received_reliable_pose = false;
             self.intent = MovementIntent { direction: [0.; 3] };
             self.move_to = None;
             self.received_state_dirty = true;
@@ -2573,9 +2703,21 @@ impl LocalPrediction {
             self.geometry = Arc::clone(&snapshot.surfaces);
         }
         if !snapshot.evidence.eligible() {
+            let had_pose = self.last_received_pose.take().is_some();
             self.simulator = None;
             self.frame = None;
-            self.last_received_pose = None;
+            self.last_received_velocity = None;
+            self.received_pose_revision = 0;
+            self.received_reliable_pose_revision = 0;
+            if let Some(cached) = self.cached_world.as_mut() {
+                cached.received_pose_revision = 0;
+                if had_pose {
+                    cached.snapshot_computed = false;
+                    cached.snapshot = None;
+                }
+            }
+            self.received_velocity_revision = 0;
+            self.received_reliable_pose = false;
             self.intent = MovementIntent { direction: [0.; 3] };
             self.move_to = None;
             self.received_state_dirty = true;
@@ -2603,8 +2745,8 @@ impl LocalPrediction {
         let workspace = snapshot.workspace_id.as_str();
         let local_gravity = self.gravity_setting.effective(view, workspace, client_scope);
         let received_rotation = snapshot.received_rotation;
-        let received_pose = (snapshot.body.center, received_rotation, self.received_pose_revision);
-        let received_velocity = (snapshot.body.velocity, self.received_velocity_revision);
+        let mut received_pose = (snapshot.received_center, received_rotation, self.received_pose_revision);
+        let mut received_velocity = (snapshot.body.velocity, self.received_velocity_revision);
         let walk_speed_revision = snapshot.walk_speed_revision;
         let received_walk_speed = (snapshot.walk_speed, walk_speed_revision);
         if self.last_received_walk_speed != Some(received_walk_speed)
@@ -2622,14 +2764,20 @@ impl LocalPrediction {
         }
         // Server authority: a received pose is the server's state at its
         // step, reconciled by `rewind` instead of replacing the prediction.
+        let received_reliable_pose = std::mem::take(&mut self.received_reliable_pose);
         let mut server_pose = None;
         match self.simulator.as_mut() {
             Some(simulator) if server_authority && simulator.binding() == snapshot.evidence.binding => {
                 if self.last_received_pose != Some(received_pose)
                     && snapshot.revision > simulator.received_revision()
                 {
+                    let isr_step = self.received_pose_step.take().flatten();
                     server_pose = Some(prediction_rewind::ServerPose {
-                        step: self.received_pose_step.take().flatten(),
+                        step: if received_reliable_pose && snapshot.cframe_won {
+                            None
+                        } else {
+                            isr_step
+                        },
                         center: snapshot.received_center,
                         velocity: snapshot.body.velocity,
                         rotation: received_rotation,
@@ -2684,6 +2832,14 @@ impl LocalPrediction {
                     Arc::clone(&snapshot.surfaces),
                 )?);
                 self.received_state_dirty = true;
+                self.received_pose_revision = 0;
+                self.received_reliable_pose_revision = 0;
+                if let Some(cached) = self.cached_world.as_mut() {
+                    cached.received_pose_revision = 0;
+                }
+                self.received_velocity_revision = 0;
+                received_pose.2 = 0;
+                received_velocity.1 = 0;
                 self.rewind.reset();
                 self.received_pose_step = None;
                 if server_authority {
@@ -2706,18 +2862,35 @@ impl LocalPrediction {
             simulator.stepper.gravity = gravity;
         }
         if reset_rotation && !server_authority { if let Some(rotation)=received_rotation { simulator.rotation=rotation; } }
+        let effective_pose_revision = if server_authority {
+            snapshot
+                .pose_revision
+                .max(self.received_reliable_pose_revision)
+        } else {
+            snapshot
+                .pose_revision
+                .max(self.received_pose_revision)
+        };
         let mut pivoted = false;
-        if let Some((root,position,rotation,sequence))=pending_pivot {
-            if root==root_key {
-                simulator.apply_pivot(position,rotation,now_monotonic)?;
-                self.accepted_pivots+=1;
-                pivoted = true;
-                // A later MoveTo in the same batch belongs to the new pose.
-                if self.move_to.as_ref().is_some_and(|target| target.sequence < sequence) {
-                    self.move_to = None;
-                    self.intent = MovementIntent { direction: [0.; 3] };
-                }
-            } else { self.rejected_intents+=1; }
+        let mut chosen_pivot = None;
+        for (root, position, rotation, sequence, observed) in pending_pivots {
+            let stale = observed
+                .is_some_and(|seq| seq < effective_pose_revision || seq > view.sequence());
+            if root == root_key && !stale {
+                chosen_pivot = Some((position, rotation, sequence));
+            } else {
+                self.rejected_intents += 1;
+            }
+        }
+        if let Some((position, rotation, sequence)) = chosen_pivot {
+            simulator.apply_pivot(position, rotation, now_monotonic)?;
+            self.accepted_pivots += 1;
+            pivoted = true;
+            // A later MoveTo in the same batch belongs to the new pose.
+            if self.move_to.as_ref().is_some_and(|target| target.sequence < sequence) {
+                self.move_to = None;
+                self.intent = MovementIntent { direction: [0.; 3] };
+            }
         }
         if self.received_state_dirty {
             let value = view.get_property(&humanoid, "HumanoidStateType");
@@ -4739,5 +4912,840 @@ mod tests {
             .unwrap();
         assert!(falling.velocity[1] < -10.0);
         assert!(mover_pred.report()["mover_velocity"].is_null());
+    }
+
+    #[test]
+    fn map_destroy_at_old_embedded_spawn_does_not_snap_character_back() {
+        let mut world = received_world(7.0);
+        let parents = test_parents();
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 11,
+                "actions": [{
+                    "sequence": 11, "kind": "create", "id": "1:8",
+                    "node": {
+                        "id": "1:8", "class_name": "Part", "parent": "1:4",
+                        "properties": {
+                            "Anchored": true, "CanCollide": true,
+                            "Size": {"$vector3": [10, 3, 10]},
+                            "CFrame": {"position": [0, 1.5, 0], "rotation_id": 2}
+                        }
+                    }
+                }]
+            }))
+            .unwrap();
+        let mut prediction = LocalPrediction::default();
+        prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.0)
+            .unwrap()
+            .unwrap();
+        let move_right = [serde_json::json!({
+            "sequence": 1, "kind": "Move", "instance_id": "1:5",
+            "vector": [1.0, 0.0, 0.0], "relative_to_camera": false
+        })];
+        let mut last = prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &move_right, 1.0 + 1.0 / 60.0)
+            .unwrap()
+            .unwrap();
+        for tick in 2..=60 {
+            last = prediction
+                .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.0 + tick as f64 / 60.0)
+                .unwrap()
+                .unwrap();
+        }
+        assert!(last.position[0] > 8.0, "expected walked position > 8, got {:?}", last.position);
+
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 12,
+                "actions": [{"sequence": 12, "kind": "remove", "id": "1:8"}]
+            }))
+            .unwrap();
+        let after_destroy = prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 2.3)
+            .unwrap()
+            .unwrap();
+        assert!(
+            after_destroy.position[0] > 8.0,
+            "destroying map collider at old received spawn must not snap character back to spawn; got {:?}",
+            after_destroy.position
+        );
+    }
+
+    #[test]
+    fn terrain_floor_refreshes_on_received_teleport_from_high_lobby_to_low_map() {
+        let mut world = received_world(7.0);
+        let parents = test_parents();
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 12,
+                "actions": [
+                    {
+                        "sequence": 11, "kind": "create", "id": "1:10",
+                        "node": {
+                            "id": "1:10", "class_name": "Terrain", "parent": "1:4",
+                            "properties": {"NetworkOwnerV3": 1}
+                        }
+                    },
+                    {
+                        "sequence": 12, "kind": "set", "id": "1:6",
+                        "fields": {"CFrame": {"$cframe": {"position": [0.0, 100.0, 0.0]}}}
+                    }
+                ]
+            }))
+            .unwrap();
+        let mut prediction = LocalPrediction::default();
+        prediction.terrain_voxels_received = true;
+        let lobby = prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.0)
+            .unwrap()
+            .unwrap();
+        assert!(lobby.position[1] >= 98.0, "lobby={:?}", lobby.position);
+
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 13,
+                "actions": [{
+                    "sequence": 13, "kind": "set", "id": "1:6",
+                    "fields": {"CFrame": {"$cframe": {"position": [50.0, 10.0, 0.0]}}}
+                }]
+            }))
+            .unwrap();
+        let map_frame = prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.02)
+            .unwrap()
+            .unwrap();
+        assert!(
+            map_frame.position[1] < 20.0,
+            "stale lobby terrain_floor must not launch character into sky after low-Y teleport; got {:?}",
+            map_frame.position
+        );
+    }
+
+    #[test]
+    fn teleport_bypasses_collider_throttle_and_cached_world_unpins_throttled_colliders() {
+        let mut world = received_world(7.0);
+        let parents = test_parents();
+        let mut prediction = LocalPrediction::default();
+        prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prediction.collider_builds, 1);
+
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 12,
+                "actions": [
+                    {
+                        "sequence": 11, "kind": "create", "id": "1:8",
+                        "node": {
+                            "id": "1:8", "class_name": "Part", "parent": "1:4",
+                            "properties": {
+                                "Anchored": true, "CanCollide": true,
+                                "Size": {"$vector3": [20, 1, 20]},
+                                "CFrame": {"position": [100, 9.5, 0], "rotation_id": 2}
+                            }
+                        }
+                    },
+                    {
+                        "sequence": 12, "kind": "set", "id": "1:6",
+                        "fields": {"CFrame": {"$cframe": {"position": [100.0, 12.0, 0.0]}}}
+                    }
+                ]
+            }))
+            .unwrap();
+        let mut frame = prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.01)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            prediction.collider_builds,
+            2,
+            "received teleport must bypass collider rebuild throttle immediately"
+        );
+        for tick in 1..=30 {
+            frame = prediction
+                .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.01 + tick as f64 / 60.0)
+                .unwrap()
+                .unwrap();
+        }
+        assert!(
+            frame.position[1] >= 11.5,
+            "character must land on newly spawned map floor after immediate teleport rebuild; got {:?}",
+            frame.position
+        );
+
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 13,
+                "actions": [{
+                    "sequence": 13, "kind": "create", "id": "1:9",
+                    "node": {
+                        "id": "1:9", "class_name": "Part", "parent": "1:4",
+                        "properties": {
+                            "Anchored": true, "CanCollide": true,
+                            "Size": {"$vector3": [10, 1, 10]},
+                            "CFrame": {"position": [200, 0, 0], "rotation_id": 2}
+                        }
+                    }
+                }]
+            }))
+            .unwrap();
+        prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 2.0)
+            .unwrap()
+            .unwrap();
+        let builds_at_2_0 = prediction.collider_builds;
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 14,
+                "actions": [{
+                    "sequence": 14, "kind": "create", "id": "1:10",
+                    "node": {
+                        "id": "1:10", "class_name": "Part", "parent": "1:4",
+                        "properties": {
+                            "Anchored": true, "CanCollide": true,
+                            "Size": {"$vector3": [10, 1, 10]},
+                            "CFrame": {"position": [220, 0, 0], "rotation_id": 2}
+                        }
+                    }
+                }]
+            }))
+            .unwrap();
+        prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 2.01)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prediction.collider_builds, builds_at_2_0);
+        prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 2.15)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            prediction.collider_builds,
+            builds_at_2_0 + 1,
+            "CachedWorldState must not pin a time-throttled CollisionWorld after the throttle expires"
+        );
+    }
+
+    #[test]
+    fn stale_pivot_cannot_overwrite_newer_server_teleport_across_five_teleports() {
+        let mut world = received_world(7.0);
+        let parents = test_parents();
+        let mut prediction = LocalPrediction::default();
+        prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.0)
+            .unwrap()
+            .unwrap();
+
+        let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        for i in 1..=5u64 {
+            let seq = 10 + i;
+            let target_x = (i * 100) as f64;
+            world
+                .apply_delta(&serde_json::json!({
+                    "version": 1, "delta": true, "sequence": seq,
+                    "actions": [{
+                        "sequence": seq, "kind": "set", "id": "1:6",
+                        "fields": {"CFrame": {"$cframe": {"position": [target_x, 20.0, 0.0]}}}
+                    }]
+                }))
+                .unwrap();
+            let stale_pivot = [serde_json::json!({
+                "sequence": i,
+                "kind": "PivotTo",
+                "instance_id": "1:3",
+                "player_id": "1:2",
+                "root_id": "1:6",
+                "received_sequence": seq - 1,
+                "cframe": {"$cframe": {"position": [-999.0, 20.0, 0.0], "rotation": identity}}
+            })];
+            let frame = prediction
+                .advance(&world.view(), &parents, "1:2", 42, 7, true, &stale_pivot, 1.0 + i as f64)
+                .unwrap()
+                .unwrap();
+            assert!(
+                (frame.position[0] - target_x).abs() < 1e-3,
+                "teleport #{i}: stale PivotTo overwrote newer server teleport; got {:?}",
+                frame.position
+            );
+            assert_eq!(prediction.report()["rejected_intents"], i);
+        }
+
+        let fresh_pivot = [serde_json::json!({
+            "sequence": 6,
+            "kind": "PivotTo",
+            "instance_id": "1:3",
+            "player_id": "1:2",
+            "root_id": "1:6",
+            "received_sequence": 15,
+            "cframe": {"$cframe": {"position": [525.0, 20.0, 0.0], "rotation": identity}}
+        })];
+        let frame = prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &fresh_pivot, 7.0)
+            .unwrap()
+            .unwrap();
+        assert!((frame.position[0] - 525.0).abs() < 1e-3, "got {:?}", frame.position);
+        assert_eq!(prediction.report()["accepted_pivots"], 1);
+    }
+
+    #[test]
+    fn pivot_after_unrelated_world_delta_is_accepted() {
+        let mut world = received_world(7.0);
+        let parents = test_parents();
+        let mut prediction = LocalPrediction::default();
+        prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.0)
+            .unwrap()
+            .unwrap();
+
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 100,
+                "actions": [{
+                    "sequence": 100, "kind": "set", "id": "1:6",
+                    "fields": {"CFrame": {"$cframe": {"position": [100.0, 20.0, 0.0]}}}
+                }]
+            }))
+            .unwrap();
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 101,
+                "actions": [{
+                    "sequence": 101, "kind": "set", "id": "1:7",
+                    "fields": {"Name": "UnrelatedDelta"}
+                }]
+            }))
+            .unwrap();
+        let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let pivot = [serde_json::json!({
+            "sequence": 1,
+            "kind": "PivotTo",
+            "instance_id": "1:3",
+            "player_id": "1:2",
+            "root_id": "1:6",
+            "received_sequence": 100,
+            "cframe": {"$cframe": {"position": [140.0, 20.0, 0.0], "rotation": identity}}
+        })];
+        let frame = prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &pivot, 1.05)
+            .unwrap()
+            .unwrap();
+        assert!(
+            (frame.position[0] - 140.0).abs() < 1e-3,
+            "unrelated global delta 101 must not reject PivotTo stamped at teleport sequence 100; got {:?}",
+            frame.position
+        );
+        assert_eq!(prediction.report()["accepted_pivots"], 1);
+    }
+
+    #[test]
+    fn anchored_ineligible_ticks_reuse_cached_colliders_without_60hz_rebuild() {
+        let mut world = received_world(7.0);
+        let parents = test_parents();
+        let mut prediction = LocalPrediction::default();
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 11,
+                "actions": [{
+                    "sequence": 11, "kind": "set", "id": "1:6",
+                    "fields": {"Anchored": true}
+                }]
+            }))
+            .unwrap();
+        assert!(prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.0)
+            .unwrap()
+            .is_none());
+        let builds_after_anchor = prediction.collider_builds;
+        assert_eq!(builds_after_anchor, 1);
+
+        for i in 1..=5u64 {
+            world
+                .apply_delta(&serde_json::json!({
+                    "version": 1, "delta": true, "sequence": 11 + i,
+                    "actions": [{
+                        "sequence": 11 + i, "kind": "set", "id": "1:7",
+                        "fields": {"Name": format!("Unrelated{i}")}
+                    }]
+                }))
+                .unwrap();
+            assert!(prediction
+                .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.0 + i as f64 * 0.016)
+                .unwrap()
+                .is_none());
+        }
+        assert_eq!(
+            prediction.collider_builds, builds_after_anchor,
+            "Anchored ticks at the same received pose must reuse CachedColliderSet within reuse window"
+        );
+    }
+
+    fn make_session_record(packet_kind: u8, world_sequence: u64, actions: serde_json::Value) -> SessionRecord {
+        SessionRecord {
+            packet_kind,
+            world_sequence,
+            world_delta: rove_client_core::session::SessionDelta::from(serde_json::json!({
+                "version": 1,
+                "delta": true,
+                "sequence": world_sequence,
+                "actions": actions,
+            })),
+            events: Vec::new(),
+            pings: Vec::new(),
+            tags: Vec::new(),
+            regions: Vec::new(),
+            metadata: Vec::new(),
+            property_changes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn reliable_cframe_followed_by_isr_in_same_tick_preserves_reliable_marker() {
+        let mut world = received_world(7.0);
+        let parents = test_parents();
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 13,
+                "actions": [
+                    {"sequence": 11, "kind": "set", "id": "1:4", "fields": {"AuthorityMode": 0}},
+                    {
+                        "sequence": 12, "kind": "create", "id": "1:10",
+                        "node": {
+                            "id": "1:10", "class_name": "Terrain", "parent": "1:4",
+                            "properties": {"NetworkOwnerV3": 1}
+                        }
+                    },
+                    {
+                        "sequence": 13, "kind": "set", "id": "1:6",
+                        "fields": {"CFrame": {"$cframe": {"position": [0.0, 100.0, 0.0]}}}
+                    }
+                ]
+            }))
+            .unwrap();
+        let mut prediction = LocalPrediction::default();
+        prediction.terrain_voxels_received = true;
+        prediction.input_target = Some((100, 1));
+        prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prediction.collider_builds, 1);
+        assert_eq!(prediction.terrain_floor.as_ref().map(|(_, _, y, _)| *y), Some(96.5));
+
+        let reliable_actions = serde_json::json!([{
+            "sequence": 14, "kind": "set", "id": "1:6",
+            "fields": {"CFrame": {"$cframe": {"position": [60.0, 12.0, 0.0]}}}
+        }]);
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 14,
+                "actions": reliable_actions
+            }))
+            .unwrap();
+        prediction.observe_replication(&make_session_record(131, 14, reliable_actions));
+        assert!(prediction.received_reliable_pose);
+
+        // An ID_ISR packet in the same tick without a newer valid ReplicationPV
+        // position must not clobber the reliable CFrame teleport marker.
+        let isr_actions = serde_json::json!([{
+            "sequence": 15, "kind": "set", "id": "1:6",
+            "fields": {"ReplicationPV": {}}
+        }]);
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 15,
+                "actions": isr_actions
+            }))
+            .unwrap();
+        prediction.isr_step = Some(104);
+        prediction.observe_replication(&make_session_record(161, 15, isr_actions));
+        assert!(prediction.received_reliable_pose);
+
+        prediction.input_target = Some((104, 2));
+        let frame = prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.016)
+            .unwrap()
+            .unwrap();
+        assert!(!prediction.received_reliable_pose);
+        assert!(
+            (frame.position[0] - 60.0).abs() < 1e-3,
+            "reliable CFrame teleport should be adopted; got {:?}",
+            frame.position
+        );
+    }
+
+    #[test]
+    fn unconfirmed_server_authority_isr_outlier_does_not_overwrite_terrain_floor_or_rebuild_colliders() {
+        let mut world = received_world(7.0);
+        let parents = test_parents();
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 13,
+                "actions": [
+                    {"sequence": 11, "kind": "set", "id": "1:4", "fields": {"AuthorityMode": 0}},
+                    {
+                        "sequence": 12, "kind": "create", "id": "1:10",
+                        "node": {
+                            "id": "1:10", "class_name": "Terrain", "parent": "1:4",
+                            "properties": {"NetworkOwnerV3": 1}
+                        }
+                    },
+                    {
+                        "sequence": 13, "kind": "set", "id": "1:6",
+                        "fields": {"CFrame": {"$cframe": {"position": [0.0, 10.0, 0.0]}}}
+                    }
+                ]
+            }))
+            .unwrap();
+        let mut prediction = LocalPrediction::default();
+        prediction.terrain_voxels_received = true;
+        prediction.input_target = Some((100, 1));
+        prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prediction.collider_builds, 1);
+        assert_eq!(prediction.terrain_floor.as_ref().map(|(_, _, y, _)| *y), Some(6.5));
+
+        let outlier_actions = serde_json::json!([{
+            "sequence": 14, "kind": "set", "id": "1:6",
+            "fields": {"ReplicationPV": {"$cframe": {"position": [0.0, 200.0, 0.0]}}}
+        }]);
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 14,
+                "actions": outlier_actions
+            }))
+            .unwrap();
+        prediction.isr_step = Some(100);
+        prediction.observe_replication(&make_session_record(161, 14, outlier_actions));
+        prediction.input_target = Some((104, 2));
+        prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.016)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prediction.collider_builds, 1);
+        assert_eq!(prediction.terrain_floor.as_ref().map(|(_, _, y, _)| *y), Some(6.5));
+    }
+
+    #[test]
+    fn anchored_toggle_refreshes_terrain_floor_and_non_cframe_replication_does_not_mark_reliable() {
+        let mut world = received_world(7.0);
+        let parents = test_parents();
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 13,
+                "actions": [
+                    {"sequence": 11, "kind": "set", "id": "1:4", "fields": {"AuthorityMode": 0}},
+                    {
+                        "sequence": 12, "kind": "create", "id": "1:10",
+                        "node": {
+                            "id": "1:10", "class_name": "Terrain", "parent": "1:4",
+                            "properties": {"NetworkOwnerV3": 1}
+                        }
+                    },
+                    {
+                        "sequence": 13, "kind": "set", "id": "1:6",
+                        "fields": {"CFrame": {"$cframe": {"position": [0.0, 100.0, 0.0]}}}
+                    }
+                ]
+            }))
+            .unwrap();
+        let mut prediction = LocalPrediction::default();
+        prediction.terrain_voxels_received = true;
+        prediction.input_target = Some((100, 1));
+        prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prediction.terrain_floor.as_ref().map(|(_, _, y, _)| *y), Some(96.5));
+
+        let pv_only_131 = serde_json::json!([{
+            "sequence": 14, "kind": "set", "id": "1:6",
+            "fields": {"ReplicationPV": {"$cframe": {"position": [0.0, 100.0, 0.0]}}}
+        }]);
+        prediction.observe_replication(&make_session_record(131, 14, pv_only_131));
+        assert!(!prediction.received_reliable_pose);
+        let rm_131 = serde_json::json!([{"sequence": 15, "kind": "remove", "id": "1:6"}]);
+        prediction.observe_replication(&make_session_record(131, 15, rm_131));
+        assert!(!prediction.received_reliable_pose);
+
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 17,
+                "actions": [
+                    {"sequence": 16, "kind": "set", "id": "1:6", "fields": {"Anchored": true}},
+                    {"sequence": 17, "kind": "set", "id": "1:6", "fields": {"CFrame": {"$cframe": {"position": [0.0, 10.0, 0.0]}}}}
+                ]
+            }))
+            .unwrap();
+        assert!(prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.02)
+            .unwrap()
+            .is_none());
+        assert_eq!(prediction.cached_world.as_ref().unwrap().received_pose_revision, 0);
+
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 18,
+                "actions": [{"sequence": 18, "kind": "set", "id": "1:6", "fields": {"Anchored": false}}]
+            }))
+            .unwrap();
+        prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.04)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prediction.terrain_floor.as_ref().map(|(_, _, y, _)| *y), Some(6.5));
+        assert_eq!(prediction.cached_world.as_ref().unwrap().received_pose_revision, 0);
+    }
+
+    #[test]
+    fn same_batch_fresh_pivot_then_stale_pivot_applies_fresh_and_rejects_only_stale() {
+        let mut world = received_world(7.0);
+        let parents = test_parents();
+        let mut prediction = LocalPrediction::default();
+        prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.0)
+            .unwrap()
+            .unwrap();
+
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 15,
+                "actions": [{
+                    "sequence": 15, "kind": "set", "id": "1:6",
+                    "fields": {"CFrame": {"$cframe": {"position": [100.0, 20.0, 0.0]}}}
+                }]
+            }))
+            .unwrap();
+
+        let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let batch = [
+            serde_json::json!({
+                "sequence": 1,
+                "kind": "PivotTo",
+                "instance_id": "1:3",
+                "player_id": "1:2",
+                "root_id": "1:6",
+                "received_sequence": 15,
+                "cframe": {"$cframe": {"position": [250.0, 20.0, 0.0], "rotation": identity}}
+            }),
+            serde_json::json!({
+                "sequence": 2,
+                "kind": "PivotTo",
+                "instance_id": "1:3",
+                "player_id": "1:2",
+                "root_id": "1:6",
+                "received_sequence": 14,
+                "cframe": {"$cframe": {"position": [-999.0, 20.0, 0.0], "rotation": identity}}
+            }),
+        ];
+        let frame = prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &batch, 1.05)
+            .unwrap()
+            .unwrap();
+        assert!(
+            (frame.position[0] - 250.0).abs() < 1e-3,
+            "fresh PivotTo must apply even when followed by a stale PivotTo in the same batch; got {:?}",
+            frame.position
+        );
+        assert_eq!(prediction.report()["accepted_pivots"], 1);
+        assert_eq!(prediction.report()["rejected_intents"], 1);
+    }
+
+    #[test]
+    fn rebind_resets_received_pose_revision_so_new_character_pivot_is_accepted() {
+        let mut world = received_world(7.0);
+        let parents = test_parents();
+        let mut prediction = LocalPrediction::default();
+        prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.0)
+            .unwrap()
+            .unwrap();
+
+        let respawn_actions = serde_json::json!([
+            {
+                "sequence": 52, "kind": "create", "id": "1:20",
+                "node": {"id": "1:20", "class_name": "Model", "parent": "1:4", "properties": {"PrimaryPart": {"$ref": "1:22"}}}
+            },
+            {
+                "sequence": 53, "kind": "create", "id": "1:21",
+                "node": {"id": "1:21", "class_name": "Humanoid", "parent": "1:20", "properties": {"WalkSpeed": 16.0}}
+            },
+            {
+                "sequence": 54, "kind": "create", "id": "1:22",
+                "node": {
+                    "id": "1:22", "class_name": "Part", "name": "HumanoidRootPart", "parent": "1:20",
+                    "properties": {
+                        "CFrame": {"$cframe": {"position": [10.0, 20.0, 0.0]}},
+                        "Size": {"$vector3": [2.0, 4.0, 2.0]},
+                        "Anchored": false,
+                        "NetworkOwnerV3": 7,
+                        "AssemblyRootPart": {"$ref": "1:22"}
+                    }
+                }
+            },
+            {"sequence": 55, "kind": "set", "id": "1:2", "fields": {"Character": {"$ref": "1:20"}}}
+        ]);
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 55,
+                "actions": respawn_actions
+            }))
+            .unwrap();
+        prediction.observe_replication(&make_session_record(131, 55, respawn_actions));
+
+        let old_root_remove = serde_json::json!([
+            {"sequence": 56, "kind": "remove", "id": "1:6"}
+        ]);
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 56,
+                "actions": old_root_remove
+            }))
+            .unwrap();
+        prediction.observe_replication(&make_session_record(131, 56, old_root_remove));
+        assert_eq!(prediction.received_pose_revision, 56);
+
+        let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let pivot = [serde_json::json!({
+            "sequence": 1,
+            "kind": "PivotTo",
+            "instance_id": "1:20",
+            "player_id": "1:2",
+            "root_id": "1:22",
+            "received_sequence": 55,
+            "cframe": {"$cframe": {"position": [80.0, 20.0, 0.0], "rotation": identity}}
+        })];
+        let frame = prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &pivot, 1.05)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prediction.received_pose_revision, 0);
+        assert_eq!(prediction.received_velocity_revision, 0);
+        assert!(
+            (frame.position[0] - 80.0).abs() < 1e-3,
+            "rebind must clear old root1 pose revision so char2 PivotTo at seq 55 is accepted; got {:?}",
+            frame.position
+        );
+        assert_eq!(prediction.report()["accepted_pivots"], 1);
+        assert_eq!(prediction.report()["rejected_intents"], 0);
+    }
+
+    #[test]
+    fn server_authority_routine_isr_does_not_reject_script_pivot_to() {
+        let mut world = received_world(7.0);
+        let parents = test_parents();
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 11,
+                "actions": [
+                    {"sequence": 11, "kind": "set", "id": "1:4", "fields": {"AuthorityMode": 0}}
+                ]
+            }))
+            .unwrap();
+        let mut prediction = LocalPrediction::default();
+        prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.0)
+            .unwrap()
+            .unwrap();
+
+        // A routine 161 ReplicationPV packet commits at sequence 20 after a
+        // script observed the world at sequence 11 and queued PivotTo.
+        let isr_actions = serde_json::json!([{
+            "sequence": 20, "kind": "set", "id": "1:6",
+            "fields": {
+                "ReplicationPV": {
+                    "position": [0.1, 10.0, 0.0],
+                    "velocity": [0.0, 0.0, 0.0],
+                    "orientation": [0.0, 0.0, 0.0, 1.0]
+                }
+            }
+        }]);
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 20,
+                "actions": isr_actions
+            }))
+            .unwrap();
+        prediction.observe_replication(&make_session_record(161, 20, isr_actions));
+
+        let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let pivot = [serde_json::json!({
+            "sequence": 1,
+            "kind": "PivotTo",
+            "instance_id": "1:3",
+            "player_id": "1:2",
+            "root_id": "1:6",
+            "received_sequence": 11,
+            "cframe": {"$cframe": {"position": [80.0, 20.0, 0.0], "rotation": identity}}
+        })];
+        prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &pivot, 1.016)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prediction.report()["accepted_pivots"], 1);
+        assert_eq!(prediction.report()["rejected_intents"], 0);
+    }
+
+    #[test]
+    fn world_cache_invalidates_on_terrain_arrival_and_eligibility_bounce() {
+        let mut world = received_world(7.0);
+        let parents = test_parents();
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 12,
+                "actions": [
+                    {"sequence": 11, "kind": "set", "id": "1:4", "fields": {"AuthorityMode": 0}},
+                    {"sequence": 12, "kind": "set", "id": "1:6", "fields": {"CFrame": {"$cframe": {"position": [0.0, 100.0, 0.0]}}}}
+                ]
+            }))
+            .unwrap();
+        let mut prediction = LocalPrediction::default();
+        prediction.input_target = Some((100, 1));
+        // Tick 1: cached_world populated before terrain voxels arrive.
+        prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.0)
+            .unwrap()
+            .unwrap();
+        assert!(prediction.terrain_floor.is_none());
+
+        // Cluster packet arrives without advancing world_sequence: world_cache_hit must miss
+        // and build terrain_floor at 100.0 - 3.5 = 96.5.
+        prediction.terrain_voxels_received = true;
+        prediction.input_target = Some((101, 2));
+        prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.016)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prediction.terrain_floor.as_ref().map(|(_, _, top, _)| *top), Some(96.5));
+
+        // Teleport to y=10 while streaming_region_confirmed temporarily drops false -> true
+        // at the same world_sequence: terrain_floor must refresh to 10.0 - 3.5 = 6.5.
+        let teleport_actions = serde_json::json!([{
+            "sequence": 13, "kind": "set", "id": "1:6",
+            "fields": {
+                "CFrame": {"$cframe": {"position": [0.0, 10.0, 0.0]}}
+            }
+        }]);
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 13,
+                "actions": teleport_actions
+            }))
+            .unwrap();
+        prediction.input_target = Some((102, 3));
+        assert!(prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, false, &[], 1.032)
+            .unwrap()
+            .is_none());
+        prediction.input_target = Some((103, 4));
+        prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.048)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prediction.terrain_floor.as_ref().map(|(_, _, top, _)| *top), Some(6.5));
     }
 }
