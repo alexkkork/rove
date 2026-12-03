@@ -2614,7 +2614,7 @@ fn is_character_basepart(
 }
 
 /// Resolve a character's physical root part via:
-/// `Humanoid.RootPart` -> `Character.PrimaryPart` -> child `"HumanoidRootPart"` -> child `"Torso"` (or `"UpperTorso"`).
+/// `Humanoid.RootPart` -> child `"HumanoidRootPart"` -> `Character.PrimaryPart` -> child `"Torso"` (or `"UpperTorso"`).
 fn locate_character_root(
     view: &rove_client_core::world::WorldView,
     character_id: &str,
@@ -2667,6 +2667,10 @@ fn locate_character_root(
             return Some(root);
         }
     }
+    // hrp before primarypart: on r6 the primarypart is the head
+    if let Some(hrp) = child_hrp {
+        return Some(hrp);
+    }
     if let Some(primary) = view
         .get_property(character_id, "PrimaryPart")
         .and_then(|v| v["$ref"].as_str().map(str::to_owned))
@@ -2674,7 +2678,7 @@ fn locate_character_root(
     {
         return Some(primary);
     }
-    child_hrp.or(child_torso).or(child_upper_torso)
+    child_torso.or(child_upper_torso)
 }
 
 /// Resolve the local player's character, falling back to a Workspace model
@@ -5588,6 +5592,33 @@ mod runtime_tests {
         let s4 = base(json!({}), json!({}), "Torso");
         assert_eq!(
             locate_character_root(&s4.view(), "1:2", None, None).as_deref(),
+            Some("1:4")
+        );
+    }
+
+    #[test]
+    fn locate_character_root_prefers_hrp_over_r6_head_primarypart() {
+        // r6: primarypart is the head, the root is still the humanoidrootpart
+        let store = rove_client_core::world::WorldStore::from_snapshot(&json!({
+            "version": 1,
+            "sequence": 1,
+            "nodes": [
+                {"id": "1:1", "class_name": "Workspace", "parent": null, "properties": {}},
+                {"id": "1:2", "class_name": "Model", "parent": "1:1", "properties": {
+                    "PrimaryPart": {"$ref": "1:5"}
+                }},
+                {"id": "1:3", "class_name": "Humanoid", "parent": "1:2", "properties": {}},
+                {"id": "1:4", "class_name": "Part", "name": "HumanoidRootPart", "parent": "1:2", "properties": {
+                    "CFrame": {"position": [0.0, 3.0, 0.0]}
+                }},
+                {"id": "1:5", "class_name": "Part", "name": "Head", "parent": "1:2", "properties": {
+                    "CFrame": {"position": [0.0, 4.5, 0.0]}
+                }}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            locate_character_root(&store.view(), "1:2", None, None).as_deref(),
             Some("1:4")
         );
     }
