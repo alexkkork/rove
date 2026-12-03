@@ -407,6 +407,11 @@ export function Play() {
               {busy ? "launching…" : picked.length > 1 ? `launch ${picked.length} clients` : "launch"}
               <span className="k">⌘↵</span>
             </button>
+            {busy && batch && (
+              <button className="btn lg" title="Stop launching the rest; clients already launched keep running" onClick={() => void call("batch_cancel", { id: batch.id })}>
+                stop
+              </button>
+            )}
             <div className="row sandbox-row">
               <button className="btn" data-tour="sandbox-button" onClick={doSandbox}><Icon name="sandbox" size={15} /> sandbox</button>
               <div className="stepper">

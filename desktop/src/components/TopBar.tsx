@@ -7,7 +7,7 @@ import type { Page } from "../lib/types";
 import { Avatar, StatusDot } from "./Controls";
 import { Icon } from "./Icon";
 import { useWizard } from "../wizard-ai/agent";
-import { inApp, inWeb } from "../lib/ipc";
+import { call, inApp, inWeb } from "../lib/ipc";
 import { useReport } from "../lib/report";
 import { WizardSprite } from "../tour/Wizard";
 
@@ -168,6 +168,16 @@ function Island() {
                 <i style={{ width: `${(batch.launched / Math.max(1, batch.total)) * 100}%` }} />
               </span>
               {batch.current && <span className="faint ellipsis" style={{ maxWidth: 110 }}>{batch.current}</span>}
+              <button
+                className="island-stop"
+                title="Stop launching the rest (clients already launched keep running)"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void call("batch_cancel", { id: batch.id });
+                }}
+              >
+                stop
+              </button>
             </motion.span>
           ) : running.length ? (
             <motion.span key="live" className="row" style={{ gap: 10 }} initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }}>

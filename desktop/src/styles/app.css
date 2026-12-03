@@ -122,6 +122,8 @@ html:not([data-os="mac"]) .topbar { padding-left: 16px; }
 .island-row .name { font-size: 13px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .island-row .meta { font-family: var(--mono); font-size: 11px; color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .island-batch { display: flex; align-items: center; gap: 8px; }
+.island-stop { border: 0; border-radius: 6px; padding: 1px 8px; font: inherit; font-size: 11px; color: var(--text); background: var(--raised); cursor: pointer; }
+.island-stop:hover { background: color-mix(in srgb, var(--red, #e5484d) 22%, var(--raised)); }
 .island-bar { width: 84px; height: 4px; border-radius: 4px; background: var(--raised); overflow: hidden; }
 .island-bar > i { display: block; height: 100%; background: var(--accent); border-radius: 4px; transition: width .5s var(--ease-out); }
 

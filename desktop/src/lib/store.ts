@@ -188,6 +188,7 @@ export const useStore = create<State>((set, get) => ({
           if (get().batch?.id === batch.id) set({ batch: null });
         }, 2600);
         if (batch.failed) get().toast("error", `${batch.failed} of ${batch.total} launches failed`, "Open the client's log for the reason.");
+        if (batch.cancelled) get().toast("info", `Launch stopped after ${batch.launched} of ${batch.total}`, "Clients already launched keep running.");
       }
     });
     const [info, settings, instances, logs] = await Promise.all([
