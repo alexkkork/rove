@@ -260,7 +260,9 @@ struct TweenHandle {
 }
 impl UserData for TweenHandle {
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
-        f.add_meta_field("__type", "Tween");
+        // Roblox (checked): typeof(tween) is "Instance" and tostring(tween) is
+        // "Tween"; cleanup libraries (Trove/Maid) key off typeof == "Instance".
+        f.add_meta_field("__type", "Instance");
         f.add_field_method_get("PlaybackState", |lua, this| {
             enum_value(lua, "PlaybackState", this.state.borrow().state)
         });
@@ -343,6 +345,7 @@ impl UserData for TweenHandle {
         });
         // Roblox (checked): Destroy on a tween doesn't stop it; a later Play
         // still runs. It only locks the (already nil) Parent.
+        m.add_meta_method(MetaMethod::ToString, |_, _, ()| Ok("Tween"));
         m.add_method("Destroy", |_, _, ()| Ok(()));
         m.add_method("IsA", |_, _, class: String| {
             Ok(matches!(class.as_str(), "Tween" | "TweenBase" | "Instance"))
