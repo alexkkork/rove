@@ -983,35 +983,49 @@ fn received_instance_key(id: &str) -> Option<u64> {
     Some((scope.parse::<u64>().ok()? << 32) | index.parse::<u64>().ok()?)
 }
 
+fn extract_frame_value(v: serde_json::Value) -> Option<serde_json::Value> {
+    let has_pos = received_vector_ref(v.get("$cframe").unwrap_or(&v).get("position")).is_some();
+    if !has_pos {
+        return None;
+    }
+    Some(match v {
+        serde_json::Value::Object(mut map) => map
+            .remove("$cframe")
+            .unwrap_or(serde_json::Value::Object(map)),
+        other => other,
+    })
+}
+
+fn read_node_cframe(node: &ReadOnlyNode) -> Option<([f64; 3], Option<[f64; 9]>)> {
+    let frame = extract_frame_value(node.property("CFrame")?)?;
+    let position = received_vector_ref(frame.get("position"))?;
+    let rotation = parse_frame_rotation_for_character(&frame);
+    Some((position, rotation))
+}
+
+fn read_node_assembly_linear_velocity(node: &ReadOnlyNode) -> Option<[f64; 3]> {
+    node.property_vec3("AssemblyLinearVelocity")
+        .filter(|v| v.iter().all(|n| n.is_finite()))
+        .or_else(|| received_vector(node.property("AssemblyLinearVelocity")))
+}
+
 fn read_node_frame_source(node: &ReadOnlyNode) -> Option<(serde_json::Value, bool)> {
     let cf = node.property("CFrame");
     let pv = node.property("ReplicationPV");
-    let accept = |v: serde_json::Value| -> Option<serde_json::Value> {
-        let has_pos = received_vector_ref(v.get("$cframe").unwrap_or(&v).get("position")).is_some();
-        if !has_pos {
-            return None;
-        }
-        Some(match v {
-            serde_json::Value::Object(mut map) => map
-                .remove("$cframe")
-                .unwrap_or(serde_json::Value::Object(map)),
-            other => other,
-        })
-    };
     match (cf, pv) {
-        (Some(cf), None) => accept(cf).map(|v| (v, true)),
-        (None, Some(pv)) => accept(pv).map(|v| (v, false)),
+        (Some(cf), None) => extract_frame_value(cf).map(|v| (v, true)),
+        (None, Some(pv)) => extract_frame_value(pv).map(|v| (v, false)),
         (None, None) => None,
         (Some(cf), Some(pv)) => {
             let rev = |key| node.metadata_u64("property_revisions", key).unwrap_or(0);
             if rev("CFrame") > rev("ReplicationPV") {
-                accept(cf)
+                extract_frame_value(cf)
                     .map(|v| (v, true))
-                    .or_else(|| accept(pv).map(|v| (v, false)))
+                    .or_else(|| extract_frame_value(pv).map(|v| (v, false)))
             } else {
-                accept(pv)
+                extract_frame_value(pv)
                     .map(|v| (v, false))
-                    .or_else(|| accept(cf).map(|v| (v, true)))
+                    .or_else(|| extract_frame_value(cf).map(|v| (v, true)))
             }
         }
     }
@@ -1412,10 +1426,7 @@ fn resolve_snapshot_parts(
             leg_height = hip + r6_leg.unwrap_or(0.);
         }
     }
-    let velocity = root_node
-        .property_vec3("AssemblyLinearVelocity")
-        .filter(|v| v.iter().all(|n| n.is_finite()))
-        .or_else(|| received_vector(root_node.property("AssemblyLinearVelocity")))
+    let velocity = read_node_assembly_linear_velocity(&root_node)
         .or_else(|| received_vector_ref(frame.get("decoded_velocities")?.get(0)))
         .unwrap_or([0.0; 3]);
     let workspace = received_workspace_id(view, &root)?.to_owned();
@@ -2766,22 +2777,62 @@ impl LocalPrediction {
         // step, reconciled by `rewind` instead of replacing the prediction.
         let received_reliable_pose = std::mem::take(&mut self.received_reliable_pose);
         let mut server_pose = None;
+        let mut reliable_server_pose = false;
+        let mut created_simulator = false;
         match self.simulator.as_mut() {
             Some(simulator) if server_authority && simulator.binding() == snapshot.evidence.binding => {
                 if self.last_received_pose != Some(received_pose)
                     && snapshot.revision > simulator.received_revision()
                 {
                     let isr_step = self.received_pose_step.take().flatten();
-                    server_pose = Some(prediction_rewind::ServerPose {
-                        step: if received_reliable_pose && snapshot.cframe_won {
-                            None
-                        } else {
-                            isr_step
-                        },
-                        center: snapshot.received_center,
-                        velocity: snapshot.body.velocity,
-                        rotation: received_rotation,
-                    });
+                    let reliable_cframe = (received_reliable_pose
+                        && !snapshot.cframe_won
+                        && self.rewind.accepts_replication_pose())
+                    .then(|| {
+                        view.read_only_node(root_key).and_then(|node| {
+                            read_node_cframe(&node).map(|(center, rotation)| {
+                                (
+                                    center,
+                                    rotation,
+                                    read_node_assembly_linear_velocity(&node).unwrap_or([0.0; 3]),
+                                )
+                            })
+                        })
+                    })
+                    .flatten();
+                    let (pose, reliable) = if received_reliable_pose && snapshot.cframe_won {
+                        (
+                            prediction_rewind::ServerPose {
+                                step: None,
+                                center: snapshot.received_center,
+                                velocity: snapshot.body.velocity,
+                                rotation: received_rotation,
+                            },
+                            true,
+                        )
+                    } else if let Some((center, rotation, velocity)) = reliable_cframe {
+                        (
+                            prediction_rewind::ServerPose {
+                                step: None,
+                                center,
+                                velocity,
+                                rotation,
+                            },
+                            true,
+                        )
+                    } else {
+                        (
+                            prediction_rewind::ServerPose {
+                                step: isr_step,
+                                center: snapshot.received_center,
+                                velocity: snapshot.body.velocity,
+                                rotation: received_rotation,
+                            },
+                            false,
+                        )
+                    };
+                    server_pose = Some(pose);
+                    reliable_server_pose = reliable;
                     simulator.received_revision = snapshot.revision;
                 }
                 simulator.gravity = snapshot.gravity;
@@ -2842,6 +2893,7 @@ impl LocalPrediction {
                 received_velocity.1 = 0;
                 self.rewind.reset();
                 self.received_pose_step = None;
+                created_simulator = true;
                 if server_authority {
                     server_pose = Some(prediction_rewind::ServerPose {
                         step: None,
@@ -2849,6 +2901,7 @@ impl LocalPrediction {
                         velocity: snapshot.body.velocity,
                         rotation: received_rotation,
                     });
+                    reliable_server_pose = true;
                 }
             }
         }
@@ -3050,13 +3103,71 @@ impl LocalPrediction {
             let tick_seconds = self.last_tick_at.map_or(0.0, |last| now_monotonic - last);
             self.last_tick_at = Some(now_monotonic);
             let jump = self.jump_hold.map(|(speed, _)| speed);
+            let mut on_teleport = |confirmed_center: [f64; 3], sim: &mut LivePhysicsSimulator| {
+                let terrain_top = self.terrain_voxels_received.then(|| {
+                    let top = (confirmed_center[1] - 3.5).min(256.);
+                    if let Some(character_id) = character.as_deref() {
+                        self.terrain_floor = Some((
+                            character_id.to_owned(),
+                            snapshot.root_id.clone(),
+                            top,
+                            confirmed_center,
+                        ));
+                    }
+                    top
+                });
+                let (vec_surfaces, server_owner_id) = received_surfaces_memo(
+                    view,
+                    class_parents,
+                    character.as_deref(),
+                    Some(snapshot.root_id.as_str()),
+                    terrain_top,
+                    &mut self.collider_memo,
+                );
+                self.collider_builds = self.collider_builds.saturating_add(1);
+                let surfaces = Arc::new(CollisionWorld::new(vec_surfaces));
+                if let Some(shared) = player_shared_id.clone() {
+                    let char_key = character
+                        .as_deref()
+                        .and_then(received_instance_key)
+                        .unwrap_or(u64::MAX);
+                    let root_key_id =
+                        received_instance_key(snapshot.root_id.as_str()).unwrap_or(u64::MAX);
+                    self.cached_colliders = Some(CachedColliderSet {
+                        world_generation: client_scope,
+                        world_sequence: view.sequence(),
+                        world_node_count,
+                        class_parents_hash: parents_hash,
+                        character_id: char_key,
+                        root_part_id: root_key_id,
+                        received_center: confirmed_center,
+                        player_shared_id: shared,
+                        surfaces: Arc::clone(&surfaces),
+                        server_owner_id,
+                        built_at: now_monotonic,
+                    });
+                } else {
+                    self.cached_colliders = None;
+                }
+                self.geometry = Arc::clone(&surfaces);
+                self.cached_world = None;
+                sim.set_surfaces(surfaces);
+            };
             match self.input_target {
                 Some((target, tick)) => {
                     self.rewind.record_input(tick, target, prediction_rewind::StepInput {
                         direction: self.intent.direction,
                         jump,
                     });
-                    let steps = self.rewind.advance(simulator, target, server_pose, tick_seconds)?;
+                    let steps = self.rewind.advance_with_context(
+                        simulator,
+                        target,
+                        server_pose,
+                        tick_seconds,
+                        created_simulator,
+                        reliable_server_pose,
+                        &mut on_teleport,
+                    )?;
                     self.jump_hold = match self.jump_hold {
                         _ if self.rewind.jumped => None,
                         Some((speed, ticks)) if ticks > 1 => Some((speed, ticks - 1)),
@@ -3073,12 +3184,27 @@ impl LocalPrediction {
                 }
                 None => {
                     // No server step yet (no input is sent before one): show
-                    // the server's pose.
+                    // the server's pose, refreshing terrain/colliders if a
+                    // reliable teleport or jump arrives during early startup.
                     if let Some(pose) = server_pose {
-                        simulator.state.center = pose.center;
-                        simulator.state.velocity = pose.velocity;
-                        if let Some(rotation) = pose.rotation {
-                            simulator.rotation = rotation;
+                        if pose.is_valid() {
+                            let before = simulator.state.center;
+                            let dx = before[0] - pose.center[0];
+                            let dy = before[1] - pose.center[1];
+                            let dz = before[2] - pose.center[2];
+                            let jumped = (dx * dx + dy * dy + dz * dz).sqrt()
+                                > prediction_rewind::SUSPECT_DISTANCE;
+                            simulator.state.center = pose.center;
+                            simulator.state.velocity = pose.velocity;
+                            if let Some(rotation) = pose.rotation {
+                                simulator.rotation = rotation;
+                            }
+                            if !created_simulator && (reliable_server_pose || jumped) {
+                                simulator.state.grounded = false;
+                                on_teleport(pose.center, simulator);
+                            }
+                        } else {
+                            self.rewind.reject_pose();
                         }
                     }
                     simulator.current_frame()
@@ -4161,14 +4287,14 @@ mod tests {
         let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
         let mut rewind = Rewind::default();
         rewind.record_input(1, 1000, StepInput::default());
-        rewind.advance(&mut sim, 1000, Some(server_pose(960, [0.0, 0.5, 0.0], 0.0)), 0.0).unwrap();
+        rewind.advance(&mut sim, 1000, Some(server_pose(960, [0.0, 0.5, 0.0], 0.0)), 0.0, |_, _| {}).unwrap();
         // Walk +X: the predicted character moves in the same tick.
         rewind.record_input(2, 1004, StepInput { direction: [1.0, 0.0, 0.0], jump: None });
-        assert_eq!(rewind.advance(&mut sim, 1004, None, 1.0 / 60.0).unwrap(), 4);
+        assert_eq!(rewind.advance(&mut sim, 1004, None, 1.0 / 60.0, |_, _| {}).unwrap(), 4);
         assert!((sim.state.center[0] - 1.0 * 10.0 / 240.0).abs() < 1e-9, "{:?}", sim.state.center);
         // Jump: up at once, before any server pose shows it.
         rewind.record_input(3, 1008, StepInput { direction: [1.0, 0.0, 0.0], jump: Some(50.0) });
-        rewind.advance(&mut sim, 1008, None, 1.0 / 60.0).unwrap();
+        rewind.advance(&mut sim, 1008, None, 1.0 / 60.0, |_, _| {}).unwrap();
         assert!(rewind.jumping && sim.state.velocity[1] > 0.0 && sim.state.center[1] > 0.5);
     }
 
@@ -4182,24 +4308,24 @@ mod tests {
         let mut rewind = Rewind::default();
         let walk = StepInput { direction: [1.0, 0.0, 0.0], jump: None };
         rewind.record_input(1, 100, walk);
-        rewind.advance(&mut sim, 100, Some(server_pose(60, [0.0, 0.5, 0.0], 0.0)), 0.0).unwrap();
+        rewind.advance(&mut sim, 100, Some(server_pose(60, [0.0, 0.5, 0.0], 0.0)), 0.0, |_, _| {}).unwrap();
         for tick in 2..=10u64 {
             rewind.record_input(tick, 100 + 4 * (tick as u32 - 1), walk);
-            rewind.advance(&mut sim, 100 + 4 * (tick as u32 - 1), None, 1.0 / 60.0).unwrap();
+            rewind.advance(&mut sim, 100 + 4 * (tick as u32 - 1), None, 1.0 / 60.0, |_, _| {}).unwrap();
         }
         // 36 steps of walking at 10 studs/s from x = 0.
         let speed = 10.0 / 240.0;
         assert!((sim.state.center[0] - 36.0 * speed).abs() < 1e-9);
         // The server agrees at step 120 (x = 20 steps of walking): no change.
-        rewind.advance(&mut sim, 136, Some(server_pose(120, [20.0 * speed, 0.5, 0.0], 0.0)), 1.0 / 60.0).unwrap();
+        rewind.advance(&mut sim, 136, Some(server_pose(120, [20.0 * speed, 0.5, 0.0], 0.0)), 1.0 / 60.0, |_, _| {}).unwrap();
         assert!((sim.state.center[0] - 36.0 * speed).abs() < 1e-9);
         // The server was blocked: at step 124 it is 2 studs behind. The
         // prediction restarts there and replays the 12 later steps.
-        rewind.advance(&mut sim, 136, Some(server_pose(124, [24.0 * speed - 2.0, 0.5, 0.0], 0.0)), 0.0).unwrap();
+        rewind.advance(&mut sim, 136, Some(server_pose(124, [24.0 * speed - 2.0, 0.5, 0.0], 0.0)), 0.0, |_, _| {}).unwrap();
         assert!((sim.state.center[0] - (36.0 * speed - 2.0)).abs() < 1e-9, "{:?}", sim.state.center);
         // The shown pose eases toward it instead of jumping 2 studs.
         assert!((rewind.visual_offset()[0] - 2.0).abs() < 1e-9);
-        rewind.advance(&mut sim, 140, None, 0.1).unwrap();
+        rewind.advance(&mut sim, 140, None, 0.1, |_, _| {}).unwrap();
         assert!(rewind.visual_offset()[0].abs() < 0.3);
     }
 
@@ -4213,14 +4339,14 @@ mod tests {
         let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
         let mut rewind = Rewind::default();
         rewind.record_input(1, 100, StepInput::default());
-        rewind.advance(&mut sim, 100, Some(server_pose(50, [0.0, 3.0, 0.0], 0.0)), 0.0).unwrap();
+        rewind.advance(&mut sim, 100, Some(server_pose(50, [0.0, 3.0, 0.0], 0.0)), 0.0, |_, _| {}).unwrap();
         let mut target = 100;
         for tick in 0..200u32 {
             target += 4;
             // Server poses with the small vertical jitter seen live.
             let vy = [0.0, 0.1, -0.4, 0.1][(tick % 4) as usize];
             let pose = (tick % 2 == 0).then(|| server_pose(target - 44, [0.0, 3.0, 0.0], vy));
-            rewind.advance(&mut sim, target, pose, 1.0 / 60.0).unwrap();
+            rewind.advance(&mut sim, target, pose, 1.0 / 60.0, |_, _| {}).unwrap();
             assert!(sim.state.grounded && (sim.state.center[1] - 3.0).abs() < 1e-9, "tick {tick}: {:?}", sim.state);
         }
     }
@@ -4235,7 +4361,7 @@ mod tests {
         let mut rewind = Rewind::default();
         let walk = StepInput { direction: [1.0, 0.0, 0.0], jump: None };
         rewind.record_input(1, 100, walk);
-        rewind.advance(&mut sim, 100, Some(server_pose(56, [0.0, 0.5, 0.0], 0.0)), 0.0).unwrap();
+        rewind.advance(&mut sim, 100, Some(server_pose(56, [0.0, 0.5, 0.0], 0.0)), 0.0, |_, _| {}).unwrap();
         // The server walks 0.5 studs and is stopped at x = 0.5 (a wall Rove
         // has no collider for); its poses lag the prediction by 40 steps.
         let speed = 10.0 / 240.0;
@@ -4244,12 +4370,12 @@ mod tests {
             target += 4;
             let step = target - 40;
             let x = ((step as f64 - 100.0) * speed).clamp(0.0, 0.5);
-            rewind.advance(&mut sim, target, Some(server_pose(step, [x, 0.5, 0.0], 0.0)), 1.0 / 60.0).unwrap();
+            rewind.advance(&mut sim, target, Some(server_pose(step, [x, 0.5, 0.0], 0.0)), 1.0 / 60.0, |_, _| {}).unwrap();
         }
         assert!((sim.state.center[0] - 0.5).abs() < 1e-6, "{:?}", sim.state.center);
         // Walking back is not blocked.
         rewind.record_input(2, target, StepInput { direction: [-1.0, 0.0, 0.0], jump: None });
-        rewind.advance(&mut sim, target + 24, None, 1.0 / 60.0).unwrap();
+        rewind.advance(&mut sim, target + 24, None, 1.0 / 60.0, |_, _| {}).unwrap();
         assert!(sim.state.center[0] < 0.5 - 20.0 * speed);
     }
 
@@ -4266,19 +4392,19 @@ mod tests {
         let mut rewind = Rewind::default();
         let walk = StepInput { direction: [1.0, 0.0, 0.0], jump: None };
         rewind.record_input(1, 100, walk);
-        rewind.advance(&mut sim, 100, Some(server_pose(56, [0.0, 3.0, 0.0], 0.0)), 0.0).unwrap();
-        rewind.advance(&mut sim, 104, Some(server_pose(60, [0.0, 3.0, 0.0], 0.0)), 0.0).unwrap();
+        rewind.advance(&mut sim, 100, Some(server_pose(56, [0.0, 3.0, 0.0], 0.0)), 0.0, |_, _| {}).unwrap();
+        rewind.advance(&mut sim, 104, Some(server_pose(60, [0.0, 3.0, 0.0], 0.0)), 0.0, |_, _| {}).unwrap();
         for target in (108..400).step_by(4) {
-            rewind.advance(&mut sim, target, None, 1.0 / 60.0).unwrap();
+            rewind.advance(&mut sim, target, None, 1.0 / 60.0, |_, _| {}).unwrap();
         }
         assert!((sim.state.center[1] - 3.0).abs() < 1e-9 && sim.state.grounded, "{:?}", sim.state);
         // A jump lands back on that floor.
         rewind.record_input(2, 400, StepInput { direction: [1.0, 0.0, 0.0], jump: Some(50.0) });
-        rewind.advance(&mut sim, 404, None, 1.0 / 60.0).unwrap();
+        rewind.advance(&mut sim, 404, None, 1.0 / 60.0, |_, _| {}).unwrap();
         assert!(sim.state.center[1] > 3.0);
         rewind.record_input(3, 408, walk);
         for target in (408..800).step_by(4) {
-            rewind.advance(&mut sim, target, None, 1.0 / 60.0).unwrap();
+            rewind.advance(&mut sim, target, None, 1.0 / 60.0, |_, _| {}).unwrap();
         }
         assert!((sim.state.center[1] - 3.0).abs() < 1e-9 && sim.state.grounded && !rewind.jumping);
     }
@@ -5347,11 +5473,15 @@ mod tests {
         prediction.observe_replication(&make_session_record(131, 14, reliable_actions));
         assert!(prediction.received_reliable_pose);
 
-        // An ID_ISR packet in the same tick without a newer valid ReplicationPV
-        // position must not clobber the reliable CFrame teleport marker.
+        // A valid ID_ISR ReplicationPV at the old Lobby arriving in the same tick
+        // after a reliable CFrame teleport while ISR is quiet must not discard the
+        // reliable CFrame teleport or leak stale decoded_velocities into ServerPose.
         let isr_actions = serde_json::json!([{
             "sequence": 15, "kind": "set", "id": "1:6",
-            "fields": {"ReplicationPV": {}}
+            "fields": {"ReplicationPV": {
+                "$cframe": {"position": [0.0, 100.0, 0.0]},
+                "decoded_velocities": [[0.0, -5000.0, 0.0]]
+            }}
         }]);
         world
             .apply_delta(&serde_json::json!({
@@ -5359,7 +5489,7 @@ mod tests {
                 "actions": isr_actions
             }))
             .unwrap();
-        prediction.isr_step = Some(104);
+        prediction.isr_step = Some(100);
         prediction.observe_replication(&make_session_record(161, 15, isr_actions));
         assert!(prediction.received_reliable_pose);
 
@@ -5370,10 +5500,17 @@ mod tests {
             .unwrap();
         assert!(!prediction.received_reliable_pose);
         assert!(
-            (frame.position[0] - 60.0).abs() < 1e-3,
-            "reliable CFrame teleport should be adopted; got {:?}",
+            (frame.position[0] - 60.0).abs() < 1e-3 && frame.position[1] < 20.0,
+            "reliable CFrame teleport should win over same-tick stale ISR while ISR is quiet; got {:?}",
             frame.position
         );
+        assert!(
+            frame.velocity[1].abs() < 50.0,
+            "reliable CFrame rescue must not inherit stale ReplicationPV decoded_velocities; got {:?}",
+            frame.velocity
+        );
+        assert_eq!(prediction.collider_builds, 2);
+        assert_eq!(prediction.terrain_floor.as_ref().map(|(_, _, y, _)| *y), Some(8.5));
     }
 
     #[test]
@@ -5428,6 +5565,44 @@ mod tests {
             .unwrap();
         assert_eq!(prediction.collider_builds, 1);
         assert_eq!(prediction.terrain_floor.as_ref().map(|(_, _, y, _)| *y), Some(6.5));
+
+        // 4 confirming ISR poses at a new destination adopt the teleport, refresh
+        // terrain_floor, and rebuild colliders before simulation on the confirmation tick.
+        let mut seq = 14u64;
+        let mut target_step = 104u32;
+        for i in 0..4u32 {
+            seq += 1;
+            let actions = serde_json::json!([{
+                "sequence": seq, "kind": "set", "id": "1:6",
+                "fields": {"ReplicationPV": {"$cframe": {"position": [120.0, 40.0, 0.0]}}}
+            }]);
+            world
+                .apply_delta(&serde_json::json!({
+                    "version": 1, "delta": true, "sequence": seq,
+                    "actions": actions
+                }))
+                .unwrap();
+            prediction.isr_step = Some(target_step);
+            prediction.observe_replication(&make_session_record(161, seq, actions));
+            target_step = target_step.wrapping_add(4);
+            prediction.input_target = Some((target_step, u64::from(i) + 3));
+            prediction
+                .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.032 + f64::from(i) * 0.016)
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(prediction.terrain_floor.as_ref().map(|(_, _, y, _)| *y), Some(36.5));
+        assert_eq!(prediction.collider_builds, 2);
+        assert!(prediction.cached_colliders.is_some());
+
+        target_step = target_step.wrapping_add(4);
+        prediction.input_target = Some((target_step, 7));
+        prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.12)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prediction.collider_builds, 2);
+        assert_eq!(prediction.terrain_floor.as_ref().map(|(_, _, y, _)| *y), Some(36.5));
     }
 
     #[test]
@@ -5499,6 +5674,359 @@ mod tests {
             .unwrap();
         assert_eq!(prediction.terrain_floor.as_ref().map(|(_, _, y, _)| *y), Some(6.5));
         assert_eq!(prediction.cached_world.as_ref().unwrap().received_pose_revision, 0);
+    }
+
+    #[test]
+    fn confirmed_high_to_low_isr_teleport_refreshes_floor_and_colliders_before_simulation() {
+        let mut world = received_world(7.0);
+        let parents = test_parents();
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 13,
+                "actions": [
+                    {"sequence": 11, "kind": "set", "id": "1:4", "fields": {"AuthorityMode": 0}},
+                    {
+                        "sequence": 12, "kind": "create", "id": "1:10",
+                        "node": {
+                            "id": "1:10", "class_name": "Terrain", "parent": "1:4",
+                            "properties": {"NetworkOwnerV3": 1}
+                        }
+                    },
+                    {
+                        "sequence": 13, "kind": "set", "id": "1:6",
+                        "fields": {"CFrame": {"$cframe": {"position": [0.0, 100.0, 0.0]}}}
+                    }
+                ]
+            }))
+            .unwrap();
+        let mut prediction = LocalPrediction::default();
+        prediction.terrain_voxels_received = true;
+        prediction.input_target = Some((100, 1));
+        prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prediction.collider_builds, 1);
+        assert_eq!(prediction.terrain_floor.as_ref().map(|(_, _, y, _)| *y), Some(96.5));
+
+        let mut seq = 13u64;
+        let mut target_step = 100u32;
+        let mut tick = 1u64;
+        let mut last_frame = None;
+        for i in 0..4u32 {
+            seq += 1;
+            let actions = serde_json::json!([{
+                "sequence": seq, "kind": "set", "id": "1:6",
+                "fields": {"ReplicationPV": {"$cframe": {"position": [200.0, 10.0, 0.0]}}}
+            }]);
+            world
+                .apply_delta(&serde_json::json!({
+                    "version": 1, "delta": true, "sequence": seq,
+                    "actions": actions
+                }))
+                .unwrap();
+            prediction.isr_step = Some(target_step);
+            prediction.observe_replication(&make_session_record(161, seq, actions));
+            target_step = target_step.wrapping_add(4);
+            tick += 1;
+            prediction.input_target = Some((target_step, tick));
+            last_frame = prediction
+                .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.016 + f64::from(i) * 0.016)
+                .unwrap();
+        }
+        let frame = last_frame.unwrap();
+        assert!(
+            frame.position[1] < 20.0,
+            "high->low confirmed ISR teleport must not step against stale y=96.5 terrain_floor on confirmation tick; got {:?}",
+            frame.position
+        );
+        assert_eq!(prediction.terrain_floor.as_ref().map(|(_, _, y, _)| *y), Some(6.5));
+        assert_eq!(prediction.collider_builds, 2);
+    }
+
+    #[test]
+    fn ignored_reliable_cframe_during_active_isr_does_not_overwrite_terrain_floor_or_rebuild_colliders() {
+        let mut world = received_world(7.0);
+        let parents = test_parents();
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 13,
+                "actions": [
+                    {"sequence": 11, "kind": "set", "id": "1:4", "fields": {"AuthorityMode": 0}},
+                    {
+                        "sequence": 12, "kind": "create", "id": "1:10",
+                        "node": {
+                            "id": "1:10", "class_name": "Terrain", "parent": "1:4",
+                            "properties": {"NetworkOwnerV3": 1}
+                        }
+                    },
+                    {
+                        "sequence": 13, "kind": "set", "id": "1:6",
+                        "fields": {"CFrame": {"$cframe": {"position": [0.0, 10.0, 0.0]}}}
+                    }
+                ]
+            }))
+            .unwrap();
+        let mut prediction = LocalPrediction::default();
+        prediction.terrain_voxels_received = true;
+        prediction.input_target = Some((100, 1));
+        prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prediction.collider_builds, 1);
+        assert_eq!(prediction.terrain_floor.as_ref().map(|(_, _, y, _)| *y), Some(6.5));
+
+        // Establish active ISR flow at y = 10.0 so ticks_since_isr < 30.
+        let isr_actions = serde_json::json!([{
+            "sequence": 14, "kind": "set", "id": "1:6",
+            "fields": {"ReplicationPV": {"$cframe": {"position": [0.0, 10.0, 0.0]}}}
+        }]);
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 14,
+                "actions": isr_actions
+            }))
+            .unwrap();
+        prediction.isr_step = Some(100);
+        prediction.observe_replication(&make_session_record(161, 14, isr_actions));
+        prediction.input_target = Some((104, 2));
+        prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.016)
+            .unwrap()
+            .unwrap();
+
+        // A reliable 131 CFrame at y = 100.0 while ISR is actively flowing is ignored by Rewind
+        // and must NOT speculatively overwrite terrain_floor or rebuild colliders.
+        let ignored_cframe = serde_json::json!([{
+            "sequence": 15, "kind": "set", "id": "1:6",
+            "fields": {"CFrame": {"$cframe": {"position": [0.0, 100.0, 0.0]}}}
+        }]);
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 15,
+                "actions": ignored_cframe
+            }))
+            .unwrap();
+        prediction.observe_replication(&make_session_record(131, 15, ignored_cframe));
+        prediction.input_target = Some((108, 3));
+        let frame = prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.032)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prediction.terrain_floor.as_ref().map(|(_, _, y, _)| *y), Some(6.5));
+        assert_eq!(prediction.collider_builds, 1);
+        assert!(
+            frame.position[1] < 20.0,
+            "ignored 131 CFrame during active ISR must keep character near y=10; got {:?}",
+            frame.position
+        );
+    }
+
+    #[test]
+    fn early_startup_teleport_without_input_target_and_first_step_none_refresh_terrain_floor() {
+        let mut world = received_world(7.0);
+        let parents = test_parents();
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 13,
+                "actions": [
+                    {"sequence": 11, "kind": "set", "id": "1:4", "fields": {"AuthorityMode": 0}},
+                    {
+                        "sequence": 12, "kind": "create", "id": "1:10",
+                        "node": {
+                            "id": "1:10", "class_name": "Terrain", "parent": "1:4",
+                            "properties": {"NetworkOwnerV3": 1}
+                        }
+                    },
+                    {
+                        "sequence": 13, "kind": "set", "id": "1:6",
+                        "fields": {"CFrame": {"$cframe": {"position": [0.0, 100.0, 0.0]}}}
+                    }
+                ]
+            }))
+            .unwrap();
+        let mut prediction = LocalPrediction::default();
+        prediction.terrain_voxels_received = true;
+        // Tick 1 with input_target == None spawns at High Lobby (y=100).
+        prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prediction.collider_builds, 1);
+        assert_eq!(prediction.terrain_floor.as_ref().map(|(_, _, y, _)| *y), Some(96.5));
+
+        // Tick 2: still input_target == None, reliable teleport arrives for Low Map (y=10).
+        let map_tp = serde_json::json!([{
+            "sequence": 14, "kind": "set", "id": "1:6",
+            "fields": {"CFrame": {"$cframe": {"position": [40.0, 10.0, 0.0]}}}
+        }]);
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 14,
+                "actions": map_tp
+            }))
+            .unwrap();
+        prediction.observe_replication(&make_session_record(131, 14, map_tp));
+        let frame = prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.016)
+            .unwrap()
+            .unwrap();
+        assert!((frame.position[1] - 10.0).abs() < 1e-3);
+        assert_eq!(prediction.collider_builds, 2);
+        assert_eq!(prediction.terrain_floor.as_ref().map(|(_, _, y, _)| *y), Some(6.5));
+
+        // Tick 3: first tick where input_target transitions from None -> Some(...) concurrently
+        // with another teleport back up to y=50 must trigger on_teleport inside Rewind::advance.
+        let high_tp = serde_json::json!([{
+            "sequence": 15, "kind": "set", "id": "1:6",
+            "fields": {"CFrame": {"$cframe": {"position": [80.0, 50.0, 0.0]}}}
+        }]);
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 15,
+                "actions": high_tp
+            }))
+            .unwrap();
+        prediction.observe_replication(&make_session_record(131, 15, high_tp));
+        prediction.input_target = Some((100, 1));
+        let frame3 = prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.032)
+            .unwrap()
+            .unwrap();
+        assert!((frame3.position[1] - 50.0).abs() < 1e-3);
+        assert_eq!(prediction.collider_builds, 3);
+        assert_eq!(prediction.terrain_floor.as_ref().map(|(_, _, y, _)| *y), Some(46.5));
+    }
+
+    #[test]
+    fn early_startup_unstepped_isr_jitter_avoids_collider_rebuild_and_transition_short_teleport_rebuilds() {
+        let mut world = received_world(7.0);
+        let parents = test_parents();
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 13,
+                "actions": [
+                    {"sequence": 11, "kind": "set", "id": "1:4", "fields": {"AuthorityMode": 0}},
+                    {
+                        "sequence": 12, "kind": "create", "id": "1:10",
+                        "node": {
+                            "id": "1:10", "class_name": "Terrain", "parent": "1:4",
+                            "properties": {"NetworkOwnerV3": 1}
+                        }
+                    },
+                    {
+                        "sequence": 13, "kind": "set", "id": "1:6",
+                        "fields": {"CFrame": {"$cframe": {"position": [0.0, 100.0, 0.0]}}}
+                    }
+                ]
+            }))
+            .unwrap();
+        let mut prediction = LocalPrediction::default();
+        prediction.terrain_voxels_received = true;
+        // Tick 1 with input_target == None spawns at y=100.
+        prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prediction.collider_builds, 1);
+        assert_eq!(prediction.terrain_floor.as_ref().map(|(_, _, y, _)| *y), Some(96.5));
+
+        // Three un-stepped 161 ISR packets (isr_step == None, small jitter) must NOT trigger
+        // on_teleport or rebuild colliders on every tick.
+        for i in 1..=3u64 {
+            let seq = 13 + i;
+            let actions = serde_json::json!([{
+                "sequence": seq, "kind": "set", "id": "1:6",
+                "fields": {"ReplicationPV": {"$cframe": {"position": [0.05 * i as f64, 100.0, 0.0]}}}
+            }]);
+            world
+                .apply_delta(&serde_json::json!({
+                    "version": 1, "delta": true, "sequence": seq,
+                    "actions": actions
+                }))
+                .unwrap();
+            prediction.isr_step = None;
+            prediction.observe_replication(&make_session_record(161, seq, actions));
+            prediction
+                .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.0 + 0.016 * i as f64)
+                .unwrap()
+                .unwrap();
+            assert_eq!(prediction.collider_builds, 1);
+        }
+
+        // Next tick: input_target transitions None -> Some concurrently with a short (3.0-stud)
+        // reliable 131 CFrame teleport; must trigger on_teleport and refresh terrain_floor.
+        let short_tp = serde_json::json!([{
+            "sequence": 17, "kind": "set", "id": "1:6",
+            "fields": {"CFrame": {"$cframe": {"position": [3.0, 100.0, 0.0]}}}
+        }]);
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 17,
+                "actions": short_tp
+            }))
+            .unwrap();
+        prediction.observe_replication(&make_session_record(131, 17, short_tp));
+        prediction.input_target = Some((100, 1));
+        prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.064)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prediction.collider_builds, 2);
+        assert_eq!(
+            prediction.terrain_floor.as_ref().map(|(_, _, _, origin)| *origin),
+            Some([3.0, 100.0, 0.0])
+        );
+    }
+
+    #[test]
+    fn input_target_none_rejects_excessive_server_velocity() {
+        let mut world = received_world(7.0);
+        let parents = test_parents();
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 13,
+                "actions": [
+                    {"sequence": 11, "kind": "set", "id": "1:4", "fields": {"AuthorityMode": 0}},
+                    {
+                        "sequence": 13, "kind": "set", "id": "1:6",
+                        "fields": {"CFrame": {"$cframe": {"position": [0.0, 10.0, 0.0]}}}
+                    }
+                ]
+            }))
+            .unwrap();
+        let mut prediction = LocalPrediction::default();
+        prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.0)
+            .unwrap()
+            .unwrap();
+
+        let bad_isr = serde_json::json!([{
+            "sequence": 14, "kind": "set", "id": "1:6",
+            "fields": {
+                "ReplicationPV": {
+                    "$cframe": {"position": [100.0, 100.0, 0.0]},
+                    "decoded_velocities": [[0.0, -5000.0, 0.0]]
+                },
+                "AssemblyLinearVelocity": {"$vector3": [0.0, -5000.0, 0.0]}
+            }
+        }]);
+        world
+            .apply_delta(&serde_json::json!({
+                "version": 1, "delta": true, "sequence": 14,
+                "actions": bad_isr
+            }))
+            .unwrap();
+        prediction.isr_step = None;
+        prediction.observe_replication(&make_session_record(161, 14, bad_isr));
+        let frame = prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.016)
+            .unwrap()
+            .unwrap();
+        assert!((frame.position[0]).abs() < 1e-3);
+        assert!((frame.position[1] - 10.0).abs() < 1e-3);
+        assert_eq!(prediction.rewind.report()["rejected_poses"], 1);
     }
 
     #[test]
