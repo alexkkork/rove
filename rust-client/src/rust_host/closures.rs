@@ -326,6 +326,10 @@ pub(super) fn add_coroutine_hook(lua: &Lua, kind: CoroutineHook, hook: mlua::Fun
 }
 
 /// task.wait as a native closure over the scheduler's yield marker.
+pub(super) fn register_then_yield(lua: &Lua, register: mlua::Function, name: &str) -> mlua::Result<mlua::Function> {
+    vm_closures::register_then_yield(lua, register, name)
+}
+
 pub(super) fn make_task_wait(lua: &Lua, marker: mlua::Value) -> mlua::Result<mlua::Function> {
     vm_closures::make_task_wait(lua, marker)
 }

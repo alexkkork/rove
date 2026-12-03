@@ -372,10 +372,14 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
 
 #[cfg(feature = "embedded-worker")]
 fn sandbox(options: &Options, control: &DashboardControl) -> Result<Value, String> {
-    let snapshot = serde_json::from_str(include_str!(
+    let mut snapshot: Value = serde_json::from_str(include_str!(
         "../../tools/fixtures/rust-rewrite/compact/snapshot.json"
     ))
     .map_err(|_| "Local sandbox fixture is invalid")?;
+    // The sandbox world is complete from the start, like a joined game once
+    // it has loaded: game:IsLoaded() is true, so `game.Loaded:Wait()` guards
+    // in scripts don't hang forever.
+    snapshot["initial_replication_complete"] = json!(true);
     let mut runtime = Runtime::new(snapshot, options.memory_mib)?;
     let mut pump = DashboardPump::new(control.clone());
     control.update(json!({"phase":"sandbox","network_used":false}));

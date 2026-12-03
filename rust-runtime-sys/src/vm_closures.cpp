@@ -21,6 +21,7 @@ extern "C" void rove_vm_name_aliases(lua_State* L, int index);
 extern "C" void rove_vm_wrap_builtin(lua_State* L, int index, const char* name);
 extern "C" void rove_vm_set_cname(lua_State* L, int index, const char* name);
 extern "C" void rove_vm_wrap_builtin_checked(lua_State* L, int index, int check, const char* name);
+extern "C" void rove_vm_make_register_then_yield(lua_State* L, int index, const char* name);
 
 namespace {
 char executor_prototype;
@@ -839,6 +840,34 @@ extern "C" void rove_vm_wrap_builtin_checked(lua_State* L, int index, int check,
     lua_setfenv(L, -2);
 }
 
+
+namespace {
+// A waiting built-in (RBXScriptSignal:Wait): run the host's register function
+// (upvalue 1) on the arguments, then yield; the scheduler resumes the thread
+// with the results, which become this call's results. Entirely native, so
+// like Roblox's own Wait it leaves no Luau frame in a waiting thread's
+// traceback or debug.info.
+int register_then_yield(lua_State* L) {
+    const int argc = lua_gettop(L);
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_insert(L, 1);
+    begin_nonyieldable(L);
+    const int status = lua_pcall(L, argc, 0, 0);
+    end_nonyieldable(L);
+    if (status != LUA_OK) {
+        luaL_tolstring(L, -1, nullptr);
+        lua_error(L);
+    }
+    lua_settop(L, 0);
+    return lua_yield(L, 0);
+}
+} // namespace
+
+extern "C" void rove_vm_make_register_then_yield(lua_State* L, int index, const char* name) {
+    index = lua_absindex(L, index);
+    lua_pushvalue(L, index);
+    lua_pushcclosurek(L, register_then_yield, name, 1, nullptr);
+}
 
 // Nonzero while a coroutine runs under a thread that cannot yield: the
 // deadline interrupt must not preempt it (see co_resume).

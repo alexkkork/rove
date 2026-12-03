@@ -5301,10 +5301,13 @@ fn absolute_canvas_size(
     }
     let disp = DisplayInfo::from_world(&ctx.borrow());
     let canvas = with_layout_scratch(|scratch| -> Result<[f64; 2], String> {
-        let box_ = box_for_scratch(ctx, id, disp, scratch, None, 0)?;
-        if !box_.attached {
-            return Err("GUI target is not attached to the local display".into());
-        }
+        // Roblox (checked): measured like AbsoluteSize even when the frame
+        // isn't on screen (inside an unparented Frame, or a ScreenGui in
+        // ReplicatedStorage), never an error.
+        let box_ = box_for_scratch(ctx, id, disp, scratch, None, 0)
+            .ok()
+            .filter(|b| b.attached || b.w != 0. || b.h != 0.)
+            .unwrap_or_else(|| detached_box(ctx, id, disp.size.unwrap_or([0., 0.]), 0));
         let shared = shared_id_for(ctx, id);
         Ok(scroll_canvas_extent_scratch(ctx, id, &shared, box_, scratch))
     })
@@ -5324,10 +5327,13 @@ fn absolute_window_size(
     }
     let disp = DisplayInfo::from_world(&ctx.borrow());
     let (box_, canvas) = with_layout_scratch(|scratch| -> Result<(Box2, [f64; 2]), String> {
-        let box_ = box_for_scratch(ctx, id, disp, scratch, None, 0)?;
-        if !box_.attached {
-            return Err("GUI target is not attached to the local display".into());
-        }
+        // Roblox (checked): measured like AbsoluteSize even when the frame
+        // isn't on screen (inside an unparented Frame, or a ScreenGui in
+        // ReplicatedStorage), never an error.
+        let box_ = box_for_scratch(ctx, id, disp, scratch, None, 0)
+            .ok()
+            .filter(|b| b.attached || b.w != 0. || b.h != 0.)
+            .unwrap_or_else(|| detached_box(ctx, id, disp.size.unwrap_or([0., 0.]), 0));
         let shared = shared_id_for(ctx, id);
         let canvas = scroll_canvas_extent_scratch(ctx, id, &shared, box_, scratch);
         Ok((box_, canvas))
@@ -5338,7 +5344,11 @@ fn absolute_window_size(
         read_prop_parsed(&world, id, "ScrollingDirection", |v| Some(scrolling_axes(v)))
             .unwrap_or((true, true))
     };
-    let bar = read_f64(ctx, id, "ScrollBarThickness", 12.).max(0.);
+    // Roblox (checked): each scrolling axis gives up the bar's thickness plus
+    // the frame's border (BorderSizePixel 1, bar 12: a 100x50 frame showing
+    // both bars reads 87x37; bar 0 still reads 99x49).
+    let bar = read_f64(ctx, id, "ScrollBarThickness", 12.).max(0.)
+        + read_f64(ctx, id, "BorderSizePixel", 1.).max(0.);
     let can_x = axes.0 && canvas[0] > box_.w;
     let can_y = axes.1 && canvas[1] > box_.h;
     display_vector(

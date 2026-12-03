@@ -10,6 +10,7 @@ unsafe extern "C" {
     fn rove_vm_set_cname(state: *mut mlua::ffi::lua_State, index: i32, name: *const std::ffi::c_char);
     fn rove_vm_name_aliases(state: *mut mlua::ffi::lua_State, index: i32);
     fn rove_vm_make_task_wait(state: *mut mlua::ffi::lua_State);
+    fn rove_vm_make_register_then_yield(state: *mut mlua::ffi::lua_State, index: i32, name: *const std::ffi::c_char);
     fn rove_vm_wrap_builtin(state: *mut mlua::ffi::lua_State, index: i32, name: *const std::ffi::c_char);
     fn rove_vm_wrap_builtin_checked(state: *mut mlua::ffi::lua_State, index: i32, check: i32, name: *const std::ffi::c_char);
     fn rove_vm_coroutines_wrap(state: *mut mlua::ffi::lua_State);
@@ -90,6 +91,18 @@ pub(super) fn wrap_builtin_checked(lua: &Lua, function: Function, check: Functio
 }
 
 /// task.wait as a native closure over the scheduler's yield marker.
+/// A native built-in that calls `register` with its arguments and then
+/// yields; the thread's resume values are its results (RBXScriptSignal:Wait).
+pub(super) fn register_then_yield(lua: &Lua, register: Function, name: &str) -> mlua::Result<Function> {
+    let name = std::ffi::CString::new(name).map_err(|_| mlua::Error::RuntimeError("name contains NUL".into()))?;
+    unsafe {
+        lua.exec_raw::<Function>((register,), |state| {
+            rove_vm_make_register_then_yield(state, -1, name.as_ptr());
+            mlua::ffi::lua_remove(state, -2);
+        })
+    }
+}
+
 pub(super) fn make_task_wait(lua: &Lua, marker: mlua::Value) -> mlua::Result<Function> {
     unsafe { lua.exec_raw::<Function>((marker,), |state| rove_vm_make_task_wait(state)) }
 }

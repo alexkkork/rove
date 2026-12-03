@@ -331,7 +331,8 @@ impl LocalTextBackend {
         let line_spacing = match request.get("line_height") {
             None => 1.0,
             value => finite_number(value)
-                .filter(|n| (1.0..=3.0).contains(n))
+                // Roblox keeps LineHeight in 0..=3 (0 and 0.5 are valid).
+                .filter(|n| (0.0..=3.0).contains(n))
                 .ok_or("Invalid text line height")?,
         };
         if request.get("rich_text").and_then(Value::as_bool) == Some(true) {

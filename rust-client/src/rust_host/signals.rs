@@ -1132,17 +1132,7 @@ impl UserData for SignalHandle {
                         }
                         register_waiter(lua, key.clone(), weak.clone())
                     })?;
-                    let factory: Function = lua
-                        .load(
-                            "return function(register) return function(...)\n\
-                        local ok, err = pcall(register, ...)\n\
-                        if not ok then error(tostring(err), 2) end\n\
-                        return coroutine.yield()\n\
-                    end end",
-                        )
-                        .eval()?;
-                    let f = factory.call::<Function>(register)?;
-                    Ok(Value::Function(super::closures::wrap_builtin(lua, f, &method)?))
+                    Ok(Value::Function(super::closures::register_then_yield(lua, register, &method)?))
                 }
                 "GetConnections" => {
                     let weak = this.hub.clone();

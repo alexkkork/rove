@@ -9597,7 +9597,11 @@ fn check_roblox_assignment(
     key: &str,
     value: Value,
 ) -> mlua::Result<Value> {
-    if !super::enums::api_known() || key.starts_with("__") {
+    // Script writes only: a name starting with "__" is no more a member than any
+    // other undeclared name (Roblox, checked: `frame.__window = 1` fails with
+    // "__window is not a valid member of Frame"). Rove's own "__" properties are
+    // set from Rust, not through here.
+    if !super::enums::api_known() {
         return Ok(value);
     }
     let chain = class_chain(class);
@@ -9709,8 +9713,12 @@ fn assign_declared_type(
                 }
             };
             let gui_text_size = key == "TextSize" && class_is_a(class, "GuiObject");
+            // Roblox (checked): text LineHeight stores clamped to 0..3
+            // (4 reads back 3, -1 reads back 0).
+            let gui_line_height = key == "LineHeight" && class_is_a(class, "GuiObject");
             Ok(Value::Number(match expected {
                 _ if gui_text_size => super::enums::roblox_int32(number).clamp(1, 100) as f64,
+                _ if gui_line_height => (number as f32 as f64).clamp(0.0, 3.0),
                 "float" => number as f32 as f64,
                 "int" => super::enums::roblox_int32(number) as f64,
                 "int64" => {
