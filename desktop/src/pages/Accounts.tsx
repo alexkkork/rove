@@ -1,5 +1,5 @@
 import { AnimatePresence, motion, Reorder } from "motion/react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, useRef } from "react";
 import { Avatar, Check, Empty, Modal } from "../components/Controls";
 import { Icon } from "../components/Icon";
 import { ACCOUNT_COLORS, ago, compact } from "../lib/format";
@@ -215,6 +215,18 @@ export function AddAccounts({ open, onClose, groups }: { open: boolean; onClose:
   const [group, setGroup] = useState("");
   const [busy, setBusy] = useState(false);
   const [results, setResults] = useState<{ ok: boolean; name?: string; display_name?: string; error?: string; updated?: boolean }[] | null>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
+  // A text file of cookies: one per line, or user:pass:cookie lines (only
+  // the cookie part is kept). Added to whatever is already in the box.
+  const loadFile = async (file: File | undefined) => {
+    if (!file) return;
+    const lines = (await file.text()).split(/\r?\n/).map((line) => {
+      const at = line.indexOf("_|WARNING");
+      return (at >= 0 ? line.slice(at) : line).trim();
+    }).filter(Boolean);
+    setText((t) => [t.trim(), ...lines].filter(Boolean).join("\n"));
+    if (fileInput.current) fileInput.current.value = "";
+  };
   const cookies = text.split(/\n+/).map((l) => l.trim()).filter(Boolean);
   useEffect(() => {
     if (open) { setText(""); setResults(null); }
@@ -244,8 +256,12 @@ export function AddAccounts({ open, onClose, groups }: { open: boolean; onClose:
   };
   return (
     <Modal open={open} onClose={onClose} width={620} title="Add accounts"
-      subtitle="Paste one .ROBLOSECURITY cookie per line. Each is checked with Roblox before it's saved to the encrypted vault."
+      subtitle="Paste one .ROBLOSECURITY cookie per line, or load a text file of them. Each is checked with Roblox before it's saved to the encrypted vault."
       footer={<>
+        <button className="btn" style={{ marginRight: "auto" }} disabled={busy} onClick={() => fileInput.current?.click()}>
+          <Icon name="upload" size={15} /> from file
+        </button>
+        <input ref={fileInput} type="file" accept=".txt,.csv,text/plain" hidden onChange={(e) => void loadFile(e.target.files?.[0])} />
         <button className="btn ghost" data-tour="add-done" onClick={onClose}>{results ? "done" : "cancel"}</button>
         <button className="btn primary" disabled={!cookies.length || busy} onClick={submit}>
           {busy ? "checking with Roblox…" : `add ${cookies.length || ""} account${cookies.length === 1 ? "" : "s"}`}
