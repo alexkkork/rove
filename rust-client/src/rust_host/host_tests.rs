@@ -896,3 +896,166 @@ fn preemption_during_hooked_namecall_method_lookup_completes() {
     assert_eq!(values.front().and_then(mlua::Value::as_i64), Some(40000));
     assert!(interruptions > 0, "the loop should have been preempted");
 }
+
+#[test]
+fn runtime_executor_globals_are_marked_isolated_from_getrenv_and_excluded_from_filtergc() {
+    let snapshot = serde_json::json!({
+        "version": 1,
+        "sequence": 0,
+        "services": { "Workspace": "workspace" },
+        "script_sources": {
+            "actor_mod": { "source": "return function() return 'host_game_probe_const' end" }
+        },
+        "nodes": [
+            { "id": "game", "class_name": "DataModel", "name": "game", "parent": null, "properties": {} },
+            { "id": "workspace", "class_name": "Workspace", "name": "Workspace", "parent": "game", "properties": {} },
+            { "id": "worker", "class_name": "Actor", "name": "worker", "parent": "workspace", "properties": {} },
+            { "id": "actor_mod", "class_name": "ModuleScript", "name": "ProbeModule", "parent": "workspace", "properties": {} }
+        ]
+    });
+    let world = Rc::new(RefCell::new(
+        super::world::World::from_snapshot(&snapshot, None).unwrap(),
+    ));
+    let lua = Lua::new();
+    let scheduler = Rc::new(RefCell::new(Scheduler::new()));
+    scheduler::install(&lua, &scheduler).unwrap();
+    super::install_bindings(&lua, &world).unwrap();
+    let pool = super::shared_tables::SharedTableRegistry::default();
+    super::shared_tables::install(&lua, &world, pool.clone()).unwrap();
+    super::actors::install(&lua, &world, pool).unwrap();
+
+    let check_script = r#"
+        local expected_13 = {
+            "checkcaller",
+            "getcaller",
+            "getcallingscript",
+            "getexecutorname",
+            "gethui",
+            "getidentity",
+            "getscriptfromthread",
+            "getthreadcontext",
+            "getthreadidentity",
+            "identifyexecutor",
+            "setidentity",
+            "setthreadcontext",
+            "setthreadidentity",
+        }
+        local expected_decompile_helpers = {
+            "__rove_script_bytecode",
+            "__rove_decompile_cached",
+            "__rove_decompile_prefetch",
+        }
+        local genv = getgenv()
+        local renv = getrenv()
+
+        -- Require the snapshot ModuleScript so we get a genuinely unmarked game closure
+        -- in both the main VM and inside run_on_actor (whose own chunk is marked executor).
+        local game_probe_marker = require(workspace.ProbeModule)
+        assert(not isexecutorclosure(game_probe_marker), "game ModuleScript closure must be unmarked")
+        _G.__host_game_probe = { game_probe_marker }
+
+        -- Every one of the 13 runtime executor globals + 3 __rove_* decompile helpers
+        -- is marked, is a C closure, and is absent from getrenv().
+        local marked_set = {}
+        local function assert_marked_global(name)
+            local fn_val = genv[name]
+            assert(type(fn_val) == "function", "missing runtime executor global: " .. name)
+            assert(iscclosure(fn_val), "expected C closure for: " .. name)
+            assert(isexecutorclosure(fn_val), "unmarked runtime executor global: " .. name)
+            assert(checkclosure(fn_val), "checkclosure false for: " .. name)
+            assert(isourclosure(fn_val), "isourclosure false for: " .. name)
+            assert(renv[name] == nil, "executor global leaked into getrenv(): " .. name)
+            marked_set[fn_val] = name
+        end
+        for _, name in ipairs(expected_13) do
+            assert_marked_global(name)
+        end
+        for _, name in ipairs(expected_decompile_helpers) do
+            assert_marked_global(name)
+        end
+
+        assert(debug.info(getthreadidentity, "n") == "getthreadidentity")
+        assert(debug.info(setthreadidentity, "n") == "setthreadidentity")
+        assert(debug.info(identifyexecutor, "n") == "identifyexecutor")
+        assert(debug.info(getcallingscript, "n") == "getcallingscript")
+
+        -- Every engine function in getrenv() (including task/debug/coroutine) must NOT be
+        -- marked as executor closure (printidentity is explicitly marked in source_helpers.rs
+        -- and verified in source_helpers_tests.rs while exposed to scripts via lifecycle.rs).
+        local function verify_engine_table(tbl, prefix)
+            for key, val in pairs(tbl) do
+                if type(val) == "function" and not (prefix == "" and key == "printidentity") then
+                    assert(
+                        not isexecutorclosure(val),
+                        "engine function in getrenv() falsely marked executor closure: " .. prefix .. tostring(key)
+                    )
+                end
+            end
+        end
+        verify_engine_table(renv, "")
+        verify_engine_table(renv.debug, "debug.")
+        verify_engine_table(renv.task, "task.")
+        verify_engine_table(renv.coroutine, "coroutine.")
+
+        -- Full getgenv() enumeration using generalized iteration (since getgenv() returns
+        -- a proxy table with __iter): every top-level function outside getrenv() (other
+        -- than engine functions Stats / PluginManager omitted from lifecycle.is_engine_global)
+        -- must be marked as an executor closure.
+        local engine_globals_not_in_renv = {
+            Stats = true,
+            PluginManager = true,
+        }
+        local checked_count = 0
+        for key, val in genv do
+            if type(val) == "function" and renv[key] == nil then
+                if engine_globals_not_in_renv[key] then
+                    assert(
+                        not isexecutorclosure(val),
+                        "engine global falsely marked executor closure: " .. tostring(key)
+                    )
+                else
+                    checked_count += 1
+                    assert(
+                        isexecutorclosure(val),
+                        "unmarked executor closure found in getgenv(): " .. tostring(key)
+                    )
+                end
+            end
+        end
+        assert(checked_count > 30, "expected >30 executor globals in getgenv(), got " .. tostring(checked_count))
+
+        -- filtergc("function", { IgnoreExecutor = true }) excludes all marked globals
+        -- and still finds the unmarked game closure.
+        local saw_game_probe = false
+        for _, candidate in ipairs(filtergc("function", { IgnoreExecutor = true })) do
+            assert(not isexecutorclosure(candidate), "filtergc IgnoreExecutor returned an executor closure")
+            assert(marked_set[candidate] == nil, "filtergc returned marked executor global: " .. tostring(marked_set[candidate]))
+            if candidate == game_probe_marker then
+                saw_game_probe = true
+            end
+        end
+        assert(saw_game_probe, "expected unmarked game closure in filtergc result")
+        _G.__host_game_probe = nil
+        return true
+    "#;
+
+    let main_ok: bool = lua
+        .load(check_script)
+        .eval()
+        .expect("full-host executor global marking, getrenv isolation, and filtergc exclusion");
+    assert!(main_ok);
+
+    // Also verify all 13 + getgenv/getrenv/filtergc inside a real Actor VM.
+    lua.globals().set("__actor_check_script", check_script).unwrap();
+    let actor_ok: bool = lua
+        .load(
+            r#"
+            local actor = getactors()[1]
+            assert(actor ~= nil, "expected Actor instance")
+            return run_on_actor(actor, __actor_check_script)
+        "#,
+        )
+        .eval()
+        .expect("Actor VM executor global marking, getrenv isolation, and filtergc exclusion");
+    assert!(actor_ok);
+}

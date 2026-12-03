@@ -1674,72 +1674,71 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
 
     // Caller origin is independent of the editable identity number. Game
     // script tasks and their descendants retain their source-owned context.
-    lua.globals().set(
-        "checkcaller",
-        lua.create_function(|lua, ()| {
-            let current = lua.current_thread();
-            if let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() {
-                let state = scheduler.borrow();
-                if let Some(is_caller) = state
-                    .tasks
-                    .get(&thread_key(&current))
-                    .filter(|task| task.context_cached)
-                    .map(|task| !task.owner.starts_with("script:"))
-                {
-                    return Ok(is_caller);
-                }
-                let is_script_owned = state
-                    .contexts
-                    .as_ref()
-                    .and_then(|contexts| contexts.get::<Option<Table>>(current).ok().flatten())
-                    .and_then(|ctx| ctx.get::<Option<mlua::LuaString>>("owner").ok().flatten())
-                    .is_some_and(|owner| owner.to_str().is_ok_and(|s| s.starts_with("script:")));
-                return Ok(!is_script_owned);
+    let check_caller = lua.create_function(|lua, ()| {
+        let current = lua.current_thread();
+        if let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() {
+            let state = scheduler.borrow();
+            if let Some(is_caller) = state
+                .tasks
+                .get(&thread_key(&current))
+                .filter(|task| task.context_cached)
+                .map(|task| !task.owner.starts_with("script:"))
+            {
+                return Ok(is_caller);
             }
-            Ok(true)
-        })?,
-    )?;
+            let is_script_owned = state
+                .contexts
+                .as_ref()
+                .and_then(|contexts| contexts.get::<Option<Table>>(current).ok().flatten())
+                .and_then(|ctx| ctx.get::<Option<mlua::LuaString>>("owner").ok().flatten())
+                .is_some_and(|owner| owner.to_str().is_ok_and(|s| s.starts_with("script:")));
+            return Ok(!is_script_owned);
+        }
+        Ok(true)
+    })?;
+    super::closures::mark_executor_closure(lua, &check_caller)?;
+    lua.globals().set("checkcaller", check_caller)?;
 
+    let get_identity = lua.create_function(|lua, ()| Ok(thread_identity(lua)))?;
+    super::closures::mark_executor_closure(lua, &get_identity)?;
+    super::closures::set_cname(lua, &get_identity, "getthreadidentity")?;
     for name in ["getthreadidentity", "getidentity", "getthreadcontext"] {
-        lua.globals().set(
-            name,
-            lua.create_function(|lua, ()| Ok(thread_identity(lua)))?,
-        )?;
+        lua.globals().set(name, get_identity.clone())?;
     }
+    let set_identity = lua.create_function(|lua, value: Value| {
+        // The pinned Luau API's luaL_checkinteger converts through
+        // lua_tointegerx (a C int cast). mlua's i64 argument decoder
+        // instead rejects large numbers such as +infinity before
+        // matching native identity semantics. Reuse the VM's own
+        // conversion so fractional and out-of-range numbers follow
+        // the same path as the pinned C++ binding.
+        let mut was_number = 0;
+        let identity: i32 = unsafe {
+            lua.exec_raw((value.clone(),), |state| {
+                let top = mlua::ffi::lua_gettop(state);
+                let converted = mlua::ffi::lua_tointegerx_(state, top, &mut was_number);
+                mlua::ffi::lua_settop(state, top - 1);
+                mlua::ffi::lua_pushnumber(state, converted as f64);
+            })?
+        };
+        if was_number == 0 {
+            return Err(mlua::Error::BadArgument {
+                to: Some("function 'setthreadidentity'".into()),
+                pos: 1,
+                name: None,
+                cause: std::sync::Arc::new(mlua::Error::FromLuaConversionError {
+                    from: value.type_name(),
+                    to: "integer".into(),
+                    message: None,
+                }),
+            });
+        }
+        set_thread_identity(lua, identity as i64)
+    })?;
+    super::closures::mark_executor_closure(lua, &set_identity)?;
+    super::closures::set_cname(lua, &set_identity, "setthreadidentity")?;
     for name in ["setthreadidentity", "setidentity", "setthreadcontext"] {
-        lua.globals().set(
-            name,
-            lua.create_function(|lua, value: Value| {
-                // The pinned Luau API's luaL_checkinteger converts through
-                // lua_tointegerx (a C int cast). mlua's i64 argument decoder
-                // instead rejects large numbers such as +infinity before
-                // matching native identity semantics. Reuse the VM's own
-                // conversion so fractional and out-of-range numbers follow
-                // the same path as the pinned C++ binding.
-                let mut was_number = 0;
-                let identity: i32 = unsafe {
-                    lua.exec_raw((value.clone(),), |state| {
-                        let top = mlua::ffi::lua_gettop(state);
-                        let converted = mlua::ffi::lua_tointegerx_(state, top, &mut was_number);
-                        mlua::ffi::lua_settop(state, top - 1);
-                        mlua::ffi::lua_pushnumber(state, converted as f64);
-                    })?
-                };
-                if was_number == 0 {
-                    return Err(mlua::Error::BadArgument {
-                        to: Some("function 'setthreadidentity'".into()),
-                        pos: 1,
-                        name: None,
-                        cause: std::sync::Arc::new(mlua::Error::FromLuaConversionError {
-                            from: value.type_name(),
-                            to: "integer".into(),
-                            message: None,
-                        }),
-                    });
-                }
-                set_thread_identity(lua, identity as i64)
-            })?,
-        )?;
+        lua.globals().set(name, set_identity.clone())?;
     }
     let inherit = lua.create_function(|lua, child: Thread| {
         let scheduler = lua
