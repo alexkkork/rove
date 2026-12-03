@@ -981,6 +981,7 @@ fn executor_closure_aliases_readonly_helpers_and_getrenv_isolation_are_complete(
                 clonefunction, clonefunc, hookfunction, replaceclosure,
                 restorefunction, hookmetamethod,
                 getnamecallmethod, get_namecall_method, get_namecall, getnamecall,
+                setnamecallmethod, set_namecall_method,
                 getupvalue, getupval, getupvalues, getupvals,
                 debug.getupvalue, debug.getupval, debug.getupvalues, debug.getupvals,
                 setupvalue, setupval, setupvals,
@@ -1034,6 +1035,8 @@ fn executor_closure_aliases_readonly_helpers_and_getrenv_isolation_are_complete(
                 "iscclosure", "islclosure", "newcclosure", "isnewcclosure",
                 "clonefunction", "clonefunc", "hookfunction", "replaceclosure",
                 "restorefunction", "hookmetamethod", "getnamecallmethod",
+                "get_namecall_method", "get_namecall", "getnamecall",
+                "setnamecallmethod", "set_namecall_method",
                 "getupvalue", "getupval", "getupvalues", "getupvals",
                 "setupvalue", "setupval", "setupvals",
                 "getinfo", "getfuncinfo", "getfunctioninfo",
@@ -1465,5 +1468,206 @@ fn hooked_resumed_lua_frame_preserves_namecall_diagnostics_via_ci_proto() {
         )
         .eval()
         .expect("rove_vm_called_by_namecall and rove_vm_index_by_namecall inspect ci->p across resumed hooked frames");
+    assert!(ok);
+}
+
+#[test]
+fn setnamecallmethod_redirects_restores_across_nested_namecalls_chains_and_gc() {
+    let lua = Lua::new();
+    let world = Rc::new(RefCell::new(
+        super::world::World::from_snapshot(
+            &serde_json::json!({
+                "version": 1,
+                "sequence": 0,
+                "nodes": [
+                    {
+                        "id": "game",
+                        "class_name": "DataModel",
+                        "name": "game",
+                        "parent": null,
+                        "properties": {}
+                    },
+                    {
+                        "id": "folder_1",
+                        "class_name": "Folder",
+                        "name": "Assets",
+                        "parent": "game",
+                        "properties": {}
+                    },
+                    {
+                        "id": "child_1",
+                        "class_name": "Part",
+                        "name": "TargetPart",
+                        "parent": "folder_1",
+                        "properties": {}
+                    }
+                ]
+            }),
+            None,
+        )
+        .unwrap(),
+    ));
+    let scheduler = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &scheduler).unwrap();
+    super::integrity::install(&lua).unwrap();
+    closures::install(&lua).unwrap();
+    super::world::install(&lua, &world).unwrap();
+    super::lifecycle::install(&lua, &world).unwrap();
+
+    let ok: bool = lua
+        .load(
+            r#"
+            assert(rawequal(setnamecallmethod, set_namecall_method))
+            assert(iscclosure(setnamecallmethod) and isexecutorclosure(setnamecallmethod))
+
+            -- Non-string inputs must raise errors cleanly.
+            assert(not pcall(setnamecallmethod))
+            assert(not pcall(setnamecallmethod, nil))
+            assert(not pcall(setnamecallmethod, 123))
+            assert(not pcall(setnamecallmethod, {}))
+            assert(not pcall(setnamecallmethod, true))
+
+            local assets = game:FindFirstChild("Assets")
+            assert(assets ~= nil)
+
+            -- Install inner hook (WaitForChild -> FindFirstChild) + outer hook (nested :IsA + save/restore).
+            local inner_seen = {}
+            local inner_old
+            inner_old = hookmetamethod(game, "__namecall", function(self, ...)
+                local m = getnamecallmethod()
+                table.insert(inner_seen, m)
+                if m == "WaitForChild" then
+                    local redirected = "FindFirst" .. "Child"
+                    setnamecallmethod(redirected)
+                    collectgarbage("step", 200)
+                    assert(getnamecallmethod() == "FindFirstChild")
+                end
+                return inner_old(self, ...)
+            end)
+
+            local outer_old
+            outer_old = hookmetamethod(game, "__namecall", function(self, ...)
+                local saved = getnamecallmethod()
+                if saved == "WaitForChild" then
+                    -- Nested namecall overwrites L->namecall to "IsA"; re-entry falls
+                    -- straight through to outer_old without recursing.
+                    local is_folder = self:IsA("Folder")
+                    assert(is_folder and getnamecallmethod() == "IsA")
+                    setnamecallmethod(string.sub(saved .. "!", 1, #saved))
+                    -- Trigger incremental GC step while a dynamic TString sits in L->namecall.
+                    collectgarbage("step", 150)
+                    assert(getnamecallmethod() == saved)
+                end
+                return outer_old(self, ...)
+            end)
+
+            -- Non-existent child with WaitForChild redirected to FindFirstChild returns nil immediately
+            -- instead of yielding/blocking on WaitForChild, and existing child returns TargetPart.
+            local found = assets:WaitForChild("TargetPart")
+            local missing = assets:WaitForChild("DoesNotExist")
+            assert(found ~= nil and found.Name == "TargetPart")
+            assert(missing == nil)
+            assert(
+                #inner_seen == 4
+                    and inner_seen[1] == "IsA"
+                    and inner_seen[2] == "WaitForChild"
+                    and inner_seen[3] == "IsA"
+                    and inner_seen[4] == "WaitForChild"
+            )
+
+            -- Direct redirect + GC stress on a custom __namecall userdata across dynamic method strings.
+            local receiver = newproxy(true)
+            getmetatable(receiver).__namecall = function(self, arg)
+                return getnamecallmethod(), arg
+            end
+            local prev_recv
+            prev_recv = hookmetamethod(receiver, "__namecall", function(self, arg)
+                local dyn = ("Redirect" .. "_" .. tostring(arg))
+                setnamecallmethod(dyn)
+                dyn = nil
+                collectgarbage("collect")
+                return prev_recv(self, arg)
+            end)
+            for i = 1, 5 do
+                local m, v = receiver:OriginalCall(i)
+                assert(m == "Redirect_" .. tostring(i) and v == i)
+            end
+
+            -- Embedded NUL round-trip via setnamecallmethod / getnamecallmethod and instance_namecall.
+            local nul_receiver = newproxy(true)
+            local saw_nul = nil
+            getmetatable(nul_receiver).__namecall = function(self)
+                setnamecallmethod("Foo\0Bar")
+                saw_nul = getnamecallmethod()
+                return saw_nul
+            end
+            local got_nul = nul_receiver:ProbeNul()
+            assert(#got_nul == 7 and got_nul == "Foo\0Bar" and saw_nul == "Foo\0Bar")
+
+            -- instance_namecall must preserve embedded NULs on game (fail rather than silently
+            -- truncating "FindFirstChild\0bogus" to "FindFirstChild") and on custom userdata
+            -- __index tables/missing-method errors containing NULs.
+            local game_nul_hook_old
+            game_nul_hook_old = hookmetamethod(assets, "__namecall", function(self, ...)
+                if getnamecallmethod() == "TriggerBogusNul" then
+                    setnamecallmethod("FindFirstChild\0bogus")
+                end
+                return game_nul_hook_old(self, ...)
+            end)
+            local ok_missing, err_missing = pcall(function()
+                return assets:TriggerBogusNul("TargetPart")
+            end)
+            assert(
+                not ok_missing,
+                "embedded NUL method must not truncate to FindFirstChild and succeed: " .. tostring(err_missing)
+            )
+
+            local nul_proxy = newproxy(true)
+            local nul_mt = getmetatable(nul_proxy)
+            local nul_index_table = {}
+            nul_index_table["Foo\0Bar"] = function(_, suffix)
+                return "matched:" .. suffix
+            end
+            nul_mt.__index = nul_index_table
+            local proxy_old
+            proxy_old = hookmetamethod(nul_proxy, "__namecall", function(self, ...)
+                local m = getnamecallmethod()
+                if m == "TriggerMissingNul" then
+                    setnamecallmethod("Missing\0Method")
+                else
+                    setnamecallmethod("Foo\0Bar")
+                end
+                return proxy_old(self, ...)
+            end)
+            assert(nul_proxy:IgnoredMethod("ok") == "matched:ok")
+            local ok_pm, err_pm = pcall(function()
+                return nul_proxy:TriggerMissingNul()
+            end)
+            assert(
+                not ok_pm and string.find(tostring(err_pm), "attempt to call missing method 'Missing\0Method'", 1, true) ~= nil,
+                "expected full embedded NUL missing-method error: " .. tostring(err_pm)
+            )
+
+            -- 0-arg call to instance_namecall must fail cleanly rather than indexing
+            -- the method string itself (e.g., ("sub")["sub"] -> string.sub).
+            local zero_arg_proxy = newproxy(true)
+            local zero_arg_old
+            zero_arg_old = hookmetamethod(zero_arg_proxy, "__namecall", function(...)
+                setnamecallmethod("sub")
+                return zero_arg_old()
+            end)
+            local ok_zero, err_zero = pcall(function()
+                return zero_arg_proxy:Probe()
+            end)
+            assert(
+                not ok_zero and string.find(tostring(err_zero), "expected ':' not '.' calling member function", 1, true) ~= nil,
+                "0-arg instance_namecall must error: " .. tostring(err_zero)
+            )
+
+            return true
+        "#,
+        )
+        .eval()
+        .expect("setnamecallmethod redirect, nested save/restore, chaining, and GC safety");
     assert!(ok);
 }

@@ -373,21 +373,32 @@ void end_nonyieldable(lua_State* L) { L->nCcalls--; }
 
 int instance_namecall(lua_State* L) {
     const int argc = lua_gettop(L);
-    const char* method = lua_namecallatom(L, nullptr);
+    if (argc < 1) {
+        lua_pushliteral(L, "expected ':' not '.' calling member function");
+        lua_error(L);
+        return 0;
+    }
+    TString* method = L->namecall;
     if (!method) {
         lua_pushliteral(L, "namecall method is unavailable");
         lua_error(L);
         return 0;
     }
-    lua_pushstring(L, method);
+    lua_pushlstring(L, getstr(method), method->len);
+    const int method_slot = lua_gettop(L);
+    lua_pushvalue(L, method_slot);
     begin_nonyieldable(L);
     lua_gettable(L, 1);
     end_nonyieldable(L);
     if (!lua_isfunction(L, -1)) {
-        lua_pushfstring(L, "attempt to call missing method '%s'", method);
+        lua_pushliteral(L, "attempt to call missing method '");
+        lua_pushvalue(L, method_slot);
+        lua_pushliteral(L, "'");
+        lua_concat(L, 3);
         lua_error(L);
         return 0;
     }
+    lua_remove(L, method_slot);
     lua_insert(L, 1);
     return lua_callyieldable(L, argc, LUA_MULTRET);
 }
@@ -513,10 +524,18 @@ int executor_env_index(lua_State* L) {
 }
 
 int getnamecallmethod(lua_State* L) {
-    const char* name = lua_namecallatom(L, nullptr);
-    if (name) lua_pushstring(L, name);
+    if (L->namecall) lua_pushlstring(L, getstr(L->namecall), L->namecall->len);
     else lua_pushnil(L);
     return 1;
+}
+
+int setnamecallmethod(lua_State* L) {
+    luaL_checktype(L, 1, LUA_TSTRING);
+    TString* ts = tsvalue(luaA_toobject(L, 1));
+    luaS_updateatom(L, ts);
+    L->namecall = ts;
+    luaC_threadbarrier(L);
+    return 0;
 }
 
 void wrap_coroutine_entry(lua_State* L, int coroutine, const char* name) {
@@ -800,7 +819,8 @@ extern "C" void rove_vm_closures_install(lua_State* L) {
              {"clonefunc", clonefunction}, {"newcclosure", newcclosure},
              {"isnewcclosure", isnewcclosure}, {"iscclosure", iscclosure},
              {"islclosure", islclosure}, {"isexecutorclosure", isexecutorclosure},
-             {"getnamecallmethod", getnamecallmethod}, {"restorefunc", restorefunction},
+             {"getnamecallmethod", getnamecallmethod},
+             {"setnamecallmethod", setnamecallmethod}, {"restorefunc", restorefunction},
              {"isfunctionhooked", isfunctionhooked}}) {
         lua_pushcfunction(L, item.second, item.first);
         rove_vm_closures_mark(L, -1);
