@@ -2007,7 +2007,9 @@ fn automatic_size(
             candidate = next;
         }
         let _ = own_scale;
-        Err("automatic GUI sizing did not converge".into())
+        // Content that keeps growing with its container (Scale children)
+        // has no fixed point; Roblox settles on a size rather than failing.
+        Ok(candidate)
     })();
     local.clear();
     scratch.auto_boxes_pool.push(local);

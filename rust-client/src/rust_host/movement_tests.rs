@@ -140,10 +140,10 @@ fn root_cframe_and_part_pivot_preflight_before_local_pose_changes() {
     assert!(world.borrow().effects.get("movement_intents").is_none_or(|v| v.as_array().unwrap().is_empty()));
     super::limit_actor_intents(&lua, 256);
     lua.load(r#"
-        for _,write in {
-            function() r.CFrame=CFrame.new(math.huge,0,0) end,
-            function() r.CFrame=CFrame.new(1e10,0,0) end,
-        } do assert(not pcall(write)) end
+        -- Roblox (checked) takes a NaN/infinite CFrame without error; the
+        -- root stays put here.
+        assert(pcall(function() r.CFrame=CFrame.new(math.huge,0,0) end))
+        assert(not pcall(function() r.CFrame=CFrame.new(1e10,0,0) end))
         -- Roblox accepts a zero or mirrored rotation (checked on a live server);
         -- they're covered in model_pivots and the teleport tests.
         assert(r.CFrame==old and c.OtherPart.CFrame==other)

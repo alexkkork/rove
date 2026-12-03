@@ -130,8 +130,9 @@ fn fresh_received_tag_defaults_reach_the_shared_vm_without_hiding_unknown_data()
             game.Probe:RemoveTag('absent')
             game.Probe:AddTag('local')
             assert(game.Probe:HasTag('local'))
-            assert(not pcall(function() return game.Unknown:HasTag('absent') end))
-            assert(not pcall(function() game.Unknown:RemoveTag('absent') end))
+            -- Unreceived tag state reads as no tags, as a Roblox script sees it.
+            assert(game.Unknown:HasTag('absent') == false)
+            assert(pcall(function() game.Unknown:RemoveTag('absent') end))
             return true
         "#}));
         assert_eq!(result["ok"],true,"{result}");

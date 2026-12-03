@@ -463,7 +463,9 @@ fn tween_create(
     }
     let target =
         world::instance_id(&a[0]).ok_or_else(|| err("Tween target must be an Instance"))?;
-    if !world::instance_belongs_to(&a[0], ctx) || !ctx.borrow().nodes.is_live(&target) {
+    // Roblox (checked) creates and plays a tween on a destroyed or unparented
+    // Instance without error; it just changes a detached object.
+    if !world::instance_belongs_to(&a[0], ctx) || !ctx.borrow().nodes.contains_key(&target) {
         return Err(err(
             "Tween target must be a live Instance in the same world",
         ));
@@ -3018,6 +3020,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     super::signals::install(lua, ctx)?;
     world::register_method(ctx, "TweenService", "Create", tween_create);
     world::register_method(ctx, "TweenService", "GetValue", tween_get_value);
+    world::register_method(ctx, "TweenService", "SmoothDamp", super::smooth_damp::smooth_damp);
     for (name, method) in [
         ("Play", sound_play as world::Method),
         ("Pause", sound_pause),

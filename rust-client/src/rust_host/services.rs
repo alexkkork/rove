@@ -883,10 +883,10 @@ fn read_tags(ctx: &WorldRef, id: &str) -> mlua::Result<Vec<String>> {
     }
     // Roblox (checked): tags still work on a destroyed instance (AddTag,
     // HasTag, RemoveTag, GetTags all succeed), so no "destroyed" error here.
+    // Tags the server never sent for this instance are almost always none;
+    // Roblox scripts reading them never see an error.
     if !node_tags_known(&world, id) {
-        return Err(mlua::Error::RuntimeError(
-            "CollectionService tag state is unknown for this instance".into(),
-        ));
+        return Ok(Vec::new());
     }
     if let Some(node) = world.nodes.peek(id) {
         if !node.collection_tags.is_empty() || node.local_revision != 0 || node.data.is_some() {

@@ -5,6 +5,7 @@ pub use rove_runtime_sys::mlua as lua_api;
 
 pub mod actor_io;
 mod utf8_ext;
+mod smooth_damp;
 pub mod actor_shadow;
 mod actor_movement;
 pub mod actors;

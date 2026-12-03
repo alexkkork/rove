@@ -47,6 +47,19 @@ pub(super) fn preserve_pivot_mode(node: &Node, properties: &mut JsonMap<String, 
     }
 }
 
+/// A CFrame-valued pose field holding NaN, infinity or a missing component.
+fn non_finite_cframe(key: &str, value: &Json) -> bool {
+    if !matches!(key, "CFrame" | "CoordinateFrame" | "WorldPivot" | "Transform" | "C0" | "C1") {
+        return false;
+    }
+    let Some(cf) = value.get("$cframe") else { return false };
+    ["position", "rotation"].iter().any(|name| {
+        cf.get(*name).and_then(Json::as_array).is_some_and(|v| {
+            v.iter().any(|n| n.as_f64().is_none_or(|f| !f.is_finite() || f.abs() > f32::MAX as f64))
+        })
+    })
+}
+
 pub(crate) fn apply_pose_batch(
     ctx: &WorldRef,
     writes: &[PoseWrite],
@@ -62,6 +75,31 @@ pub(crate) fn apply_pose_command(
     command: Option<Json>,
 ) -> mlua::Result<Vec<(String, String)>> {
     let error = |s: &str| mlua::Error::RuntimeError(s.into());
+    // Roblox takes a NaN or infinite CFrame write without error (the object
+    // just goes nowhere useful; Arsenal's viewmodel does this every frame).
+    // Such a field can't be represented here, so it's left out of the batch
+    // and the rest of the batch still applies.
+    let filtered: Vec<PoseWrite>;
+    let writes = if writes.iter().any(|w| w.fields.iter().any(|(k, v)| non_finite_cframe(k, v))) {
+        filtered = writes
+            .iter()
+            .filter_map(|w| {
+                let fields: JsonMap<String, Json> = w
+                    .fields
+                    .iter()
+                    .filter(|(k, v)| !non_finite_cframe(k, v))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                (!fields.is_empty()).then(|| PoseWrite { id: w.id.clone(), fields })
+            })
+            .collect();
+        if filtered.is_empty() {
+            return Ok(Vec::new());
+        }
+        &filtered[..]
+    } else {
+        writes
+    };
     let mut world = ctx.borrow_mut();
     let actor = world.local_namespace.starts_with("local:actor:");
     if actor && writes.len() > 4096 {

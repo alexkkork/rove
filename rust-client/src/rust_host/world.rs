@@ -7800,6 +7800,16 @@ impl UserData for InstanceHandle {
             // Deprecated spellings (`:clone()`, `:destroy()`, `:getService()`)
             // resolve exactly like the canonical member, including built-in
             // methods that are found before this metamethod runs.
+            // Roblox (checked): `waitForChild` and `getFullName` are fallbacks a
+            // child of that name beats (Jailbreak requires its `waitForChild`
+            // module as script.Parent.waitForChild); the other legacy spellings
+            // win over children.
+            if matches!(raw_key, "waitForChild" | "getFullName") {
+                let child = child_for_index(&ctx.borrow(), &this.id, raw_key);
+                if let Some(id) = child {
+                    return instance(lua, &ctx, &id);
+                }
+            }
             let alias = {
                 let world = ctx.borrow();
                 let class = world.nodes.class_name(&this.id).unwrap_or("");

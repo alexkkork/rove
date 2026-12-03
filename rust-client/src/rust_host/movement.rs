@@ -602,6 +602,11 @@ fn set_part_transform(
         }
         _ => unreachable!(),
     }
+    // Roblox (checked): a NaN or infinite CFrame write is taken without
+    // error; the part stays where it was here.
+    if frame.position.iter().chain(frame.rotation.iter()).any(|v| !v.is_finite() || v.abs() > f32::MAX as f64) {
+        return Ok(true);
+    }
     // Roblox (checked): Terrain stays at the origin; moving it is no error.
     if world::is_a(ctx, id, "Terrain") {
         return Ok(true);
@@ -661,10 +666,45 @@ fn set_rotation(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> mlua::Resu
     set_part_transform(lua, ctx, id, "Rotation", value)
 }
 
+/// Remove pose rows that a later row for the same instance and kind replaces
+/// (only pose kinds: MoveTo and other commands are all kept).
+fn compact_superseded_intents(rows: &mut Vec<Json>) {
+    let pose = |row: &Json| {
+        row["kind"].as_str().is_some_and(|k| k.contains("CFrame") || k.contains("Pivot") || k.contains("Pose") || k.contains("Velocity"))
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut keep = vec![true; rows.len()];
+    for (index, row) in rows.iter().enumerate().rev() {
+        if !pose(row) {
+            continue;
+        }
+        let key = (row["kind"].as_str().unwrap_or("").to_owned(), row["instance_id"].to_string());
+        if !seen.insert(key) {
+            keep[index] = false;
+        }
+    }
+    let mut index = 0;
+    rows.retain(|_| {
+        let k = keep[index];
+        index += 1;
+        k
+    });
+}
 fn validate_intent_queue(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     if replaying_intents(lua) { return Ok(()); }
-    let world=ctx.borrow();
+    let mut world=ctx.borrow_mut();
     let limit=lua.app_data_ref::<IntentSequence>().map_or(0,|s|s.1.get());
+    // A script that moves the same parts many times in one step (Grow a
+    // Garden) fills the queue with poses a later row already replaces; drop
+    // those first, as the sender would only send the latest. Roblox never
+    // fails a CFrame write over its send queue.
+    if limit != 0 {
+        if let Some(rows) = world.effects.get_mut("movement_intents").and_then(Json::as_array_mut) {
+            if rows.len() >= limit {
+                compact_superseded_intents(rows);
+            }
+        }
+    }
     if limit==0 || world.effects.get("movement_intents").is_some_and(|v|v.as_array().is_none_or(|rows|rows.len()>=limit)) {
         return Err(err("local movement intent queue is full or invalid"));
     }

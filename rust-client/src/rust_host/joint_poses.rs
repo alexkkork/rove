@@ -139,6 +139,15 @@ fn target(lua: &Lua, ctx: &WorldRef, id: &str, target: Frame) -> mlua::Result<()
     world::pose_events(lua, ctx, changes)
 }
 fn set(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: Value) -> mlua::Result<bool> {
+    // Roblox (checked) takes a NaN or infinite C0/C1/Transform without error;
+    // the joint keeps its last usable offset here.
+    if let Ok(cf) = cframe_arg(&value) {
+        if cf.position.iter().chain(cf.rotation.iter()).any(|v| !v.is_finite() || v.abs() > f32::MAX as f64)
+            && (key == "Transform" || joint(ctx, id))
+        {
+            return Ok(true);
+        }
+    }
     if key == "Transform" {
         if !ctx
             .borrow()

@@ -71,8 +71,9 @@ fn collection_service_preserves_unknown_tag_state_and_records_local_changes() {
         .as_array()
         .unwrap()
         .len();
-    let unknown = lua.load(r#"return game:GetService("CollectionService"):GetTags(game:GetService("Players"):GetPlayers()[1])"#).eval::<Value>();
-    assert!(unknown.is_err());
+    // Unreceived tag state reads as no tags (Roblox scripts never see an error).
+    let unknown: mlua::Table = lua.load(r#"return game:GetService("CollectionService"):GetTags(game:GetService("Players"):GetPlayers()[1])"#).eval().unwrap();
+    assert_eq!(unknown.raw_len(), 0);
     lua.load(r#"game:GetService("CollectionService"):AddTag(game:FindFirstChild("TaggedPart"), "test-tag")"#).exec().unwrap();
     let tagged: bool = lua.load(r#"return game:GetService("CollectionService"):HasTag(game:FindFirstChild("TaggedPart"), "test-tag")"#).eval().unwrap();
     assert!(tagged);
