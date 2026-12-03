@@ -1160,3 +1160,310 @@ fn hooked_namecall_method_lookup_cannot_yield_into_the_native_frame() {
     // Without the hook, the VM's own NAMECALL lookup reports the same error.
     assert_eq!(values[4], "false|attempt to yield across metamethod/C-call boundary");
 }
+
+#[test]
+fn hookfunction_lua_targets_preserve_executor_tags_debug_info_yields_and_gc() {
+    let lua = runtime();
+    let make_exec: mlua::Function = lua
+        .load(
+            r#"
+            return function()
+                local function exec_equal(self, key)
+                    return "exec_eq:" .. tostring(key), self
+                end
+                local u1, u2 = "k1", "k2"
+                local function exec_extra(self, key, ...)
+                    return "exec_gt:" .. u1 .. ":" .. u2 .. ":" .. tostring(key), ...
+                end
+                local exec_c = newcclosure(function(self, key, ...)
+                    return "exec_c:" .. tostring(key), ...
+                end)
+                local function exec_yield(self, key, ...)
+                    local resumed = coroutine.yield("paused:" .. tostring(key))
+                    return "done:" .. tostring(resumed), ...
+                end
+                return exec_equal, exec_extra, exec_c, exec_yield
+            end
+        "#,
+        )
+        .set_name("@exec_hooks")
+        .eval()
+        .unwrap();
+    closures::mark_executor_closure(&lua, &make_exec).unwrap();
+    lua.globals().set("make_exec", make_exec).unwrap();
+
+    let ok: bool = lua
+        .load(
+            r##"
+            local exec_eq, exec_gt, exec_c, exec_yield = make_exec()
+            assert(isexecutorclosure(exec_eq) and isexecutorclosure(exec_gt))
+            assert(isexecutorclosure(exec_c) and isexecutorclosure(exec_yield))
+
+            local up_a, up_b, up_c = "module_upval", 100, 23
+            local function game_module_fn(self, key)
+                return up_a .. ":" .. tostring(up_b + up_c) .. ":" .. tostring(key)
+            end
+            local function game_vararg_fn(self, key, ...)
+                return key, ...
+            end
+            _G.__keep_hook_targets = { game_module_fn, game_vararg_fn }
+
+            local src0, line0, name0, np0, va0 = debug.info(game_module_fn, "slna")
+            local vsrc0, vline0, vname0, vnp0, vva0 = debug.info(game_vararg_fn, "slna")
+            assert(not isexecutorclosure(game_module_fn) and np0 == 2 and va0 == false)
+            assert(not isexecutorclosure(game_vararg_fn) and vnp0 == 2 and vva0 == true)
+
+            -- <= nupvalues branch (previously used copy_body and corrupted userdata + debug.info)
+            local orig_mod = hookfunction(game_module_fn, exec_eq)
+            assert(not isexecutorclosure(game_module_fn))
+            assert(isexecutorclosure(exec_eq))
+            local s1, l1, n1, np1, va1 = debug.info(game_module_fn, "slna")
+            assert(s1 == src0 and l1 == line0 and n1 == name0 and np1 == np0 and va1 == va0)
+            local es, el, en, enp, eva = debug.info(exec_eq, "slna")
+            assert(en == "exec_eq" or en == "exec_equal")
+            assert(enp == 2 and eva == false and el ~= line0)
+            local out, ret_self = game_module_fn({ id = 7 }, "probe")
+            assert(out == "exec_eq:probe" and ret_self.id == 7)
+            assert(orig_mod({}, "probe") == "module_upval:123:probe")
+            -- Multi-upvalue hooked closure remains GC-consistent and cloneable.
+            local cloned_hooked_mod = clonefunction(game_module_fn)
+            collectgarbage("collect")
+            local cout, cret = cloned_hooked_mod({ id = 9 }, "cloned")
+            assert(cout == "exec_eq:cloned" and cret.id == 9 and not isexecutorclosure(cloned_hooked_mod))
+
+            -- Hooked game function stays visible to IgnoreExecutor = true in filtergc,
+            -- while executor closures stay hidden.
+            local saw_game, saw_exec = false, false
+            for _, fn_val in ipairs(filtergc("function", { IgnoreExecutor = true })) do
+                if fn_val == game_module_fn then saw_game = true end
+                if fn_val == exec_eq or fn_val == exec_gt then saw_exec = true end
+            end
+            assert(saw_game and not saw_exec)
+
+            -- > nupvalues, chained hook, newcclosure, yielding, and GC stress on vararg target
+            local prev1 = hookfunction(game_vararg_fn, exec_gt)
+            assert(not isexecutorclosure(game_vararg_fn))
+            local a1, b1, c1 = game_vararg_fn({}, "x", 10, 20)
+            assert(a1 == "exec_gt:k1:k2:x" and b1 == 10 and c1 == 20)
+
+            local prev2 = hookfunction(game_vararg_fn, exec_c)
+            assert(not isexecutorclosure(game_vararg_fn))
+            local vs2, vl2, vn2, vnp2, vva2 = debug.info(game_vararg_fn, "slna")
+            assert(vs2 == vsrc0 and vl2 == vline0 and vn2 == vname0 and vnp2 == 2 and vva2 == true)
+            local ca, cb = game_vararg_fn({}, "c", "tail")
+            assert(ca == "exec_c:c" and cb == "tail")
+            assert(prev2({}, "p", 5) == "exec_gt:k1:k2:p")
+            assert(prev1({}, "o") == "o")
+
+            hookfunction(game_vararg_fn, exec_yield)
+            for round = 1, 3 do
+                local co = coroutine.create(function()
+                    return game_vararg_fn({}, "r" .. round, 111, 222)
+                end)
+                local ok1, y = coroutine.resume(co)
+                assert(ok1 and y == "paused:r" .. round)
+                collectgarbage("step", 200)
+                local ok2, r1, r2, r3 = coroutine.resume(co, "ok" .. round)
+                assert(ok2 and r1 == "done:ok" .. round and r2 == 111 and r3 == 222)
+            end
+
+            restorefunction(game_module_fn)
+            restorefunction(game_vararg_fn)
+            collectgarbage("collect")
+            assert(not isexecutorclosure(game_module_fn))
+            assert(game_module_fn({}, "restored") == "module_upval:123:restored")
+            assert(not isexecutorclosure(game_vararg_fn))
+            local rx, ry = game_vararg_fn({}, "va", 42)
+            assert(rx == "va" and ry == 42)
+
+            -- getinfo / getfunctionhash consistency on hooked vs restored target
+            local hash_before = getfunctionhash(game_module_fn)
+            hookfunction(game_module_fn, exec_eq)
+            local hooked_info = getinfo(game_module_fn)
+            assert(hooked_info.numparams == 2 and hooked_info.is_vararg == 0)
+            local hash_hooked = getfunctionhash(game_module_fn)
+            assert(type(hash_before) == "string" and type(hash_hooked) == "string")
+            restorefunction(game_module_fn)
+            assert(getfunctionhash(game_module_fn) == hash_before)
+
+            -- Synchronous self-restore inside hook + full GC (ci->p UAF regression)
+            local function self_restore_target(a, b)
+                return a + b
+            end
+            hookfunction(self_restore_target, function(a, b)
+                restorefunction(self_restore_target)
+                collectgarbage("collect")
+                return a * 10 + b
+            end)
+            assert(self_restore_target(3, 4) == 34)
+            assert(self_restore_target(3, 4) == 7)
+
+            -- Suspended coroutine across restore + re-hook + GC + debug.info(co, level, "slna")
+            local function susp_target(x, y)
+                return x + y
+            end
+            local ts, tl, tn, tnp, tiv = debug.info(susp_target, "slna")
+            local seen_active_line = nil
+            hookfunction(susp_target, function(x, y)
+                seen_active_line = debug.info(2, "l")
+                return coroutine.yield(x .. ":" .. y)
+            end)
+            local co_susp = coroutine.create(function()
+                return susp_target("p", "q")
+            end)
+            local s_ok1, s_val1 = coroutine.resume(co_susp)
+            assert(s_ok1 and s_val1 == "p:q" and seen_active_line == tl)
+            hookfunction(susp_target, function() return "dropped" end)
+            restorefunction(susp_target)
+            collectgarbage("collect")
+            local cs, cl, cn, cnp, civ = debug.info(co_susp, 2, "slna")
+            assert(cs == ts and cl == tl and cn == tn and cnp == tnp and civ == tiv)
+            local s_ok2, s_val2 = coroutine.resume(co_susp, "resumed_ok")
+            assert(s_ok2 and s_val2 == "resumed_ok")
+
+            -- Yielded closure with mutable upvalues (uprefs & getupvalues stay valid)
+            local mut_u = 10
+            local function active_uv_target()
+                local d = coroutine.yield(mut_u)
+                mut_u = mut_u + d
+                return mut_u
+            end
+            local co_uv = coroutine.create(active_uv_target)
+            local u_ok1, u_v1 = coroutine.resume(co_uv)
+            assert(u_ok1 and u_v1 == 10)
+            hookfunction(active_uv_target, function() return -7 end)
+            assert(getupvalues(active_uv_target)[1] == 10)
+            collectgarbage("collect")
+            local u_ok2, u_v2 = coroutine.resume(co_uv, 5)
+            assert(u_ok2 and u_v2 == 15 and mut_u == 15)
+            assert(active_uv_target() == -7)
+
+            -- Caller passing < numparams args preserves exact arg count (no nil-padding)
+            local function two_param(a, b)
+                return tostring(a) .. ":" .. tostring(b)
+            end
+            hookfunction(two_param, function(...)
+                return select("#", ...), ...
+            end)
+            assert(two_param() == 0)
+            local c1, a1 = two_param("one")
+            assert(c1 == 1 and a1 == "one")
+            hookfunction(two_param, coroutine.yield)
+            local co_np = coroutine.create(function()
+                return table.pack(two_param("pause"))
+            end)
+            local np_ok, np_y = coroutine.resume(co_np)
+            assert(np_ok and np_y == "pause")
+            coroutine.resume(co_np)
+
+            _G.__keep_hook_targets = nil
+            return true
+        "##,
+        )
+        .set_name("@game_module")
+        .eval()
+        .expect("hookfunction Lua target preserves prototype integrity");
+    assert!(ok);
+
+    // 150-param (>126) Lua target forwarding + arity preservation
+    let params = (1..=150)
+        .map(|i| format!("p{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let args = (1..=150)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let wide_src = format!(
+        r##"
+        local function wide({params})
+            return p1, p150
+        end
+        local s0, l0, n0, np0, va0 = debug.info(wide, "slna")
+        assert(np0 == 150 and va0 == false)
+        hookfunction(wide, function(...)
+            return select("#", ...), select(1, ...), select(150, ...)
+        end)
+        local s1, l1, n1, np1, va1 = debug.info(wide, "slna")
+        assert(s1 == s0 and l1 == l0 and n1 == n0 and np1 == 150 and va1 == false)
+        assert(getinfo(wide).numparams == 150 and getinfo(wide).is_vararg == 0)
+        local c, a1, a150 = wide({args})
+        assert(c == 150 and a1 == 1 and a150 == 150)
+        restorefunction(wide)
+        local r1, r150 = wide({args})
+        return r1 == 1 and r150 == 150
+    "##
+    );
+    assert!(lua.load(&wide_src).eval::<bool>().unwrap());
+}
+
+#[test]
+fn hooked_resumed_lua_frame_preserves_namecall_diagnostics_via_ci_proto() {
+    let lua = Lua::new();
+    let world = Rc::new(RefCell::new(
+        super::world::World::from_snapshot(
+            &serde_json::json!({
+                "version": 1,
+                "sequence": 0,
+                "nodes": [{
+                    "id": "game",
+                    "class_name": "DataModel",
+                    "name": "game",
+                    "parent": null,
+                    "properties": {}
+                }]
+            }),
+            None,
+        )
+        .unwrap(),
+    ));
+    let scheduler = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &scheduler).unwrap();
+    super::numeric::install(&lua).unwrap();
+    super::integrity::install(&lua).unwrap();
+    closures::install(&lua).unwrap();
+    super::world::install(&lua, &world).unwrap();
+    super::lifecycle::install(&lua, &world).unwrap();
+
+    let ok: bool = lua
+        .load(
+            r#"
+            -- 1) rove_vm_called_by_namecall must inspect caller->p across resumed hooked frames.
+            local function vec_call()
+                coroutine.yield("ready")
+                return Vector3.new(1, 0, 0):Dot("bad")
+            end
+            local co_vec = coroutine.create(vec_call)
+            local y_ok, y_val = coroutine.resume(co_vec)
+            assert(y_ok and y_val == "ready")
+            hookfunction(vec_call, function() return "hooked" end)
+            local r_ok, r_err = coroutine.resume(co_vec)
+            assert(
+                not r_ok
+                    and string.find(tostring(r_err), "invalid argument #2 (Vector3 expected, got string)", 1, true) ~= nil
+                    and string.find(tostring(r_err), "to 'Dot'", 1, true) == nil,
+                "resumed hooked frame must keep rove_vm_called_by_namecall active: " .. tostring(r_err)
+            )
+
+            -- 2) rove_vm_index_by_namecall must inspect ci->p across resumed hooked frames
+            -- so game:Name() still fails as a namecall rather than returning DataModel's Name.
+            local function game_name_call()
+                coroutine.yield("ready")
+                return game:Name()
+            end
+            local co_game = coroutine.create(game_name_call)
+            local gy_ok, gy_val = coroutine.resume(co_game)
+            assert(gy_ok and gy_val == "ready")
+            hookfunction(game_name_call, function() return "hooked" end)
+            local gn_ok, gn_err = coroutine.resume(co_game)
+            assert(
+                not gn_ok and string.find(tostring(gn_err), "Name is not a valid member of DataModel", 1, true) ~= nil,
+                "game:Name() inside resumed hooked frame must fail as a namecall: " .. tostring(gn_err)
+            )
+            return true
+        "#,
+        )
+        .eval()
+        .expect("rove_vm_called_by_namecall and rove_vm_index_by_namecall inspect ci->p across resumed hooked frames");
+    assert!(ok);
+}

@@ -124,8 +124,10 @@ void append_u32(std::string& output, uint32_t value) {
 void canonical_proto(lua_State* L, std::string& output, const Proto* proto, int depth = 0) {
     if (depth > 128 || output.size() > 64 * 1024 * 1024)
         throw std::runtime_error("function prototype traversal limit exceeded");
-    output.push_back(char(proto->numparams));
-    output.push_back(char(proto->is_vararg));
+    const bool hook_forward = (proto->execflags & PEF_HOOK_FORWARD) != 0;
+    output.push_back(char(hook_forward ? proto->hook_numparams : proto->numparams));
+    output.push_back(char(
+        hook_forward ? ((proto->execflags & PEF_HOOK_VARARG) != 0 ? 1 : 0) : proto->is_vararg));
     output.push_back(char(proto->nups));
     append_u32(output, static_cast<uint32_t>(proto->sizek));
     std::vector<bool> imports(static_cast<size_t>(proto->sizek), false);

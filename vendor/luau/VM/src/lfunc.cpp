@@ -29,6 +29,7 @@ Proto* luaF_newproto(lua_State* L)
     f->exectarget = 0;
     f->execcount = 0;
     f->execflags = 0;
+    f->hook_numparams = 0;
 
     f->lineinfo = NULL;
     f->abslineinfo = NULL;

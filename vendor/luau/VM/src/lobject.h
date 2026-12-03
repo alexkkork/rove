@@ -377,6 +377,8 @@ enum ProtoExecFlag
 {
     PEF_EXECLOCKED = 1 << 0,  // function will no longer be examined by custom execution
     PEF_DEBUGLOCKED = 1 << 1, // bytecode can have breakpoints in it
+    PEF_HOOK_FORWARD = 1 << 2, // forwarding stub preserves target signature in hook_numparams / PEF_HOOK_VARARG
+    PEF_HOOK_VARARG = 1 << 3,  // original hooked prototype was variadic
 };
 
 /*
@@ -403,6 +405,7 @@ typedef struct Proto
 
     uint32_t execcount;
     uint8_t execflags;
+    uint8_t hook_numparams;
 
     uint8_t* lineinfo;      // for each instruction, line number as a delta from baseline
     int* abslineinfo;       // baseline line info, one entry for each 1<<linegaplog2 instructions; allocated after lineinfo
