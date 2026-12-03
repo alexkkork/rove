@@ -680,42 +680,129 @@ fn to_value<T: serde::Serialize>(v: T) -> Res<Value> {
 /// How long a public lookup stays fresh in the shared cache.
 fn cache_ttl(cmd: &str) -> Option<Duration> {
     match cmd {
-        "games_search" => Some(Duration::from_secs(3600)),
-        // Player counts and votes change; the universe lookup and images
-        // underneath stay cached longer in Rbx's own cache.
-        "game_details" => Some(Duration::from_secs(600)),
+        // Searches and game pages are answered from the cache for a day and
+        // refreshed in the background whenever they're asked for again (see
+        // `keeps_stale`), so a repeat search is instant and still current.
+        "games_search" => Some(Duration::from_secs(60)),
+        "game_details" => Some(Duration::from_secs(60)),
         "user_lookup" => Some(Duration::from_secs(3600)),
         "servers_list" => Some(Duration::from_secs(20)),
         _ => None,
     }
 }
 
-async fn dispatch(app: &Arc<App>, s: &Arc<Session>, cmd: &str, args: Value) -> Res<Value> {
-    let Some(ttl) = cache_ttl(cmd) else { return run(app, s, cmd, args).await };
+/// How long past its fresh time an entry may still be served while a
+/// background refresh runs. Only for lookups that are slow and change slowly.
+fn keeps_stale(cmd: &str) -> Option<Duration> {
+    match cmd {
+        "games_search" | "game_details" => Some(Duration::from_secs(24 * 3600)),
+        _ => None,
+    }
+}
+
+/// The search results whose game pages are fetched ahead of time.
+const PREFETCH_RESULTS: usize = 12;
+
+fn cache_key(cmd: &str, args: &Value) -> String {
     let mut norm = args.clone();
     if let Some(q) = norm.get_mut("query") {
         if let Some(text) = q.as_str() {
             *q = Value::String(text.trim().to_lowercase());
         }
     }
-    let key = format!("{cmd}:{norm}");
+    format!("{cmd}:{norm}")
+}
+
+fn cache_put(app: &App, key: String, ttl: Duration, value: Value) {
+    let mut cache = app.cache.lock().unwrap();
+    if cache.len() >= 20_000 {
+        cache.retain(|k, (at, ttl, _)| {
+            let keep = k.split(':').next().and_then(keeps_stale).unwrap_or_default();
+            at.elapsed() < *ttl + keep
+        });
+        if cache.len() >= 20_000 {
+            cache.clear();
+        }
+    }
+    cache.insert(key, (Instant::now(), ttl, value));
+}
+
+/// Public lookups that need no visitor session, so they can be refreshed or
+/// prefetched in the background.
+async fn run_public(app: &Arc<App>, cmd: &str, args: &Value) -> Res<Value> {
+    match cmd {
+        "games_search" => to_value(app.rbx.search(&arg::<String>(args, "query")?).await?),
+        "game_details" => to_value(app.rbx.game_details(arg(args, "place_id")?).await?),
+        _ => Err("not a public lookup".into()),
+    }
+}
+
+/// Refresh one public lookup in the background (deduplicated with any
+/// in-flight request for the same key), then prefetch search results' pages.
+fn refresh_in_background(app: &Arc<App>, cmd: &'static str, args: Value) {
+    let app = app.clone();
+    tokio::spawn(async move {
+        let key = cache_key(cmd, &args);
+        let cell = app.pending.lock().await.entry(key.clone()).or_default().clone();
+        let result = cell.get_or_init(|| run_public(&app, cmd, &args)).await.clone();
+        app.pending.lock().await.remove(&key);
+        if let (Ok(value), Some(ttl)) = (&result, cache_ttl(cmd)) {
+            cache_put(&app, key, ttl, value.clone());
+            if cmd == "games_search" {
+                prefetch_game_pages(&app, value);
+            }
+        }
+    });
+}
+
+/// Fetch the top search results' game pages (details, icon, thumbnail,
+/// rating) ahead of time, so opening one is instant. Pages fetched in the
+/// last minute are skipped.
+fn prefetch_game_pages(app: &Arc<App>, results: &Value) {
+    let ids: Vec<u64> = results
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|g| g.get("place_id").and_then(Value::as_u64))
+        .take(PREFETCH_RESULTS)
+        .collect();
+    for place_id in ids {
+        let args = json!({"place_id": place_id});
+        let fresh = app
+            .cache
+            .lock()
+            .unwrap()
+            .get(&cache_key("game_details", &args))
+            .is_some_and(|(at, ttl, _)| at.elapsed() < *ttl);
+        if !fresh {
+            refresh_in_background(app, "game_details", args);
+        }
+    }
+}
+
+async fn dispatch(app: &Arc<App>, s: &Arc<Session>, cmd: &str, args: Value) -> Res<Value> {
+    let Some(ttl) = cache_ttl(cmd) else { return run(app, s, cmd, args).await };
+    let key = cache_key(cmd, &args);
     if let Some((at, ttl, value)) = app.cache.lock().unwrap().get(&key).cloned() {
         if at.elapsed() < ttl {
             return Ok(value);
+        }
+        // Stale but within a day: answer now and refresh behind the scenes.
+        if let (Some(keep), Some(cmd)) = (keeps_stale(cmd), ["games_search", "game_details"].into_iter().find(|c| *c == cmd)) {
+            if at.elapsed() < ttl + keep {
+                refresh_in_background(app, cmd, args);
+                return Ok(value);
+            }
         }
     }
     let cell = app.pending.lock().await.entry(key.clone()).or_default().clone();
     let result = cell.get_or_init(|| run(app, s, cmd, args)).await.clone();
     app.pending.lock().await.remove(&key);
     if let Ok(value) = &result {
-        let mut cache = app.cache.lock().unwrap();
-        if cache.len() >= 20_000 {
-            cache.retain(|_, (at, ttl, _)| at.elapsed() < *ttl);
-            if cache.len() >= 20_000 {
-                cache.clear();
-            }
+        cache_put(app, key, ttl, value.clone());
+        if cmd == "games_search" {
+            prefetch_game_pages(app, value);
         }
-        cache.insert(key, (Instant::now(), ttl, value.clone()));
     }
     result
 }
