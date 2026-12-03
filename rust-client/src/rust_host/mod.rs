@@ -71,6 +71,7 @@ mod callback_members;
 mod method_security;
 mod encoding_service;
 mod saved_properties;
+mod audio_attenuation;
 mod authored_budget;
 pub mod standalone;
 pub mod temporal;
@@ -128,6 +129,7 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
     reflection::install(lua, ctx)?;
     encoding_service::install(ctx);
     saved_properties::install_emotes(ctx);
+    audio_attenuation::install(ctx);
     shared_tables::install(lua, ctx, shared_tables::SharedTableRegistry::default())?;
     lifecycle::install(lua, ctx)?;
     script_bytes::install(lua, ctx)?;

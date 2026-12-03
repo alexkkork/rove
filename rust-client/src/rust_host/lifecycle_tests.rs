@@ -946,3 +946,47 @@ fn starter_gui_and_pack_are_copied_locally_only_for_a_local_player() {
         assert_eq!(names(&world, "bp"), expected_pack, "server_player={server_player}");
     }
 }
+
+#[test]
+fn require_by_string_resolves_from_the_requiring_script() {
+    // Roblox's require by string (Brookhaven's framework: require("./OscillatingSpring"),
+    // its ripple package: require("@self/config")): "./" is the script's parent, "../"
+    // its grandparent, "@self" the script and "@game" the DataModel.
+    let snapshot = json!({
+        "nodes": [
+            {"id":"root","class_name":"DataModel","name":"game","server_owned":true},
+            {"id":"pkg","class_name":"Folder","name":"Pkg","parent":"root","server_owned":true},
+            {"id":"a","class_name":"ModuleScript","name":"A","parent":"pkg","server_owned":true},
+            {"id":"cfg","class_name":"ModuleScript","name":"config","parent":"a","server_owned":true},
+            {"id":"b","class_name":"ModuleScript","name":"B","parent":"pkg","server_owned":true},
+            {"id":"top","class_name":"ModuleScript","name":"Top","parent":"root","server_owned":true},
+            {"id":"bad","class_name":"ModuleScript","name":"Bad","parent":"pkg","server_owned":true}
+        ],
+        "script_sources": {
+            "a":{"source":"local c = require('@self/config'); local b = require('./B'); local t = require('../Top'); local g = require('@game/Pkg/B'); local up = require('@self/../B'); return {c = c, b = b, t = t, same = g == b and up == b}"},
+            "cfg":{"source":"return 'config'"},
+            "b":{"source":"return {name = 'B'}"},
+            "top":{"source":"return 'top'"},
+            "bad":{"source":"local ok, e = pcall(require, './Missing'); return e"}
+        }
+    });
+    let (lua, world) = session(&snapshot);
+    lua.globals().set("module_a", world::instance(&lua, &world, "a").unwrap()).unwrap();
+    lua.globals().set("module_bad", world::instance(&lua, &world, "bad").unwrap()).unwrap();
+    let task: Function = lua
+        .load("return function() local a = require(module_a); shared.result = a.c .. ',' .. a.b.name .. ',' .. a.t .. ',' .. tostring(a.same); shared.bad = require(module_bad) end")
+        .eval()
+        .unwrap();
+    scheduler::enqueue(&lua, task, MultiValue::new()).unwrap();
+    let errors = run_scheduler(&lua);
+    let result = lua.load("return shared.result").eval::<Value>().unwrap();
+    assert_eq!(
+        lua.load("return tostring(shared.result)").eval::<String>().unwrap(),
+        "config,B,top,true",
+        "result={result:?} errors={errors:?}"
+    );
+    assert_eq!(
+        lua.load("return tostring(shared.bad)").eval::<String>().unwrap(),
+        "error requiring \"./Missing\": could not resolve child component \"Missing\""
+    );
+}

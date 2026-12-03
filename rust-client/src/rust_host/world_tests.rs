@@ -2578,6 +2578,11 @@ fn service_names_are_read_as_reflection_strings() {
             assert(game[m](game, "Plastic") == nil and game[m](game, "int") == nil)
             assert(game[m](game, workspace) == nil and game[m](game, print) == nil)
         end
+        -- Roblox (checked on a server): services a game does not hold give nil
+        -- (LoginService, read by Pet Simulator 99) or are refused by name.
+        assert(game:GetService("LoginService") == nil)
+        assert(err(function() return game:GetService("AccountService") end) == "'AccountService' is not a valid Service name")
+        assert(err(function() return game:GetService("TaskScheduler") end) == "Invalid parent for Service. TaskScheduler cannot be parented to Game .")
     "#).exec().unwrap();
 }
 

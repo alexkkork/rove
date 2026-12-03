@@ -501,6 +501,10 @@ impl World {
     pub(crate) fn children_of(&self, id: &str) -> Vec<String> {
         self.nodes.children(id, &self.node_order)
     }
+    /// The first child of `parent` named `name`, as FindFirstChild finds it.
+    pub(crate) fn first_child_named(&self, parent: &str, name: &str) -> Option<String> {
+        self.nodes.child_named(parent, name, &self.node_order)
+    }
     pub(crate) fn header_order_from(&self, start: usize) -> impl Iterator<Item = &str> {
         self.node_order[start.min(self.node_order.len())..].iter().map(AsRef::as_ref)
     }
@@ -3785,18 +3789,21 @@ fn begin_instance_wait(
     } else {
         "InstanceHandle"
     };
-    if timeout.is_some_and(|seconds| {
-        !seconds.is_finite() || seconds < 0.0 || (seconds == 0.0 && child_name.is_none())
-    }) {
-        return Err(mlua::Error::RuntimeError(
-            if child_name.is_some() {
-                "timeOut must be finite and non-negative"
-            } else {
-                "timeOut must be greater than 0"
-            }
-            .into(),
-        ));
-    }
+    // Roblox (checked on a server): WaitForChild's timeOut must be above 0 (NaN, 0 and
+    // negatives fail even when the child is there); math.huge waits without a limit.
+    let timeout = if child_name.is_some() {
+        if timeout.is_some_and(|seconds| seconds.is_nan() || seconds <= 0.0) {
+            return Err(mlua::Error::RuntimeError(
+                "illegal argument #2 (timeOut must be greater than 0)".into(),
+            ));
+        }
+        timeout.filter(|seconds| seconds.is_finite())
+    } else {
+        if timeout.is_some_and(|seconds| !seconds.is_finite() || seconds <= 0.0) {
+            return Err(mlua::Error::RuntimeError("timeOut must be greater than 0".into()));
+        }
+        timeout
+    };
     let world = weak_world
         .upgrade()
         .ok_or_else(|| mlua::Error::RuntimeError("world has been released".into()))?;
@@ -4012,10 +4019,16 @@ fn child_wait_function(lua: &Lua) -> mlua::Result<mlua::Function> {
         return Ok(function.0.clone());
     }
     let register = lua.create_function(
-        |lua, (receiver, name, timeout): (AnyUserData, String, Option<f64>)| {
+        |lua, (receiver, name, timeout): (AnyUserData, String, Value)| {
             let handle = receiver.borrow::<InstanceHandle>().map_err(|_| {
                 mlua::Error::RuntimeError("WaitForChild requires an Instance receiver".into())
             })?;
+            // Roblox (checked): a timeOut that is no number ("0.1", a table) is ignored.
+            let timeout = match timeout {
+                Value::Integer(n) => Some(n as f64),
+                Value::Number(n) => Some(n),
+                _ => None,
+            };
             begin_instance_wait(lua, &handle.world, &handle.id, Some(name), timeout)
         },
     )?;
@@ -7461,6 +7474,9 @@ fn stub_cannot_have_property_entry(
         || (raw_key != property_key && constructor_default(class, property_key).is_ok())
         || player_constructor_default(class, property_key).is_some()
         || client_omitted_default(class, property_key, true, true).is_some()
+        // The server never sends a NotReplicated property (AdGui.Status), so its absence
+        // says nothing; the full read path answers the client's default.
+        || is_not_replicated(class, property_key)
     {
         return false;
     }
@@ -7891,7 +7907,9 @@ impl UserData for InstanceHandle {
                             getters,
                             keyed_getters,
                         }
-                    } else if (is_signal_name(key) && super::reflection::property(node_class, key).is_none())
+                    } else if (is_signal_name(key)
+                        && super::reflection::property(node_class, key).is_none()
+                        && !heuristic_signal_shadows_child(&world, node_class, &this.id, key))
                         || received_event_signature_in_world(&world, node_class, key)
                         || api_event(node_class, key)
                     {
@@ -8072,7 +8090,10 @@ impl UserData for InstanceHandle {
                             }
                         }
                     }
-                    if is_signal_name(key) && super::reflection::property(&class, key).is_none() {
+                    if is_signal_name(key)
+                        && super::reflection::property(&class, key).is_none()
+                        && !heuristic_signal_shadows_child(&ctx.borrow(), &class, &this.id, key)
+                    {
                         return super::signals::signal(lua, &ctx, &this.id, key);
                     }
                     let property_key = canonical_hidden_property_str(&class, key);
@@ -8998,6 +9019,16 @@ fn api_event(class: &str, key: &str) -> bool {
         .any(|(_, declaring)| class == *declaring || class_is_a(class, declaring))
 }
 
+/// Whether a signal name the class does not declare (a Folder's "RenderStepped") would
+/// hide a child of that name: Roblox finds the child (Pet Simulator 99 keeps a ModuleScript
+/// named RenderStepped and requires it).
+fn heuristic_signal_shadows_child(world: &World, class: &str, id: &str, key: &str) -> bool {
+    key != "Changed"
+        && !api_event(class, key)
+        && !received_event_signature_in_world(world, class, key)
+        && child_for_index(world, id, key).is_some()
+}
+
 fn is_signal_name(key: &str) -> bool {
     matches!(
         key,
@@ -9360,6 +9391,16 @@ fn register_effect_methods(ctx: &WorldRef) {
     register_method_if_missing(ctx, "Camera", "GetRoll", camera_get_roll);
     register_method_if_missing(ctx, "Camera", "SetRoll", camera_set_roll);
     register_method_if_missing(ctx, "Camera", "ZoomToExtents", camera_zoom_to_extents);
+    // Roblox (checked on a server): without a gamepad the cursor stays off;
+    // EnableGamepadCursor takes nil or an Instance, else "Unable to cast value to Object".
+    register_method_if_missing(ctx, "GamepadService", "DisableGamepadCursor", |_, _, _, _| Ok(MultiValue::new()));
+    register_method_if_missing(ctx, "GamepadService", "EnableGamepadCursor", |_, _, _, args| {
+        match args.front() {
+            None | Some(Value::Nil) => Ok(MultiValue::new()),
+            Some(value) if instance_id(value).is_some() => Ok(MultiValue::new()),
+            Some(_) => Err(mlua::Error::RuntimeError("Unable to cast value to Object".into())),
+        }
+    });
     // A headless client has no gamepads, sensors or on-screen keyboard.
     register_method_if_missing(ctx, "UserInputService", "GetConnectedGamepads", empty_list);
     register_method_if_missing(ctx, "UserInputService", "GetNavigationGamepads", empty_list);
@@ -9986,10 +10027,27 @@ fn get_service_member(lua: &Lua, this: &InstanceHandle, name: String) -> mlua::R
         }
         return Err(mlua::Error::RuntimeError(format!("'{name}' is not a valid Service name")));
     }
+    // Services a Roblox game does not hold: GetService gives nil for most (LoginService,
+    // which Pet Simulator 99 asks for) and refuses the rest, as a real server does.
+    if service_lookup_outcomes::SERVICES_GIVING_NIL.binary_search(&name.as_str()).is_ok() {
+        return Ok(Value::Nil);
+    }
+    if service_lookup_outcomes::SERVICES_NOT_VALID.binary_search(&name.as_str()).is_ok() {
+        return Err(mlua::Error::RuntimeError(format!("'{name}' is not a valid Service name")));
+    }
+    if let Some((_, message)) = service_lookup_outcomes::SERVICES_REFUSED
+        .iter()
+        .find(|(service, _)| *service == name)
+    {
+        return Err(mlua::Error::RuntimeError((*message).into()));
+    }
     Err(mlua::Error::RuntimeError(format!(
         "service unavailable in snapshot: {name}"
     )))
 }
+
+#[path = "service_lookup_outcomes.rs"]
+mod service_lookup_outcomes;
 
 /// Roblox (checked on a server): the engine's locked services are out of reach of a
 /// thread without the Plugin capability (game scripts, identity 0 and 2).

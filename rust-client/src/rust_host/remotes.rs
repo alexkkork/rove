@@ -146,7 +146,7 @@ fn validate_remote_arguments(
     let mut remaining = MAX_RECEIVED_ITEMS;
     let mut bytes = 0usize;
     for (index, value) in values.iter().enumerate() {
-        if let Err(failure) = validate_remote_json_detailed(value, 0, &mut remaining, "$".to_owned()) {
+        if let Err(failure) = validate_remote_json_detailed(value, 0, &mut remaining, "$".to_owned(), true) {
             return Err((index + 1, failure));
         }
         if validate_received_refs(ctx, value).is_err() {
@@ -516,7 +516,7 @@ fn encode_table(
     result
 }
 fn validate_remote_json(value: &Json, depth: usize, items: &mut usize) -> mlua::Result<()> {
-    validate_remote_json_detailed(value, depth, items, "$".to_owned())
+    validate_remote_json_detailed(value, depth, items, "$".to_owned(), false)
         .map_err(|failure| error(failure.reason))
 }
 
@@ -538,6 +538,7 @@ fn validate_remote_json_detailed(
     depth: usize,
     items: &mut usize,
     path: String,
+    received: bool,
 ) -> Result<(), RemoteJsonFailure> {
     if depth > MAX_DEPTH || *items == 0 {
         return Err(remote_json_failure(value, path, "Remote value nesting or item limit exceeded"));
@@ -555,6 +556,7 @@ fn validate_remote_json_detailed(
                     depth + 1,
                     items,
                     child_remote_path(&path, &format!("[{}]", index + 1)),
+                    received,
                 )?;
             }
             Ok(())
@@ -573,7 +575,12 @@ fn validate_remote_json_detailed(
                     let Some(s) = body.as_str() else {
                         return Err(remote_json_failure(value, path, "invalid binary remote value"));
                     };
-                    let limit = if tag == "$buffer_hex" {
+                    // What the server sends is bounded by MAX_RECEIVED_BYTES as a whole:
+                    // a Roblox client takes far larger strings and buffers in remote
+                    // results (Pet Simulator 99's InvokeServer replies).
+                    let limit = if received {
+                        MAX_RECEIVED_BYTES
+                    } else if tag == "$buffer_hex" {
                         131_072
                     } else {
                         MAX_ARGUMENT_BYTES * 2
@@ -607,8 +614,8 @@ fn validate_remote_json_detailed(
                     let Some(parts) = body.as_array().filter(|v| v.len() == 2) else {
                         return Err(remote_json_failure(value, path, "invalid remote value"));
                     };
-                    validate_remote_json_detailed(&parts[0], depth + 1, items, child_remote_path(&path, ".first"))?;
-                    validate_remote_json_detailed(&parts[1], depth + 1, items, child_remote_path(&path, ".second"))
+                    validate_remote_json_detailed(&parts[0], depth + 1, items, child_remote_path(&path, ".first"), received)?;
+                    validate_remote_json_detailed(&parts[1], depth + 1, items, child_remote_path(&path, ".second"), received)
                 }
                 "$cframe" => {
                     let (Some(p), Some(r)) = (body.get("position"), body.get("rotation")) else {
@@ -661,7 +668,7 @@ fn validate_remote_json_detailed(
                         return Err(remote_json_failure(value, path, "Remote array exceeds item limit"));
                     }
                     for (index, item) in array.iter().enumerate() {
-                        validate_remote_json_detailed(item, depth + 1, items, child_remote_path(&path, &format!("[{}]", index + 1)))?;
+                        validate_remote_json_detailed(item, depth + 1, items, child_remote_path(&path, &format!("[{}]", index + 1)), received)?;
                     }
                     Ok(())
                 }
@@ -681,12 +688,12 @@ fn validate_remote_json_detailed(
                         {
                             return Err(remote_json_failure(&pair[0], child_remote_path(&path, &format!("{{entry {} key}}", index + 1)), "invalid remote dictionary key"));
                         }
-                        validate_remote_json_detailed(&pair[1], depth + 1, items, child_remote_path(&path, &format!("{{entry {} value}}", index + 1)))?;
+                        validate_remote_json_detailed(&pair[1], depth + 1, items, child_remote_path(&path, &format!("{{entry {} value}}", index + 1)), received)?;
                     }
                     Ok(())
                 }
                 _ if tag.starts_with('$') => Err(remote_json_failure(value, path, "unsupported remote value")),
-                _ => validate_remote_json_detailed(body, depth + 1, items, child_remote_path(&path, ".value")),
+                _ => validate_remote_json_detailed(body, depth + 1, items, child_remote_path(&path, ".value"), received),
             }
         }
         Json::Object(map) => {
@@ -694,7 +701,7 @@ fn validate_remote_json_detailed(
                 return Err(remote_json_failure(value, path, "Remote dictionary exceeds item limit"));
             }
             for (index, child) in map.values().enumerate() {
-                validate_remote_json_detailed(child, depth + 1, items, child_remote_path(&path, &format!("{{entry {} value}}", index + 1)))?;
+                validate_remote_json_detailed(child, depth + 1, items, child_remote_path(&path, &format!("{{entry {} value}}", index + 1)), received)?;
             }
             Ok(())
         }
@@ -1445,7 +1452,7 @@ pub fn complete_server_results(
                     if invalid_result.is_some() {
                         break;
                     }
-                    let detailed = validate_remote_json_detailed(value, 0, &mut items, "$".to_owned());
+                    let detailed = validate_remote_json_detailed(value, 0, &mut items, "$".to_owned(), true);
                     bytes = bytes.saturating_add(json_encoded_len(value));
                     if let Err(failure) = detailed {
                         invalid_result = Some(remote_argument_diagnostic(

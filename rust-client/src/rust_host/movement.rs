@@ -34,6 +34,7 @@ mod move_to_target;
 pub(crate) use move_to_target::flush as flush_move_to_target;
 #[path = "model_pivots.rs"]
 mod pivots;
+pub(crate) use pivots::scaling::scale_or_one as model_scale_or_one;
 #[path = "part_transform_aliases.rs"]
 mod part_aliases;
 pub(crate) use part_aliases::{alias as part_transform_alias, clear_overrides as clear_received_part_overrides, from_frame as part_alias_from_frame};

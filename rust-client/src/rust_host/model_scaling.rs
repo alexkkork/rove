@@ -147,6 +147,15 @@ pub(crate) fn clone_scale_state(
     state.check_budget()?;
     Ok(state)
 }
+/// A model's `ScaleTo` scale, 1 when it has none (animation playback reads it).
+pub(crate) fn scale_or_one(ctx: &WorldRef, id: &str) -> f64 {
+    world::get_property(ctx, id, "Scale")
+        .ok()
+        .and_then(|value| value.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.)
+        .unwrap_or(1.)
+}
+
 fn scale(ctx: &WorldRef, id: &str) -> mlua::Result<f64> {
     live(ctx, id)?;
     if !model(ctx, id) {
@@ -374,9 +383,9 @@ fn fields(ctx: &WorldRef, id: &str, root: &str) -> mlua::Result<Vec<Field>> {
         force_fields(&class)
             .ok_or_else(|| err(format!("ScaleTo does not support {class} geometry")))?
     } else if class == "Animator" {
-        return Err(err(
-            "ScaleTo skeletal animation pose scaling is not implemented",
-        ));
+        // Nothing to write: the Animator scales its clips' translations by the
+        // model's scale while it plays (animation_poses).
+        vec![]
     } else if world::is_a(ctx, id, "DataModelMesh") {
         let mut f = vec![Field::new("Offset", Vector3)];
         match class.as_str() {

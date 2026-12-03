@@ -840,3 +840,14 @@ fn zero_alloc_byte_counters_enforce_exact_argument_and_queue_budgets() {
         .unwrap());
     let _ = super::drain_outbound(&ctx);
 }
+
+#[test]
+fn server_sent_binary_values_are_not_held_to_the_outgoing_argument_limit() {
+    // Pet Simulator 99 returns binary strings over 64 KiB from InvokeServer; a Roblox
+    // client takes them. Outgoing values keep Rove's own argument bound.
+    let big = serde_json::json!({"$bytes_hex": "ab".repeat(200_000)});
+    let mut items = super::MAX_RECEIVED_ITEMS;
+    assert!(super::validate_remote_json_detailed(&big, 0, &mut items, "$".to_owned(), true).is_ok());
+    let mut items = super::MAX_ITEMS;
+    assert!(super::validate_remote_json_detailed(&big, 0, &mut items, "$".to_owned(), false).is_err());
+}

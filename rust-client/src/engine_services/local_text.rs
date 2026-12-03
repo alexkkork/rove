@@ -98,7 +98,30 @@ impl FontCache {
 pub struct LocalTextBackend {
     content_root: PathBuf,
     fonts: Mutex<FontCache>,
+    /// Faces measured when the requested one lacks a glyph, each loaded on first need
+    /// (`Some(None)` once a load failed).
+    fallbacks: Mutex<Vec<(&'static str, Option<Option<Font>>)>>,
 }
+
+/// Installed faces covering what Roblox's default faces lack: Latin, Greek and
+/// Cyrillic extras, the scripts Roblox ships Noto faces for, then emoji.
+/// The family measured when a requested one is not installed or will not load.
+const DEFAULT_FAMILY: &str = "rbxasset://fonts/families/SourceSansPro.json";
+
+const FALLBACK_FONTS: &[&str] = &[
+    "BuilderSans-Regular.otf",
+    "Arimo-Regular.ttf",
+    "NotoNaskhArabicUI-Regular.ttf",
+    "NotoSansDevanagariUI-Regular.ttf",
+    "NotoSansBengaliUI-Regular.ttf",
+    "NotoSansThaiUI-Regular.ttf",
+    "NotoSansGeorgian-Regular.ttf",
+    "NotoSansKhmerUI-Regular.ttf",
+    "NotoSansMyanmarUI-Regular.ttf",
+    "NotoSansSinhalaUI-Regular.ttf",
+    "TwemojiMozilla.ttf",
+    "RobloxEmoji.ttf",
+];
 
 /// Discover installed content without consulting another user's profile.
 /// The explicit environment override also works on Linux and test runners.
@@ -158,6 +181,7 @@ impl LocalTextBackend {
         Self {
             content_root: content_root.into(),
             fonts: Mutex::new(FontCache::default()),
+            fallbacks: Mutex::new(FALLBACK_FONTS.iter().map(|file| (*file, None)).collect()),
         }
     }
 
@@ -302,7 +326,32 @@ impl LocalTextBackend {
     }
 
     fn measure(&self, spec: &FontSpec, text: &str) -> Result<f64, String> {
-        super::text_shaping::advance(&spec.loaded.font, text, spec.size)
+        let mut fallback = |cluster: &str| self.fallback_width(cluster, spec.size);
+        super::text_shaping::advance_with_fallback(&spec.loaded.font, text, spec.size, &mut fallback)
+    }
+
+    /// A cluster the requested face lacks, measured in the first installed fallback
+    /// face that has it (loaded only when a glyph is missing).
+    fn fallback_width(&self, cluster: &str, size: f64) -> Option<f64> {
+        let mut fallbacks = self.fallbacks.lock().ok()?;
+        for (file, slot) in fallbacks.iter_mut() {
+            if slot.is_none() {
+                let font = self
+                    .checked_local_path(&format!("fonts/{file}"))
+                    .and_then(|path| read_bounded(&path, MAX_FONT_BYTES))
+                    .ok()
+                    .filter(|raw| validate_font_bytes(raw).is_ok())
+                    .and_then(|raw| Font::new(raw, 0))
+                    .filter(|font| font.units_per_em() != 0);
+                *slot = Some(font);
+            }
+            if let Some(Some(font)) = slot {
+                if let Ok(width) = super::text_shaping::advance(font, cluster, size) {
+                    return Some(width);
+                }
+            }
+        }
+        None
     }
 
     fn bounds(&self, request: &Value) -> Result<Value, String> {
@@ -635,10 +684,21 @@ impl LocalTextBackend {
                 return Err("Text measurement font variant limit exceeded".into());
             }
             if !families.contains_key(family) {
-                families.insert(family.to_owned(), self.family_data(family)?);
+                // Roblox never fails a measurement over a font it can't load: it
+                // measures in its default face (Pls Donate's families aren't installed).
+                let data = self
+                    .family_data(family)
+                    .or_else(|_| self.family_data(DEFAULT_FAMILY))?;
+                families.insert(family.to_owned(), data);
             }
             let (family_name, faces, _) = &families[family];
-            let path = self.installed_face_path(family_name, faces, weight, italic)?;
+            let path = match self.installed_face_path(family_name, faces, weight, italic) {
+                Ok(path) if self.load_font(&path).is_ok() => path,
+                _ => {
+                    let (name, faces, _) = self.family_data(DEFAULT_FAMILY)?;
+                    self.installed_face_path(&name, &faces, weight, italic)?
+                }
+            };
             let loaded = if let Some(loaded) = loaded_fonts.get(&path) {
                 loaded.clone()
             } else {

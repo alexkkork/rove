@@ -69,15 +69,17 @@ fn rich_sizes_crlf_and_unicode_newlines_have_explicit_line_heights() {
 }
 
 #[test]
-fn nonbreaking_spaces_keep_their_advance_and_missing_glyphs_fail_explicitly() {
+fn nonbreaking_spaces_keep_their_advance_and_missing_glyphs_fall_back() {
     let backend = backend();
     let plain = backend.bounds(&request("A", 0.0)).unwrap();
     let nbsp = backend.bounds(&request("A\u{a0}", 0.0)).unwrap();
     assert!(nbsp[0].as_u64().unwrap() > plain[0].as_u64().unwrap());
     assert!(!breakable_space('\u{a0}'));
     assert!(!breakable_space('\u{202f}'));
-    let error = backend.bounds(&request("\u{10ffff}", 0.0)).unwrap_err();
-    assert!(error.contains("required glyph"), "{error}");
+    // Roblox never fails a measurement over a glyph its fonts lack (it draws a fallback
+    // face or the .notdef box); Steal An Egg and Brookhaven hit this error in Rove.
+    let boxed = backend.bounds(&request("A\u{10ffff}", 0.0)).unwrap();
+    assert!(boxed[0].as_u64().unwrap() > plain[0].as_u64().unwrap());
 }
 
 struct Temp(PathBuf);
@@ -159,4 +161,16 @@ fn malformed_and_oversized_runs_do_not_reach_the_shaper() {
     // still refuses absurd ones.
     req["runs"] = json!([{ "text":"x", "style":{"size":100001} }]);
     assert!(backend.bounds(&req).is_err());
+}
+
+#[test]
+fn a_family_that_is_not_installed_measures_in_the_default_family() {
+    // Roblox never fails a measurement over a font it can't load (Pls Donate's families
+    // aren't installed here): the text is measured in the default family instead.
+    let backend = backend();
+    let mut req = request("Hello", 0.0);
+    req["font"]["family"] = json!("rbxasset://fonts/families/NotInstalled.json");
+    let missing = backend.bounds(&req).unwrap();
+    let default = backend.bounds(&request("Hello", 0.0)).unwrap();
+    assert_eq!(missing, default);
 }

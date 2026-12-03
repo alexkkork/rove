@@ -31,7 +31,6 @@ const MAX_USER_INFO_IDS: usize = 200;
 const MAX_CONTEXT_ACTIONS: usize = 256;
 const MAX_CONTEXT_INPUT_TYPES: usize = 64;
 const MAX_CONTEXT_ACTION_NAME_BYTES: usize = 256;
-const MAX_CONTEXT_METADATA_BYTES: usize = 4096;
 const MAX_SELECTION_ITEMS: usize = 4096;
 const MAX_TELEPORT_SETTINGS: usize = 64;
 const MAX_TELEPORT_REQUESTS: usize = 64;
@@ -3460,6 +3459,23 @@ fn starter_gui_method(
                         }
                     }
                 }
+                // CoreScripts' FriendingUtility registers these on every client: one
+                // BindableEvent each, kept for the session (it fires them from
+                // LocalPlayer.FriendStatusChanged).
+                "PlayerFriendedEvent" | "PlayerUnfriendedEvent" => {
+                    let slot = format!("rove.getcore.{key}");
+                    let event = match lua.named_registry_value::<Value>(&slot)? {
+                        Value::Nil => {
+                            let event = world::create_instance(lua, ctx, "BindableEvent", None)?;
+                            lua.set_named_registry_value(&slot, event.clone())?;
+                            event
+                        }
+                        event => event,
+                    };
+                    out.push_back(event);
+                }
+                // BlockPlayerPrompt's list of the user's blocked ids: none here.
+                "GetBlockedUserIds" => out.push_back(Value::Table(lua.create_table()?)),
                 _ => {
                     return Err(mlua::Error::RuntimeError(format!(
                         "GetCore: {key} has not been registered by the CoreScripts"
@@ -4196,34 +4212,31 @@ fn cas_is_live(ctx: &WorldRef, id: &str) -> bool {
     world.nodes.class_name(id) == Some("ContextActionService") && world.nodes.is_live(id)
 }
 
-fn context_action_name_arg(value: &Value, method: &str) -> mlua::Result<String> {
-    let Value::String(raw) = value else {
-        return Err(mlua::Error::RuntimeError(format!(
-            "{method} expects an actionName string"
-        )));
-    };
-    let bytes = raw.as_bytes();
-    if bytes.is_empty() || bytes.len() > MAX_CONTEXT_ACTION_NAME_BYTES || bytes.contains(&0) {
-        return Err(mlua::Error::RuntimeError(format!(
-            "{method} actionName must be 1..={MAX_CONTEXT_ACTION_NAME_BYTES} UTF-8 bytes without NUL"
-        )));
+/// A ContextActionService string argument, cast as Roblox does (checked on a server):
+/// a missing or nil one is "Argument N missing or nil", a number becomes its text and any
+/// other value is coerced with the "argument #N expects a string" warning; arguments past
+/// the declared ones are ignored.
+fn cas_string_arg(lua: &Lua, values: &[Value], position: usize) -> mlua::Result<String> {
+    match values.get(position - 1) {
+        None | Some(Value::Nil) => Err(mlua::Error::RuntimeError(format!(
+            "Argument {position} missing or nil"
+        ))),
+        Some(value) => reflected_string_arg(lua, value, position),
     }
-    Ok(raw.to_str()?.to_string())
 }
 
-fn context_metadata_string_arg(value: &Value, method: &str) -> mlua::Result<String> {
-    let Value::String(raw) = value else {
-        return Err(mlua::Error::RuntimeError(format!(
-            "{method} expects a string value"
-        )));
-    };
-    let bytes = raw.as_bytes();
-    if bytes.len() > MAX_CONTEXT_METADATA_BYTES || bytes.contains(&0) {
-        return Err(mlua::Error::RuntimeError(format!(
-            "{method} value must be valid UTF-8 up to {MAX_CONTEXT_METADATA_BYTES} bytes without NUL"
-        )));
+/// Whether `name` is bound; if not, Roblox's SetTitle/SetDescription/SetImage/
+/// SetPosition/GetButton warn (no stack) and do nothing.
+fn cas_action_bound(lua: &Lua, ctx: &WorldRef, name: &str) -> mlua::Result<bool> {
+    if with_context_action_state(lua, ctx, |state| state.actions.contains_key(name)) {
+        return Ok(true);
     }
-    Ok(raw.to_str()?.to_string())
+    super::source_helpers::engine_warning(
+        lua,
+        ctx,
+        "ContextActionService could not find the function passed in, doing nothing.",
+    )?;
+    Ok(false)
 }
 
 /// Roblox (RobloxPlayer's ContextActionService bind, checked): each input is
@@ -4615,12 +4628,7 @@ fn context_action_service_method(
             ensure_cas_input_listener(lua, ctx)?;
         }
         "UnbindAction" => {
-            if values.len() != 1 {
-                return Err(mlua::Error::RuntimeError(
-                    "UnbindAction expects one actionName string".into(),
-                ));
-            }
-            let action_name = context_action_name_arg(&values[0], "UnbindAction")?;
+            let action_name = cas_string_arg(lua, &values, 1)?;
             let (old_button, now_empty) = with_context_action_state(lua, ctx, |state| {
                 let old_btn = state
                     .actions
@@ -4635,11 +4643,6 @@ fn context_action_service_method(
             destroy_touch_button_if_live(lua, ctx, old_button)?;
         }
         "UnbindAllActions" => {
-            if !values.is_empty() {
-                return Err(mlua::Error::RuntimeError(
-                    "UnbindAllActions takes no arguments".into(),
-                ));
-            }
             let old_buttons: Vec<String> = with_context_action_state(lua, ctx, |state| {
                 let buttons = state
                     .actions
@@ -4655,12 +4658,7 @@ fn context_action_service_method(
             }
         }
         "GetBoundActionInfo" => {
-            if values.len() != 1 {
-                return Err(mlua::Error::RuntimeError(
-                    "GetBoundActionInfo expects one actionName string".into(),
-                ));
-            }
-            let action_name = context_action_name_arg(&values[0], "GetBoundActionInfo")?;
+            let action_name = cas_string_arg(lua, &values, 1)?;
             let table = with_context_action_state(lua, ctx, |state| match state.actions.get(&action_name) {
                 Some(entry) => build_bound_action_info_table(lua, entry),
                 None => lua.create_table(),
@@ -4668,11 +4666,6 @@ fn context_action_service_method(
             out.push_back(Value::Table(table));
         }
         "GetAllBoundActionInfo" => {
-            if !values.is_empty() {
-                return Err(mlua::Error::RuntimeError(
-                    "GetAllBoundActionInfo takes no arguments".into(),
-                ));
-            }
             let table = with_context_action_state(lua, ctx, |state| -> mlua::Result<mlua::Table> {
                 let all = lua.create_table_with_capacity(0, state.actions.len())?;
                 for (name, entry) in &state.actions {
@@ -4683,13 +4676,11 @@ fn context_action_service_method(
             out.push_back(Value::Table(table));
         }
         "SetTitle" | "SetDescription" | "SetImage" => {
-            if values.len() != 2 {
-                return Err(mlua::Error::RuntimeError(format!(
-                    "{method} expects actionName and string value"
-                )));
+            let action_name = cas_string_arg(lua, &values, 1)?;
+            let text = cas_string_arg(lua, &values, 2)?;
+            if !cas_action_bound(lua, ctx, &action_name)? {
+                return Ok(out);
             }
-            let action_name = context_action_name_arg(&values[0], method)?;
-            let text = context_metadata_string_arg(&values[1], method)?;
             let sync_image_btn = with_context_action_state(lua, ctx, |state| {
                 let Some(entry) = state.actions.get_mut(&action_name) else {
                     return None;
@@ -4717,18 +4708,22 @@ fn context_action_service_method(
             }
         }
         "SetPosition" => {
-            if values.len() != 2 {
-                return Err(mlua::Error::RuntimeError(
-                    "SetPosition expects actionName and UDim2".into(),
-                ));
-            }
-            let action_name = context_action_name_arg(&values[0], "SetPosition")?;
+            let action_name = cas_string_arg(lua, &values, 1)?;
             ensure_value_types(lua)?;
-            let encoded = values::to_json(lua, &values[1])?;
+            let encoded = match values.get(1) {
+                None | Some(Value::Nil) => {
+                    return Err(mlua::Error::RuntimeError("Argument 2 missing or nil".into()))
+                }
+                Some(value) => values::to_json(lua, value)?,
+            };
             if encoded.get("$udim2").is_none() {
-                return Err(mlua::Error::RuntimeError(
-                    "SetPosition expects a UDim2 value".into(),
-                ));
+                return Err(mlua::Error::RuntimeError(format!(
+                    "Unable to cast {} to UDim2",
+                    super::arg_cast::cast_source_name(lua, &values[1])
+                )));
+            }
+            if !cas_action_bound(lua, ctx, &action_name)? {
+                return Ok(out);
             }
             let sync_pos_btn = with_context_action_state(lua, ctx, |state| {
                 let Some(entry) = state.actions.get_mut(&action_name) else {
@@ -4744,12 +4739,24 @@ fn context_action_service_method(
             }
         }
         "GetButton" => {
-            if values.len() != 1 {
-                return Err(mlua::Error::RuntimeError(
-                    "GetButton expects one actionName string".into(),
-                ));
-            }
-            let action_name = context_action_name_arg(&values[0], "GetButton")?;
+            // Roblox casts this name without the "expects a string" warning
+            // (checked on a server): a name that is no string or number finds nothing.
+            let action_name = match values.first() {
+                None | Some(Value::Nil) => {
+                    return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()))
+                }
+                Some(value @ (Value::String(_) | Value::Integer(_) | Value::Number(_))) => {
+                    Some(reflected_string_arg(lua, value, 1)?)
+                }
+                Some(_) => None,
+            };
+            let action_name = match action_name {
+                Some(name) if cas_action_bound(lua, ctx, &name)? => name,
+                _ => {
+                    out.push_back(Value::Nil);
+                    return Ok(out);
+                }
+            };
             enum ButtonState {
                 None,
                 Existing(String),

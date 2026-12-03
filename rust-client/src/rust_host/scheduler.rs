@@ -2283,6 +2283,20 @@ fn step_with_limits_for(
                 }
             };
 
+        // A queued resume of a thread that finished (or was closed) meanwhile, or that is
+        // running right now, does nothing on Roblox (checked: a deferred or delayed thread
+        // resumed to death by coroutine.resume, a closed thread, a task.wait thread resumed
+        // early): no error is raised or logged.
+        if !item.thread.is_resumable() {
+            let mut state = scheduler.borrow_mut();
+            if matches!(item.thread.status(), ThreadStatus::Finished | ThreadStatus::Error) {
+                state.set_diagnostic_state(key, TaskStateKind::Completed);
+                state.publish_outcome(key, TaskOutcome::Completed(MultiValue::new()));
+                state.remove_task(key);
+                report.completed += 1;
+            }
+            continue;
+        }
         let (previous_policy, previous_depth) = {
             let state = scheduler.borrow();
             (state.active_policy, state.current_depth)

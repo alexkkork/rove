@@ -1268,11 +1268,11 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
 
     let weak_world = Rc::downgrade(ctx);
     let require_state = state.clone();
-    let begin_require = lua.create_function(move |lua, (module, yieldable): (Value, bool)| {
+    let begin_require = lua.create_function(move |lua, (module, yieldable, from): (Value, bool, Value)| {
             // Roblox's messages (checked on a Roblox server) for what is no module: nil, a
             // table or another class, and a string path without a valid prefix.
             const INVALID: &str = "Attempted to call require with invalid argument(s).";
-            match &module {
+            let module = match &module {
                 Value::Nil | Value::Table(_) => return Err(err(INVALID)),
                 Value::String(path) => {
                     let path = path.to_string_lossy();
@@ -1281,15 +1281,29 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
                             "error requiring \"{path}\": require path must start with a valid prefix: ./, ../, or @"
                         )));
                     }
+                    let ctx = weak_world
+                        .upgrade()
+                        .ok_or_else(|| err("world has been released"))?;
+                    resolve_require_path(lua, &ctx, &path, &from)?
                 }
-                _ => {}
-            }
+                _ => module,
+            };
             if !world::instance_belongs_to(
                 &module,
                 &weak_world
                     .upgrade()
                     .ok_or_else(|| err("world has been released"))?,
             ) {
+                // Roblox (checked): a value that is no Instance (a signal, function,
+                // buffer, thread, EnumItem, userdata) is an invalid argument.
+                if world::instance_id(&module).is_none()
+                    && !matches!(
+                        module,
+                        Value::Integer(_) | Value::Number(_) | Value::Boolean(_) | Value::String(_)
+                    )
+                {
+                    return Err(err(INVALID));
+                }
                 return Err(err("require expects a ModuleScript Instance from this VM"));
             }
             let id = world::instance_id(&module)
@@ -1521,7 +1535,9 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
         })?;
     let require_factory: Function = lua.load(
         "return function(begin) return function(module)\n\
-            local ready, value, failure = begin(module, coroutine.isyieldable())\n\
+            local from = nil\n\
+            if type(module) == 'string' then local ok, env = pcall(getfenv, 2); if ok and type(env) == 'table' then from = rawget(env, 'script') end end\n\
+            local ready, value, failure = begin(module, coroutine.isyieldable(), from)\n\
             if ready then if failure ~= nil then error(failure, 2) end; return value end\n\
             local result = table.pack(coroutine.yield())\n\
             if not result[1] then error(result[2] or 'ModuleScript failed', 2) end\n\
@@ -2495,3 +2511,50 @@ mod lifecycle_shared_tests;
 #[cfg(test)]
 #[path = "lifecycle_legacy_tests.rs"]
 mod lifecycle_legacy_tests;
+
+/// Roblox's require by string: the path is read from the requiring script (`from`, the
+/// `script` of the calling function, else the running thread's script). "./" starts at
+/// the script's parent, "../" at its grandparent, "@self" at the script itself and
+/// "@game" at the DataModel; each further component is a child name, or ".." for the
+/// parent. Brookhaven's framework and its ripple package require siblings this way.
+fn resolve_require_path(lua: &Lua, ctx: &WorldRef, path: &str, from: &Value) -> Result<Value> {
+    let fail = |why: String| err(format!("error requiring \"{path}\": {why}"));
+    let script = world::instance_id(from)
+        .filter(|_| world::instance_belongs_to(from, ctx))
+        .or_else(|| {
+            super::script_threads::script_for_thread(lua, &lua.current_thread())
+                .as_ref()
+                .and_then(world::instance_id)
+        });
+    let parent_of = |id: &str| ctx.borrow().nodes.parent(id).flatten();
+    let mut parts = path.split('/');
+    let first = parts.next().unwrap_or_default();
+    let mut current = match first {
+        "@game" => ctx.borrow().nodes.first_live_id_of_class("DataModel"),
+        "@self" | "." | ".." => {
+            let script = script.ok_or_else(|| fail("could not get the requiring script".into()))?;
+            match first {
+                "@self" => Some(script),
+                "." => parent_of(&script),
+                _ => parent_of(&script).and_then(|p| parent_of(&p)),
+            }
+        }
+        alias => return Err(fail(format!("@{} is not a valid alias", alias.trim_start_matches('@')))),
+    };
+    for part in parts {
+        let Some(at) = current.clone() else { break };
+        current = match part {
+            "" | "." => Some(at),
+            ".." => parent_of(&at),
+            name => {
+                let child = ctx.borrow().first_child_named(&at, name);
+                match child {
+                    Some(child) => Some(child),
+                    None => return Err(fail(format!("could not resolve child component \"{name}\""))),
+                }
+            }
+        };
+    }
+    let target = current.ok_or_else(|| fail("could not resolve the path".into()))?;
+    world::instance(lua, ctx, &target)
+}

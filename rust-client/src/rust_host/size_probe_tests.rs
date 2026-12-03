@@ -523,3 +523,65 @@ fn stub_fast_paths_preserve_hidden_property_scriptability_and_projected_metadata
         .unwrap();
     assert_eq!(holder_val, 9);
 }
+
+#[test]
+fn stub_reads_not_replicated_property_as_client_default() {
+    // Brookhaven reads AdGui.Status (NotReplicated in the API dump) on a received AdGui:
+    // the server never sends it, so a Roblox client answers the class default
+    // (Enum.AdUnitStatus.Inactive) instead of erroring.
+    use crate::{
+        engine_world_projection::ProjectionContext,
+        engine_world_view::SharedWorldView,
+        rust_host::{
+            instance_helpers,
+            world::{self as host, World, WorldRef},
+        },
+    };
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    use std::{cell::RefCell, collections::HashMap, rc::Rc};
+
+    let store = WorldStore::from_snapshot(&serde_json::json!({
+        "version": 1,
+        "sequence": 1,
+        "nodes": [
+            {"id": "game", "class_name": "DataModel", "name": "game", "parent": null},
+            {"id": "ws", "class_name": "Workspace", "name": "Workspace", "parent": "game", "properties": {}},
+            {"id": "ad", "class_name": "AdGui", "name": "AdGui", "parent": "ws", "properties": {}, "received_creation_complete": true}
+        ]
+    }))
+    .unwrap();
+    let schema = Schema {
+        version: 3,
+        flags: 0,
+        enums: vec![],
+        classes: vec![],
+        properties: vec![],
+        events: vec![],
+        strings: vec![],
+        names: vec![],
+        lr_types: vec![],
+        parent_property_id: 0,
+        decoded_bytes: 0,
+    };
+    let projection = ProjectionContext::new(&schema, HashMap::new()).unwrap();
+    let view = SharedWorldView::projected(store.view(), projection.clone());
+    let snapshot = serde_json::json!({
+        "version": 1,
+        "sequence": 1,
+        "class_property_types": {"AdGui": {"AdShape": 1}},
+        "nodes": []
+    });
+    let world: WorldRef = Rc::new(RefCell::new(
+        World::from_snapshot(&snapshot, Some(&view)).unwrap(),
+    ));
+    let lua = mlua::Lua::new();
+    host::install(&lua, &world).unwrap();
+    instance_helpers::install(&lua, &world).unwrap();
+    crate::rust_host::enums::install(&lua).unwrap();
+    assert!(world.borrow().nodes.peek("ad").is_none());
+    let status: String = lua
+        .load("return tostring(workspace.AdGui.Status)")
+        .eval()
+        .unwrap();
+    assert_eq!(status, "Enum.AdUnitStatus.Inactive");
+}

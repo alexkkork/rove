@@ -225,3 +225,185 @@ fn stats_frame_times_are_measured_each_frame() {
         assert(stats.HeartbeatTimeMs ~= 16.6)
     "#);
 }
+
+#[test]
+fn audio_attenuation_curves_follow_roblox() {
+    // Each line was checked on a real server with oc-luau (Brookhaven calls
+    // AudioEmitter:SetDistanceAttenuation).
+    let (lua, _ctx, sched) = setup();
+    run(&lua, &sched, r#"
+        local function dump(t)
+            local keys = {}
+            for k, v in pairs(t) do table.insert(keys, string.format("%.9g=%.9g", k, v)) end
+            table.sort(keys)
+            return table.concat(keys, ",")
+        end
+        local e = Instance.new("AudioEmitter")
+        assert(next(e:GetDistanceAttenuation()) == nil)
+        e:SetDistanceAttenuation({[0]=1, [10]=0.5, [100]=0})
+        assert(dump(e:GetDistanceAttenuation()) == "0=1,100=0,10=0.5", dump(e:GetDistanceAttenuation()))
+        assert(e:GetDistanceAttenuation() ~= e:GetDistanceAttenuation())
+        e:SetDistanceAttenuation({[-5]=2, ["7"]="0.25"})
+        assert(dump(e:GetDistanceAttenuation()) == "0=1,7=0.25", dump(e:GetDistanceAttenuation()))
+        e:SetDistanceAttenuation({[5]=0/0, [1e39]=-1})
+        assert(dump(e:GetDistanceAttenuation()) == "3.40282347e+38=0,5=0", dump(e:GetDistanceAttenuation()))
+        e:SetDistanceAttenuation({[7]=0.7})
+        local ok, msg = pcall(function() e:SetDistanceAttenuation({a=1}) end)
+        assert(not ok and msg == "AudioEmitter:SetDistanceAttenuation: numeric key expected.", msg)
+        ok, msg = pcall(function() e:SetDistanceAttenuation({[1]=true}) end)
+        assert(not ok and msg == "AudioEmitter:SetDistanceAttenuation: numeric value expected.", msg)
+        assert(dump(e:GetDistanceAttenuation()) == "7=0.699999988")
+        local many = {} for i = 1, 401 do many[i] = 0.5 end
+        ok, msg = pcall(function() e:SetDistanceAttenuation(many) end)
+        assert(not ok and msg == "AudioEmitter:SetDistanceAttenuation called with too many points", msg)
+        many[401] = nil
+        e:SetDistanceAttenuation(many)
+        local n = 0 for _ in pairs(e:GetDistanceAttenuation()) do n += 1 end
+        assert(n == 400)
+        e:SetDistanceAttenuation(nil)
+        assert(next(e:GetDistanceAttenuation()) == nil)
+        e:SetAngleAttenuation({[-10]=1, [90]=0.5, [200]=0.25})
+        assert(dump(e:GetAngleAttenuation()) == "0=1,180=0.25,90=0.5", dump(e:GetAngleAttenuation()))
+        local l = Instance.new("AudioListener")
+        ok, msg = pcall(function() l:SetDistanceAttenuation({a=1}) end)
+        assert(msg == "AudioListener:SetDistanceAttenuation: numeric key expected.", msg)
+        l:SetDistanceAttenuation({[3]=0.5})
+        assert(dump(l:GetDistanceAttenuation()) == "3=0.5")
+    "#);
+}
+
+#[test]
+fn get_core_answers_the_friending_events_core_scripts_register() {
+    // CoreScripts' FriendingUtility registers PlayerFriendedEvent and
+    // PlayerUnfriendedEvent (BindableEvents) on every client; Brookhaven reads one.
+    let (lua, _ctx, sched) = setup();
+    run(&lua, &sched, r#"
+        local sg = game:GetService("StarterGui")
+        local friended = sg:GetCore("PlayerFriendedEvent")
+        assert(typeof(friended) == "Instance" and friended.ClassName == "BindableEvent")
+        assert(sg:GetCore("PlayerFriendedEvent") == friended)
+        local unfriended = sg:GetCore("PlayerUnfriendedEvent")
+        assert(unfriended.ClassName == "BindableEvent" and unfriended ~= friended)
+        assert(typeof(friended.Event) == "RBXScriptSignal")
+        assert(type(sg:GetCore("GetBlockedUserIds")) == "table")
+        local ok, msg = pcall(function() return sg:GetCore("NotACoreThing") end)
+        assert(not ok and msg:find("has not been registered by the CoreScripts", 1, true))
+    "#);
+}
+
+#[test]
+fn children_named_like_undeclared_signals_are_found_and_require_rejects_non_instances() {
+    // Pet Simulator 99 keeps a ModuleScript named "RenderStepped" and requires
+    // folder.RenderStepped: on Roblox a class without that event finds the child.
+    let (lua, _ctx, sched) = setup();
+    run(&lua, &sched, r#"
+        local folder = Instance.new("Folder")
+        local m = Instance.new("ModuleScript")
+        m.Name = "RenderStepped"
+        m.Parent = folder
+        local h = Instance.new("Folder")
+        h.Name = "Heartbeat"
+        h.Parent = folder
+        assert(folder.RenderStepped == m, tostring(folder.RenderStepped))
+        assert(folder.Heartbeat == h)
+        local changed = Instance.new("Folder")
+        changed.Name = "Changed"
+        changed.Parent = folder
+        assert(typeof(folder.Changed) == "RBXScriptSignal")
+        local part = Instance.new("Part")
+        local t = Instance.new("Folder")
+        t.Name = "Touched"
+        t.Parent = part
+        assert(typeof(part.Touched) == "RBXScriptSignal")
+        assert(typeof(game:GetService("RunService").RenderStepped) == "RBXScriptSignal")
+        local invalid = "Attempted to call require with invalid argument(s)."
+        for _, v in ipairs({game:GetService("RunService").RenderStepped, print, buffer.create(1), Enum.KeyCode.A, newproxy()}) do
+            local ok, msg = pcall(require, v)
+            assert(not ok and msg == invalid, tostring(msg))
+        end
+    "#);
+}
+
+#[test]
+fn queued_resumes_of_finished_threads_do_nothing() {
+    // Roblox (checked with oc-luau): a deferred or delayed thread that finished or was
+    // closed before the scheduler got to it is skipped without an error; Rove used to
+    // report "coroutine is non-resumable" (Steal An Egg).
+    let (lua, _ctx, sched) = setup();
+    lua.load(r#"
+        local a = coroutine.create(function() coroutine.yield() end)
+        coroutine.resume(a)
+        task.defer(a)
+        coroutine.resume(a)
+        local b = coroutine.create(function() coroutine.yield() end)
+        coroutine.resume(b)
+        task.delay(0, b)
+        coroutine.close(b)
+        __statuses = coroutine.status(a) .. "," .. coroutine.status(b)
+    "#).exec().unwrap();
+    for _ in 0..5 {
+        let report = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    }
+    assert_eq!(lua.globals().get::<String>("__statuses").unwrap(), "dead,dead");
+}
+
+#[test]
+fn wait_for_child_timeouts_follow_roblox() {
+    // Roblox (checked on a server): 0, negatives and NaN fail even when the child exists;
+    // math.huge and a non-number timeOut wait without a limit. Pet Simulator 99 passes
+    // math.huge.
+    let (lua, _ctx, sched) = setup();
+    run(&lua, &sched, r#"
+        local f = Instance.new("Folder")
+        local y = Instance.new("Folder")
+        y.Name = "Y"
+        y.Parent = f
+        for _, v in ipairs({0, -1, 0/0, -math.huge}) do
+            local ok, msg = pcall(function() return f:WaitForChild("Y", v) end)
+            assert(not ok and tostring(msg):find("illegal argument #2 (timeOut must be greater than 0)", 1, true), tostring(msg))
+        end
+        assert(f:WaitForChild("Y", math.huge) == y)
+        assert(f:WaitForChild("Y", "0.1") == y)
+        assert(f:WaitForChild("Y", 1e300) == y)
+    "#);
+}
+
+#[test]
+fn enum_legacy_names_answer_the_current_item() {
+    // Roblox (checked on a server): Enum.Font.GothamSemibold is Enum.Font.GothamMedium
+    // (value 18), from the API dump's LegacyNames; Pet Simulator 99 uses it.
+    let (lua, _ctx, sched) = setup();
+    run(&lua, &sched, r#"
+        assert(Enum.Font.GothamSemibold == Enum.Font.GothamMedium)
+        assert(Enum.Font.GothamSemibold.Value == 18)
+        assert(Enum.RaycastFilterType.Blacklist == Enum.RaycastFilterType.Exclude)
+        assert(Enum.KeyCode.Unknown == Enum.KeyCode.None)
+    "#);
+}
+
+#[test]
+fn gamepad_cursor_methods_answer_like_a_client_without_a_gamepad() {
+    // Roblox (checked on a server): both succeed and the cursor stays off; a value that
+    // is no Instance fails the cast. Pet Simulator 99's TabController calls them.
+    let (lua, _ctx, sched) = setup();
+    run(&lua, &sched, r#"
+        local g = game:GetService("GamepadService")
+        g:DisableGamepadCursor()
+        g:EnableGamepadCursor(nil)
+        g:EnableGamepadCursor(Instance.new("Frame"))
+        local ok, msg = pcall(function() g:EnableGamepadCursor("x") end)
+        assert(not ok and msg == "Unable to cast value to Object", tostring(msg))
+    "#);
+}
+
+#[test]
+fn enum_types_have_no_name_member() {
+    // Roblox (checked on a server): Enum.SortOrder.Name is the EnumItem named Name.
+    let (lua, _ctx, sched) = setup();
+    run(&lua, &sched, r#"
+        assert(typeof(Enum.SortOrder.Name) == "EnumItem" and Enum.SortOrder.Name.Value == 0)
+        local ok, msg = pcall(function() return Enum.KeyCode.Name end)
+        assert(not ok and msg == 'Name is not a valid member of "Enum.KeyCode"', tostring(msg))
+    "#);
+}

@@ -40,7 +40,32 @@ fn script_runs(text: &str) -> Vec<(std::ops::Range<usize>, Script)> {
     result
 }
 
+/// The width of `text` in `font`. Roblox never fails a measurement over a missing glyph:
+/// a cluster the font lacks is measured in the first fallback font that has it
+/// (`fallback` gives its width in points), else with the font's own .notdef box.
+pub(super) fn advance_with_fallback(
+    font: &Font,
+    text: &str,
+    size: f64,
+    fallback: &mut dyn FnMut(&str) -> Option<f64>,
+) -> Result<f64, String> {
+    shape_width(font, text, size, Some(fallback))
+}
+
+/// Like `advance_with_fallback`, but a missing glyph is an error: how a candidate
+/// fallback font says it does not cover a cluster.
 pub(super) fn advance(font: &Font, text: &str, size: f64) -> Result<f64, String> {
+    shape_width(font, text, size, None)
+}
+
+const MISSING_GLYPH: &str = "Requested font does not contain a required glyph";
+
+fn shape_width(
+    font: &Font,
+    text: &str,
+    size: f64,
+    mut fallback: Option<&mut dyn FnMut(&str) -> Option<f64>>,
+) -> Result<f64, String> {
     if text.is_empty() {
         return Ok(0.0);
     }
@@ -52,6 +77,7 @@ pub(super) fn advance(font: &Font, text: &str, size: f64) -> Result<f64, String>
     let shaper = ShaperFont::new(font);
     let mut buffer = Buffer::new();
     let mut total = 0i64;
+    let mut fallback_points = 0.0f64;
     for paragraph in &bidi.paragraphs {
         let (levels, runs) = bidi.visual_runs(paragraph, paragraph.range.clone());
         for run in runs {
@@ -63,26 +89,66 @@ pub(super) fn advance(font: &Font, text: &str, size: f64) -> Result<f64, String>
             let segment = &text[run];
             for (range, script) in script_runs(segment) {
                 buffer.clear();
-                buffer.push_str(&segment[range.clone()]);
+                let piece = &segment[range.clone()];
+                buffer.push_str(piece);
                 buffer.set_direction(direction);
                 buffer.set_script(script.short_name().parse().ok());
                 buffer.set_pre_context(&segment[..range.start]);
                 buffer.set_post_context(&segment[range.end..]);
                 harfrust::shape(&shaper, &mut buffer, ShapeOptions::new())
                     .map_err(|_| "Font shaping failed or exceeded its work budget")?;
-                if buffer.glyph_infos().iter().any(|glyph| glyph.glyph_id == 0) {
-                    return Err("Requested font does not contain a required glyph".into());
+                let infos = buffer.glyph_infos();
+                let positions = buffer.glyph_positions();
+                if !infos.iter().any(|glyph| glyph.glyph_id == 0) {
+                    total += positions
+                        .iter()
+                        .map(|position| i64::from(position.x_advance))
+                        .sum::<i64>()
+                        .abs();
+                    continue;
                 }
-                total += buffer
-                    .glyph_positions()
+                let Some(fallback) = fallback.as_deref_mut() else {
+                    return Err(MISSING_GLYPH.into());
+                };
+                // Clusters are byte offsets into `piece`; each one ends where the next
+                // larger cluster starts.
+                let mut starts: Vec<usize> = infos.iter().map(|glyph| glyph.cluster as usize).collect();
+                starts.sort_unstable();
+                starts.dedup();
+                let end_of = |start: usize| {
+                    starts
+                        .iter()
+                        .copied()
+                        .find(|&s| s > start)
+                        .unwrap_or(piece.len())
+                        .min(piece.len())
+                };
+                let mut missing: Vec<usize> = infos
                     .iter()
-                    .map(|position| i64::from(position.x_advance))
+                    .filter(|glyph| glyph.glyph_id == 0)
+                    .map(|glyph| glyph.cluster as usize)
+                    .collect();
+                missing.sort_unstable();
+                missing.dedup();
+                let mut replaced: Vec<usize> = Vec::new();
+                for &start in &missing {
+                    let cluster = piece.get(start.min(piece.len())..end_of(start)).unwrap_or("");
+                    if let Some(width) = (!cluster.is_empty()).then(|| fallback(cluster)).flatten() {
+                        fallback_points += width;
+                        replaced.push(start);
+                    }
+                }
+                total += infos
+                    .iter()
+                    .zip(positions)
+                    .filter(|(glyph, _)| replaced.binary_search(&(glyph.cluster as usize)).is_err())
+                    .map(|(_, position)| i64::from(position.x_advance))
                     .sum::<i64>()
                     .abs();
             }
         }
     }
-    let width = total as f64 * size / f64::from(units);
+    let width = total as f64 * size / f64::from(units) + fallback_points;
     if !width.is_finite() || !(0.0..=4_194_304.0).contains(&width) {
         return Err("Invalid shaped text bounds".into());
     }
@@ -118,6 +184,31 @@ mod tests {
         assert!((width("Hello", 40.0) - 2.0 * width("Hello", 20.0)).abs() < 0.001);
         assert!(width("WWWW", 20.0) > width("iiii", 20.0));
         assert!(advance(&font, "\u{10ffff}", 20.0).is_err());
+    }
+
+    #[test]
+    fn missing_glyphs_fall_back_instead_of_failing() {
+        // Roblox never errors on a glyph the font lacks: another font or the .notdef
+        // box measures it (Steal An Egg and Brookhaven read TextBounds of such text).
+        let font = latin();
+        let a = advance(&font, "A", 20.0).unwrap();
+        let mut none = |_: &str| None;
+        let boxed = advance_with_fallback(&font, "A\u{10ffff}", 20.0, &mut none).unwrap();
+        assert!(boxed > a);
+        let mut asked = Vec::new();
+        let mut five = |cluster: &str| {
+            asked.push(cluster.to_owned());
+            Some(5.0)
+        };
+        let with = advance_with_fallback(&font, "A\u{10ffff}B", 20.0, &mut five).unwrap();
+        let ab = advance(&font, "AB", 20.0).unwrap();
+        assert!((with - (ab + 5.0)).abs() < 0.5, "{with} vs {ab}");
+        assert_eq!(asked, vec!["\u{10ffff}".to_owned()]);
+        // Arabic in a Latin font measures in the Arabic fallback.
+        let arabic_font = arabic();
+        let mut by_arabic = |cluster: &str| advance(&arabic_font, cluster, 20.0).ok();
+        let mixed = advance_with_fallback(&font, "\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}", 20.0, &mut by_arabic).unwrap();
+        assert!(mixed > 0.0);
     }
 
     #[test]

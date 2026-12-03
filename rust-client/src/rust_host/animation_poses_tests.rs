@@ -359,3 +359,15 @@ fn separate_animators_do_not_bind_identical_names_in_other_models() {
         .exec()
         .unwrap();
 }
+#[test]
+fn scaled_rigs_play_with_scaled_translations() {
+    // Steal An Egg calls Model:ScaleTo on an animated rig: Roblox allows it (the Animator
+    // has nothing to write) and scales the clip's translations by the model's scale.
+    let (lua, ctx) = setup();
+    complete(&lua, "test", clip(4.));
+    lua.load("rig:ScaleTo(2); assert(rig:GetScale()==2); track:Play(0)").exec().unwrap();
+    step(&lua, &ctx, 1.);
+    lua.load("assert(math.abs(joint.Transform.X-4)<1e-5, tostring(joint.Transform)); assert(math.abs(bone.Transform.X-2)<1e-5)")
+        .exec()
+        .unwrap();
+}

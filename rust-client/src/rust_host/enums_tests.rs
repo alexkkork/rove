@@ -187,14 +187,16 @@ fn enum_rawequal_identity_holds_across_all_materialization_paths() {
         local all_colon = Enum:GetEnums()
         assert(#all_dot == #all_colon and #all_dot >= 600)
         local saw_keycode = false
+        -- An Enum has no Name member on Roblox (checked: Enum.KeyCode.Name errors); its
+        -- name is tostring(enum).
         for i = 1, #all_dot do
             local entry = all_dot[i]
             assert(rawequal(entry, all_colon[i]))
-            assert(rawequal(entry, Enum[entry.Name]))
+            assert(rawequal(entry, Enum[tostring(entry)]))
             if i > 1 then
-                assert(all_dot[i - 1].Name < entry.Name)
+                assert(tostring(all_dot[i - 1]) < tostring(entry))
             end
-            if entry.Name == "KeyCode" then
+            if tostring(entry) == "KeyCode" then
                 assert(rawequal(entry, pre_accessed))
                 saw_keycode = true
             end

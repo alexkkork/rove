@@ -1228,8 +1228,9 @@ fn enum_method(lua: &Lua, _name: &'static str, key_str: &str) -> Result<Value> {
 
 impl UserData for EnumType {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
+        // Roblox (checked): an Enum has no Name member; `Enum.SortOrder.Name` is the
+        // item named Name (Brookhaven's FaceList), `Enum.KeyCode.Name` an error.
         fields.add_meta_field("__type", "Enum");
-        fields.add_field_method_get("Name", |_, this| Ok(this.name));
     }
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(this.name));
@@ -1289,16 +1290,89 @@ impl UserData for EnumType {
     }
 }
 
+/// Enum items' legacy names from the API dump (`LegacyNames`): (enum, legacy name, item).
+/// Roblox answers them with the current item (checked: Enum.Font.GothamSemibold is
+/// Enum.Font.GothamMedium, which Pet Simulator 99 uses; ContextActionPriority.Default is
+/// Medium, used by Tower of Hell). Sorted.
+const ENUM_LEGACY_NAMES: &[(&str, &str, &str)] = &[
+    ("AccessoryType", "TeeShirt", "TShirt"),
+    ("AssetType", "TeeShirt", "TShirt"),
+    ("AssetType", "TeeShirtAccessory", "TShirtAccessory"),
+    ("AvatarAssetType", "TeeShirtAccessory", "TShirtAccessory"),
+    ("Axis", "Back", "Z"),
+    ("Axis", "Bottom", "Y"),
+    ("Axis", "Front", "Z"),
+    ("Axis", "Left", "X"),
+    ("Axis", "Right", "X"),
+    ("Axis", "Top", "Y"),
+    ("BinType", "Laser", "Script"),
+    ("BinType", "Rocket", "Script"),
+    ("BinType", "Slingshot", "Script"),
+    ("CatalogSortType", "RecentlyUpdated", "RecentlyCreated"),
+    ("ConnectionError", "DisconnectNoResponse", "DisconnectRaknetErrors"),
+    ("ContextActionPriority", "Default", "Medium"),
+    ("ControlMode", "Mouse Lock Switch", "MouseLockSwitch"),
+    ("DeveloperMemoryTag", "PhysicsParts", "BaseParts"),
+    ("ExplosionType", "CratersAndDebris", "Craters"),
+    ("ExternalEditorMode", "CustomEditor", "UserSelectedEditor"),
+    ("Font", "GothamSemibold", "GothamMedium"),
+    ("Font", "Montserrat", "Gotham"),
+    ("Font", "MontserratBlack", "GothamBlack"),
+    ("Font", "MontserratBold", "GothamBold"),
+    ("Font", "MontserratMedium", "GothamMedium"),
+    ("FormFactor", "Block", "Brick"),
+    ("InputType", "Action1", "NoInput"),
+    ("InputType", "Action2", "NoInput"),
+    ("InputType", "Action3", "NoInput"),
+    ("InputType", "Action4", "NoInput"),
+    ("InputType", "Action5", "NoInput"),
+    ("InputType", "LeftTread", "NoInput"),
+    ("InputType", "RightTread", "NoInput"),
+    ("InputType", "Steer", "NoInput"),
+    ("InputType", "Throtle", "NoInput"),
+    ("InputType", "Throttle", "NoInput"),
+    ("InputType", "UpDown", "NoInput"),
+    ("KeyCode", "Touch", "TouchPosition"),
+    ("KeyCode", "Unknown", "None"),
+    ("Material", "Aluminum", "Foil"),
+    ("Material", "Corroded Metal", "CorrodedMetal"),
+    ("ModelLevelOfDetail", "Deactivated", "Disabled"),
+    ("QualityLevel", "Level  1", "Level01"),
+    ("QualityLevel", "Level  2", "Level02"),
+    ("QualityLevel", "Level  3", "Level03"),
+    ("QualityLevel", "Level  4", "Level04"),
+    ("QualityLevel", "Level  5", "Level05"),
+    ("QualityLevel", "Level  6", "Level06"),
+    ("QualityLevel", "Level  7", "Level07"),
+    ("QualityLevel", "Level  8", "Level08"),
+    ("QualityLevel", "Level  9", "Level09"),
+    ("QualityLevel", "Level 10", "Level10"),
+    ("QualityLevel", "Level 11", "Level11"),
+    ("QualityLevel", "Level 12", "Level12"),
+    ("QualityLevel", "Level 13", "Level13"),
+    ("QualityLevel", "Level 14", "Level14"),
+    ("QualityLevel", "Level 15", "Level15"),
+    ("QualityLevel", "Level 16", "Level16"),
+    ("QualityLevel", "Level 17", "Level17"),
+    ("QualityLevel", "Level 18", "Level18"),
+    ("QualityLevel", "Level 19", "Level19"),
+    ("QualityLevel", "Level 20", "Level20"),
+    ("QualityLevel", "Level 21", "Level21"),
+    ("RaycastFilterType", "Blacklist", "Exclude"),
+    ("RaycastFilterType", "Whitelist", "Include"),
+    ("Style", "Alternating Supports", "AlternatingSupports"),
+    ("Style", "Bridge Style Supports", "BridgeStyleSupports"),
+    ("Style", "No Supports", "NoSupports"),
+    ("SurfaceType", "Bumps", "Glue"),
+    ("SurfaceType", "Spawn", "Smooth"),
+    ("SurfaceType", "Unjoinable", "Smooth"),
+    ("ThreadPoolConfig", "PartialThread", "Auto"),
+];
+
 fn enum_alias<'a>(enum_name: &str, item_name: &'a str) -> &'a str {
-    match (enum_name, item_name) {
-        ("KeyCode", "Unknown") => "None",
-        ("RaycastFilterType", "Blacklist") => "Exclude",
-        ("RaycastFilterType", "Whitelist") => "Include",
-        // Roblox (checked): ContextActionPriority.Default is Medium (2000),
-        // though GetEnumItems doesn't list it. Tower of Hell uses it.
-        ("ContextActionPriority", "Default") => "Medium",
-        _ => item_name,
-    }
+    ENUM_LEGACY_NAMES
+        .binary_search_by(|(e, legacy, _)| (*e, *legacy).cmp(&(enum_name, item_name)))
+        .map_or(item_name, |index| ENUM_LEGACY_NAMES[index].2)
 }
 
 impl UserData for EnumItem {

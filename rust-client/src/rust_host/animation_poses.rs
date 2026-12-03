@@ -19,6 +19,9 @@ struct Rig {
     bindings: HashMap<String, HashMap<String, Vec<Rc<str>>>>,
     face_controls: HashMap<String, Vec<Rc<str>>>,
     guards: BTreeSet<String>,
+    /// The Model the rig was built from: its `ScaleTo` scale scales the clip's
+    /// translations, as Roblox's Animator does.
+    model: String,
 }
 /// A rig stays valid while no header (name, parent, lifecycle) or record set in the
 /// world changes and every joint reference it read (Part0/Part1, Attachment0/1) holds
@@ -243,6 +246,7 @@ fn rig(
         bindings,
         face_controls,
         guards,
+        model,
     }))
 }
 
@@ -396,6 +400,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
         let Some(rig) = rigs.get(t.animator.as_str()).and_then(Option::as_ref) else {
             continue;
         };
+        let scale = movement::model_scale_or_one(ctx, &rig.model);
         for channel in &clip.channels {
             work += 1;
             if work > 65_536 {
@@ -412,7 +417,10 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
             else {
                 continue;
             };
-            let (frame, weight) = channel.sample(t.position)?;
+            let (mut frame, weight) = channel.sample(t.position)?;
+            if scale != 1. {
+                frame = CFrameValue::new(frame.position.map(|v| v * scale), frame.rotation);
+            }
             for id in targets {
                 if !contributions.contains_key(id) && contributions.len() >= 4096 {
                     return Err(err("animation frame exceeds 4096 targets"));
