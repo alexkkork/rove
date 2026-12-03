@@ -738,6 +738,38 @@ fn logs_get(state: State<'_, AppState>, instance: Option<u32>, limit: Option<usi
     state.manager.logs(instance, limit.unwrap_or(1500).min(5000))
 }
 
+// ---------- UI preview: a running client's GUI, drawn and driven by the app ----------
+
+/// The client's newest GUI frame (`{ok, frame, sample, age_ms}`), or
+/// `{ok, unchanged: true, sample}` when it is still sample `after`. 3D parts
+/// are left out unless `parts` is true.
+#[tauri::command]
+async fn ui_render(state: State<'_, AppState>, instance: u32, after: Option<u64>, parts: Option<bool>) -> Res<Value> {
+    let manager = state.manager.clone();
+    manager.ui_request(instance, instances::UiRequest::Render { after, parts: parts.unwrap_or(false) }).await
+}
+
+/// A click, pointer, text or wheel action on one of the frame's GUI objects.
+#[tauri::command]
+async fn ui_gui(state: State<'_, AppState>, instance: u32, action: Value) -> Res<Value> {
+    let manager = state.manager.clone();
+    manager.ui_request(instance, instances::UiRequest::Gui(action)).await
+}
+
+/// An image, mesh or font the frame references (`{ok, mime, data: base64}` for images).
+#[tauri::command]
+async fn ui_asset(state: State<'_, AppState>, instance: u32, request: Value) -> Res<Value> {
+    let manager = state.manager.clone();
+    manager.ui_request(instance, instances::UiRequest::Asset(request)).await
+}
+
+/// The viewer's screen size (`{size: [w, h]}`), so GUI lays out for it.
+#[tauri::command]
+async fn ui_display(state: State<'_, AppState>, instance: u32, display: Value) -> Res<Value> {
+    let manager = state.manager.clone();
+    manager.ui_request(instance, instances::UiRequest::Display(display)).await
+}
+
 #[tauri::command]
 fn execute(state: State<'_, AppState>, ids: Vec<u32>, source: String) -> Res<Vec<Value>> {
     if source.trim().is_empty() {
@@ -963,6 +995,10 @@ pub fn run() {
             instance_history,
             logs_get,
             execute,
+            ui_render,
+            ui_gui,
+            ui_asset,
+            ui_display,
             scripts_list,
             script_read,
             script_create,

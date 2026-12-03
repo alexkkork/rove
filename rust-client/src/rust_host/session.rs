@@ -464,7 +464,8 @@ impl Vm {
         }
         if op == "render" {
             super::drawing::publish(&self.lua).map_err(|e| e.to_string())?;
-            let frame = gui::render(&self.world);
+            let parts = command.get("parts").and_then(Json::as_bool).unwrap_or(true);
+            let frame = gui::render_view(&self.world, parts);
             self.world.borrow_mut().effects.remove("drawing_scene");
             return Ok(json!({"ok":true,"values":[],"frame":frame.map_err(|e|e.to_string())?}));
         }
@@ -493,6 +494,7 @@ impl Vm {
         }
         let mut engine_pose = None;
         let mut engine_owned = None;
+        let mut local_update = None;
         let mut received_changes = Vec::new();
         match op {
             "init" | "poll" => {}
@@ -518,6 +520,17 @@ impl Vm {
             }
             "update" => {
                 let delta = command.get("delta").ok_or("update requires delta")?;
+                // A frontend's display or input update replicates nothing, so it
+                // has no sequence of its own: apply it at the world's current one.
+                let delta = if delta.get("sequence").is_none()
+                    && delta["actions"].as_array().is_some_and(Vec::is_empty)
+                {
+                    let mut filled = delta.clone();
+                    filled["sequence"] = json!(self.world.borrow().sequence);
+                    &*local_update.insert(filled)
+                } else {
+                    delta
+                };
                 let previous_sequence = self.world.borrow().sequence;
                 let stage = Instant::now();
                 world::apply_delta_with_lua(&self.lua, &self.world, delta, shared)

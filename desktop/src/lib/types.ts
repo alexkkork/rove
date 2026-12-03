@@ -1,4 +1,4 @@
-export type Page = "home" | "accounts" | "play" | "servers" | "execute" | "files" | "monitor" | "settings";
+export type Page = "home" | "accounts" | "play" | "servers" | "execute" | "files" | "monitor" | "uipreview" | "settings";
 
 export interface AppInfo {
   version: string;
@@ -221,4 +221,80 @@ export interface PrivateServerLink {
   place_id: number;
   /** Secret: anyone with it can join. Never log it. */
   link: string;
+}
+
+// ---------- UI preview (ui_render / ui_gui / ui_asset / ui_display) ----------
+// Payloads are the same as the `rove` CLI's local session UI
+// (/api/runtime/render, /gui, /render-asset, /display), so the renderer and
+// input code from ui/local-session.js port unchanged.
+
+/** ui_render args: `{instance, after?, parts?}`; `parts` (default false) keeps the 3D parts. */
+
+/** One GUI object in a frame, in screen pixels. Extra fields vary by class. */
+export interface UiGuiObject {
+  id: string;
+  class: string;
+  name: string;
+  /** [x, y, width, height, rotation] */
+  box: [number, number, number, number, number];
+  z: number;
+  displayOrder?: number;
+  text: string;
+  image: string;
+  interactive: boolean;
+  /** The GuiButton a pointer on this object goes to ("" for none). */
+  pointerTarget: string;
+  [key: string]: unknown;
+}
+
+export interface UiFrame {
+  version: number;
+  sequence: number;
+  /** The client's screen size [width, height]. */
+  viewport: [number, number];
+  gui: UiGuiObject[];
+  parts: unknown[];
+  players: { name: string; displayName: string; local: boolean }[];
+  drawings?: unknown;
+  /** The focused TextBox, if any (id null when none). */
+  textFocus?: { id: string | null; revision: number };
+  textEditor?: { revision: number; cursor: number; anchor: number };
+  skippedGui: number;
+  skippedParts: number;
+  [key: string]: unknown;
+}
+
+/** ui_render: a new frame, or `unchanged` when it is still sample `after`. */
+export type UiRenderReply =
+  | { ok: true; frame: UiFrame; sample: number; age_ms: number; unchanged?: undefined }
+  | { ok: true; unchanged: true; sample: number; age_ms: number; frame?: undefined };
+
+/** ui_gui actions (validated like the local session UI's validate_gui). */
+export type UiGuiAction =
+  | { kind: "click" | "pointer_down" | "pointer_up" | "text_focus"; id: string }
+  | { kind: "text"; id: string; text: string }
+  | { kind: "text_edit"; id: string; revision: number; text: string; editorRevision?: number; cursor?: number; anchor?: number }
+  | { kind: "text_select"; id: string; revision: number; editorRevision: number; cursor: number; anchor: number }
+  | { kind: "text_blur"; id: string; revision: number; submitted: boolean }
+  | { kind: "scroll"; id: string; delta: [number, number] }
+  | { kind: "wheel"; id: string; delta: [number, number]; position: [number, number]; steps: number };
+
+/** ui_asset request: an image or mesh by reference, or a font face. At most 2 KiB. */
+export type UiAssetRequest =
+  | { kind: "image" | "texture" | "mesh"; reference: string }
+  | { kind: "font"; reference: string; weight: number; style: number };
+
+/** ui_asset reply: for images/textures `{ok, mime, data}` with `data` base64 (images add width/height when known). */
+export interface UiAssetReply {
+  ok: boolean;
+  mime?: string;
+  data?: string;
+  width?: number;
+  height?: number;
+  [key: string]: unknown;
+}
+
+/** ui_display: the viewer's stage size in pixels (each 1..8192). */
+export interface UiDisplay {
+  size: [number, number];
 }

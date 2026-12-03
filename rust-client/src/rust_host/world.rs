@@ -5432,6 +5432,16 @@ pub(crate) fn indexed_subtree(world: &World, root: &str, limit: usize) -> Option
     world.nodes.indexed_descendants(root, &world.node_order, |_| false, limit)
 }
 
+/// The ids in `ids`, in world order, without copying the whole order.
+pub(crate) fn ordered_ids_in(ctx: &WorldRef, ids: &std::collections::HashSet<String>) -> Vec<String> {
+    ctx.borrow()
+        .node_order
+        .iter()
+        .filter(|id| ids.contains(id.as_ref()))
+        .map(|id| id.to_string())
+        .collect()
+}
+
 /// The first id in world order that is in `ids`, without copying the order.
 pub(crate) fn first_ordered_id_in(ctx: &WorldRef, ids: &std::collections::HashSet<String>) -> Option<String> {
     ctx.borrow()

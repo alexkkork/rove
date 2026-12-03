@@ -667,6 +667,14 @@ fn route(
     Ok(command)
 }
 
+/// Validate one request body exactly as the HTTP route for `path` does, for
+/// other frontends of the same session owner (the app's worker protocol).
+pub fn validate_request(path: &str, data: Value) -> Result<(UiOperation, Value), String> {
+    route(path, "", data)
+        .map(|(operation, data, _)| (operation, data))
+        .map_err(|e| e.message)
+}
+
 fn object(value: Value, error: &str) -> Result<Map<String, Value>, HttpError> {
     value
         .as_object()

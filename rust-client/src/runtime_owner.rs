@@ -38,6 +38,7 @@ pub struct Runtime {
     networked: bool,
     unhandled_effects: BTreeMap<&'static str, u64>,
     render_cache: Option<(Instant, u64, RenderProjection)>,
+    render_has_parts: bool,
     render_sample: u64,
     started: Instant,
     original_input_devices: [bool; 2],
@@ -124,6 +125,7 @@ impl Runtime {
             networked: world.is_some(),
             unhandled_effects: BTreeMap::new(),
             render_cache: None,
+            render_has_parts: false,
             render_sample: 0,
             started: Instant::now(),
             original_input_devices: ["KeyboardEnabled", "MouseEnabled"].map(|key| {
@@ -640,14 +642,21 @@ impl Runtime {
     }
 
     pub fn render(&mut self, after: Option<u64>) -> Result<Value, String> {
+        self.render_view(after, true)
+    }
+
+    /// `parts: false` samples only the GUI (the frame's `parts` stay empty);
+    /// a cached sample that has parts still serves such a request.
+    pub fn render_view(&mut self, after: Option<u64>, parts: bool) -> Result<Value, String> {
         // All callers see a sample from this same VM. Cache only its bounded
         // display projection, never a second complete world snapshot.
-        if self
-            .render_cache
-            .as_ref()
-            .is_none_or(|(at, _, _)| at.elapsed() >= Duration::from_millis(100))
+        if (parts && !self.render_has_parts)
+            || self
+                .render_cache
+                .as_ref()
+                .is_none_or(|(at, _, _)| at.elapsed() >= Duration::from_millis(100))
         {
-            let mut response = self.call(json!({"op":"render"}))?;
+            let mut response = self.call(json!({"op":"render","parts":parts}))?;
             successful(&response)?;
             let frame = response
                 .get_mut("frame")
@@ -659,6 +668,7 @@ impl Runtime {
                 .checked_add(1)
                 .ok_or("Render sequence exhausted")?;
             self.render_cache = Some((Instant::now(), self.render_sample, projection));
+            self.render_has_parts = parts;
         }
         let (at, sample, projection) = self.render_cache.as_ref().unwrap();
         if after == Some(*sample) {

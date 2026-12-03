@@ -19,6 +19,7 @@ export const NAV: { page: Page; label: string; key: string }[] = [
   { page: "execute", label: "execute", key: "5" },
   { page: "files", label: "files", key: "8" },
   { page: "monitor", label: "monitor", key: "6" },
+  { page: "uipreview", label: "ui preview", key: "9" },
   { page: "settings", label: "settings", key: "7" },
 ];
 

@@ -187,6 +187,24 @@ impl AnimationAssetBackend {
         }
         Ok(bytes)
     }
+    /// Raw bytes of a Roblox image asset, for the UI preview. A Decal id is
+    /// resolved once to the image it wraps, as Roblox's own client does.
+    pub fn image_bytes(&self, id: u64) -> Result<Vec<u8>, AssetError> {
+        let bytes = self.download(id)?;
+        if !bytes.starts_with(b"<roblox") {
+            return Ok(bytes);
+        }
+        match decal_texture_id(&bytes) {
+            Some(texture) if texture != id => {
+                let bytes = self.download(texture)?;
+                if bytes.starts_with(b"<roblox") {
+                    return Err(AssetError::DecodeFailed("image"));
+                }
+                Ok(bytes)
+            }
+            _ => Err(AssetError::DecodeFailed("image")),
+        }
+    }
     fn download(&self, id: u64) -> Result<Vec<u8>, AssetError> {
         let account = self
             .account
@@ -265,6 +283,19 @@ impl AnimationAssetBackend {
         }
         Err(AssetError::InvalidRedirect)
     }
+}
+/// The image id inside an XML Decal/Texture model (`<Content name="Texture"><url>…id=N</url>`).
+fn decal_texture_id(xml: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(&xml[..xml.len().min(64 * 1024)]).ok()?;
+    let at = text.find("name=\"Texture\"")?;
+    let rest = &text[at..];
+    let url = &rest[rest.find("<url>")? + 5..];
+    let url = &url[..url.find("</url>")?];
+    let digits = url
+        .rsplit(|c: char| c == '=' || c == '/')
+        .next()?
+        .trim();
+    digits.parse().ok().filter(|id| *id > 0)
 }
 /// Decrypt a downloaded payload when its asset id is registered.
 /// Directory for downloaded animation assets: ROVE_ASSET_CACHE, else

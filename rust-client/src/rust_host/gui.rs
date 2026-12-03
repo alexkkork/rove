@@ -3404,6 +3404,57 @@ pub fn is_visible(ctx: &WorldRef, id: &str) -> bool {
         }
     }
 }
+/// Every node `is_visible` accepts, found top-down from the display roots
+/// (CoreGui, which gethui() returns, and the local player's PlayerGui): a
+/// hidden subtree and the rest of the world (GUI templates in storage) are
+/// never visited, so a frame costs what is on screen.
+fn visible_nodes(ctx: &WorldRef) -> HashSet<String> {
+    let mut roots: Vec<String> = Vec::new();
+    let service = {
+        let world = ctx.borrow();
+        world
+            .services
+            .get("CoreGui")
+            .filter(|core| world.nodes.class_name(core) == Some("CoreGui"))
+            .cloned()
+    };
+    // A world may carry its CoreGui without a service entry.
+    if let Some(core) = service
+        .or_else(|| world::first_ordered_matching_id(ctx, |class| class == "CoreGui"))
+    {
+        roots.push(core);
+    }
+    if let Some(player) = local_player(ctx) {
+        roots.extend(
+            world::children(ctx, &player)
+                .into_iter()
+                .filter(|child| class_is(ctx, child, "PlayerGui")),
+        );
+    }
+    let shown = |id: &str| {
+        let world = ctx.borrow();
+        read_prop_parsed(&world, id, "Visible", Json::as_bool).unwrap_or(true)
+            && read_prop_parsed(&world, id, "Enabled", Json::as_bool).unwrap_or(true)
+    };
+    let mut visible = HashSet::new();
+    // (node, depth): `is_visible` gives up on chains longer than MAX_DEPTH.
+    let mut stack: Vec<(String, usize)> = roots
+        .into_iter()
+        .filter(|root| shown(root))
+        .map(|root| (root, 1))
+        .collect();
+    while let Some((id, depth)) = stack.pop() {
+        if depth < MAX_DEPTH {
+            for child in world::children(ctx, &id) {
+                if !visible.contains(&child) && shown(&child) {
+                    stack.push((child, depth + 1));
+                }
+            }
+        }
+        visible.insert(id);
+    }
+    visible
+}
 pub fn layout_bounds(ctx: &WorldRef, id: &str) -> Result<[f64; 5], String> {
     if !fast_is_gui_object(ctx, id) {
         return Err("target is not a GuiObject".into());
@@ -5529,27 +5580,53 @@ fn absolute_cell_size_json(ctx: &WorldRef, id: &str, area: Box2) -> (f64, f64) {
 
 /// Build the v2 local frame consumed by the existing Rust render projection.
 pub fn render(ctx: &WorldRef) -> mlua::Result<Json> {
+    render_view(ctx, true)
+}
+
+/// The same frame; `parts: false` leaves `parts` empty for a GUI-only view
+/// (the app's UI preview), skipping the 3D projection's cost.
+pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
     let world = ctx.borrow();
-    let display =
-        world.snapshot.get("display").cloned().unwrap_or_else(
-            || json!({"size":[0,0],"device_insets":[0,0,0,0],"core_insets":[0,0,0,0]}),
-        );
-    let viewport = display.get("size").cloned().unwrap_or(json!([0, 0]));
+    // With no display update yet, lay out on the same default surface the
+    // GUI layer and AbsoluteSize use (1920x1080 desktop with its topbar).
+    let disp = DisplayInfo::from_world(&world);
+    let viewport = match world.snapshot.get("display") {
+        Some(display) => display.get("size").cloned().unwrap_or(json!([0, 0])),
+        None => json!(disp.size.unwrap_or([0., 0.])),
+    };
     let sequence = world.sequence;
     let text_focus =
         json!({"id":super::input::focused_textbox(ctx),"revision":world.focused_text_revision});
     let text_editor = json!({"revision":world.focused_editor_revision,"cursor":world.focused_cursor.max(1),"anchor":if world.focused_anchor==0{-1}else{world.focused_anchor}});
-    let ids = world::ordered_ids(ctx);
     drop(world);
     let mut frame = json!({"version":2,"sequence":sequence,"parts":[],"gui":[],"players":[],"viewport":viewport,"skippedParts":0,"skippedGui":0,"meshBounds":0,"terrainUnsupported":false});
     frame["drawings"] = super::drawing::scene(ctx);
     frame["textFocus"] = text_focus;
     frame["textEditor"] = text_editor;
-    for id in &ids {
-        if class_is(ctx, id, "Terrain") {
+    // Players live under the Players service and Terrain under Workspace;
+    // look there instead of classifying every node of a large world.
+    let (players_service, workspace) = {
+        let world = ctx.borrow();
+        (world.services.get("Players").cloned(), world.services.get("Workspace").cloned())
+    };
+    let scan: Vec<String> = match (&players_service, &workspace) {
+        (Some(players), Some(workspace)) => {
+            let mut scan = world::children(ctx, workspace);
+            scan.extend(world::children(ctx, players));
+            scan
+        }
+        _ => world::ordered_ids(ctx),
+    };
+    for id in &scan {
+        let (terrain, player) = match ctx.borrow().nodes.class_name(id) {
+            Some("Terrain") => (true, false),
+            Some("Player") => (false, true),
+            _ => continue,
+        };
+        if terrain {
             frame["terrainUnsupported"] = json!(true)
         }
-        if class_is(ctx, id, "Player")
+        if player
             && frame["players"]
                 .as_array()
                 .is_some_and(|items| items.len() < MAX_PLAYERS)
@@ -5568,16 +5645,23 @@ pub fn render(ctx: &WorldRef) -> mlua::Result<Json> {
                 .push(json!({"name":name,"displayName":display_name,"local":is_local}));
         }
     }
-    let disp = DisplayInfo::from_json(&display);
+    if parts {
+        let mut part_bytes = 512usize;
+        project_parts(ctx, &world::ordered_ids(ctx), &mut frame, &mut part_bytes);
+    }
+    // GUI has its own byte budget: a large 3D world must not crowd the
+    // screen's GUI out of the frame.
     let mut bytes = 512usize;
-    project_parts(ctx, &ids, &mut frame, &mut bytes);
+    let visible = visible_nodes(ctx);
+    // Visible nodes in world order (the draw order of equal layers).
+    let ids = world::ordered_ids_in(ctx, &visible);
     with_layout_scratch(|scratch| {
         for id in ids {
-            if frame["gui"].as_array().is_some_and(|a| a.len() >= MAX_GUI) || bytes > MAX_BYTES {
-                increment(&mut frame, "skippedGui");
+            if !fast_is_gui_object(ctx, &id) {
                 continue;
             }
-            if !fast_is_gui_object(ctx, &id) || !is_visible(ctx, &id) {
+            if frame["gui"].as_array().is_some_and(|a| a.len() >= MAX_GUI) || bytes > MAX_BYTES {
+                increment(&mut frame, "skippedGui");
                 continue;
             }
             let cls = class(ctx, &id);

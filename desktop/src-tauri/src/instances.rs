@@ -11,12 +11,13 @@ use std::{
     path::PathBuf,
     process::{Child, ChildStdin, Command, ExitStatus, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     thread,
     time::Duration,
 };
+use tokio::sync::oneshot;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 pub type Emit = Arc<dyn Fn(&'static str, Value) + Send + Sync>;
 
@@ -24,7 +25,13 @@ const MAX_LOGS: usize = 2000;
 const OUTBOX_PER_TICK: usize = 250;
 const RAM_POINTS: usize = 900;
 const SPARK_POINTS: usize = 90;
-const MAX_FRAME: usize = 2 * 1024 * 1024 + 1;
+/// Longest stdout line read from a worker. UI preview replies carry render
+/// frames and images as base64; the worker keeps those lines under 6 MiB
+/// (a longer one is replaced by an error reply).
+const MAX_FRAME: usize = 8 * 1024 * 1024 + 1;
+/// UI preview requests one client may have waiting for a reply at once.
+const UI_MAX_IN_FLIGHT: usize = 24;
+const UI_UNSUPPORTED: &str = "This client's Rove worker has no UI preview; update Rove and relaunch the client";
 const REJOIN_WINDOW_MS: u64 = 10 * 60 * 1000;
 const REJOIN_LIMIT: usize = 3;
 
@@ -140,6 +147,9 @@ struct Instance {
     /// The game kicked this client (Player:Kick, close code 267). Rejoining
     /// would only be kicked again, so auto-rejoin stops.
     kicked: bool,
+    /// The worker answered a UI preview request with "Unknown console
+    /// request" (a build from before UI preview): fail those fast.
+    ui_unsupported: bool,
 }
 
 impl Instance {
@@ -206,10 +216,99 @@ impl Instance {
     }
 }
 
+/// A UI preview request sent to a worker, waiting for its `ui_reply`.
+struct UiWaiter {
+    instance: u32,
+    generation: u32,
+    reply: oneshot::Sender<Result<Value, String>>,
+}
+
+/// One UI preview request for a client's worker (see `Manager::ui_request`).
+/// Payloads are the local session UI's /api/runtime/* bodies, unchanged; the
+/// worker validates them in full. Here only their size and outer shape are
+/// checked, so nothing large or malformed reaches a worker's stdin.
+pub enum UiRequest {
+    /// `/api/runtime/render` with `{after?}`: the newest GUI frame, or
+    /// `{unchanged:true}` when it is still sample `after`. `parts: false`
+    /// leaves out the 3D parts (the preview draws only GUI).
+    Render { after: Option<u64>, parts: bool },
+    /// `/api/runtime/gui`: a click, pointer, text or wheel action.
+    Gui(Value),
+    /// `/api/runtime/render-asset`: an image, mesh or font the frame uses.
+    Asset(Value),
+    /// `/api/runtime/display`: the viewer's screen size.
+    Display(Value),
+}
+
+impl UiRequest {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Render { .. } => "ui_render",
+            Self::Gui(_) => "ui_gui",
+            Self::Asset(_) => "ui_asset",
+            Self::Display(_) => "ui_display",
+        }
+    }
+
+    /// How long to wait for the worker's reply (the local session UI's own
+    /// waits, shortened: a viewer polls again soon anyway).
+    fn timeout(&self) -> Duration {
+        if cfg!(test) {
+            return Duration::from_secs(2);
+        }
+        match self {
+            Self::Asset(_) => Duration::from_secs(20),
+            _ => Duration::from_secs(10),
+        }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        let (value, limit, what) = match self {
+            Self::Render { after, .. } => {
+                return match after {
+                    Some(n) if *n == 0 || *n >= 1u64 << 53 => Err("Invalid render sample".into()),
+                    _ => Ok(()),
+                };
+            }
+            Self::Gui(v) => (v, 16 * 1024, "GUI action"),
+            Self::Asset(v) => (v, 2048, "asset request"),
+            Self::Display(v) => (v, 1024, "display profile"),
+        };
+        if !value.is_object() {
+            return Err(format!("Invalid {what}"));
+        }
+        if serde_json::to_vec(value).map_or(usize::MAX, |b| b.len()) > limit {
+            return Err(format!("The {what} is too large"));
+        }
+        Ok(())
+    }
+
+    fn frame(self, id: u64) -> Value {
+        let kind = self.kind();
+        match self {
+            Self::Render { after, parts } => {
+                let mut frame = json!({"op": kind, "id": id});
+                if let Some(after) = after {
+                    frame["after"] = json!(after);
+                }
+                if !parts {
+                    frame["parts"] = json!(false);
+                }
+                frame
+            }
+            Self::Gui(action) => json!({"op": kind, "id": id, "action": action}),
+            Self::Asset(request) => json!({"op": kind, "id": id, "request": request}),
+            Self::Display(display) => json!({"op": kind, "id": id, "display": display}),
+        }
+    }
+}
+
 struct Inner {
     next_id: u32,
     next_seq: u64,
     instances: Vec<Instance>,
+    /// UI preview requests waiting for their reply, by request id.
+    ui_waiters: std::collections::HashMap<u64, UiWaiter>,
     outbox: Vec<LogLine>,
     /// Lines per client that didn't fit in this tick's outbox (still kept in the client's own log).
     skipped: std::collections::BTreeMap<u32, u64>,
@@ -263,6 +362,7 @@ pub struct Manager {
     /// as it in the desktop app (for its clipboard history).
     clipboard_to_app: AtomicBool,
     clipboard_also_system: AtomicBool,
+    ui_next: AtomicU64,
 }
 
 fn send(stdin: &mut ChildStdin, value: &Value) -> std::io::Result<()> {
@@ -292,7 +392,14 @@ impl Manager {
             }
         }
         let manager = Arc::new(Self {
-            inner: Mutex::new(Inner { next_id: 1, next_seq: 1, instances: Vec::new(), outbox: Vec::new(), skipped: Default::default() }),
+            inner: Mutex::new(Inner {
+                next_id: 1,
+                next_seq: 1,
+                instances: Vec::new(),
+                ui_waiters: Default::default(),
+                outbox: Vec::new(),
+                skipped: Default::default(),
+            }),
             worker,
             handoff_dir,
             emit,
@@ -303,6 +410,7 @@ impl Manager {
             identity: Mutex::new((None, None)),
             clipboard_to_app: AtomicBool::new(false),
             clipboard_also_system: AtomicBool::new(false),
+            ui_next: AtomicU64::new(1),
         });
         let ticker = manager.clone();
         thread::Builder::new()
@@ -368,6 +476,7 @@ impl Manager {
                 generation: 0,
                 rejoins: Vec::new(),
                 kicked: false,
+                ui_unsupported: false,
             });
             id
         };
@@ -488,6 +597,7 @@ impl Manager {
         inst.failed = false;
         inst.report_seen = false;
         inst.kicked = false;
+        inst.ui_unsupported = false;
         inst.stopping = None;
         inst.rejoin_at = None;
         inst.autoexec_sent = false;
@@ -515,6 +625,20 @@ impl Manager {
                     let mut bytes = Vec::new();
                     match (&mut reader).take(MAX_FRAME as u64).read_until(b'\n', &mut bytes) {
                         Ok(0) | Err(_) => break,
+                        Ok(_) if bytes.last() != Some(&b'\n') && bytes.len() >= MAX_FRAME => {
+                            // Too long: drop the rest of this line too, so it
+                            // isn't read as the next frame.
+                            drop(bytes);
+                            let mut rest = Vec::new();
+                            loop {
+                                rest.clear();
+                                match (&mut reader).take(64 * 1024).read_until(b'\n', &mut rest) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) if rest.last() == Some(&b'\n') => break,
+                                    Ok(_) => {}
+                                }
+                            }
+                        }
                         Ok(_) => {
                             if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
                                 manager.on_frame(id, generation, value);
@@ -557,7 +681,8 @@ impl Manager {
         let Some(index) = inner.instances.iter().position(|i| i.id == id && i.generation == generation) else {
             return;
         };
-        match frame["kind"].as_str().unwrap_or("") {
+        let kind = frame["kind"].as_str().unwrap_or("").to_owned();
+        match kind.as_str() {
             // A script's setclipboard, for the app to copy (rove-web clients).
             "clipboard" => {
                 let Some(text) = frame["text"].as_str().map(str::to_owned) else { return };
@@ -628,8 +753,38 @@ impl Manager {
                     inner.log(id, "notice", message.trim().to_owned());
                 }
             }
+            "ui_reply" => {
+                let Some(request) = frame["id"].as_u64() else { return };
+                let mine = inner.ui_waiters.get(&request).is_some_and(|w| w.instance == id && w.generation == generation);
+                if let Some(waiter) = mine.then(|| inner.ui_waiters.remove(&request)).flatten() {
+                    drop(inner);
+                    let result = if frame["ok"] == false || frame["error"].is_string() {
+                        Err(frame["error"].as_str().unwrap_or("The client couldn't do that").to_owned())
+                    } else {
+                        let mut frame = frame;
+                        Ok(frame["data"].take())
+                    };
+                    let _ = waiter.reply.send(result);
+                }
+            }
             "error" => {
                 let message = frame["message"].as_str().unwrap_or("The client reported an error").to_owned();
+                // A worker from before UI preview refuses its requests with
+                // this (and no request id): fail them now, and from now on.
+                let waiting = inner.ui_waiters.values().any(|w| w.instance == id);
+                if message == "Unknown console request" && (waiting || inner.instances[index].ui_unsupported) {
+                    if !inner.instances[index].ui_unsupported {
+                        inner.instances[index].ui_unsupported = true;
+                        inner.log(id, "notice", UI_UNSUPPORTED);
+                    }
+                    let ids: Vec<u64> = inner.ui_waiters.iter().filter(|(_, w)| w.instance == id).map(|(k, _)| *k).collect();
+                    for key in ids {
+                        if let Some(w) = inner.ui_waiters.remove(&key) {
+                            let _ = w.reply.send(Err(UI_UNSUPPORTED.into()));
+                        }
+                    }
+                    return;
+                }
                 inner.log(id, "error", message);
             }
             "finished" => {
@@ -864,6 +1019,7 @@ impl Manager {
     pub fn kill_all(&self) {
         self.shutting_down.store(true, Ordering::Relaxed);
         let mut inner = self.inner.lock().unwrap();
+        inner.ui_waiters.clear();
         for inst in inner.instances.iter_mut() {
             if let Some(stdin) = inst.stdin.as_mut() {
                 let _ = send(stdin, &json!({"op":"leave"}));
@@ -878,6 +1034,63 @@ impl Manager {
             if let Some(path) = inst.handoff.take() {
                 let _ = std::fs::remove_file(path);
             }
+        }
+    }
+
+    /// Send one UI preview request to a running client's worker and wait for
+    /// its reply: the `data` of the worker's `ui_reply` (the same JSON the
+    /// local session UI's /api/runtime/* route returns). Requests are matched
+    /// to replies by id, so any number may be in flight (up to
+    /// UI_MAX_IN_FLIGHT per client). Nothing is sent while no one asks, so an
+    /// unwatched client does no UI work.
+    pub async fn ui_request(&self, instance: u32, request: UiRequest) -> Result<Value, String> {
+        request.check()?;
+        let timeout = request.timeout();
+        let key = self.ui_next.fetch_add(1, Ordering::Relaxed);
+        let rx = {
+            let mut inner = self.inner.lock().unwrap();
+            let index = inner.instances.iter().position(|i| i.id == instance).ok_or("That client is gone")?;
+            let inst = &inner.instances[index];
+            if !inst.alive() || inst.stopping.is_some() {
+                return Err("That client isn't running".into());
+            }
+            if inst.ui_unsupported {
+                return Err(UI_UNSUPPORTED.into());
+            }
+            // Assets come from the content store, not the VM.
+            if !inst.luau_ready && !matches!(request, UiRequest::Asset(_)) {
+                return Err("That client is still loading".into());
+            }
+            let generation = inst.generation;
+            if inner.ui_waiters.values().filter(|w| w.instance == instance).count() >= UI_MAX_IN_FLIGHT {
+                return Err("Too many UI requests are waiting on this client".into());
+            }
+            let (tx, rx) = oneshot::channel();
+            inner.ui_waiters.insert(key, UiWaiter { instance, generation, reply: tx });
+            let frame = request.frame(key);
+            let sent = inner.instances[index].stdin.as_mut().map(|stdin| send(stdin, &frame));
+            if !matches!(sent, Some(Ok(()))) {
+                inner.ui_waiters.remove(&key);
+                return Err("Could not reach this client".into());
+            }
+            rx
+        };
+        // Forget the request however this ends: answered, timed out, or the
+        // caller gone (a closed browser tab drops this future).
+        struct Forget<'a>(&'a Manager, u64);
+        impl Drop for Forget<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut inner) = self.0.inner.lock() {
+                    inner.ui_waiters.remove(&self.1);
+                }
+            }
+        }
+        let _forget = Forget(self, key);
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(result)) => result,
+            // The waiter was dropped: the client exited (or the app is closing).
+            Ok(Err(_)) => Err("The client exited".into()),
+            Err(_) => Err("The client didn't answer in time".into()),
         }
     }
 
@@ -1034,6 +1247,8 @@ impl Manager {
 
     fn on_exit(&self, inner: &mut Inner, index: usize, status: Option<ExitStatus>, now: u64) {
         let id = inner.instances[index].id;
+        // Its UI preview requests end now ("The client exited").
+        inner.ui_waiters.retain(|_, w| w.instance != id);
         let (schedule, note) = {
             let inst = &mut inner.instances[index];
             inst.child = None;
@@ -1157,6 +1372,98 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(30), "timed out waiting for {what}");
             thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    /// UI preview plumbing against a stand-in worker (a shell script that
+    /// answers like the real one): replies matched by id when many are in
+    /// flight, worker errors, request checks, a timeout, an old worker, and a
+    /// client that exits mid-request.
+    #[test]
+    fn ui_requests_match_replies_time_out_and_end_with_the_client() {
+        let dir = std::env::temp_dir().join(format!("rove-ui-test-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-worker");
+        // Keys arrive sorted (after, id, op, parts). Renders answer in
+        // reverse order once four have arrived, to prove matching by id.
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+echo '{"kind":"telemetry","data":{"phase":"sandbox","luau_ready":true}}'
+held=""
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"op":"leave"'*) exit 0 ;;
+    *'"after":5,'*) ;;
+    *'"op":"ui_render"'*'"parts":false'*)
+      held="$held $id"
+      set -- $held
+      if [ $# -ge 4 ]; then
+        for h in $(echo $held | tr ' ' '\n' | sort -rn); do
+          echo '{"kind":"ui_reply","id":'$h',"ok":true,"data":{"ok":true,"sample":'$h'}}'
+        done
+        held=""
+      fi ;;
+    *'"op":"ui_render"'*) echo '{"kind":"ui_reply","id":'$id',"ok":true,"data":{"ok":true,"parts":true}}' ;;
+    *'"op":"ui_gui"'*) echo '{"kind":"ui_reply","id":'$id',"ok":false,"error":"GUI target is not attached"}' ;;
+    *'"op":"ui_asset"'*) echo '{"kind":"error","message":"Unknown console request"}' ;;
+    *'"op":"ui_display"'*) exit 3 ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let manager = Manager::new(Arc::new(|_, _| {}), script, dir.join("handoff"));
+        let options = LaunchOptions { lightweight: false, physics: true, lua_memory_mib: 32, minutes: 1, auto_rejoin: false, endless: false };
+        let spec = LaunchSpec { account_id: None, label: "fake".into(), sandbox: true, place_id: None, job_id: None,
+            private_link: None, game_name: None, options };
+        let id = manager.spawn(spec, None).unwrap();
+        wait("readiness", || manager.views().iter().any(|v| v.id == id && v.luau_ready));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async {
+            use UiRequest::*;
+            // Unknown client, bad requests: refused before anything is sent.
+            assert_eq!(manager.ui_request(999, Render { after: None, parts: false }).await.unwrap_err(), "That client is gone");
+            assert!(manager.ui_request(id, Render { after: Some(0), parts: false }).await.is_err());
+            assert!(manager.ui_request(id, Gui(json!("click"))).await.is_err());
+            let big = json!({"kind":"text","id":"x","text":"a".repeat(20_000)});
+            assert!(manager.ui_request(id, Gui(big)).await.unwrap_err().contains("too large"));
+            // Four renders in flight, answered in reverse: each gets its own.
+            let replies = futures::future::join_all((0..4).map(|_| manager.ui_request(id, Render { after: None, parts: false }))).await;
+            let samples: Vec<u64> = replies.iter().map(|r| r.as_ref().unwrap()["sample"].as_u64().unwrap()).collect();
+            let mut sorted = samples.clone();
+            sorted.sort_unstable();
+            sorted.dedup();
+            assert_eq!(sorted.len(), 4, "{samples:?}");
+            // parts:true is passed through.
+            assert_eq!(manager.ui_request(id, Render { after: None, parts: true }).await.unwrap()["parts"], true);
+            // A worker error comes back as Err with its message.
+            let gui = manager.ui_request(id, Gui(json!({"kind":"click","id":"x"}))).await;
+            assert_eq!(gui.unwrap_err(), "GUI target is not attached");
+            // No reply: a timeout, and the waiter is cleaned up.
+            let slow = manager.ui_request(id, Render { after: Some(5), parts: false }).await;
+            assert_eq!(slow.unwrap_err(), "The client didn't answer in time");
+            assert!(manager.inner.lock().unwrap().ui_waiters.is_empty());
+            // An old worker: refused once, then failed fast.
+            let old = manager.ui_request(id, Asset(json!({"kind":"image","reference":"rbxassetid://1"}))).await;
+            assert_eq!(old.unwrap_err(), UI_UNSUPPORTED);
+            assert_eq!(manager.ui_request(id, Asset(json!({"kind":"image","reference":"rbxassetid://1"}))).await.unwrap_err(), UI_UNSUPPORTED);
+            manager.inner.lock().unwrap().instances[0].ui_unsupported = false;
+            // The client exits while a request waits.
+            let gone = manager.ui_request(id, Display(json!({"size":[800,600]}))).await;
+            assert_eq!(gone.unwrap_err(), "The client exited");
+            assert_eq!(
+                manager.ui_request(id, Render { after: None, parts: false }).await.unwrap_err(),
+                "That client isn't running"
+            );
+        });
+        assert!(manager.inner.lock().unwrap().ui_waiters.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A real worker in its offline sandbox: launch, run Luau, read the

@@ -54,6 +54,7 @@ function log(instance: number, level: string, text: string) {
   pendingLogs.push(line);
 }
 let pendingLogs: LogLine[] = [];
+let mockDisplay: [number, number] = [1280, 720];
 
 function makeInstance(label: string, accountId: string | null, game: GameCard | null, sandbox = false, age = 0): Instance & { _t0: number; _target: number } {
   const id = nextId++;
@@ -150,6 +151,15 @@ export function mockListen(event: string, cb: Listener): () => void {
 }
 
 export async function mockCall(cmd: string, a: Record<string, any>): Promise<unknown> {
+  if (cmd.startsWith("ui_")) {
+    // The UI preview polls at ~15 fps: answer like a local client would.
+    await new Promise((r) => setTimeout(r, 8));
+    const inst = instances.find((i) => i.id === Number(a.instance));
+    if (!inst) throw "That client is gone";
+    if (inst.ended_at) throw "That client isn't running";
+    if (!inst.luau_ready && cmd !== "ui_asset") throw "That client is still loading";
+    return (await import("./mock-ui")).mockUi(cmd, a);
+  }
   await new Promise((r) => setTimeout(r, 120));
   switch (cmd) {
     case "app_info":
@@ -277,6 +287,39 @@ export async function mockCall(cmd: string, a: Record<string, any>): Promise<unk
         return { id, state: "sent" };
       });
     }
+    // UI preview: one ScreenGui with a button that prints when clicked.
+    case "ui_render": {
+      const inst = instances.find((i) => i.id === a.instance);
+      if (!inst || inst.ended_at) throw "That client isn't running";
+      if (a.after === 1) return { ok: true, unchanged: true, sample: 1, age_ms: 40 };
+      const [w, h] = mockDisplay;
+      const c = (r: number, g: number, b: number) => ({ $color3: [r, g, b] });
+      const gui = (id: string, cls: string, box: number[], extra: Record<string, unknown>) => ({
+        id, class: cls, name: cls, box: [...box, 0], z: 1, text: "", image: "", interactive: false, pointerTarget: "",
+        background: c(1, 1, 1), backgroundTransparency: 0, textColor: c(0, 0, 0), textSize: 14, textScaled: false,
+        textTransparency: 0, imageTransparency: 0, textEditable: true, ...extra,
+      });
+      return {
+        ok: true, sample: 1, age_ms: 40,
+        frame: {
+          version: 2, sequence: 1, viewport: [w, h], parts: [], players: [{ name: "mock", displayName: "Mock", local: true }],
+          skippedParts: 0, skippedGui: 0, textFocus: { id: null, revision: 0 }, textEditor: { revision: 0, cursor: 1, anchor: -1 },
+          gui: [
+            gui("frame1", "Frame", [w / 2 - 150, h / 2 - 80, 300, 160], { background: c(0.12, 0.12, 0.16) }),
+            gui("label1", "TextLabel", [w / 2 - 140, h / 2 - 70, 280, 40], { text: "Mock ScreenGui", textColor: c(1, 1, 1), backgroundTransparency: 1, textSize: 20, z: 2 }),
+            gui("button1", "TextButton", [w / 2 - 80, h / 2, 160, 44], { text: "Click me", background: c(0.45, 0.35, 0.9), textColor: c(1, 1, 1), interactive: true, pointerTarget: "button1", z: 2 }),
+          ],
+        },
+      };
+    }
+    case "ui_gui":
+      if (a.action?.kind === "click") log(a.instance, "print", `clicked ${a.action.id}`);
+      return { ok: true };
+    case "ui_asset":
+      throw "Assets aren't available in the design preview";
+    case "ui_display":
+      mockDisplay = a.display?.size ?? mockDisplay;
+      return { ok: true, display: a.display, state: "applied_local" };
     case "scripts_list":
       return scripts;
     case "script_read":

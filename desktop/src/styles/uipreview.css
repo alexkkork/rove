@@ -1,0 +1,77 @@
+/* UI preview page. The stage is always black (it stands in for the game's 3D
+   view); the GUI inside follows ui/workspace.css so it draws like the CLI's
+   local session. */
+.uip-page { display: flex; flex-direction: column; height: 100%; min-height: 560px; padding-bottom: 24px; }
+.uip-page .page-head { margin-bottom: 18px; }
+.uip-controls { gap: 10px; flex: 0 1 auto; min-width: 0; justify-content: flex-end; }
+.uip-picker {
+  width: auto; min-width: 0; max-width: 420px; height: 36px; padding: 0 32px 0 12px; font-size: 13px;
+  appearance: none; -webkit-appearance: none; cursor: pointer; text-overflow: ellipsis;
+  background: var(--well) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 20 20' fill='none' stroke='%239b96ad' stroke-width='2'%3E%3Cpath d='m5 8 5 5 5-5'/%3E%3C/svg%3E") no-repeat right 12px center;
+}
+.uip-picker:focus { border-color: color-mix(in srgb, var(--accent) 55%, var(--line-strong)); }
+
+.uip-wrap { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px; }
+.uip-area {
+  position: relative; flex: 1; min-height: 320px; overflow: hidden;
+  border-radius: var(--r); background: var(--well); border: 1px solid var(--line-strong);
+}
+.uip-screen {
+  position: absolute; left: 50%; top: 50%; translate: -50% -50%; overflow: hidden; background: #000; border-radius: 4px;
+  box-shadow: 0 0 0 1px #ffffff10, 0 24px 60px -30px #000;
+  contain: layout paint;
+}
+.uip-screen.exited .uip-gui { opacity: .35; filter: grayscale(1); pointer-events: none; }
+.uip-gui {
+  position: absolute; left: 0; top: 0; transform-origin: 0 0; overflow: hidden; pointer-events: none;
+  /* The game's text: its own fonts arrive per node; never inherit the app's. */
+  font-family: Arial, sans-serif; letter-spacing: normal; line-height: 1.2; color: #fff;
+  user-select: none; -webkit-user-select: none; cursor: default;
+}
+.uip-veil {
+  position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none;
+  font-family: var(--mono); font-size: 12px; color: #9b96ad; text-align: center; padding: 24px;
+}
+.uip-veil span { padding: 7px 12px; border-radius: 8px; background: #0e0e16cc; border: 1px solid #ffffff14; }
+
+.uip-status {
+  display: flex; align-items: center; gap: 10px; min-height: 22px; padding: 0 4px;
+  font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden;
+}
+.uip-status .sep { width: 1px; height: 11px; background: var(--line-strong); flex: none; }
+.uip-status .ellipsis { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.uip-error { margin-left: auto; color: var(--red); max-width: 45%; }
+
+/* ---- game GUI nodes (ui/workspace.css, renamed from .game-node) ---- */
+.uip-gui .uip-node {
+  position: absolute; box-sizing: border-box; white-space: pre-wrap; overflow: hidden; line-height: 1.2;
+  font-family: Arial, sans-serif; margin: 0; padding: 0; border: 0; outline: none; display: flex; align-items: center;
+  justify-content: center; text-align: center; border-radius: 0; background: transparent; color: inherit; letter-spacing: normal;
+  pointer-events: none; cursor: default; min-width: 0; min-height: 0;
+}
+.uip-gui .uip-node.interactive, .uip-gui .uip-node.scrollable { pointer-events: auto; }
+.uip-gui button.uip-node.interactive { cursor: pointer; }
+.uip-gui textarea.uip-node { cursor: text; user-select: text; -webkit-user-select: text; caret-color: currentColor; }
+.uip-gui .uip-node:focus-visible { outline: none; }
+.uip-gui .uip-node img { width: 100%; height: 100%; object-fit: contain; }
+.uip-gui .gui-border-strokes { display: block; overflow: visible; pointer-events: none; }
+.uip-gui .gui-gradient-fill { display: block; pointer-events: none; }
+.uip-gui .gui-text-gradient { position: absolute; width: 0; height: 0; pointer-events: none; }
+.uip-gui .gui-image { display: block; width: 100%; height: 100%; overflow: hidden; pointer-events: none; }
+.uip-gui .gui-image-layer { position: absolute; inset: 0; display: block; pointer-events: none; }
+.uip-gui .gui-image-hover, .uip-gui .gui-image-pressed { display: none; }
+@media (any-hover: hover) {
+  .uip-gui .uip-node:not(:disabled):hover:has(> .gui-image-hover) > .gui-image-base { display: none; }
+  .uip-gui .uip-node:not(:disabled):hover > .gui-image-hover { display: block; }
+}
+.uip-gui .uip-node:not(:disabled):active:has(> .gui-image-pressed) > .gui-image-layer:not(.gui-image-pressed) { display: none; }
+.uip-gui .uip-node:not(:disabled):active > .gui-image-pressed { display: block; }
+.uip-gui .uip-node, .uip-gui .uip-node span {
+  -webkit-text-stroke-width: var(--glyph-stroke-width, 0px); -webkit-text-stroke-color: var(--glyph-stroke-color, transparent); paint-order: stroke fill;
+}
+.uip-gui .uip-node::placeholder { color: var(--placeholder-color); opacity: 1; }
+.uip-gui .text-preview-editor:not(:focus) { color: transparent !important; -webkit-text-stroke-width: 0 !important; text-shadow: none !important; }
+.uip-gui .text-preview-editor:not(:focus)::placeholder { opacity: 0; }
+.uip-gui .text-preview-editor:focus + .text-box-preview { visibility: hidden !important; }
+.uip-gui .text-box-preview { pointer-events: none; user-select: none; }
+.uip-gui ::selection { background: #3d7eff80; }

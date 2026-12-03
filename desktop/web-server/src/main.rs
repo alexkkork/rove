@@ -38,7 +38,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use instances::{InstanceView, LaunchOptions, LaunchSpec, Manager};
+use instances::{InstanceView, LaunchOptions, LaunchSpec, Manager, UiRequest};
 use library::{GameRef, Library};
 use roblox::Rbx;
 use serde::Deserialize;
@@ -147,6 +147,8 @@ struct Session {
     last_seen: Mutex<Instant>,
     sockets: Mutex<usize>,
     bucket: Mutex<(f64, Instant)>,
+    /// UI preview polls and input have their own limits (see `allow_ui`).
+    ui_limits: Mutex<UiLimits>,
     /// The profile's workspace (writefile/readfile), shared by its clients.
     workspace: files::Workspace,
     seen_saved: Mutex<Instant>,
@@ -196,6 +198,18 @@ impl Session {
         }
     }
 
+    /// UI preview commands, instead of the general limit: renders 30 a
+    /// second, assets 30 a second (bursts of 60, a page full of images),
+    /// GUI actions and display changes 60 a second (bursts of 120).
+    fn allow_ui(&self, cmd: &str, now: Instant) -> bool {
+        let mut limits = self.ui_limits.lock().unwrap();
+        match cmd {
+            "ui_render" => limits.render.take(now),
+            "ui_asset" => limits.asset.take(now),
+            _ => limits.action.take(now),
+        }
+    }
+
     fn active_clients(&self) -> usize {
         active(&self.manager.views())
     }
@@ -214,6 +228,47 @@ impl Session {
         vault.accounts.clear();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// A token bucket: `rate` requests a second sustained, bursts of `burst`.
+struct Bucket {
+    tokens: f64,
+    at: Instant,
+    rate: f64,
+    burst: f64,
+}
+
+impl Bucket {
+    fn new(rate: f64, burst: f64) -> Self {
+        Self { tokens: burst, at: Instant::now(), rate, burst }
+    }
+
+    fn take(&mut self, now: Instant) -> bool {
+        self.tokens = (self.tokens + now.saturating_duration_since(self.at).as_secs_f64() * self.rate).min(self.burst);
+        self.at = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct UiLimits {
+    render: Bucket,
+    asset: Bucket,
+    action: Bucket,
+}
+
+impl Default for UiLimits {
+    fn default() -> Self {
+        Self { render: Bucket::new(30.0, 30.0), asset: Bucket::new(30.0, 60.0), action: Bucket::new(60.0, 120.0) }
+    }
+}
+
+fn is_ui_command(cmd: &str) -> bool {
+    matches!(cmd, "ui_render" | "ui_gui" | "ui_asset" | "ui_display")
 }
 
 /// Upper-case hex SHA-256 of `domain:key` (same form as the client's own).
@@ -441,6 +496,7 @@ impl App {
             last_seen: Mutex::new(Instant::now()),
             sockets: Mutex::new(0),
             bucket: Mutex::new((60.0, Instant::now())),
+            ui_limits: Mutex::new(UiLimits::default()),
             workspace,
             seen_saved: Mutex::new(Instant::now()),
             owner,
@@ -732,7 +788,10 @@ async fn rpc(
         Err(e) => return fail(StatusCode::UNAUTHORIZED, e),
     };
     // The owner's own server: its virtual lists page quickly, no limit.
-    if session.owner.is_none() && !session.allow_request() {
+    // UI preview polls ~15 frames a second, so it has its own limits
+    // instead of the general 30 a second shared by everything else.
+    let allowed = if is_ui_command(&cmd) { session.allow_ui(&cmd, Instant::now()) } else { session.allow_request() };
+    if session.owner.is_none() && !allowed {
         return fail(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
     }
     session.touch();
@@ -1106,6 +1165,12 @@ async fn run(app: &Arc<App>, s: &Arc<Session>, cmd: &str, args: Value) -> Res<Va
             let limit: Option<usize> = arg(&args, "limit")?;
             to_value(s.manager.logs(instance, limit.unwrap_or(1500).min(5000)))
         }
+        // UI preview. `s.manager` holds only this visitor's clients, so an
+        // instance number from anyone else's session is simply not found.
+        "ui_render" => s.manager.ui_request(arg(&args, "instance")?, UiRequest::Render { after: arg(&args, "after")?, parts: arg::<Option<bool>>(&args, "parts")?.unwrap_or(false) }).await,
+        "ui_gui" => s.manager.ui_request(arg(&args, "instance")?, UiRequest::Gui(arg(&args, "action")?)).await,
+        "ui_asset" => s.manager.ui_request(arg(&args, "instance")?, UiRequest::Asset(arg(&args, "request")?)).await,
+        "ui_display" => s.manager.ui_request(arg(&args, "instance")?, UiRequest::Display(arg(&args, "display")?)).await,
         "execute" => {
             let ids: Vec<u32> = arg(&args, "ids")?;
             let source: String = arg(&args, "source")?;
@@ -1789,6 +1854,26 @@ async fn roblox_public(
 #[cfg(test)]
 mod public_api_tests {
     use super::*;
+
+    #[test]
+    fn ui_preview_limits() {
+        let t0 = Instant::now();
+        let mut limits = UiLimits::default();
+        // Renders: 30 at once, then 30 a second.
+        assert!((0..30).all(|_| limits.render.take(t0)));
+        assert!(!limits.render.take(t0));
+        assert!(limits.render.take(t0 + Duration::from_millis(40)));
+        assert!(!limits.render.take(t0 + Duration::from_millis(40)));
+        // Actions: bursts of 120, 60 a second; separate from renders.
+        assert!((0..120).all(|_| limits.action.take(t0)));
+        assert!(!limits.action.take(t0));
+        assert!((0..60).all(|_| limits.action.take(t0 + Duration::from_secs(1))));
+        assert!(!limits.action.take(t0 + Duration::from_secs(1)));
+        assert!((0..60).all(|_| limits.asset.take(t0)));
+        assert!(!limits.asset.take(t0));
+        assert!(is_ui_command("ui_render") && is_ui_command("ui_gui") && is_ui_command("ui_asset") && is_ui_command("ui_display"));
+        assert!(!is_ui_command("execute"));
+    }
 
     #[test]
     fn limit_is_100_a_minute_per_ip() {

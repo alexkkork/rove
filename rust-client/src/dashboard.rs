@@ -31,6 +31,8 @@ struct Shared {
     leave: AtomicBool,
     ready: AtomicBool,
     state: Mutex<State>,
+    /// The app's UI preview, when the frontend attached one.
+    ui: std::sync::OnceLock<Arc<crate::ui_preview::UiPreview>>,
 }
 
 /// A frontend can submit work without ever owning or blocking the VM thread.
@@ -58,6 +60,20 @@ impl DashboardControl {
     }
     pub fn status(&self, job: u64) -> Result<(), String> {
         self.enqueue(Command::Status(job))
+    }
+    /// Answer UI preview requests (ui_render, ui_gui, ui_asset, ui_display)
+    /// through `ui`'s reply sink.
+    pub fn attach_ui(&self, ui: Arc<crate::ui_preview::UiPreview>) {
+        let _ = self.0.ui.set(ui);
+    }
+    pub fn ui(&self) -> Option<&Arc<crate::ui_preview::UiPreview>> {
+        self.0.ui.get()
+    }
+    /// Submit one UI preview request; it is always answered through the sink.
+    pub fn ui_request(&self, op: &str, request: Value) -> Result<(), String> {
+        let ui = self.ui().ok_or("UI preview is unavailable")?;
+        ui.submit(op, request, self.ready() && !self.leave_requested());
+        Ok(())
     }
     fn enqueue(&self, command: Command) -> Result<(), String> {
         if self.leave_requested() {
@@ -138,6 +154,9 @@ impl DashboardPump {
     pub fn poll(&mut self, vm: &mut Runtime, ready: bool) -> Result<(), String> {
         let ready = ready && !self.control.leave_requested();
         self.control.0.ready.store(ready, Ordering::Release);
+        if let Some(ui) = self.control.0.ui.get() {
+            ui.poll(vm, ready);
+        }
         if ready {
             let command = self
                 .control

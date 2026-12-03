@@ -74,6 +74,7 @@ pub mod rust_host;
 pub mod session_integrity;
 pub mod session_ui;
 mod test_limits;
+pub mod ui_preview;
 pub mod ui_server;
 pub mod animation_assets;
 

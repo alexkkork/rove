@@ -6,6 +6,7 @@ use headless_luau::{
     join_coordinator::{self, CancellationToken, JoinOutcome},
     live_runtime::RuntimeConfig,
     runtime_owner::Runtime,
+    ui_preview::UiPreview,
 };
 use serde_json::{json, Value};
 #[cfg(feature = "embedded-worker")]
@@ -280,6 +281,17 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
         }
     }
     let control = DashboardControl::new();
+    // The app's UI preview tab: answered only when asked (ui_* requests).
+    control.attach_ui(UiPreview::new(
+        Box::new(|line: &[u8]| {
+            let mut stdout = io::stdout().lock();
+            let _ = stdout
+                .write_all(line)
+                .and_then(|_| stdout.write_all(b"\n"))
+                .and_then(|_| stdout.flush());
+        }),
+        headless_luau::engine_services::local_text::default_content_root(),
+    ));
     let cancellation = CancellationToken::new();
     let input_control = control.clone();
     let input_cancel = cancellation.clone();
@@ -287,6 +299,15 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
         let mut stdin = io::stdin().lock();
         loop {
             let result = match read_frame(&mut stdin) {
+                Ok(Some(value))
+                    if value["op"]
+                        .as_str()
+                        .or(value["kind"].as_str())
+                        .is_some_and(UiPreview::handles) =>
+                {
+                    let op = value["op"].as_str().or(value["kind"].as_str()).unwrap_or("").to_owned();
+                    input_control.ui_request(&op, value)
+                }
                 Ok(Some(value)) => match value["op"].as_str() {
                     Some("execute") => value["source"]
                         .as_str()
@@ -452,7 +473,11 @@ fn join(
                 "user_id":allocation.user_id,"user_name":allocation.user_name,"display_name":allocation.display_name,
                 "private":invite.is_some()}));
             control.update(json!({"phase":"connecting","place_id":allocation.place_id,"job_id":allocation.game_id}));
-            let config = RuntimeConfig::interactive(options.memory_mib, control.clone())?.with_animation_backend(Arc::new(headless_luau::animation_assets::AnimationAssetBackend::authenticated(headless_luau::engine_services::local_text::default_content_root(), account.with_asset_place(allocation.place_id))));
+            let assets = Arc::new(headless_luau::animation_assets::AnimationAssetBackend::authenticated(headless_luau::engine_services::local_text::default_content_root(), account.with_asset_place(allocation.place_id)));
+            if let Some(ui) = control.ui() {
+                ui.set_image_backend(assets.clone());
+            }
+            let config = RuntimeConfig::interactive(options.memory_mib, control.clone())?.with_animation_backend(assets);
             let report = headless_luau::live_session::run_with_options(&allocation, options.seconds, Some(config), options.physics)?;
             let mut public = json!({});
             for key in ["ok", "stage", "error", "transport_error", "stopped_by_user", "connected_seconds", "elapsed_seconds", "close_kind", "close_code", "application_close", "receive_failure", "player_spawned", "application_messages_received", "application_ping_requests_received", "application_ping_replies_sent", "peak_kernel_resident_bytes", "owned_part_physics", "physics_contact_packets_sent", "character_physics", "remote_client_replies_sent", "remote_server_calls_sent", "remote_server_results_received", "remote_server_errors_received", "remote_rpc_pending", "remote_rpc_pending_details", "remote_receive_error", "engine_error", "streaming_ready_sent", "instance_state_replication", "unknown_datagrams", "fragmented_datagrams", "unhandled_game_packets", "unreliable_packets_received", "quic_datagram_frames_received", "unreliable_channels_received", "unreliable_channel_mappings", "world_stage_timings", "attribute_receipts", "archivable_receipts", "time_sync", "remote_client_callback_successes", "remote_client_callback_errors", "last_client_callback_error"] {

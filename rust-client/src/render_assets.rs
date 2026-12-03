@@ -585,7 +585,7 @@ fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, RenderAssetError> 
     Ok(raw)
 }
 
-fn image_info(raw: &[u8]) -> Result<(&'static str, Option<u32>, Option<u32>), RenderAssetError> {
+pub(crate) fn image_info(raw: &[u8]) -> Result<(&'static str, Option<u32>, Option<u32>), RenderAssetError> {
     if raw.starts_with(b"\x89PNG\r\n\x1a\n") {
         if raw.len() < 24 || &raw[12..16] != b"IHDR" {
             return Err(RenderAssetError::InvalidAsset("truncated PNG header"));

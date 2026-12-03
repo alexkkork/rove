@@ -178,6 +178,12 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     globals.set("isourclosure", is_executor_closure)?;
 
     let get_upvalue = lua.create_function(|lua, (function, index): (Function, i32)| {
+        // An engine (C) function's upvalues are Rove's own callback state, not
+        // script values: never hand them out (or let them be replaced, which
+        // crashes the next call), like debug.getupvalue.
+        if function.info().what == "C" {
+            return Err(err("interpreted Luau function required"));
+        }
         // Luau pushes the requested upvalue as the result; the name pointer
         // is used only to distinguish an absent slot from a nil-valued slot.
         read_upvalue(lua, function, index)
@@ -228,8 +234,12 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     })?;
     mark_executor_closure(lua, &debug_get_upvalue)?;
     debug.set("getupvalue", debug_get_upvalue)?;
-    let get_upvalues =
-        lua.create_function(|lua, function: Function| raw_vm_debug::upvalues(lua, function))?;
+    let get_upvalues = lua.create_function(|lua, function: Function| {
+        if function.info().what == "C" {
+            return Err(err("interpreted Luau function required"));
+        }
+        raw_vm_debug::upvalues(lua, function)
+    })?;
     mark_executor_closure(lua, &get_upvalues)?;
     debug.set("getupvalues", get_upvalues.clone())?;
     debug.set("getupvals", get_upvalues.clone())?;
@@ -241,6 +251,11 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, (function, index, value): (Function, i32, Value)| {
             if index <= 0 {
                 return Err(err("upvalue indices start at 1"));
+            }
+            // Replacing an engine function's callback upvalue made its next
+            // call dereference null and crash the client.
+            if function.info().what == "C" {
+                return Err(err("interpreted Luau function required"));
             }
             unsafe {
                 lua.exec_raw::<bool>((function, value), |state| {
