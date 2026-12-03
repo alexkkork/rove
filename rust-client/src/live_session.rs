@@ -953,6 +953,8 @@ struct ReceivedWorld {
     remote_receive_error: Option<String>,
     prediction: LocalPrediction,
     own_character_children: crate::character_children::CharacterChildren,
+    touch_requests_rejected: u64,
+    last_touch_request_rejection: Option<&'static str>,
     /// The server's session-local network id (Terrain's NetworkOwnerV3).
     server_network_owner: Option<u64>,
     owned_parts: crate::owned_part_poses::OwnedPartPoses,
@@ -1070,6 +1072,8 @@ impl ReceivedWorld {
             remote_receive_error: None,
             prediction: LocalPrediction::default(),
             own_character_children: crate::character_children::CharacterChildren::default(),
+            touch_requests_rejected: 0,
+            last_touch_request_rejection: None,
             server_network_owner: None,
             owned_parts: crate::owned_part_poses::OwnedPartPoses::default(),
             ready_owned_parts: Vec::new(),
@@ -1914,6 +1918,16 @@ impl ReceivedWorld {
             return Ok(());
         }
         let scope = self.core.scope().ok_or("remote-session-scope-missing")?;
+        let local_owner = match (self.local_player(), self.core.world_view()) {
+            (Ok(Some(player)), Some(view)) => local_network_owner(
+                &view,
+                &player,
+                &mut self.own_character_children,
+                &self.rpc_class_parents,
+                &mut self.server_network_owner,
+            ),
+            _ => None,
+        };
         let schema = self.core.schema().ok_or("world-schema-unavailable")?;
         let view = self.core.world_view().ok_or("world-view-unavailable")?;
         let rpc = self.rpc.as_mut().ok_or("remote-session-missing")?;
@@ -1937,7 +1951,15 @@ impl ReceivedWorld {
                         .map_err(|_| "remote-class-metadata-invalid")?;
                 }
                 if let Some(touch) = event.get("touch") {
-                    contacts.push(touch_request(touch, &view, scope, &self.rpc_class_parents)?);
+                    // A touch the server wouldn't accept from this client is
+                    // dropped (and counted), never a reason to end the session.
+                    match touch_request(touch, &view, scope, local_owner, &self.rpc_class_parents) {
+                        Ok(contact) => contacts.push(contact),
+                        Err(reason) => {
+                            self.touch_requests_rejected += 1;
+                            self.last_touch_request_rejection = Some(reason);
+                        }
+                    }
                 } else if let Some(property) = event.get("property").and_then(Value::as_str) {
                     // The local Humanoid's own client-replicated properties. One
                     // whose Humanoid already left, or that this server's schema
@@ -2385,6 +2407,8 @@ impl ReceivedWorld {
         report["world_packet_reject_reasons"] = json!(self.rejected_packet_reasons);
         report["received_touch_packets"] = json!(self.received_touch_packets);
         report["received_touch_transitions"] = json!(self.received_touch_transitions);
+        report["touch_requests_rejected"] = json!(self.touch_requests_rejected);
+        report["last_touch_request_rejection"] = json!(self.last_touch_request_rejection);
         report["received_cluster_packets"] = json!(self.received_cluster_packets);
         report["received_cluster_bytes"] = json!(self.received_cluster_bytes);
         report["received_cluster_uncompressed_bytes"] =
@@ -2507,6 +2531,7 @@ fn touch_request(
     value: &Value,
     view: &rove_client_core::world::WorldView,
     scope: u64,
+    local_owner: Option<u64>,
     parents: &HashMap<String, String>,
 ) -> Result<((u32, u32), (u32, u32), bool), &'static str> {
     let object = value
@@ -2522,10 +2547,12 @@ fn touch_request(
     {
         return Err("touch-requires-distinct-base-parts");
     }
+    // NetworkOwnerV3 is the session-local network id the server gave this
+    // client (the own character root carries it), not the Guid scope; accept
+    // either, so firetouchinterest works on the own character.
     let owned = [first, second].into_iter().any(|id| {
-        view.get_property(id, "NetworkOwnerV3")
-            .and_then(|value| value.as_f64())
-            == Some(scope as f64)
+        let owner = view.get_property(id, "NetworkOwnerV3").and_then(|value| value.as_f64());
+        owner == Some(scope as f64) || local_owner.is_some_and(|o| owner == Some(o as f64))
     });
     if !owned {
         return Err("touch-requires-received-ownership");
