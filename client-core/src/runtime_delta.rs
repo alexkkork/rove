@@ -924,7 +924,9 @@ fn compact_create_action(
                 )
             }
             Some(_) => Err("create node Name property must be text when present".into()),
-            None => Ok(class_name.to_owned()),
+            // The server omits Name when it holds the class default, which
+            // isn't always the class name (BlurEffect -> "Blur").
+            None => Ok(crate::default_names::default_name(class_name).to_owned()),
         }
     };
 
@@ -1291,7 +1293,7 @@ fn normalize_create_node(
                     decode_name_hex(hex)?
                 }
                 Some(_) => return Err("create node Name property must be text".into()),
-                None => class_name.to_owned(),
+                None => crate::default_names::default_name(class_name).to_owned(),
             }),
         };
         let id_non_empty = !id.is_empty();

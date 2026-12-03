@@ -1,5 +1,6 @@
 //! the world data and i/o bits for the rust client.
 //! no vm or account credentials here, and nothing connects on its own.
+pub mod default_names;
 pub mod channels;
 pub mod client_properties;
 pub mod console;

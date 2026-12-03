@@ -310,6 +310,119 @@ pub(super) fn install_emotes(ctx: &WorldRef) {
     world::register_method(ctx, "HumanoidDescription", "GetEmotes", |lua, ctx, id, args| emotes(lua, ctx, id, args, "__RoveEmotes", false));
     world::register_method(ctx, "HumanoidDescription", "SetEquippedEmotes", |lua, ctx, id, args| emotes(lua, ctx, id, args, "__RoveEquippedEmotes", true));
     world::register_method(ctx, "HumanoidDescription", "GetEquippedEmotes", |lua, ctx, id, args| emotes(lua, ctx, id, args, "__RoveEquippedEmotes", false));
+    world::register_method(ctx, "HumanoidDescription", "GetAccessories", get_accessories);
+    world::register_method(ctx, "HumanoidDescription", "SetAccessories", set_accessories);
+}
+
+/// The rigid accessory slots of a HumanoidDescription: its comma-separated id
+/// text property and the AccessoryType each id has (Roblox, checked).
+const RIGID_ACCESSORY_SLOTS: [(&str, &str); 8] = [
+    ("HatAccessory", "Hat"),
+    ("HairAccessory", "Hair"),
+    ("FaceAccessory", "Face"),
+    ("NeckAccessory", "Neck"),
+    ("ShouldersAccessory", "Shoulder"),
+    ("FrontAccessory", "Front"),
+    ("BackAccessory", "Back"),
+    ("WaistAccessory", "Waist"),
+];
+
+fn accessory_entry(lua: &Lua, asset: i64, kind: &str, layered: bool) -> mlua::Result<mlua::Table> {
+    let entry = lua.create_table()?;
+    entry.set("AssetId", asset)?;
+    entry.set("AccessoryType", super::enums::enum_item(lua, "AccessoryType", kind)?)?;
+    entry.set("IsLayered", layered)?;
+    let vector3: mlua::Table = lua.globals().get("Vector3")?;
+    let new: mlua::Function = vector3.get("new")?;
+    entry.set("Position", new.call::<Value>((0.0, 0.0, 0.0))?)?;
+    entry.set("Rotation", new.call::<Value>((0.0, 0.0, 0.0))?)?;
+    entry.set("Scale", new.call::<Value>((1.0, 1.0, 1.0))?)?;
+    Ok(entry)
+}
+
+/// `HumanoidDescription:GetAccessories(includeRigidAccessories)` (Roblox,
+/// checked): rigid ones come from the *Accessory id lists, layered ones from
+/// SetAccessories; each entry has AssetId, AccessoryType, IsLayered,
+/// Position, Rotation and Scale. A nil argument errors.
+fn get_accessories(lua: &Lua, ctx: &WorldRef, id: &str, args: mlua::MultiValue) -> mlua::Result<mlua::MultiValue> {
+    let include_rigid = match args.into_iter().next() {
+        None | Some(Value::Nil) => return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into())),
+        Some(Value::Boolean(b)) => b,
+        Some(_) => true,
+    };
+    let out = lua.create_table()?;
+    if include_rigid {
+        for (property, kind) in RIGID_ACCESSORY_SLOTS {
+            let text = world::get_property(ctx, id, property).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+            for part in text.split(',') {
+                if let Ok(asset) = part.trim().parse::<i64>() {
+                    out.raw_push(accessory_entry(lua, asset, kind, false)?)?;
+                }
+            }
+        }
+    }
+    if let Some(serde_json::Value::Array(layered)) = world::stored_property(ctx, id, "__RoveLayeredAccessories") {
+        for item in layered {
+            let entry = super::values::from_json(lua, &item)?;
+            if let Value::Table(t) = &entry {
+                if let Some(kind) = item.get("__type").and_then(|v| v.as_str()) {
+                    t.set("AccessoryType", super::enums::enum_item(lua, "AccessoryType", kind)?)?;
+                    t.set("__type", Value::Nil)?;
+                }
+            }
+            out.raw_push(entry)?;
+        }
+    }
+    Ok(mlua::MultiValue::from_vec(vec![Value::Table(out)]))
+}
+
+/// `HumanoidDescription:SetAccessories(accessories, includeRigidAccessories)`:
+/// layered entries are kept for GetAccessories; with includeRigid the rigid
+/// slots are rewritten from the list's rigid entries (cleared otherwise).
+fn set_accessories(lua: &Lua, ctx: &WorldRef, id: &str, args: mlua::MultiValue) -> mlua::Result<mlua::MultiValue> {
+    let mut args = args.into_iter();
+    let Some(Value::Table(list)) = args.next() else {
+        return Err(mlua::Error::RuntimeError("Unable to cast value to Array".into()));
+    };
+    let include_rigid = !matches!(args.next(), Some(Value::Boolean(false)));
+    let mut layered = Vec::new();
+    let mut rigid: Vec<(String, i64)> = Vec::new();
+    for entry in list.sequence_values::<Value>() {
+        let Value::Table(entry) = entry? else { continue };
+        let asset = match entry.get::<Value>("AssetId")? {
+            Value::Integer(n) => n,
+            Value::Number(n) => n as i64,
+            _ => continue,
+        };
+        let kind = match entry.get::<Value>("AccessoryType")? {
+            Value::UserData(item) => super::enums::enum_item_name(&item).unwrap_or_else(|_| "Unknown".into()),
+            _ => "Unknown".into(),
+        };
+        let is_layered = entry.get::<Option<bool>>("IsLayered")?.unwrap_or(false);
+        if is_layered {
+            let mut json = serde_json::Map::new();
+            json.insert("AssetId".into(), serde_json::json!(asset));
+            json.insert("IsLayered".into(), serde_json::json!(true));
+            json.insert("__type".into(), serde_json::json!(kind));
+            if let Some(order) = entry.get::<Option<f64>>("Order")? {
+                json.insert("Order".into(), serde_json::json!(order as i64));
+            }
+            if let Some(puff) = entry.get::<Option<f64>>("Puffiness")? {
+                json.insert("Puffiness".into(), serde_json::json!(puff));
+            }
+            layered.push(serde_json::Value::Object(json));
+        } else {
+            rigid.push((kind, asset));
+        }
+    }
+    world::set_engine_property(ctx, id, "__RoveLayeredAccessories", serde_json::Value::Array(layered), None)?;
+    if include_rigid {
+        for (property, kind) in RIGID_ACCESSORY_SLOTS {
+            let ids: Vec<String> = rigid.iter().filter(|(k, _)| k == kind).map(|(_, a)| a.to_string()).collect();
+            world::set_property(lua, ctx, id, property, serde_json::json!(ids.join(",")))?;
+        }
+    }
+    Ok(mlua::MultiValue::new())
 }
 
 #[cfg(test)]

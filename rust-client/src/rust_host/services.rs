@@ -6092,6 +6092,31 @@ method_wrapper!(
     "GetTeleportData"
 );
 method_wrapper!(ws_server_time_now, workspace_method, "GetServerTimeNow");
+/// `PlayerGui:SetTopbarTransparency(n)` / `GetTopbarTransparency()`: deprecated
+/// (the topbar has its own look now) but still callable; the value is kept,
+/// clamped to 0..1, and read back.
+fn playergui_set_topbar_transparency(_: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    let value = match args.front() {
+        Some(Value::Integer(n)) => *n as f64,
+        Some(Value::Number(n)) => *n,
+        None | Some(Value::Nil) => return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into())),
+        Some(_) => return Err(mlua::Error::RuntimeError("Unable to cast value to float".into())),
+    };
+    let value = if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.0 };
+    world::set_engine_property(ctx, id, "__RoveTopbarTransparency", json!(value), None)?;
+    Ok(MultiValue::new())
+}
+fn playergui_get_topbar_transparency(_: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> mlua::Result<MultiValue> {
+    let value = world::stored_property(ctx, id, "__RoveTopbarTransparency").and_then(|v| v.as_f64()).unwrap_or(0.5);
+    Ok(MultiValue::from_vec(vec![Value::Number(value)]))
+}
+
+/// `Workspace:GetPhysicsThrottling()`: the percentage of physics steps run.
+/// Rove never throttles physics, which reads 100 (Roblox, checked: an
+/// unthrottled place gives 100).
+fn ws_physics_throttling(_: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::Result<MultiValue> {
+    Ok(MultiValue::from_vec(vec![Value::Integer(100)]))
+}
 method_wrapper!(ws_real_physics_fps, workspace_method, "GetRealPhysicsFPS");
 method_wrapper!(ws_num_awake_parts, workspace_method, "GetNumAwakeParts");
 method_wrapper!(
@@ -9437,9 +9462,12 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         ("GetServerTimeNow", ws_server_time_now as world::Method),
         ("GetRealPhysicsFPS", ws_real_physics_fps),
         ("GetNumAwakeParts", ws_num_awake_parts),
+        ("GetPhysicsThrottling", ws_physics_throttling),
     ] {
         world::register_method(ctx, "Workspace", name, method);
     }
+    world::register_method(ctx, "PlayerGui", "SetTopbarTransparency", playergui_set_topbar_transparency);
+    world::register_method(ctx, "PlayerGui", "GetTopbarTransparency", playergui_get_topbar_transparency);
     for key in ["DistributedGameTime", "FallenPartsDestroyHeight"] {
         world::register_keyed_getter(ctx, key, workspace_property_getter);
         world::register_keyed_setter(ctx, key, workspace_property_setter);

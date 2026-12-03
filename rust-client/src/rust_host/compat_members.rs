@@ -756,6 +756,9 @@ pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
         ("UserInputService", "OnScreenKeyboardPosition" | "OnScreenKeyboardSize") => json!({"$vector2":[0,0]}),
         ("UserInputService", "UserHeadCFrame") => identity,
         ("PlayerGui", "SelectionImageObject") => Json::Null,
+        // A desktop window is landscape (inferred; not measurable on a server,
+        // which has no PlayerGui).
+        ("PlayerGui", "CurrentScreenOrientation") => json!({"$enum":{"type":"ScreenOrientation","name":"LandscapeLeft","value":0}}),
         ("LocalizationService", "RobloxLocaleId" | "SystemLocaleId") => json!("en-us"),
         // Measured on a Roblox server (no VR device): input is the head, follow cam on.
         ("VRService", "GuiInputUserCFrame") => json!({"$enum":{"type":"UserCFrame","name":"Head","value":0}}),
