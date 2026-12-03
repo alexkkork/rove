@@ -1072,7 +1072,7 @@ impl World {
                 None => projected
                     .as_ref()
                     .and_then(|p| p.name().ok())
-                    .unwrap_or_else(|| class_name.clone()),
+                    .unwrap_or_else(|| default_instance_name(&class_name).to_owned()),
             };
             let parent = match obj.get("parent") {
                 None | Some(Json::Null) => None,
@@ -6074,6 +6074,19 @@ pub(crate) fn expand_create_row(row: &mut Json) {
 mod constructor_catalog;
 fn constructor_class(class: &str) -> Option<&'static Json> {
     constructor_catalog::class(class)
+}
+
+/// The Name a new instance of `class` gets on Roblox ("Blur" for BlurEffect,
+/// "Event" for BindableEvent, else the class name). The server leaves Name out
+/// of a replicated instance whose Name is that default, so received instances
+/// must get it too (Work at a Pizza Place / Grow a Garden read
+/// `Lighting.Blur`, which Rove had named "BlurEffect").
+pub(crate) fn default_instance_name(class: &str) -> &str {
+    constructor_catalog::class(class)
+        .and_then(|description| description.get("name"))
+        .and_then(Json::as_str)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(class)
 }
 
 fn local_player_constructor() -> &'static Json {

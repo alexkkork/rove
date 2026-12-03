@@ -200,13 +200,15 @@ impl ProjectedNode {
             ReadOnlyField::Missing => {}
         }
         if !self.node.has_property("Name") {
-            return Ok(Cow::Borrowed(self.class_name()));
+            // The server omits Name when it is the class's default ("Blur"
+            // for BlurEffect), which is not always the class name.
+            return Ok(Cow::Borrowed(crate::rust_host::world::default_instance_name(self.class_name())));
         }
         if let Some(name) = self.node.property_cow_str("Name") {
             return Ok(name);
         }
         match self.node.property("Name") {
-            None => Ok(Cow::Borrowed(self.class_name())),
+            None => Ok(Cow::Borrowed(crate::rust_host::world::default_instance_name(self.class_name()))),
             Some(Value::String(name)) => Ok(Cow::Owned(name)),
             Some(Value::Object(value)) if value.len() == 1 && value.contains_key("$bytes_hex") => {
                 let hex = value["$bytes_hex"]
