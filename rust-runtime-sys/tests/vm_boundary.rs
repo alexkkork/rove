@@ -458,3 +458,95 @@ fn hookfunction_lua_target_preserves_proto_identity_arity_varargs_yields_and_gc(
     assert!(getarg_ok);
     Ok(())
 }
+
+#[test]
+fn newcclosure_omits_default_debug_name_and_validates_name_arg() -> Result<()> {
+    let lua = Lua::new();
+    unsafe {
+        lua.exec_raw::<()>((), |state| {
+            rove_vm_closures_install(state);
+        })?;
+    }
+    let debug_name_is_null = lua.create_function(|lua, func: rove_runtime_sys::mlua::Function| unsafe {
+        lua.exec_raw::<bool>((func,), |state| {
+            let mut ar: rove_runtime_sys::ffi::lua_Debug = std::mem::zeroed();
+            let ok = rove_runtime_sys::ffi::lua_getinfo(state, -1, c"n".as_ptr(), &mut ar);
+            rove_runtime_sys::ffi::lua_pop(state, 1);
+            rove_runtime_sys::ffi::lua_pushboolean(state, if ok != 0 && ar.name.is_null() { 1 } else { 0 });
+        })
+    })?;
+    lua.globals().set("debug_name_is_null", debug_name_is_null)?;
+    let ok: bool = lua
+        .load(
+            r#"
+            local unnamed = newcclosure(function(x)
+                return debug.info(2, "n"), x + 1
+            end)
+            assert(debug_name_is_null(unnamed) and debug.info(unnamed, "n") == "")
+            local active_n, val = unnamed(41)
+            assert(active_n == "" and val == 42)
+
+            local with_nil = newcclosure(function() return 1 end, nil)
+            assert(debug_name_is_null(with_nil) and debug.info(with_nil, "n") == "")
+
+            local with_empty = newcclosure(function()
+                return debug.info(2, "n")
+            end, "")
+            assert(debug_name_is_null(with_empty) and debug.info(with_empty, "n") == "")
+            assert(with_empty() == "")
+
+            local with_nul = newcclosure(function()
+                return debug.info(2, "n")
+            end, "\0")
+            assert(debug_name_is_null(with_nul) and debug.info(with_nul, "n") == "")
+            assert(with_nul() == "")
+
+            local with_embedded_nul = newcclosure(function() return 1 end, "foo\0bar")
+            assert(not debug_name_is_null(with_embedded_nul) and debug.info(with_embedded_nul, "n") == "foo")
+
+            local named = newcclosure(function()
+                return debug.info(2, "n")
+            end, "custom_probe")
+            assert(not debug_name_is_null(named) and debug.info(named, "n") == "custom_probe")
+            assert(named() == "custom_probe")
+
+            local wrapped_named_c = newcclosure(tostring, "custom_tostring")
+            assert(wrapped_named_c ~= tostring and iscclosure(wrapped_named_c) and isnewcclosure(wrapped_named_c) and isexecutorclosure(wrapped_named_c))
+            assert(debug.info(wrapped_named_c, "n") == "custom_tostring")
+            assert(wrapped_named_c(123) == "123")
+
+            local sandbox = setmetatable({}, { __index = _G })
+            local co_c = coroutine.create(function()
+                setfenv(0, sandbox)
+                local w_sb = newcclosure(tostring, "sb_tostring")
+                assert(getfenv(w_sb) == sandbox and getfenv(w_sb) == getfenv(tostring))
+                return true
+            end)
+            local co_c_ok, co_c_res = coroutine.resume(co_c)
+            assert(co_c_ok and co_c_res)
+
+            local cloned_unnamed = clonefunction(unnamed)
+            local cloned_named = clonefunction(named)
+            assert(debug_name_is_null(cloned_unnamed) and debug.info(cloned_unnamed, "n") == "")
+            assert(debug.info(cloned_named, "n") == "custom_probe")
+
+            hookfunction(unnamed, function(x) return x * 2 end)
+            assert(debug_name_is_null(unnamed) and debug.info(unnamed, "n") == "" and unnamed(5) == 10)
+            restorefunction(unnamed)
+            local r_n, r_v = unnamed(5)
+            assert(debug_name_is_null(unnamed) and debug.info(unnamed, "n") == "" and r_n == "" and r_v == 6)
+
+            assert(newcclosure(print) == print and not isnewcclosure(print))
+            assert(newcclosure(print, nil) == print and newcclosure(print, "") == print and newcclosure(print, "\0") == print)
+            assert(not pcall(newcclosure, function() end, 123))
+            assert(not pcall(newcclosure, function() end, {}))
+            assert(not pcall(newcclosure, function() end, true))
+            assert(not pcall(newcclosure, print, 123))
+            return true
+        "#,
+        )
+        .eval()?;
+    assert!(ok);
+    Ok(())
+}
+

@@ -1671,3 +1671,82 @@ fn setnamecallmethod_redirects_restores_across_nested_namecalls_chains_and_gc() 
         .expect("setnamecallmethod redirect, nested save/restore, chaining, and GC safety");
     assert!(ok);
 }
+
+#[test]
+fn newcclosure_defaults_to_empty_debug_name_and_preserves_custom_name() {
+    let lua = runtime();
+    let info_name_is_none = lua
+        .create_function(|_, func: mlua::Function| Ok(func.info().name.is_none()))
+        .unwrap();
+    lua.globals()
+        .set("info_name_is_none", info_name_is_none)
+        .unwrap();
+    let ok: bool = lua
+        .load(
+            r#"
+            local unnamed = newcclosure(function()
+                return debug.info(2, "n"), debug.getinfo(2).name, getcallstack()[2].name
+            end)
+            assert(info_name_is_none(unnamed) and debug.info(unnamed, "n") == "" and debug.getinfo(unnamed).name == "")
+            local active_info_n, active_getinfo_n, active_stack_n = unnamed()
+            assert(active_info_n == "" and active_getinfo_n == "" and active_stack_n == "anonymous")
+
+            local with_nil = newcclosure(function() return 1 end, nil)
+            assert(info_name_is_none(with_nil) and debug.info(with_nil, "n") == "" and debug.getinfo(with_nil).name == "")
+
+            local with_empty = newcclosure(function()
+                return getcallstack()[2].name
+            end, "")
+            assert(info_name_is_none(with_empty) and debug.info(with_empty, "n") == "" and debug.getinfo(with_empty).name == "")
+            assert(with_empty() == "anonymous")
+
+            local with_nul = newcclosure(function()
+                return getcallstack()[2].name
+            end, "\0")
+            assert(info_name_is_none(with_nul) and debug.info(with_nul, "n") == "" and debug.getinfo(with_nul).name == "")
+            assert(with_nul() == "anonymous")
+
+            local with_embedded_nul = newcclosure(function() return 1 end, "foo\0bar")
+            assert(not info_name_is_none(with_embedded_nul) and debug.info(with_embedded_nul, "n") == "foo")
+
+            local named = newcclosure(function()
+                return debug.info(2, "n"), debug.getinfo(2).name
+            end, "custom_c")
+            assert(not info_name_is_none(named) and debug.info(named, "n") == "custom_c")
+            assert(debug.getinfo(named).name == "custom_c")
+            local cn1, cn2 = named()
+            assert(cn1 == "custom_c" and cn2 == "custom_c")
+
+            local wrapped_named_c = newcclosure(tostring, "custom_tostring")
+            assert(wrapped_named_c ~= tostring and iscclosure(wrapped_named_c) and isnewcclosure(wrapped_named_c) and isexecutorclosure(wrapped_named_c))
+            assert(debug.info(wrapped_named_c, "n") == "custom_tostring" and debug.getinfo(wrapped_named_c).name == "custom_tostring")
+            assert(wrapped_named_c(456) == "456")
+
+            local cloned = clonefunction(unnamed)
+            assert(info_name_is_none(cloned) and debug.info(cloned, "n") == "" and debug.getinfo(cloned).name == "")
+            local cloned_named = clonefunction(named)
+            assert(debug.info(cloned_named, "n") == "custom_c" and debug.getinfo(cloned_named).name == "custom_c")
+
+            local prev = hookfunction(unnamed, function() return "hooked" end)
+            assert(info_name_is_none(unnamed) and debug.info(unnamed, "n") == "" and debug.getinfo(unnamed).name == "")
+            assert(unnamed() == "hooked")
+            assert(info_name_is_none(prev) and debug.info(prev, "n") == "")
+            restorefunction(unnamed)
+            assert(info_name_is_none(unnamed) and debug.info(unnamed, "n") == "")
+            local rn1, rn2, rn3 = unnamed()
+            assert(rn1 == "" and rn2 == "" and rn3 == "anonymous")
+
+            assert(newcclosure(print) == print and not isnewcclosure(print))
+            assert(newcclosure(print, nil) == print and newcclosure(print, "") == print and newcclosure(print, "\0") == print)
+            assert(not pcall(newcclosure, function() end, 123))
+            assert(not pcall(newcclosure, function() end, {}))
+            assert(not pcall(newcclosure, function() end, false))
+            assert(not pcall(newcclosure, print, 123))
+            return true
+        "#,
+        )
+        .eval()
+        .expect("newcclosure debug_name default empty, custom name, and non-string rejection");
+    assert!(ok);
+}
+

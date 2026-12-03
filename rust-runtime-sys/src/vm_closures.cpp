@@ -315,21 +315,48 @@ int isfunctionhooked(lua_State* L) {
     return 1;
 }
 
+bool has_debug_name(lua_State* L, int index) {
+    if (lua_isnoneornil(L, index)) return false;
+    luaL_checktype(L, index, LUA_TSTRING);
+    const TString* ts = tsvalue(luaA_toobject(L, index));
+    return ts->len != 0 && getstr(ts)[0] != '\0';
+}
+
+TString* intern_debug_name(lua_State* L, int index) {
+    // Call only after luaC_checkGC + luaC_threadbarrier (or lua_pushcclosurek)
+    // so a truncated TString cannot be collected before attachment.
+    TString* ts = tsvalue(luaA_toobject(L, index));
+    const char* raw = getstr(ts);
+    const size_t c_len = std::strlen(raw);
+    return c_len == ts->len ? ts : luaS_newlstr(L, raw, c_len);
+}
+
 int newcclosure(lua_State* L) {
     luaL_checktype(L, 1, LUA_TFUNCTION);
-    const char* debug_name = luaL_optstring(L, 2, "newcclosure");
-    if (lua_iscfunction(L, 1)) {
+    const bool has_name = has_debug_name(L, 2);
+    if (!has_name && lua_iscfunction(L, 1)) {
         lua_pushvalue(L, 1);
         return 1;
     }
-    lua_pushcclosurek(L, call_wrapped, debug_name, 0, wrapped_continuation);
+    lua_pushcclosurek(L, call_wrapped, nullptr, 0, wrapped_continuation);
+    Closure* cl = clvalue(luaA_toobject(L, -1));
+    if (has_name) {
+        TString* debug_name = intern_debug_name(L, 2);
+        cl->c.debugname = debug_name;
+        luaC_objbarrier(L, cl, debug_name);
+    }
     registry_table(L, kWrapped);
     lua_pushvalue(L, -2);
     lua_pushvalue(L, 1);
     lua_rawset(L, -3);
     lua_pop(L, 1);
-    lua_getfenv(L, 1);
-    lua_setfenv(L, -2);
+    if (lua_iscfunction(L, 1)) {
+        cl->env = L->gt;
+        luaC_objbarrier(L, cl, cl->env);
+    } else {
+        lua_getfenv(L, 1);
+        lua_setfenv(L, -2);
+    }
     rove_vm_closures_mark(L, -1);
     return 1;
 }
