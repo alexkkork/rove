@@ -44,6 +44,13 @@ fn is_descendant_of(world: &World, id: &str, ancestor: &str) -> bool {
     false
 }
 
+fn script_runs_on_client(node: &world::Node) -> bool {
+    let run_context = world::node_property(node, "RunContext");
+    run_context.as_ref().and_then(|value| {
+        value.as_i64().or_else(|| value.get("$enum")?.get("value")?.as_i64())
+    }) == Some(2)
+}
+
 fn enumerate(lua: &Lua, ctx: &WorldRef, mode: u8) -> mlua::Result<Table> {
     let matched: Vec<String> = {
         let world = ctx.borrow();
@@ -64,9 +71,15 @@ fn enumerate(lua: &Lua, ctx: &WorldRef, mode: u8) -> mlua::Result<Table> {
                 match mode {
                     1 => world.nodes.live_parent(id).is_none(),
                     2 => {
-                        let is_script = world.nodes.class_name(id).is_some_and(|class| {
-                            matches!(class, "ModuleScript" | "LocalScript" | "Script")
-                        });
+                        // A client never runs server Scripts, so only Scripts
+                        // with RunContext Client are listed among its scripts.
+                        let is_script = match world.nodes.class_name(id) {
+                            Some("ModuleScript" | "LocalScript") => true,
+                            Some("Script") => {
+                                world.nodes.with_node(id, script_runs_on_client) == Some(true)
+                            }
+                            _ => false,
+                        };
                         if !is_script {
                             return false;
                         }

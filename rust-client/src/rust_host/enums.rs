@@ -834,6 +834,47 @@ pub(crate) fn api_property_type(class: &str, key: &str) -> Option<(&'static str,
         .copied()
 }
 
+/// The parameters (name, type name) of event `event` declared directly on `class`, as
+/// the API dump lists them.
+pub(crate) fn api_event_parameters(class: &str, event: &str) -> Option<&'static [(String, String)]> {
+    type Events = std::collections::HashMap<(String, String), Vec<(String, String)>>;
+    static EVENTS: OnceLock<Events> = OnceLock::new();
+    EVENTS
+        .get_or_init(|| {
+            let mut map: Events = Default::default();
+            let Ok(text) = std::fs::read_to_string(
+                crate::runtime_sources::data_root().join("vendor/roblox-player-scripts-745/API-Dump.json"),
+            ) else {
+                return map;
+            };
+            let Ok(dump) = serde_json::from_str::<Json>(&text) else { return map };
+            for class in dump["Classes"].as_array().into_iter().flatten() {
+                let Some(class_name) = class["Name"].as_str() else { continue };
+                for member in class["Members"].as_array().into_iter().flatten() {
+                    if member["MemberType"] != "Event" {
+                        continue;
+                    }
+                    let Some(name) = member["Name"].as_str() else { continue };
+                    let parameters = member["Parameters"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|parameter| {
+                            (
+                                parameter["Name"].as_str().unwrap_or_default().to_owned(),
+                                parameter.pointer("/Type/Name").and_then(Json::as_str).unwrap_or_default().to_owned(),
+                            )
+                        })
+                        .collect();
+                    map.insert((class_name.to_owned(), name.to_owned()), parameters);
+                }
+            }
+            map
+        })
+        .get(&(class.to_owned(), event.to_owned()))
+        .map(Vec::as_slice)
+}
+
 /// Whether the API dump has been loaded (checks above are meaningful).
 pub(crate) fn api_known() -> bool {
     api_declares("Instance", "Name")

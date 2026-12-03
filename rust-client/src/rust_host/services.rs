@@ -8359,6 +8359,23 @@ fn load_workspace_collision_groups(ctx: &WorldRef) -> Option<Vec<PhysicsCollisio
     None
 }
 
+/// Workspace's collision groups in the binary form a place file stores
+/// (`CollisionGroupData`): version 1, a count, then per group its id, mask width 4, the
+/// mask (little-endian) and its length-prefixed name. Only Default when none are known.
+pub(super) fn collision_group_data(ctx: &WorldRef) -> Vec<u8> {
+    let rows = load_workspace_collision_groups(ctx).unwrap_or_else(|| {
+        vec![PhysicsCollisionGroupRow { id: 0, mask: u32::MAX, name: "Default".into() }]
+    });
+    let mut out = vec![1, rows.len() as u8];
+    for row in rows {
+        out.extend_from_slice(&[row.id, 4]);
+        out.extend_from_slice(&row.mask.to_le_bytes());
+        out.push(row.name.len() as u8);
+        out.extend_from_slice(row.name.as_bytes());
+    }
+    out
+}
+
 fn sync_workspace_collision_groups(ctx: &WorldRef, rows: &[PhysicsCollisionGroupRow]) {
     let ws_info = {
         let world = ctx.borrow();

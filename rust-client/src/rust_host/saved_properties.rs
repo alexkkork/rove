@@ -172,6 +172,15 @@ fn class_is(ctx: &WorldRef, id: &str, class: &str) -> bool {
     world::is_a(ctx, id, class)
 }
 
+/// The name scripts use for the property this instance stores as `key` (`Size` for
+/// `size`), when the two are one value.
+pub(super) fn script_name(ctx: &WorldRef, id: &str, key: &str) -> Option<&'static str> {
+    TWINS
+        .iter()
+        .find(|(class, stored, _)| *stored == key && class_is(ctx, id, class))
+        .map(|(_, _, public)| *public)
+}
+
 /// The value of a stored-name property, when this module is what knows it. `None` leaves
 /// the read to the ordinary property path.
 pub(super) fn read(
@@ -204,6 +213,13 @@ pub(super) fn read(
                 // Known to have none (no data at all), or never received: no attributes.
                 None => Some(Value::String(lua.create_string("")?)),
             })
+        }
+        // Workspace always has its collision groups (Default at least); a world that was
+        // never sent the stored blob builds it from the groups it knows.
+        "CollisionGroupData"
+            if class_is(ctx, id, "Workspace") && world::stored_property(ctx, id, key).is_none() =>
+        {
+            Ok(Some(Value::String(lua.create_string(super::services::collision_group_data(ctx))?)))
         }
         // A model's pivot is stored only once it has been set.
         "WorldPivotData" if class_is(ctx, id, "Model") => {

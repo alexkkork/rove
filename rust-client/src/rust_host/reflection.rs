@@ -159,6 +159,16 @@ impl Property {
         self.flags.contains('r')
     }
 
+    fn deprecated(&self) -> bool {
+        self.flags.contains('d')
+    }
+
+    /// A hidden property Studio loads from a file but never saves: it has a setter and
+    /// no getter (`Workspace.CollisionGroups`, `HopperBin.Command`).
+    pub(super) fn write_only(&self) -> bool {
+        !self.scriptable() && self.flags.contains('l') && !self.flags.contains('s')
+    }
+
     /// Never sent by a server, so every client holds Roblox's default for it.
     fn never_replicated(&self) -> bool {
         self.flags.contains('x')
@@ -240,6 +250,23 @@ pub(super) fn property(class_name: &str, key: &str) -> Option<(Class, Property)>
             .flatten();
     }
     None
+}
+
+/// The current property a deprecated lower-case alias reads and writes: `archivable` is
+/// `Archivable`, `className` is `ClassName`, `Fire.size` is `Fire.Size`, `formFactor` is
+/// `FormFactor`. Both are declared in `class_name`'s lineage.
+pub(super) fn deprecated_alias_of(class_name: &str, key: &str) -> Option<&'static str> {
+    if !key.starts_with(|c: char| c.is_ascii_lowercase()) {
+        return None;
+    }
+    let (_, alias) = property(class_name, key)?;
+    if !alias.deprecated() || !alias.scriptable() {
+        return None;
+    }
+    let upper = format!("{}{}", key[..1].to_ascii_uppercase(), &key[1..]);
+    property(class_name, &upper)
+        .filter(|(_, current)| current.scriptable())
+        .map(|(_, current)| current.name)
 }
 
 /// The capability Roblox names when a thread may not read or write a property of this
@@ -934,6 +961,10 @@ pub(super) fn member_fallback(
         return Err(original);
     };
     if !declared.scriptable() {
+        // setscriptable opened it on this instance: it reads as gethiddenproperty does.
+        if super::instance_helpers::made_scriptable(lua, ctx, id, key) {
+            return super::instance_helpers::opened_property_value(lua, ctx, id, key);
+        }
         return Err(original);
     }
     if declared.type_name == "SecurityCapabilities" {

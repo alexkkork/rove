@@ -133,6 +133,50 @@ fn hidden_property_and_scriptability_helpers_use_real_values_and_instance_scoped
 }
 
 #[test]
+fn hidden_property_flags_and_aliases_follow_roblox_api_description() {
+    let (lua, _world) = setup();
+    super::enums::install(&lua).unwrap();
+    super::numeric::install(&lua).unwrap();
+    // Hidden = the API marks the property not scriptable; stored names and deprecated
+    // aliases read and write the property scripts use (Myriad's reflection tests).
+    let result: bool = lua
+        .load(
+            r#"
+        local part = Instance.new('Part')
+        part.Archivable = false
+        local status, status_hidden = gethiddenproperty(part, 'PropertyStatusStudio')
+        assert(status == Enum.PropertyStatus.Ok and status_hidden == true)
+        local archivable, archivable_hidden = gethiddenproperty(part, 'archivable')
+        assert(archivable == false and archivable_hidden == false)
+        local class_name, class_hidden = gethiddenproperty(part, 'className')
+        assert(class_name == 'Part' and class_hidden == false)
+        assert(sethiddenproperty(part, 'shape', Enum.PartType.Ball) == true)
+        local shape, shape_hidden = gethiddenproperty(part, 'shape')
+        assert(shape == Enum.PartType.Ball and shape_hidden == true and part.Shape == Enum.PartType.Ball)
+        assert(sethiddenproperty(part, 'size', Vector3.new(3.25, 7.5, 0.5)) == true)
+        local size, size_hidden = gethiddenproperty(part, 'size')
+        assert(size == part.Size and size_hidden == true and part.Size == Vector3.new(3.25, 7.5, 0.5))
+        assert(not pcall(sethiddenproperty, Instance.new('TrussPart'), 'shape', Enum.PartType.Ball))
+        local fire = Instance.new('Fire')
+        fire.Size = 11
+        local fire_size, fire_hidden = gethiddenproperty(fire, 'size')
+        assert(fire_size == 11 and fire_hidden == false)
+        local ok, err = pcall(gethiddenproperty, Instance.new('HopperBin'), 'Command')
+        assert(not ok and string.find(tostring(err), "can't get value", 1, true))
+        assert(not pcall(function() return part.MaterialVariantSerialized end))
+        assert(setscriptable(part, 'MaterialVariantSerialized', true) == false)
+        assert(part.MaterialVariantSerialized == '')
+        setscriptable(part, 'MaterialVariantSerialized', false)
+        assert(not pcall(function() return part.MaterialVariantSerialized end))
+        return true
+    "#,
+        )
+        .eval()
+        .unwrap();
+    assert!(result);
+}
+
+#[test]
 fn form_factor_raw_scriptability_uses_the_pinned_part_constructor_default() {
     let (lua, _world) = setup();
     // This focused setup installs individual helpers rather than the full

@@ -4065,6 +4065,28 @@ fn install_executor_input(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         globals.set(name, func)?;
     }
 
+    // keyclick (alias keytap): a press and its release, as keypress then keyrelease.
+    for name in ["keyclick", "keytap"] {
+        let weak = Rc::downgrade(ctx);
+        let func = lua.create_function(move |lua, key: Value| {
+            let ctx = weak
+                .upgrade()
+                .ok_or_else(|| mlua::Error::RuntimeError("world has been released".into()))?;
+            let key_name = resolve_virtual_key_name(lua, key)?;
+            let held = state(lua)?.borrow().contacts.contains_key(&format!("key:{key_name}"));
+            for phase in ["begin", "end"] {
+                if phase == "begin" && held {
+                    continue;
+                }
+                let event = json!({"phase":phase,"input_type":"Keyboard","key_code":key_name});
+                virtual_action(lua, &ctx, &json!({"events":[event]}))?;
+            }
+            Ok(())
+        })?;
+        super::closures::mark_executor_closure(lua, &func)?;
+        globals.set(name, func)?;
+    }
+
     let is_key_down = lua.create_function(|lua, key: Value| {
         let key_name = resolve_virtual_key_name(lua, key)?;
         let identity = format!("key:{key_name}");

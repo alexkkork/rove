@@ -248,6 +248,21 @@ pub(crate) unsafe fn init_userdata_metatable(
 
                 // Generate `__index`
                 protect_lua!(state, 5, 1, fn(state) ffi::lua_call(state, 4, 1))?;
+
+                // Rove: Instance's __index is one native function, like
+                // Roblox's (scripts locate it on an error's stack).
+                check_stack(state, 2)?;
+                rawget_field(state, metatable, "__type")?;
+                let mut len = 0usize;
+                let name = ffi::lua_tolstring(state, -1, &mut len);
+                let instance = !name.is_null() && std::slice::from_raw_parts(name as *const u8, len) == b"Instance";
+                ffi::lua_pop(state, 1);
+                if instance {
+                    unsafe extern "C-unwind" {
+                        fn rove_vm_wrap_instance_index(state: *mut ffi::lua_State);
+                    }
+                    protect_lua!(state, 1, 1, fn(state) rove_vm_wrap_instance_index(state))?;
+                }
             }
             _ => mlua_panic!("improper `__index` type: {}", index_type),
         }

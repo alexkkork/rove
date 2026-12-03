@@ -715,13 +715,15 @@ fn signal_and_replication_globals_are_executor_closures_and_excluded_from_getren
         "class_parents": {"TextButton": "GuiButton", "GuiButton": "GuiObject"},
         "class_event_signatures": {
             "GuiButton": {"MouseButton1Click": []},
-            "TextButton": {"MouseWheelForward": [10, 10], "Corrupt": [999]}
+            "TextButton": {"MouseWheelForward": [10, 10], "Corrupt": [999]},
+            "Part": {"Touched": [28], "ChildAdded": [28]}
         },
         "services": {"Workspace": "ws"},
         "nodes": [
             {"id": "game", "class_name": "DataModel", "name": "game", "server_owned": true},
             {"id": "ws", "class_name": "Workspace", "name": "Workspace", "parent": "game", "server_owned": true},
-            {"id": "btn", "class_name": "TextButton", "name": "Button", "parent": "ws", "server_owned": true, "properties": {}}
+            {"id": "btn", "class_name": "TextButton", "name": "Button", "parent": "ws", "server_owned": true, "properties": {}},
+            {"id": "plate", "class_name": "Part", "name": "Baseplate", "parent": "ws", "server_owned": true, "properties": {}}
         ]
     });
     let lua = Lua::new();
@@ -773,6 +775,10 @@ fn signal_and_replication_globals_are_executor_closures_and_excluded_from_getren
         assert(cansignalreplicate(workspace.Button.Changed) == false)
         assert(cansignalreplicate(workspace.Button:GetPropertyChangedSignal("Name")) == false)
         assert(cansignalreplicate(workspace.Button.Corrupt) == false)
+        -- In the schema but not in the Roblox client's event filter (Myriad
+        -- expects false for Baseplate.Touched).
+        assert(cansignalreplicate(workspace.Baseplate.Touched) == false)
+        assert(cansignalreplicate(workspace.Baseplate.ChildAdded) == false)
 
         local local_btn = Instance.new("TextButton", workspace)
         assert(cansignalreplicate(local_btn.MouseWheelForward) == false)

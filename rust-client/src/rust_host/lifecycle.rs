@@ -470,6 +470,10 @@ fn engine_debug_table(lua: &Lua, source: Table) -> Result<Table> {
 fn engine_environment(lua: &Lua) -> Result<Table> {
     let globals = lua.globals();
     let engine = lua.create_table()?;
+    // The values the engine table shares with the executor globals: executor
+    // code keeps reading those names from the engine table (see
+    // source_helpers::executor_job_environment).
+    let shared = lua.create_table()?;
     for pair in globals.pairs::<Value, Value>() {
         let (key, value) = pair?;
         let Some(name) = key.as_string().and_then(|s| s.to_str().ok()) else {
@@ -484,8 +488,11 @@ fn engine_environment(lua: &Lua) -> Result<Table> {
             }
         } else {
             engine.raw_set(key.clone(), value.clone())?;
+            shared.raw_set(key.clone(), value.clone())?;
         }
     }
+    lua.set_named_registry_value("rove.engine_globals", engine.clone())?;
+    lua.set_named_registry_value("rove.engine_shared", shared)?;
     // Roblox gives game scripts a shared `_G` table separate from the engine
     // globals table and from the executor's `_G`.
     engine.raw_set("_G", lua.create_table()?)?;

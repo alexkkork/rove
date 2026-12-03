@@ -44,10 +44,15 @@ fn supported_hashes_and_sha256_hmac_match_known_vectors() {
         "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
     );
     assert_eq!(
-        lua.load("return crypt.hmac('The quick brown fox jumps over the lazy dog','key','sha256')")
+        lua.load("return crypt.hmac('key','The quick brown fox jumps over the lazy dog','sha256')")
             .eval::<String>()
             .unwrap(),
-        "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+        // crypt.hmac(key, data, algorithm) answers base64 (Myriad's reference vector).
+        "97yD9DBThCSxMpjmqm+xQ+9NWaFJRhdZl0edvC0aPNg="
+    );
+    assert_eq!(
+        lua.load("return crypt.hmac('secret_key','MYRIAD','sha256')").eval::<String>().unwrap(),
+        "FaDPiTSLlbxRP5rKvomt0dzwl7zhszc46/QFPsZRGWY="
     );
 }
 
@@ -326,14 +331,15 @@ fn extended_digests_hmac_variants_and_all_executor_closure_markers_work() {
         assert(crypt.hash("abc") == crypt.hash("abc", "sha256"))
 
         -- RFC 4231 Test Case 2 for HMAC-SHA512 & HMAC-SHA384 + RFC 2202 HMAC-SHA1/MD5
-        assert(crypt.hmac("what do ya want for nothing?", "Jefe", "sha512") ==
-            "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737")
-        assert(crypt.hmac("what do ya want for nothing?", "Jefe", "SHA384") ==
-            "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649")
-        assert(crypt.hmac("what do ya want for nothing?", "Jefe", "sha1") ==
-            "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79")
-        assert(crypt.hmac("what do ya want for nothing?", "Jefe") ==
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+        -- crypt.hmac(key, data, algorithm) answers base64, as Myriad (UNC) expects.
+        assert(crypt.hmac("Jefe", "what do ya want for nothing?", "sha512") ==
+            "Fkt6e/z4GeLjlfvnO1bgo4e9ZCIugx/WECcM1+olBVSXWL91wFqZSm0DT2X48Ob9yuqxo01Ka0tjbgcKOLznNw==")
+        assert(crypt.hmac("Jefe", "what do ya want for nothing?", "SHA384") ==
+            "r0XS43ZIQDFhf3jStYprG5x+9GT1oBtH5C7Dc2MiRF6OIkDKXmnix4syOez6shZJ")
+        assert(crypt.hmac("Jefe", "what do ya want for nothing?", "sha1") ==
+            "7/zfauXrL6LSdBbV8YTfnCWafHk=")
+        assert(crypt.hmac("Jefe", "what do ya want for nothing?") ==
+            "W9zBRr9gdU5qBCQmCJV1x1oAPwidJzmDnexYuWTsOEM=")
 
         local marked = {
             base64.encode, base64.decode, base64encode, base64_encode, base64decode, base64_decode,

@@ -111,7 +111,7 @@ fn upvalue_indices_are_one_based_and_out_of_range_is_explicit() {
             local captured = 5
             local f = function() return captured end
             local get_ok = pcall(getupvalue, f, 2)
-            local setup_ok = debug.setupvalue(f, 2, 8)
+            local setup_ok = pcall(debug.setupvalue, f, 2, 8)
             local zero_ok = pcall(debug.setupvalue, f, 0, 8)
             return not get_ok, setup_ok, not zero_ok
         "#,
@@ -119,7 +119,8 @@ fn upvalue_indices_are_one_based_and_out_of_range_is_explicit() {
         .eval()
         .expect("invalid upvalue paths return the documented outcome");
     assert!(get_fails, "missing getupvalue slot must raise an error");
-    assert!(!setup_result, "missing setupvalue slot must return false");
+    // Myriad (UNC): setting a missing slot errors, like reading one.
+    assert!(!setup_result, "missing setupvalue slot must raise an error");
     assert!(zero_fails, "upvalue slots are one-based");
 }
 

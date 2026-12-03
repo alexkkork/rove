@@ -34,7 +34,13 @@ fn declaring(ctx: &WorldRef, id: &str, key: &str) -> Option<&'static str> {
     CALLBACKS.iter().find(|(class, member)| *member == key && world::is_a(ctx, id, class)).map(|(class, _)| *class)
 }
 
-/// The value a script assigned (kept for engine code that may call it).
+/// Whether `key` is one of these callback members on this instance.
+pub(crate) fn is_member(ctx: &WorldRef, id: &str, key: &str) -> bool {
+    declaring(ctx, id, key).is_some()
+}
+
+/// The value a script assigned (kept for engine code that may call it, and
+/// returned by the executor's getcallbackvalue).
 pub(crate) fn assigned(lua: &Lua, id: &str, key: &str) -> mlua::Result<Value> {
     match lua.named_registry_value::<Option<mlua::Table>>(REGISTRY)? {
         Some(t) => t.raw_get(format!("{id}\0{key}")),

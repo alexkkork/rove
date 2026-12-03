@@ -94,7 +94,13 @@ pub(super) fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let get_hash = lua.create_function(move |lua, value: Value| {
         let ctx = weak.upgrade().ok_or_else(|| error("world has been released"))?;
         // The hash API intentionally uses the untouched session payload.
-        let code = bytes(lua, &ctx, value, false)?;
+        // A script with no bytecode has no hash: nil, like getscriptbytecode.
+        let code = match bytes(lua, &ctx, value, false) {
+            Err(mlua::Error::RuntimeError(message)) if message == "code_unavailable" => {
+                return Ok(Value::Nil);
+            }
+            result => result?,
+        };
         let string = lua.create_string(format!("{:x}", Sha384::digest(&code)))?;
         Ok(Value::String(string))
     })?;

@@ -52,6 +52,7 @@ pub mod render_steps;
 pub mod scheduler;
 pub mod script_threads;
 pub mod sequences;
+mod signal_lib;
 pub mod service_requests;
 pub mod services;
 mod material_service;
@@ -117,6 +118,7 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
     pathfinding::install(lua, ctx)?;
     service_requests::install(lua, ctx)?;
     source_helpers::install(lua, ctx)?;
+    signal_lib::install(lua)?;
     decompile_binding::install(lua, ctx)?;
     host_io_bindings::install(lua, ctx)?;
     remotes::install(lua, ctx)?;

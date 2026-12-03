@@ -137,6 +137,79 @@ fn property_is_known(ctx: &WorldRef, id: &str, class: &str, key: &str) -> bool {
         || fallback_property_default(ctx, id, class, key).is_some()
         || schema_property_type(ctx, class, key).is_some()
         || has_value_less_reflected_descriptor(class, key)
+        || super::reflection::property(class, key).is_some()
+}
+
+/// Whether gethiddenproperty reports `key` as hidden: Roblox's API marks it not
+/// scriptable (`size`, `shape`, `DataModelPlaceVersion`), or Rove keeps it hidden.
+fn reported_hidden(ctx: &WorldRef, class: &str, key: &str) -> bool {
+    super::reflection::property(class, key).is_some_and(|(_, property)| !property.scriptable())
+        || is_reflected_hidden(class, key)
+        || schema_marks_hidden(ctx, class, key)
+}
+
+/// Values gethiddenproperty answers from Roblox's API description of the property rather
+/// than from a value held under its own name. `None` leaves the read to the other paths.
+fn described_hidden_value(
+    lua: &Lua,
+    ctx: &WorldRef,
+    instance: &Value,
+    class: &str,
+    key: &str,
+) -> mlua::Result<Option<Value>> {
+    let Some((_, property)) = super::reflection::property(class, key) else {
+        return Ok(None);
+    };
+    // Studio loads these from a file and never saves them: the property has no getter.
+    if property.write_only() {
+        return Err(mlua::Error::RuntimeError(format!(
+            "property '{key}' is write-only: can't get value"
+        )));
+    }
+    match key {
+        // Studio's per-property status display; a running game always reports Ok.
+        "PropertyStatusStudio" => {
+            return Ok(Some(Value::UserData(super::enums::enum_item(
+                lua,
+                "PropertyStatus",
+                "Ok",
+            )?)))
+        }
+        // The place version, stored on Workspace so that a saved place carries it.
+        "DataModelPlaceVersion" => {
+            let game = ctx.borrow().nodes.first_live_id_of_class("DataModel");
+            if let Some(game) = game {
+                if let Value::UserData(game) = world::instance(lua, ctx, &game)? {
+                    return Ok(Some(game.get::<Value>("PlaceVersion")?));
+                }
+            }
+            return Ok(None);
+        }
+        _ => {}
+    }
+    if let (Some(current), Value::UserData(userdata)) =
+        (super::reflection::deprecated_alias_of(class, key), instance)
+    {
+        return Ok(Some(userdata.get::<Value>(current)?));
+    }
+    Ok(None)
+}
+
+/// The value scripts read for a property `setscriptable` opened: what gethiddenproperty
+/// gives for it.
+pub(super) fn opened_property_value(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    key: &str,
+) -> mlua::Result<Value> {
+    let instance = world::instance(lua, ctx, id)?;
+    let values = hidden_get(
+        lua,
+        ctx,
+        MultiValue::from_vec(vec![instance, Value::String(lua.create_string(key)?)]),
+    )?;
+    Ok(values.into_iter().next().unwrap_or(Value::Nil))
 }
 
 fn scriptability_store(lua: &Lua) -> ScriptabilityStore {
@@ -165,9 +238,7 @@ fn scriptable(ctx: &WorldRef, id: &str, class: &str, key: &str, lua: &Lua) -> Op
         .borrow()
         .get(&key)
         .copied()
-        .or_else(|| {
-            Some(!is_reflected_hidden(class, &key.2) && !schema_marks_hidden(ctx, class, &key.2))
-        })
+        .or_else(|| Some(!reported_hidden(ctx, class, &key.2)))
 }
 
 /// Called from ordinary Instance reads and writes after method lookup. Hidden
@@ -224,6 +295,10 @@ fn hidden_get(lua: &Lua, ctx: &WorldRef, args: MultiValue) -> mlua::Result<Multi
         .map(ToOwned::to_owned)
         .unwrap_or_default();
     let key = canonical_hidden_property(&class, &raw_key);
+    if let Some(value) = described_hidden_value(lua, ctx, &instance, &class, &raw_key)? {
+        let hidden = reported_hidden(ctx, &class, &raw_key);
+        return Ok(MultiValue::from_vec(vec![value, Value::Boolean(hidden)]));
+    }
     // The name a place file stores a property by.
     if let Some(value) = super::saved_properties::read(lua, ctx, &instance, &id, &raw_key)? {
         return Ok(MultiValue::from_vec(vec![value, Value::Boolean(true)]));
@@ -240,8 +315,7 @@ fn hidden_get(lua: &Lua, ctx: &WorldRef, args: MultiValue) -> mlua::Result<Multi
             ))),
         };
     }
-    let hidden =
-        is_reflected_hidden(&class, &raw_key) || schema_marks_hidden(ctx, &class, &raw_key);
+    let hidden = reported_hidden(ctx, &class, &raw_key);
     let value = match world::get_property(ctx, &id, &key) {
         Ok(value) => {
             let value = super::reflection::declared(&ctx.borrow(), &id, &class, &key, value);
@@ -328,6 +402,14 @@ fn hidden_set(lua: &Lua, ctx: &WorldRef, args: MultiValue) -> mlua::Result<bool>
         )));
     }
     let value = value.expect("three argument property call");
+    // A stored name (`size`, `shape`) or deprecated alias (`archivable`) is the same value
+    // as the property scripts use: write that one, so both read back the new value.
+    let twin = super::saved_properties::script_name(ctx, &id, &raw_key)
+        .or_else(|| super::reflection::deprecated_alias_of(&class, &raw_key));
+    if let (Some(twin), Value::UserData(userdata)) = (twin, &instance) {
+        userdata.set(twin, value)?;
+        return Ok(reported_hidden(ctx, &class, &raw_key));
+    }
     let value = world::coerce_text_assignment(lua, &class, &key, value)?;
     let json = if world::is_a(ctx, &id, "Player")
         && matches!(key.as_str(), "SimulationRadius" | "MaximumSimulationRadius")
@@ -390,7 +472,7 @@ fn hidden_set(lua: &Lua, ctx: &WorldRef, args: MultiValue) -> mlua::Result<bool>
         super::values::to_json(lua, &value)?
     };
     world::set_property(lua, ctx, &id, &key, json)?;
-    Ok(is_reflected_hidden(&class, &raw_key) || schema_marks_hidden(ctx, &class, &raw_key))
+    Ok(reported_hidden(ctx, &class, &raw_key))
 }
 
 fn set_scriptability(lua: &Lua, ctx: &WorldRef, args: MultiValue) -> mlua::Result<Value> {
@@ -520,6 +602,11 @@ fn callback_setter(
 }
 
 fn callback_getter(lua: &Lua, ctx: &WorldRef, id: &str, property: &str) -> mlua::Result<Value> {
+    // Members Rove keeps no behaviour for (RemoteFunction.OnServerInvoke on a
+    // client, ProcessReceipt, ...) still hold what a script assigned.
+    if super::callback_members::is_member(ctx, id, property) {
+        return super::callback_members::assigned(lua, id, property);
+    }
     let property = callback_property(ctx, id, property)?;
     let callback = match property {
         "OnInvoke" => bindables::get_on_invoke(lua, ctx, id)?,

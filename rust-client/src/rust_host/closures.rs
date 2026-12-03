@@ -257,7 +257,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             if function.info().what == "C" {
                 return Err(err("interpreted Luau function required"));
             }
-            unsafe {
+            let found = unsafe {
                 lua.exec_raw::<bool>((function, value), |state| {
                     let first_arg = mlua::ffi::lua_gettop(state) - 1;
                     let found = !mlua::ffi::lua_setupvalue(state, first_arg, index).is_null();
@@ -265,8 +265,13 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     // Reset to the pre-argument top before returning the result.
                     mlua::ffi::lua_settop(state, first_arg - 1);
                     mlua::ffi::lua_pushboolean(state, if found { 1 } else { 0 });
-                })
+                })?
+            };
+            // Like debug.getupvalue: an index past the last upvalue is an error.
+            if !found {
+                return Err(err("upvalue index out of range"));
             }
+            Ok(true)
         })?;
     mark_executor_closure(lua, &setup_value)?;
     debug.set("setupvalue", setup_value.clone())?;

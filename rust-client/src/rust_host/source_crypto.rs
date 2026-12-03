@@ -528,13 +528,16 @@ fn install_crypt(
             },
         )?,
     )?;
+    // crypt.hmac(key, data, algorithm): the MAC in base64 (Myriad's
+    // reference: hmac('secret_key', 'MYRIAD', 'sha256') is FaDPiTSL...GWY=).
+    let encode_for_hmac = encode.clone();
     let hmac_fn = set_crypt_fn(
         "hmac",
         lua.create_function(
-            |lua, (input, key, algorithm): (LuaString, LuaString, Option<String>)| {
+            move |lua, (key, input, algorithm): (LuaString, LuaString, Option<String>)| {
                 let algo = algorithm.as_deref().unwrap_or("sha256");
                 let mac = hmac(algo, key.as_bytes().as_ref(), input.as_bytes().as_ref())?;
-                lua.create_string(hex(&mac))
+                encode_for_hmac.call::<LuaString>(lua.create_string(mac)?)
             },
         )?,
     )?;
@@ -618,6 +621,27 @@ fn install_crypt(
             encode_for_bytes.call::<LuaString>(lua.create_string(raw)?)
         })?,
     )?;
+    // crypt.random(size): size random bytes.
+    set_crypt_fn(
+        "random",
+        lua.create_function(|lua, size: Value| {
+            let size = match size {
+                Value::Integer(n) => n as f64,
+                Value::Number(n) => n,
+                _ => return Err(error("invalid argument #1 to 'random' (number expected)")),
+            };
+            if !(0.0..=MAX_RANDOM_BYTES as f64).contains(&size) {
+                return Err(error("invalid argument #1 to 'random' (size must be 0..131072)"));
+            }
+            lua.create_string(secure_bytes(size as usize)?)
+        })?,
+    )?;
+    // lz4compress / lz4decompress are installed as globals just before.
+    for name in ["lz4compress", "lz4decompress"] {
+        if let Ok(func) = globals.get::<Function>(name) {
+            crypt.set(name, func)?;
+        }
+    }
     let encode_for_key = encode.clone();
     set_crypt_fn(
         "generatekey",

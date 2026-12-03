@@ -1045,6 +1045,10 @@ reentry:
                     }
                     else
                     {
+                        // Rove: like Roblox's datatypes, whose __namecall is native, a
+                        // method call on any userdata leaves its name for getnamecallmethod.
+                        if (ttisuserdata(rb) || ttisvector(rb))
+                            L->namecall = tsvalue(kv);
                         // slow-path: handles non-table __index
                         setobj2s(L, ra + 1, rb);
                         VM_PROTECT(luaV_gettable(L, rb, kv, ra));

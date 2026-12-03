@@ -1,5 +1,5 @@
 //! Submit only received, schema-typed client-to-server signal events.
-use super::{remotes, signals, world::WorldRef};
+use super::{remotes, signals, world::{self, WorldRef}};
 use mlua::{Lua, MultiValue, Value};
 use serde_json::{json, Number, Value as Json};
 use std::{collections::HashSet, rc::Rc};
@@ -10,6 +10,247 @@ const MAX_QUEUE_BYTES: usize = 256 * 1024;
 
 fn error(message: impl Into<String>) -> mlua::Error {
     mlua::Error::RuntimeError(message.into())
+}
+
+/// The Roblox client's replicated-event filter (class, event, mode), read from
+/// the static table the client builds at startup (RobloxPlayer, Nov 2026).
+/// Events missing here never replicate, whatever the network schema lists
+/// (BasePart.Touched, Instance.ChildAdded, ...). Mode 0 entries only travel
+/// server to client and mode 8 entries are Studio collaboration traffic; the
+/// other modes (1, 2, 4, 5, 6) are events a client may send.
+const EVENT_FILTER: &[(&str, &str, u8)] = &[
+    ("RemoteEvent", "OnServerEvent", 1),
+    ("UnreliableRemoteEvent", "OnServerEvent", 1),
+    ("RemoteEvent", "OnRemoteServerEvent", 1),
+    ("UnreliableRemoteEvent", "OnRemoteServerEvent", 1),
+    ("MarketplaceService", "PromptProductPurchaseFinished", 1),
+    ("MarketplaceService", "PromptPurchaseFinished", 1),
+    ("MarketplaceService", "PromptPremiumPurchaseFinished", 1),
+    ("MarketplaceService", "PromptSubscriptionPurchaseFinished", 1),
+    ("MarketplaceService", "MockConfirmUserSubscriptionPurchase", 1),
+    ("MarketplaceService", "ConfirmUserSubscriptionPurchase", 1),
+    ("MarketplaceService", "PromptBundlePurchaseFinished", 1),
+    ("MarketplaceService", "ConfirmPlayerMembership", 1),
+    ("MarketplaceService", "MockPurchasePremium", 1),
+    ("MarketplaceService", "PromptThirdPartyPurchaseRequested", 0),
+    ("MarketplaceService", "PromptNativePurchaseRequested", 0),
+    ("MarketplaceService", "PromptNativePurchaseRequestedWithLocalPlayer", 0),
+    ("MarketplaceService", "ServerPurchaseVerification", 1),
+    ("MarketplaceService", "PromptPurchaseRequested", 0),
+    ("MarketplaceService", "PromptProductPurchaseRequested", 0),
+    ("MarketplaceService", "PromptGamePassPurchaseRequested", 0),
+    ("MarketplaceService", "PromptBundlePurchaseRequested", 0),
+    ("MarketplaceService", "ClientPurchaseSuccess", 1),
+    ("MarketplaceService", "PromptGamePassPurchaseFinished", 1),
+    ("MarketplaceService", "UserSubscriptionStatusChanged", 1),
+    ("MarketplaceService", "GamePassFreeTrialRedeemed", 1),
+    ("MarketplaceService", "PromptRobloxSubscriptionPurchaseFinished", 1),
+    ("MarketplaceService", "RobuxTransferCompleted", 1),
+    ("MarketplaceService", "ConfirmPlayerHasRobloxSubscription", 1),
+    ("MarketplaceService", "MockPurchaseRobloxSubscription", 1),
+    ("MarketplaceService", "RefreshBulkPurchaseRequested", 1),
+    ("MarketplaceService", "PromptBulkPurchaseFinished", 1),
+    ("RuntimeContentService", "RuntimeContentQuery", 1),
+    ("RuntimeContentService", "RuntimeContentShare", 8),
+    ("MarketplaceService", "PrepareCollectiblesPurchaseRequested", 1),
+    ("MarketplaceService", "PromptCollectibleBundlePurchaseRequested", 1),
+    ("CommerceService", "PromptCommerceProductPurchaseFinished", 1),
+    ("CommerceService", "FetchReceipt", 1),
+    ("Tool", "Activated", 1),
+    ("Tool", "Deactivated", 1),
+    ("Player", "SimulationRadiusChanged", 5),
+    ("Player", "PlayerExperienceSettingsLocaleSetFromLua", 5),
+    ("Player", "PlayerChatTranslationSettingsLocaleSetFromLua", 5),
+    ("MarketplaceService", "LuaDialogCallbackSignal", 1),
+    ("Players", "RequestCloudEditKick", 8),
+    ("Players", "RequestCloudEditShutdown", 8),
+    ("TeamCreatePublishService", "TeamCreatePlaceUploadRequest", 8),
+    ("Players", "TeamCreateServerMessage", 8),
+    ("Players", "CloudEditApplyEditsMessage", 8),
+    ("CollaboratorsService", "CollaboratorIdleUpdate", 8),
+    ("CollaboratorsService", "CollaboratorStatusUpdateRequestedSignal", 8),
+    ("CollaboratorsService", "ServerMultiGetCanCollaborateRequested", 8),
+    ("AnnotationsService", "AnnotationAdded", 8),
+    ("AnnotationsService", "ServerLoadAnnotations", 8),
+    ("AnnotationsService", "ServerLoadAnnotationReplies", 8),
+    ("AnnotationsService", "ServerLoadResolvedAnnotations", 8),
+    ("AnnotationsService", "AnnotationResolved", 8),
+    ("AnnotationsService", "AnnotationDeleted", 8),
+    ("AnnotationsService", "AnnotationEdited", 8),
+    ("FileSyncReplicationService", "UpdateSyncInstances", 8),
+    ("LiveScriptingService", "BeginEdit", 8),
+    ("LiveScriptingService", "EndEdit", 8),
+    ("LiveScriptingService", "SendOperation", 8),
+    ("LiveScriptingService", "SendAtomicOperation", 8),
+    ("LiveScriptingService", "LiveEditingClientConfiguration", 8),
+    ("LiveScriptingService", "BeginEditWithUri", 8),
+    ("LiveScriptingService", "SendAtomicOperationWithUri", 8),
+    ("RemoteCommandService", "CommandSentFromStudio", 8),
+    ("RemoteCommandService", "OneshotCommandSentFromStudio", 8),
+    ("RemoteCommandService", "UpdateSentFromStudio", 8),
+    ("RemoteCommandService", "StopSentFromStudio", 8),
+    ("ScriptScannerService", "RequestKnownScriptGuids", 8),
+    ("ScriptScannerService", "RequestMoveSuspiciousScripts", 8),
+    ("ActivityHistoryEventService", "WriteActivityHistoryEventFromStudio", 8),
+    ("RemoteCursorService", "RequestAllRemoteCursorPositionForScript", 8),
+    ("RemoteCursorService", "UpdateClientRemoteCursorPosition", 8),
+    ("RemoteCursorService", "RequestAllRemoteCursorPositionForScriptWithUri", 8),
+    ("RemoteCursorService", "UpdateClientRemoteCursorPositionWithUri", 8),
+    ("VersionControlService", "ScriptStartEdit", 8),
+    ("VersionControlService", "ScriptStopEdit", 8),
+    ("VersionControlService", "RequestAllEditorsSignal", 8),
+    ("VersionControlService", "ScriptBatchCommit", 8),
+    ("AvatarSettings", "DiscardRequested", 8),
+    ("AvatarSettings", "RefreshPluginState", 8),
+    ("Platform", "RemoteDestroyMotor6D", 0),
+    ("Platform", "RemoteCreateMotor6D", 0),
+    ("SkateboardPlatform", "RemoteDestroyMotor6D", 0),
+    ("SkateboardPlatform", "RemoteCreateMotor6D", 0),
+    ("Seat", "RemoteDestroySeatWeld", 0),
+    ("Seat", "RemoteCreateSeatWeld", 0),
+    ("VehicleSeat", "RemoteDestroySeatWeld", 0),
+    ("VehicleSeat", "RemoteCreateSeatWeld", 0),
+    ("Humanoid", "ServerEquipTool", 2),
+    ("Humanoid", "ServerBreakJoints", 2),
+    ("Humanoid", "ServerResetCharacter", 2),
+    ("Humanoid", "ApplyDescriptionFinished", 2),
+    ("Animator", "OnCombinedUpdate", 4),
+    ("Animator", "StreamSyncRequest", 4),
+    ("Animator", "OnStreamingUpdated2", 4),
+    ("Animator", "OnGraphParameterUpdate", 4),
+    ("ClickDetector", "MouseActionReplicated", 1),
+    ("DragDetector", "DragStartReplicate", 1),
+    ("DragDetector", "DragContinueReplicate", 1),
+    ("DragDetector", "DragEndReplicate", 1),
+    ("ProximityPrompt", "TriggeredActionReplicated", 1),
+    ("ProximityPrompt", "TriggerEndedActionReplicated", 1),
+    ("ProximityPrompt", "ButtonHoldBeganActionReplicated", 1),
+    ("ProximityPrompt", "ButtonHoldEndedActionReplicated", 1),
+    ("TestService", "ServerCollectConditionalResult", 1),
+    ("TeleportService", "TeleportInitFailedInternal", 1),
+    ("TeleportService", "TeleportInProgress", 1),
+    ("AvatarCreationService", "RequestAvatarModel", 1),
+    ("AvatarCreationService", "RequestAvatarPreviewUrl", 1),
+    ("AvatarCreationService", "ReplicateAvatarGenerationImageIdWithErrorType", 1),
+    ("AvatarEditorService", "NotifyBustAvatarFetchCache", 1),
+    ("GenerationService", "RequestGenerationReplication", 1),
+    ("ExperienceAuthService", "ScopeCheckResult", 1),
+    ("Player", "Kill", 1),
+    ("LogService", "RequestScriptExecutionSignal", 1),
+    ("LogService", "RequestServerOutputSignal", 1),
+    ("LogService", "RequestServerHttpResultSignal", 1),
+    ("LogService", "RequestHttpResultApprovedSignal", 1),
+    ("LogService", "RequestSettingsChange", 1),
+    ("RemoteFunction", "RemoteOnInvokeServer", 1),
+    ("RemoteFunction", "RemoteOnInvokeClient", 0),
+    ("RemoteFunction", "RemoteOnInvokeSuccess", 1),
+    ("RemoteFunction", "RemoteOnInvokeError", 1),
+    ("Sound", "TimePositionUpdatedFromClient", 6),
+    ("Sound", "PlayingUpdatedFromClient", 6),
+    ("Sound", "playbackActionSync", 6),
+    ("SoundService", "RequestSttPlatformToken", 1),
+    ("Chat", "ServerToClientUnderOver13FilteredResponseSignal", 0),
+    ("Chat", "ClientToServerReportUnfilteredSignal", 1),
+    ("Chat", "ClientToServerFilterMessageSignalV2", 1),
+    ("TextChatService", "ClientToServerUniverseChatMessageSignalV1", 1),
+    ("TextChatService", "ClientToServerUniverseChatMessageSignalV2", 1),
+    ("TextChatService", "ClientToServerChatableUserCountRequestSignal", 1),
+    ("TextChatService", "ClientToServerChatIsLoadedSignal", 1),
+    ("Chat", "ReconcileCommunicationAccessSignal", 1),
+    ("Chat", "ModerationModeEnabledChanged", 1),
+    ("TextChatService", "OnUserChatSettingUpdateServer", 1),
+    ("TextChatService", "ServerToClientMessageReplicateSignal", 0),
+    ("TextChatService", "ClientToServerMessageReplicateSignalV2", 1),
+    ("TextChatService", "ClientToServerMessageReplicateSignalV3", 1),
+    ("TextChatService", "ClientToServerMessageReplicateSignalV4", 1),
+    ("FeatureRestrictionManager", "RefreshFeatureRestrictions", 1),
+    ("FriendService", "RemoteFriendStatusSignal", 1),
+    ("FriendService", "RemoteFriendEventSignal", 1),
+    ("HopperBin", "ReplicatedSelected", 1),
+    ("BasePart", "NetworkOwnerChanged", 0),
+    ("Player", "RemoteFriendRequestSignal", 1),
+    ("Player", "SetShutdownMessage", 1),
+    ("Player", "ScriptSecurityError", 1),
+    ("Player", "RemoteInsert", 1),
+    ("Player", "StatsAvailable", 1),
+    ("Player", "CloudEditSelectionChanged", 8),
+    ("Player", "OnTeleportInternal", 1),
+    ("Player", "OverrideStreamRadii", 8),
+    ("LocalizationService", "TextScraperClientMessageWithPlayerSignal", 1),
+    ("SocialService", "GameInvitePromptClosed", 1),
+    ("Players", "PromptGameServerReportEnrichment", 1),
+    ("Players", "PromptReportServerEnrichmentAndScan", 1),
+    ("Players", "PromptGameServerTargetedChatReportEnrichment", 1),
+    ("Players", "PromptGameServerAvatarReportEnrichment", 1),
+    ("ArcHandles", "MouseEnter", 1),
+    ("ArcHandles", "MouseLeave", 1),
+    ("ArcHandles", "MouseDrag", 1),
+    ("ArcHandles", "MouseButton1Down", 1),
+    ("ArcHandles", "MouseButton1Up", 1),
+    ("GuiObject", "MouseEnter", 1),
+    ("GuiObject", "MouseLeave", 1),
+    ("GuiObject", "MouseMoved", 1),
+    ("GuiObject", "MouseWheelForward", 1),
+    ("GuiObject", "MouseWheelBackward", 1),
+    ("GuiObject", "DragStopped", 1),
+    ("GuiObject", "DragBegin", 1),
+    ("GuiButton", "MouseButton1Click", 1),
+    ("GuiButton", "MouseButton2Click", 1),
+    ("GuiButton", "MouseButton1Down", 1),
+    ("GuiButton", "MouseButton1Up", 1),
+    ("GuiButton", "MouseButton2Down", 1),
+    ("GuiButton", "MouseButton2Up", 1),
+    ("Handles", "MouseEnter", 1),
+    ("Handles", "MouseLeave", 1),
+    ("Handles", "MouseDrag", 1),
+    ("Handles", "MouseButton1Down", 1),
+    ("Handles", "MouseButton1Up", 1),
+    ("AdGui", "AdEvent", 1),
+    ("AdService", "rewardedVideoAdResultClientToServer", 1),
+    ("AdService", "CampaignEligibilityResponseSuccessSignalFromClient", 1),
+    ("AdService", "CampaignEligibilityResponseFailureSignalFromClient", 1),
+    ("VoiceChatService", "VoiceChatPlayerMuteStateChangedClientToServer", 1),
+    ("AvatarChatService", "RefreshClientFeatures", 1),
+    ("VoiceChatService", "VoiceChatClientVoiceCapability", 1),
+    ("VoiceChatService", "ClientRetryJoin", 1),
+    ("VoiceChatService", "VoiceChatClientVoiceCapabilityWithConfig", 1),
+    ("VoiceChatService", "ClientRetryJoinWithConfig", 1),
+    ("VoiceChatService", "ClientStreamSwitchAck", 1),
+    ("VoiceChatService", "UpdateTurnAuthInfoRequest", 1),
+    ("VoiceChatService", "ACSCleanup", 1),
+    ("VoiceChatService", "PublishingHandshakeInitiated", 1),
+    ("VoiceChatService", "RelayCandidatesGathered", 1),
+    ("VoiceChatService", "SubscriptionHandshakeAcked", 1),
+    ("VoiceChatService", "PublishStateChange", 1),
+    ("VoiceChatService", "SubscribeStateChange", 1),
+    ("VoiceChatService", "SubscriptionFeedStarted", 1),
+    ("VoiceChatService", "SubscriberAudioQualitySample", 1),
+    ("AssetService", "AudioMetadataRequest", 1),
+    ("PlayerHydrationService", "PlayerHydration", 1),
+    ("ScriptProfilerService", "SetProfilingState", 1),
+    ("ScriptProfilerService", "RequestData", 1),
+    ("ScriptProfilerService", "OnNewData", 1),
+    ("HeapProfilerService", "OnNewData", 1),
+    ("HeapProfilerService", "RequestData", 1),
+    ("CaptureService", "RequestCaptureAndMetadataSignature", 1),
+    ("SocialService", "PlayerPartyDataChanged", 1),
+    ("SocialService", "ShareSheetClosed", 1),
+    ("Player", "RequestStreamingPin", 1),
+    ("Player", "RequestStreamingPinByUniqueId", 1),
+    ("Player", "NotifyStreamingUnpinned", 1),
+    ("Player", "UnpinStreaming", 8),
+    ("Player", "SendCameraFrustum", 5),
+    ("Player", "SendMaxClientBandwidthBps", 1),
+    ("Player", "NotifyAgeCheckPassedReplicated", 1),
+    ("VideoService", "PlaybackReport", 1),
+    ("PlatformLibraries", "RemoteRequireRequest", 1),
+    ("LodDataService", "RequestTranscoderStatusTracking", 1),
+];
+
+fn client_may_send(ctx: &WorldRef, id: &str, event: &str) -> bool {
+    EVENT_FILTER.iter().any(|(class, name, mode)| {
+        *name == event && !matches!(mode, 0 | 8) && world::is_a(ctx, id, class)
+    })
 }
 
 fn validate_signature_slice<'a>(
@@ -256,7 +497,7 @@ pub(super) fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             .ok_or_else(|| error("signal world has been released"))?;
         let signal = args.pop_front().unwrap_or(Value::Nil);
         let (id, event) = signals::replicated_key(lua, &ctx, &signal)?;
-        if signals::is_instance_closed(lua, &ctx, &id) {
+        if signals::is_instance_closed(lua, &ctx, &id) || !client_may_send(&ctx, &id, &event) {
             return Ok(false);
         }
         let world = ctx.borrow();
@@ -270,8 +511,87 @@ pub(super) fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     })?;
     super::closures::mark_executor_closure(lua, &can_replicate)?;
     globals.set("cansignalreplicate", can_replicate)?;
+
+    // getsignalarguments(signal) lists the type of each argument the signal passes;
+    // getsignalargumentsinfo(signal) the same as {Name, Type} tables. Both read the API
+    // description of the event, nearest declaring class first.
+    for (name, with_names) in [("getsignalarguments", false), ("getsignalargumentsinfo", true)] {
+        let weak = Rc::downgrade(ctx);
+        let arguments = lua.create_function(move |lua, mut args: MultiValue| {
+            let ctx = weak
+                .upgrade()
+                .ok_or_else(|| error("signal world has been released"))?;
+            let signal = args.pop_front().unwrap_or(Value::Nil);
+            let (id, event) = signals::replicated_key(lua, &ctx, &signal)?;
+            let class = ctx.borrow().nodes.class_name(&id).unwrap_or_default().to_owned();
+            let parameters = super::world::class_chain(&class)
+                .iter()
+                .find_map(|ancestor| super::enums::api_event_parameters(ancestor, &event))
+                .unwrap_or_default();
+            let list = lua.create_table_with_capacity(parameters.len(), 0)?;
+            for (parameter, type_name) in parameters {
+                if with_names {
+                    let entry = lua.create_table_with_capacity(0, 2)?;
+                    entry.set("Name", parameter.as_str())?;
+                    entry.set("Type", type_name.as_str())?;
+                    list.raw_push(entry)?;
+                } else {
+                    list.raw_push(type_name.as_str())?;
+                }
+            }
+            Ok(list)
+        })?;
+        super::closures::mark_executor_closure(lua, &arguments)?;
+        globals.set(name, arguments)?;
+    }
+
+    // getsignalwhitelist() lists the events a client may replicate to the server, as
+    // {Event, Parent} with Parent the declaring class: those the server's schema gives a
+    // replication signature, and the engine's own client-to-server events.
+    let weak = Rc::downgrade(ctx);
+    let whitelist = lua.create_function(move |lua, ()| {
+        let ctx = weak
+            .upgrade()
+            .ok_or_else(|| error("signal world has been released"))?;
+        let mut entries: std::collections::BTreeSet<(String, String)> = CLIENT_REPLICATED_EVENTS
+            .iter()
+            .map(|(class, event)| ((*class).to_owned(), (*event).to_owned()))
+            .collect();
+        if let Some(classes) = ctx.borrow().snapshot["class_event_signatures"].as_object() {
+            for (class, events) in classes {
+                for event in events.as_object().into_iter().flat_map(|events| events.keys()) {
+                    entries.insert((class.clone(), event.clone()));
+                }
+            }
+        }
+        let list = lua.create_table_with_capacity(entries.len(), 0)?;
+        for (class, event) in entries {
+            let entry = lua.create_table_with_capacity(0, 2)?;
+            entry.set("Event", event)?;
+            entry.set("Parent", class)?;
+            list.raw_push(entry)?;
+        }
+        Ok(list)
+    })?;
+    super::closures::mark_executor_closure(lua, &whitelist)?;
+    globals.set("getsignalwhitelist", whitelist)?;
     Ok(())
 }
+
+/// The engine's client-to-server events (Roblox's API dump: hidden events a client fires
+/// for the server, such as a prompt's trigger).
+const CLIENT_REPLICATED_EVENTS: &[(&str, &str)] = &[
+    ("ClickDetector", "MouseActionReplicated"),
+    ("DragDetector", "DragContinueReplicate"),
+    ("DragDetector", "DragEndReplicate"),
+    ("DragDetector", "DragStartReplicate"),
+    ("DragDetector", "RestartPhysicalDragReplicate"),
+    ("HopperBin", "ReplicatedSelected"),
+    ("ProximityPrompt", "ButtonHoldBeganActionReplicated"),
+    ("ProximityPrompt", "ButtonHoldEndedActionReplicated"),
+    ("ProximityPrompt", "TriggerEndedActionReplicated"),
+    ("ProximityPrompt", "TriggeredActionReplicated"),
+];
 
 #[cfg(test)]
 mod tests {
@@ -405,7 +725,10 @@ mod tests {
         lua.load(
             r#"
             assert(cansignalreplicate(game.Button.MouseWheelForward) == true)
-            assert(cansignalreplicate(game.Button.Activated) == true)
+            -- Activated has a schema signature but is not in the Roblox
+            -- client's event filter (RobloxPlayer, Nov 2026), so it never
+            -- replicates.
+            assert(cansignalreplicate(game.Button.Activated) == false)
             assert(cansignalreplicate(game.Button.MouseButton1Click) == false)
             assert(cansignalreplicate(game.Button.InvalidKind) == false)
             assert(cansignalreplicate(game.Button.TooManyArgs) == false)

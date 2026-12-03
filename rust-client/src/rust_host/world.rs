@@ -7192,10 +7192,14 @@ impl UserData for InstanceHandle {
                         name.as_bytes().len()
                     )))
                 }
-                Value::String(name) if name.as_bytes().len() > 100 => {
-                    String::from_utf8_lossy(&name.as_bytes()[..100]).into_owned()
+                // Roblox (checked on a server) keeps the bytes up to the first NUL, and
+                // takes bytes that are no UTF-8 (`string.char(200, 255)`) without
+                // complaint. Rove's names are text, so those bytes read back as U+FFFD.
+                Value::String(name) => {
+                    let bytes = name.as_bytes();
+                    let end = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
+                    String::from_utf8_lossy(&bytes[..end.min(100)]).into_owned()
                 }
-                Value::String(name) => name.to_str()?.to_owned(),
                 other => {
                     return Err(mlua::Error::RuntimeError(format!(
                         "Unable to assign property Name. string expected, got {}",
@@ -7495,6 +7499,13 @@ impl UserData for InstanceHandle {
                     Ok(Value::Function(f))
                 }
                 IndexStep::Workspace(id) | IndexStep::Child(id) => instance(lua, &ctx, &id),
+                IndexStep::ClientService(key) if locked_service_hidden(lua, key) => {
+                    super::source_helpers::engine_warning_with_stack(
+                        lua,
+                        &format!("Current thread doesn't have permissions to access child {key} of class DataModel"),
+                    )?;
+                    Ok(Value::Nil)
+                }
                 IndexStep::ClientService(key) => ensure_client_service(lua, &ctx, key),
                 IndexStep::Signal(key) => super::signals::signal(lua, &ctx, &this.id, key),
                 IndexStep::PropertyJson(json) => value_from_json(lua, &ctx, &json),
@@ -9441,6 +9452,9 @@ fn get_service_member(lua: &Lua, this: &InstanceHandle, name: String) -> mlua::R
     if !receiver_is_game {
         return Err(not_service_provider(lua, &ctx, &this.id, "GetService"));
     }
+    if locked_service_hidden(lua, &name) {
+        return Ok(Value::Nil);
+    }
     if let Some(id) = mapped {
         if !ctx.borrow().nodes.contains_key(&id) {
             return Err(mlua::Error::RuntimeError(
@@ -9464,6 +9478,14 @@ fn get_service_member(lua: &Lua, this: &InstanceHandle, name: String) -> mlua::R
     Err(mlua::Error::RuntimeError(format!(
         "service unavailable in snapshot: {name}"
     )))
+}
+
+/// Roblox (checked on a server): the engine's locked services are out of reach of a
+/// thread without the Plugin capability (game scripts, identity 0 and 2).
+/// `GetService`/`FindService` give nil, and `game.CoreGui` gives nil with the warning
+/// "Current thread doesn't have permissions to access child CoreGui of class DataModel".
+fn locked_service_hidden(lua: &Lua, name: &str) -> bool {
+    matches!(name, "CoreGui" | "CorePackages") && !super::scheduler::has_capability(lua, "Plugin")
 }
 
 /// `FindService` on a service provider.
@@ -9506,6 +9528,9 @@ fn find_service_member(lua: &Lua, this: &InstanceHandle, name: String) -> mlua::
     }
     if !receiver_is_game {
         return Err(not_service_provider(lua, &ctx, &this.id, "FindService"));
+    }
+    if locked_service_hidden(lua, &name) {
+        return Ok(Value::Nil);
     }
     let id = mapped.or(local_id);
     match id {

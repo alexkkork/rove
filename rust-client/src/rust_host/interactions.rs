@@ -394,78 +394,53 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
     ] {
         world::register_keyed_getter(ctx, key, signal);
     }
+    // UNC (and Myriad, which checks it): fireproximityprompt triggers the prompt without
+    // pressing its button, so PromptButtonHoldBegan/Ended stay silent and HoldDuration is
+    // left alone. A prompt received from the server still waits out its hold before the
+    // trigger is sent, so the server never sees a hold shorter than the prompt asks for.
     let weak = Rc::downgrade(ctx);
-    let begin = lua.create_function(move |lua, (value, override_value): (Value, Option<Value>)| {
+    let begin = lua.create_function(move |_, (value, override_value, skip): (Value, Option<Value>, bool)| {
         let ctx = weak
             .upgrade()
             .ok_or_else(|| error("interaction world closed"))?;
-        let (id, _) = node(&ctx, &value, "ProximityPrompt")?;
-        let duration = prompt_duration(&ctx, &id, override_value)?;
-        if duration > 0.0 {
-            let (player, _) = player(lua, &ctx)?;
-            signals::fire(
-                lua,
-                &ctx,
-                &id,
-                "PromptButtonHoldBegan",
-                MultiValue::from_vec(vec![player.clone()]),
-            )?;
-            fire_prompt_service_signal(lua, &ctx, &id, "PromptButtonHoldBegan", player)?;
+        let (id, received) = node(&ctx, &value, "ProximityPrompt")?;
+        if skip || !received {
+            return match override_value {
+                None | Some(Value::Nil | Value::Boolean(_) | Value::Integer(_) | Value::Number(_)) => Ok(0.0),
+                Some(_) => Err(error("hold duration must be a number, boolean, or nil")),
+            };
         }
-        Ok(duration)
+        prompt_duration(&ctx, &id, override_value)
     })?;
     super::closures::mark_executor_closure(lua, &begin)?;
     let weak = Rc::downgrade(ctx);
-    let finish = lua.create_function(
-        move |lua, (value, duration, skipped): (Value, f64, Option<bool>)| {
-            let ctx = weak
-                .upgrade()
-                .ok_or_else(|| error("interaction world closed"))?;
-            let (id, received) = node(&ctx, &value, "ProximityPrompt")?;
-            let (player, encoded) = player(lua, &ctx)?;
-            let skipped = skipped.unwrap_or(false);
-            if duration > 0.0 && !skipped {
-                signals::fire(
-                    lua,
-                    &ctx,
-                    &id,
-                    "PromptButtonHoldEnded",
-                    MultiValue::from_vec(vec![player.clone()]),
-                )?;
-                fire_prompt_service_signal(lua, &ctx, &id, "PromptButtonHoldEnded", player.clone())?;
-            }
-            if received {
-                reflected(&ctx, &id, "TriggeredActionReplicated", vec![encoded])?;
-            }
-            signals::fire(
-                lua,
-                &ctx,
-                &id,
-                "Triggered",
-                MultiValue::from_vec(vec![player.clone()]),
-            )?;
-            fire_prompt_service_signal(lua, &ctx, &id, "PromptTriggered", player.clone())?;
-            if duration > 0.0 && skipped {
-                signals::fire(
-                    lua,
-                    &ctx,
-                    &id,
-                    "PromptButtonHoldEnded",
-                    MultiValue::from_vec(vec![player.clone()]),
-                )?;
-                fire_prompt_service_signal(lua, &ctx, &id, "PromptButtonHoldEnded", player.clone())?;
-            }
-            signals::fire(
-                lua,
-                &ctx,
-                &id,
-                "TriggerEnded",
-                MultiValue::from_vec(vec![player.clone()]),
-            )?;
-            fire_prompt_service_signal(lua, &ctx, &id, "PromptTriggerEnded", player)?;
-            Ok(())
-        },
-    )?;
+    let finish = lua.create_function(move |lua, value: Value| {
+        let ctx = weak
+            .upgrade()
+            .ok_or_else(|| error("interaction world closed"))?;
+        let (id, received) = node(&ctx, &value, "ProximityPrompt")?;
+        let (player, encoded) = player(lua, &ctx)?;
+        if received {
+            reflected(&ctx, &id, "TriggeredActionReplicated", vec![encoded])?;
+        }
+        signals::fire(
+            lua,
+            &ctx,
+            &id,
+            "Triggered",
+            MultiValue::from_vec(vec![player.clone()]),
+        )?;
+        fire_prompt_service_signal(lua, &ctx, &id, "PromptTriggered", player.clone())?;
+        signals::fire(
+            lua,
+            &ctx,
+            &id,
+            "TriggerEnded",
+            MultiValue::from_vec(vec![player.clone()]),
+        )?;
+        fire_prompt_service_signal(lua, &ctx, &id, "PromptTriggerEnded", player)?;
+        Ok(())
+    })?;
     super::closures::mark_executor_closure(lua, &finish)?;
     let wrapper: mlua::Function = lua
         .load(
@@ -476,12 +451,12 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
                     error('skip must be a boolean or nil', 2)
                 end
                 local skipHold = if skip ~= nil then skip else (holdDuration == true)
-                local duration = begin(prompt, holdDuration)
-                if duration > 0 and not skipHold then
+                local duration = begin(prompt, holdDuration, skipHold)
+                if duration > 0 then
                     if not coroutine.isyieldable() then error('fireproximityprompt hold requires a yieldable task', 2) end
                     task.wait(duration)
                 end
-                return finish(prompt, duration, skipHold)
+                return finish(prompt)
             end
         end
     "#,
@@ -530,8 +505,9 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
                     .ok_or_else(|| error("interaction world closed"))?;
                 let (a, a_received) = node(&ctx, &first, "BasePart")?;
                 let (b, b_received) = node(&ctx, &second, "BasePart")?;
+                // UNC: the toggle is 0 / false to begin a touch and 1 / true to end it.
                 let began = match state {
-                    Value::Boolean(v) => v,
+                    Value::Boolean(ended) => !ended,
                     Value::Integer(0) | Value::Number(0.) => true,
                     Value::Integer(1) | Value::Number(1.) => false,
                     _ => return Err(error("touch state must be 0, 1, or a boolean")),
@@ -642,12 +618,12 @@ mod tests {
 
             firetouchinterest(a, b, 0)
             firetouchinterest(a, b, 1)
-            firetouchinterest(a, b, true)
             firetouchinterest(a, b, false)
+            firetouchinterest(a, b, true)
             firetouchtransmitter(a, b, 0)
             firetouchtransmitter(a, b, 1)
-            firetouchtransmitter(a, b, true)
             firetouchtransmitter(a, b, false)
+            firetouchtransmitter(a, b, true)
 
             -- Same-part touch is a clean no-op
             firetouchtransmitter(a, a, 0)
@@ -701,8 +677,9 @@ mod tests {
                 table.insert(hold_log, "hold_ended")
             end)
 
-            -- Without skip, non-zero HoldDuration in non-yieldable thread errors after hold_began
-            assert(not pcall(function() fireproximityprompt(hold_prompt) end))
+            -- A local prompt triggers at once: no hold signals, no yield, HoldDuration untouched
+            fireproximityprompt(hold_prompt)
+            assert(hold_prompt.HoldDuration == 2.5)
         "#,
         )
         .exec()
@@ -713,6 +690,11 @@ mod tests {
                 .is_empty()
         );
 
+        let instant_events: String = lua
+            .load("return table.concat(hold_log, ',')")
+            .eval()
+            .unwrap();
+        assert_eq!(instant_events, "triggered");
         lua.load(
             r#"
             hold_log = {}
@@ -731,7 +713,7 @@ mod tests {
             .load("return table.concat(hold_log, ',')")
             .eval()
             .unwrap();
-        assert_eq!(skip3_events, "hold_began,triggered,hold_ended");
+        assert_eq!(skip3_events, "triggered");
 
         lua.load(
             r#"
@@ -763,7 +745,7 @@ mod tests {
             .load("return table.concat(hold_log, ','), table.concat(zero_log, ',')")
             .eval()
             .unwrap();
-        assert_eq!(skip2_events, "hold_began,triggered,hold_ended");
+        assert_eq!(skip2_events, "triggered");
         assert_eq!(zero_events, "triggered");
     }
 
@@ -854,7 +836,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             service_events,
-            "triggered:Instant:true,ended:Instant:true,hold_began:true:true,hold_ended:true:true,triggered:Hold:true,ended:Hold:true"
+            "triggered:Instant:true,ended:Instant:true,triggered:Hold:true,ended:Hold:true"
         );
         assert_eq!(prompt_events, "instant:true");
 
@@ -881,7 +863,7 @@ mod tests {
             .load("return #service_log, #prompt_log")
             .eval()
             .unwrap();
-        assert_eq!(service_count, 6);
+        assert_eq!(service_count, 4);
         assert_eq!(prompt_count, 2);
     }
 }

@@ -14,6 +14,9 @@ struct Bound {
     name: String,
     priority: i64,
     callback: Function,
+    /// The binding thread: each frame's callback runs with its identity and
+    /// script (a PlayerModule step is game code: checkcaller() is false).
+    creator: mlua::Thread,
 }
 
 #[derive(Default)]
@@ -103,6 +106,7 @@ fn bind(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<M
             name,
             priority,
             callback,
+            creator: lua.current_thread(),
         },
     );
     Ok(MultiValue::new())
@@ -149,22 +153,43 @@ pub(crate) fn replay(lua: &Lua, elapsed: f64) -> mlua::Result<()> {
         steps
             .items
             .values()
-            .map(|b| (b.priority, b.callback.clone()))
+            .map(|b| (b.priority, b.callback.clone(), b.creator.clone()))
             .collect::<Vec<_>>()
     };
-    for (priority, callback) in callbacks {
+    for (priority, callback, creator) in callbacks {
         let _ = priority;
-        scheduler::enqueue(
+        scheduler::enqueue_from(
             lua,
             callback,
             MultiValue::from_vec(vec![Value::Number(elapsed)]),
+            Some(&creator),
         )?;
     }
     Ok(())
 }
 
+/// `getrendersteppedlist()`: every bound render step in the order they run, each as
+/// `{Name, Priority, Function, Thread}`.
+fn rendered_list(lua: &Lua, _: ()) -> mlua::Result<mlua::Table> {
+    let steps = state(lua);
+    let steps = steps.borrow();
+    let list = lua.create_table_with_capacity(steps.items.len(), 0)?;
+    for bound in steps.items.values() {
+        let entry = lua.create_table_with_capacity(0, 4)?;
+        entry.set("Name", bound.name.as_str())?;
+        entry.set("Priority", bound.priority)?;
+        entry.set("Function", bound.callback.clone())?;
+        entry.set("Thread", bound.creator.clone())?;
+        list.raw_push(entry)?;
+    }
+    Ok(list)
+}
+
 pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     state(lua);
+    let list = lua.create_function(rendered_list)?;
+    super::closures::mark_executor_closure(lua, &list)?;
+    lua.globals().set("getrendersteppedlist", list)?;
     super::world::register_method(ctx, "RunService", "BindToRenderStep", bind);
     super::world::register_method(ctx, "RunService", "UnbindFromRenderStep", unbind);
     super::world::register_method(ctx, "RunService", "UnbindAllRenderSteps", unbind_all);

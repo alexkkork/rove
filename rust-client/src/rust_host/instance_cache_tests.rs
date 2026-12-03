@@ -16,7 +16,7 @@ fn fixture() -> (Lua, WorldRef) {
             {"id":"script","class_name":"LocalScript","name":"LocalScript","parent":"ws","properties":{}},
             {"id":"core","class_name":"CoreGui","name":"CoreGui","parent":"game","properties":{}},
             {"id":"core_script","class_name":"ModuleScript","name":"CoreModule","parent":"core","properties":{}},
-            {"id":"nil_script","class_name":"Script","name":"NilScript","parent":null,"properties":{}},
+            {"id":"nil_script","class_name":"Script","name":"NilScript","parent":null,"properties":{"RunContext":{"$enum":{"type":"RunContext","value":2}}}},
             {"id":"nil_part","class_name":"Folder","name":"NilFolder","parent":null,"properties":{}}
         ]
     });
@@ -120,6 +120,13 @@ fn enumeration_preserves_world_order_and_filters_nil_scripts_and_dead_nodes() {
     );
     assert_eq!(result.1, ["game", "NilScript", "NilFolder"]);
     assert_eq!(result.2, ["LocalScript", "NilScript"]);
+    // A client never runs server Scripts: only RunContext Client Scripts (the
+    // NilScript above) are listed, as Myriad's getscripts test expects.
+    let server_listed: bool = lua
+        .load("local s=Instance.new('Script') local t=getscripts() return table.find(t,s)~=nil")
+        .eval()
+        .unwrap();
+    assert!(!server_listed);
 
     let _: () = lua.load("part:Destroy()").eval().unwrap();
     let after_destroy: Vec<String> = lua

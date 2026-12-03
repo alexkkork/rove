@@ -3154,6 +3154,27 @@ fn lz4_decompress(input: &[u8]) -> mlua::Result<Vec<u8>> {
     }
 }
 
+/// Luau's luaO_chunkid: how a chunk name appears in messages.
+fn chunk_id(name: &str) -> String {
+    const IDSIZE: usize = 256;
+    let bytes = name.as_bytes();
+    match bytes.first() {
+        Some(b'=') if bytes.len() <= IDSIZE => name[1..].to_owned(),
+        Some(b'=') => String::from_utf8_lossy(&bytes[1..IDSIZE]).into_owned(),
+        Some(b'@') if bytes.len() <= IDSIZE => name[1..].to_owned(),
+        Some(b'@') => format!("...{}", String::from_utf8_lossy(&bytes[bytes.len() - (IDSIZE - 4)..])),
+        _ => {
+            let line = bytes.iter().position(|b| *b == b'\n' || *b == b'\r').unwrap_or(bytes.len());
+            let len = line.min(IDSIZE - "[string \"...\"]".len() - 1);
+            if len < bytes.len() {
+                format!("[string \"{}...\"]", String::from_utf8_lossy(&bytes[..len]))
+            } else {
+                format!("[string \"{name}\"]")
+            }
+        }
+    }
+}
+
 /// Installs source helpers whose effects are limited to this Lua VM and its
 /// local workspace. The `WorldRef` ties installation to the current session.
 pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
@@ -3233,10 +3254,15 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
                     super::closures::mark_executor_closure(lua, &function)?;
                     Ok(MultiValue::from_vec(vec![Value::Function(function)]))
                 }
-                Err(e) => Ok(MultiValue::from_vec(vec![
-                    Value::Nil,
-                    Value::String(lua.create_string(e.to_string())?),
-                ])),
+                Err(e) => {
+                    // A compile error reads like Luau's own load: chunk id,
+                    // then ":line: message" ("MYRIAD:1: Incomplete statement: ...").
+                    let message = match e {
+                        mlua::Error::SyntaxError { message, .. } => format!("{}:{message}", chunk_id(&name)),
+                        e => e.to_string(),
+                    };
+                    Ok(MultiValue::from_vec(vec![Value::Nil, Value::String(lua.create_string(message)?)]))
+                }
             }
         })?,
     )?;
@@ -3754,6 +3780,22 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
         )?,
     )?;
 
+    // File dialogs. A headless client has no one to pick a file, so every dialog is
+    // cancelled at once: nil, as when the user closes it.
+    for name in ["openfiledialog", "openfilesdialog", "openfolderdialog", "savefiledialog"] {
+        set_executor_global(
+            name,
+            lua.create_function(move |_, args: MultiValue| {
+                // savefiledialog(content, options); the others take only options.
+                let options = if name == "savefiledialog" { args.get(1) } else { args.front() };
+                match options {
+                    None | Some(Value::Nil | Value::Table(_)) => Ok(Value::Nil),
+                    Some(_) => Err(err(&format!("{name} options must be a table"))),
+                }
+            })?,
+        )?;
+    }
+
     // `saveinstance` / `saveplace` (.rbxlx / .rbxmx XML serializer) & `GetObjects`.
     let save_collect_world = Rc::downgrade(world);
     let collect_scripts_fn = lua.create_function(
@@ -3986,7 +4028,24 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
 pub(super) fn executor_job_environment(lua: &Lua) -> mlua::Result<Table> {
     let environment = lua.create_table()?;
     let metatable = lua.create_table()?;
-    metatable.set("__index", lua.globals())?;
+    // Globals the executor shares with the engine are read from the engine
+    // table (getrenv()), so assigning getrenv().warn changes warn here too.
+    let engine = lua.named_registry_value::<Option<Table>>("rove.engine_globals")?;
+    let shared = lua.named_registry_value::<Option<Table>>("rove.engine_shared")?;
+    match (engine, shared) {
+        (Some(engine), Some(shared)) => {
+            let index: Function = unsafe {
+                lua.exec_raw((lua.globals(), engine, shared), |state| {
+                    unsafe extern "C-unwind" {
+                        fn rove_vm_make_executor_env_index(state: *mut mlua::ffi::lua_State);
+                    }
+                    rove_vm_make_executor_env_index(state);
+                })?
+            };
+            metatable.set("__index", index)?;
+        }
+        _ => metatable.set("__index", lua.globals())?,
+    }
     environment.set_metatable(Some(metatable))?;
     // Safe like a Roblox script environment until getfenv/setfenv: builtins
     // are fastcalls and pcall is a fast protected call.

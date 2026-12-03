@@ -430,7 +430,7 @@ fn interaction_effects_require_received_signature_and_keep_local_signals() {
     assert_eq!(initialized["ok"], true, "{initialized}");
     let fired = command(
         &mut session,
-        json!({"op":"execute","source":"touches=0; prompt_events={}; workspace.Prompt.Triggered:Connect(function() table.insert(prompt_events,'triggered') end); workspace.Prompt.TriggerEnded:Connect(function() table.insert(prompt_events,'ended') end); workspace.A.Touched:Connect(function(other) assert(other==workspace.B); touches+=1 end); fireproximityprompt(workspace.Prompt); firetouchinterest(workspace.A,workspace.B,true)"}),
+        json!({"op":"execute","source":"touches=0; prompt_events={}; workspace.Prompt.Triggered:Connect(function() table.insert(prompt_events,'triggered') end); workspace.Prompt.TriggerEnded:Connect(function() table.insert(prompt_events,'ended') end); workspace.A.Touched:Connect(function(other) assert(other==workspace.B); touches+=1 end); fireproximityprompt(workspace.Prompt); firetouchinterest(workspace.A,workspace.B,false)"}),
     );
     assert_eq!(fired["ok"], true, "{fired}");
     assert_eq!(
@@ -518,7 +518,7 @@ fn fireclickdetector_fires_local_mouse_signals_without_parenting_the_detector() 
 }
 
 #[test]
-fn proximity_prompt_hold_emits_begin_wait_end_and_only_then_replicates_trigger() {
+fn proximity_prompt_hold_is_waited_out_before_the_trigger_replicates() {
     let mut snapshot = empty_snapshot("prompt-hold-fixture");
     snapshot["class_event_signatures"] = json!({"ProximityPrompt":{"TriggeredActionReplicated":[28]}});
     snapshot["nodes"].as_array_mut().unwrap().push(json!({
@@ -547,7 +547,8 @@ fn proximity_prompt_hold_emits_begin_wait_end_and_only_then_replicates_trigger()
         {"node":"prompt","event":"TriggeredActionReplicated","argument_types":[28],"arguments":[{"$ref":null}]}
     ]), "{completed}");
     let checked = command(&mut session, json!({"op":"execute","source":"assert(prompt_done); return table.concat(prompt_events, ',')"}));
-    assert_eq!(checked["values"], json!(["begin,hold-ended,triggered,ended"]), "{checked}");
+    // The hold is waited out without pressing the button: no hold signals.
+    assert_eq!(checked["values"], json!(["triggered,ended"]), "{checked}");
     assert_eq!(checked["remote_server_events"], json!([]), "the local signal result is not a server acknowledgement");
 }
 

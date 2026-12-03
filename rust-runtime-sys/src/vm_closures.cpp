@@ -8,6 +8,7 @@
 #include "lgc.h"
 #include "lstring.h"
 #include "lmem.h"
+#include "ltm.h"
 #include <Luau/Bytecode.h>
 #include <cstdint>
 #include <cstring>
@@ -22,6 +23,8 @@ extern "C" void rove_vm_wrap_builtin(lua_State* L, int index, const char* name);
 extern "C" void rove_vm_set_cname(lua_State* L, int index, const char* name);
 extern "C" void rove_vm_wrap_builtin_checked(lua_State* L, int index, int check, const char* name);
 extern "C" void rove_vm_make_register_then_yield(lua_State* L, int index, const char* name);
+
+extern "C" void rove_mark_host_frame(lua_State* L); // vendor/luau ldo.cpp
 
 namespace {
 char executor_prototype;
@@ -278,6 +281,19 @@ int restorefunction(lua_State* L) {
     return 0;
 }
 
+// isfunctionhooked(f): whether hookfunction (or hookmetamethod on a Lua
+// metamethod) replaced f and restorefunction has not undone it yet.
+int isfunctionhooked(lua_State* L) {
+    luaL_checktype(L, 1, LUA_TFUNCTION);
+    registry_table(L, kHooks);
+    lua_pushvalue(L, 1);
+    lua_rawget(L, -2);
+    const bool hooked = lua_isfunction(L, -1);
+    lua_pop(L, 2);
+    lua_pushboolean(L, hooked);
+    return 1;
+}
+
 int newcclosure(lua_State* L) {
     luaL_checktype(L, 1, LUA_TFUNCTION);
     const char* debug_name = luaL_optstring(L, 2, "newcclosure");
@@ -392,6 +408,17 @@ int hookmetamethod(lua_State* L) {
     }
     lua_pushvalue(L, 2);
     lua_rawget(L, -2);
+    // A Lua metamethod (a table's own __index function) is hooked in place,
+    // like hookfunction: the metatable keeps the same function and calling
+    // that function runs the hook. Native metamethods are swapped below.
+    if (lua_isLfunction(L, -1)) {
+        lua_pushcfunction(L, hookfunction, "hookfunction");
+        lua_insert(L, -2);
+        lua_pushvalue(L, 3);
+        lua_call(L, 2, 1);
+        if (was_readonly) lua_setreadonly(L, metatable, 1);
+        return 1;
+    }
     if (lua_isnil(L, -1) && lua_type(L, 1) == LUA_TUSERDATA &&
         std::strcmp(lua_tostring(L, 2), "__namecall") == 0) {
         lua_pop(L, 1);
@@ -415,6 +442,52 @@ int hookmetamethod(lua_State* L) {
     // same metatable invalidates those negative-cache bits after the raw write.
     lua_pushvalue(L, -2);
     lua_setmetatable(L, 1);
+    return 1;
+}
+
+// Instance __index: one native function, as on Roblox, around mlua's member
+// lookup helper (upvalue 1). A key that is not a string fails here, from
+// this frame: scripts find Roblox's __index as the C function at level 2 of
+// the error's stack.
+int instance_index(lua_State* L) {
+    lua_settop(L, 2);
+    const int type = lua_type(L, 2);
+    if (type == LUA_TNUMBER) {
+        lua_tostring(L, 2);  // game[1] looks up "1"
+    } else if (type != LUA_TSTRING) {
+        const char* name = type == LUA_TVECTOR ? "Vector3" : luaT_objtypename(L, luaA_toobject(L, 2));
+        luaL_error(L, "invalid argument #2 (string expected, got %s)", name);
+    }
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_insert(L, 1);
+    // Roblox's lookup is this one frame: the helper costs the script no
+    // extra C-call level, and may use the call-stack slack near the limit
+    // like any host frame (obfuscators probe both edges).
+    rove_mark_host_frame(L);
+    const bool neutral = L->nCcalls > 0;
+    if (neutral) L->nCcalls--;
+    lua_call(L, 2, 1);
+    if (neutral) L->nCcalls++;
+    return 1;
+}
+
+// Executor job environment __index (upvalues: executor globals, engine
+// globals, the engine values copied from the executor globals). A global the
+// executor still shares with the engine is read from the engine table, so
+// getrenv().warn = f changes warn for executor code too.
+int executor_env_index(lua_State* L) {
+    lua_settop(L, 2);
+    lua_pushvalue(L, 2);
+    lua_rawget(L, lua_upvalueindex(1));
+    if (lua_isnil(L, -1)) return 1;
+    lua_pushvalue(L, 2);
+    lua_rawget(L, lua_upvalueindex(3));
+    if (!lua_rawequal(L, -1, -2)) {
+        lua_pop(L, 1);
+        return 1;
+    }
+    lua_pushvalue(L, 2);
+    lua_gettable(L, lua_upvalueindex(2));
     return 1;
 }
 
@@ -706,7 +779,8 @@ extern "C" void rove_vm_closures_install(lua_State* L) {
              {"clonefunc", clonefunction}, {"newcclosure", newcclosure},
              {"isnewcclosure", isnewcclosure}, {"iscclosure", iscclosure},
              {"islclosure", islclosure}, {"isexecutorclosure", isexecutorclosure},
-             {"getnamecallmethod", getnamecallmethod}}) {
+             {"getnamecallmethod", getnamecallmethod}, {"restorefunc", restorefunction},
+             {"isfunctionhooked", isfunctionhooked}}) {
         lua_pushcfunction(L, item.second, item.first);
         rove_vm_closures_mark(L, -1);
         lua_setglobal(L, item.first);
@@ -936,7 +1010,12 @@ extern "C" int rove_vm_index_by_namecall(lua_State* L, const char* key, size_t k
         ci--;
     }
     for (;;) {
-        if (ci == L->base_ci || !ttisfunction(ci->func) || clvalue(ci->func)->isC) return 0;
+        if (ci == L->base_ci || !ttisfunction(ci->func)) return 0;
+        if (clvalue(ci->func)->isC) {
+            if (clvalue(ci->func)->c.f != instance_index) return 0;
+            ci--;  // Instance's native __index around the helper
+            continue;
+        }
         const Proto* p = clvalue(ci->func)->l.p;
         if (!p->source || std::strcmp(getstr(p->source), "=__mlua_index") != 0) break;
         ci--;
@@ -1068,4 +1147,16 @@ extern "C" int rove_resume_error(lua_State* co, const char** message, size_t* me
     *frames = resume_error.frames.data();
     *frames_len = resume_error.frames.size();
     return 1;
+}
+
+// Replaces the function on top (an Instance metatable's generated __index)
+// with the native instance_index around it.
+extern "C" void rove_vm_wrap_instance_index(lua_State* L) {
+    lua_pushcclosurek(L, instance_index, nullptr, 1, nullptr);
+}
+
+// Pops executor globals, engine globals and the shared-value table; pushes the
+// executor job environment's __index (executor_env_index).
+extern "C" void rove_vm_make_executor_env_index(lua_State* L) {
+    lua_pushcclosurek(L, executor_env_index, nullptr, 3, nullptr);
 }
