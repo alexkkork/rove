@@ -2092,25 +2092,21 @@ fn fire_animation_frames(
     lua: &Lua,
     ctx: &WorldRef,
     t: &TrackState,
-    clip: &Json,
+    clip: &animation_clip::Clip,
     from: f64,
     to: f64,
     forward: bool,
     include_start: bool,
     work: &mut usize,
 ) -> mlua::Result<()> {
-    let Some(frames) = clip.get("keyframes").and_then(Json::as_array) else {
-        return Ok(());
-    };
-    let ordered: Box<dyn Iterator<Item = &Json> + '_> = if forward {
+    let frames = clip.keyframes();
+    let ordered: Box<dyn Iterator<Item = &animation_clip::KeyframeMeta> + '_> = if forward {
         Box::new(frames.iter())
     } else {
         Box::new(frames.iter().rev())
     };
     for frame in ordered {
-        let Some(at) = frame.get("time").and_then(Json::as_f64) else {
-            continue;
-        };
+        let at = frame.time;
         let crossed = if forward {
             (at > from || (include_start && at == from)) && at <= to
         } else {
@@ -2123,7 +2119,7 @@ fn fire_animation_frames(
         if *work > 100_000 {
             return Err(err("animation timeline event budget exceeded"));
         }
-        if let Some(name) = frame.get("name").and_then(Json::as_str) {
+        if let Some(name) = frame.name.as_deref() {
             if name != "Keyframe" {
                 playback_event(
                     lua,
@@ -2134,8 +2130,8 @@ fn fire_animation_frames(
                 )?;
             }
         }
-        if let Some(markers) = frame.get("markers").and_then(Json::as_array) {
-            for marker in markers {
+        {
+            for marker in frame.markers() {
                 *work += 1;
                 if *work > 100_000 {
                     return Err(err("animation timeline event budget exceeded"));
@@ -2540,14 +2536,10 @@ impl UserData for TrackHandle {
                 .animation_clips
                 .get(&t.reference)
                 .ok_or_else(|| err("animation is not loaded"))?;
-            let frames = clip
-                .get("keyframes")
-                .and_then(Json::as_array)
-                .ok_or_else(|| err("invalid animation timeline"))?;
-            frames
+            clip.keyframes()
                 .iter()
-                .find(|f| f.get("name").and_then(Json::as_str) == Some(name.as_str()))
-                .and_then(|f| f.get("time").and_then(Json::as_f64))
+                .find(|f| f.name.as_deref() == Some(name.as_str()))
+                .map(|f| f.time)
                 .ok_or_else(|| err("keyframe not found"))
         });
     }
@@ -2913,11 +2905,8 @@ fn complete_animation_entries(lua: &Lua, entries: &[Json]) -> mlua::Result<()> {
                     }
                 }
             }
-            total = total.saturating_add(
-                serde_json::to_vec(clip)
-                    .map_err(|_| err("animation clip serialization failed"))?
-                    .len(),
-            );
+            // Counted, not built: a large clip's text was another full copy at load.
+            total = total.saturating_add(crate::json_bounds::encoded_len(clip));
             // Counted as clip JSON, well above the compiled size: the default
             // Animate script alone loads 28 animations (about 20 MB of JSON).
             if total > ANIMATION_CLIP_BUDGET.saturating_sub(store.animation_clip_bytes) {

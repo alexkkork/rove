@@ -75,7 +75,8 @@ impl Builder {
             rig_properties(rig)?;
         }
         let mut count = 0;
-        for frame in clip["keyframes"].as_array().unwrap() {
+        for frame in (0..clip.keyframes().len()).filter_map(|index| clip.keyframe_json(index)) {
+            let frame = &frame;
             let mut seen = HashSet::new();
             for number in optional_array(frame, "number_poses")? {
                 count += 1;
@@ -157,9 +158,10 @@ impl Builder {
             return Ok(false);
         }
         loop {
-            let Some(frame) = clip["keyframes"].as_array().unwrap().get(self.frame_index) else {
+            let Some(frame) = clip.keyframe_json(self.frame_index) else {
                 return Ok(true);
             };
+            let frame = &frame;
             let Some(frame_id) = self.frame.clone() else {
                 self.frame = Some(self.create(
                     lua,

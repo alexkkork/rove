@@ -13,7 +13,7 @@ fn sparse_pose_channels_lerp_positions_and_slerp_rotations() {
     assert_eq!(f.position, [2., 0., 0.]);
     assert_eq!(w, 1.);
     assert!(f.rotation[0].abs() < 1e-9 && (f.rotation[3] - 1.).abs() < 1e-9);
-    assert!(clip["keyframes"][0].get("poses").is_none());
+    assert!(clip.keyframe_json(0).unwrap().get("poses").is_none());
     assert_eq!(clip.channels[0].sample(-1.).unwrap().0.position, [0.; 3]);
     assert_eq!(
         clip.channels[0].sample(3.).unwrap().0.position,
@@ -28,13 +28,9 @@ fn dense_body_clip_uses_compact_channels_without_retaining_pose_json() {
             "rotation":[1.,0.,0.,0.,1.,0.,0.,0.,1.]})).collect::<Vec<_>>()})).collect::<Vec<_>>();
     let clip = Clip::compile(&json!({"keyframes":frames})).unwrap();
     assert_eq!(clip.channels.len(), 100);
-    assert_eq!(clip.channels[0].keys.len(), 210);
+    assert_eq!(clip.channels[0].key_count(), 210);
     assert!((clip.channels[0].sample(1.5).unwrap().0.position[0] - 45.).abs() < 1e-6);
-    assert!(clip["keyframes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|f| f.get("poses").is_none()));
+    assert!((0..clip.keyframes().len()).all(|i| clip.keyframe_json(i).unwrap().get("poses").is_none()));
 }
 #[test]
 fn constant_keys_hold_until_the_next_key() {
@@ -94,7 +90,7 @@ fn number_channels_interpolate_clamp_and_validate() {
     assert_eq!(clip.numbers.len(), 1);
     assert_eq!(clip.numbers[0].sample(1.).unwrap(), (0.625, 0.5));
     assert_eq!(clip.numbers[0].sample(3.).unwrap(), (1., 1.));
-    assert!(clip["keyframes"][0].get("number_poses").is_some());
+    assert!(clip.keyframe_json(0).unwrap().get("number_poses").is_some());
 
     // A second key at the same time replaces the first, as in Roblox.
     let mut duplicate = value.clone();

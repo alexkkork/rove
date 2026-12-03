@@ -330,7 +330,13 @@ fn decode_dom(dom: &WeakDom) -> Result<Value, &'static str> {
             }
             // Other children are not poses; Roblox ignores them.
         }
-        frames.push(json!({"time":time,"name":node.name,"poses":poses,"number_poses":numbers,"markers":markers}));
+        frames.push(object([
+            ("time", json!(time)),
+            ("name", json!(node.name)),
+            ("poses", Value::Array(poses)),
+            ("number_poses", Value::Array(numbers)),
+            ("markers", Value::Array(markers)),
+        ]));
     }
     // A sequence without keyframes loads on Roblox as a zero-length track
     // (rbxassetid://14618196485: Length 0, plays without error).
@@ -341,11 +347,24 @@ fn decode_dom(dom: &WeakDom) -> Result<Value, &'static str> {
             .total_cmp(&b["time"].as_f64().unwrap())
     });
     let length = frames.last().map_or(json!(0.0), |frame| frame["time"].clone());
-    Ok(
-        json!({"version":1,"kind":"KeyframeSequence","name":clip.name,"looped":looped,
-        "authored_hip_height":number(clip,"AuthoredHipHeight",1.35)?,
-        "priority":enumeration(clip,"Priority")?,"length":length,"keyframes":frames,"rig_data":rigs}),
-    )
+    Ok(object([
+        ("version", json!(1)),
+        ("kind", json!("KeyframeSequence")),
+        ("name", json!(clip.name)),
+        ("looped", json!(looped)),
+        ("authored_hip_height", json!(number(clip, "AuthoredHipHeight", 1.35)?)),
+        ("priority", json!(enumeration(clip, "Priority")?)),
+        ("length", length),
+        ("keyframes", Value::Array(frames)),
+        ("rig_data", Value::Array(rigs)),
+    ]))
+}
+
+/// A JSON object that takes its values by move. `json!` serializes each
+/// interpolated value into a fresh copy, which for a clip's keyframes held two
+/// full copies of a large animation in memory at once.
+fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
+    Value::Object(fields.into_iter().map(|(key, value)| (key.to_owned(), value)).collect())
 }
 
 mod curves {
@@ -623,12 +642,26 @@ mod curves {
                     .map(|n| json!({"path":n.path,"value":sample(&n.keys, t),"weight":1.0,
                         "easing_style":Value::Null,"easing_direction":Value::Null}))
                     .collect();
-                json!({"time":t,"name":"Keyframe","poses":poses,"number_poses":number_poses,"markers":[]})
+                object([
+                    ("time", json!(t)),
+                    ("name", json!("Keyframe")),
+                    ("poses", Value::Array(poses)),
+                    ("number_poses", Value::Array(number_poses)),
+                    ("markers", json!([])),
+                ])
             })
             .collect();
-        Ok(json!({"version":1,"kind":"KeyframeSequence","name":clip.name,"looped":looped,
-            "authored_hip_height":1.35,
-            "priority":enumeration(clip,"Priority")?,"length":length,"keyframes":frames,"rig_data":[]}))
+        Ok(object([
+            ("version", json!(1)),
+            ("kind", json!("KeyframeSequence")),
+            ("name", json!(clip.name)),
+            ("looped", json!(looped)),
+            ("authored_hip_height", json!(1.35)),
+            ("priority", json!(enumeration(clip, "Priority")?)),
+            ("length", json!(length)),
+            ("keyframes", Value::Array(frames)),
+            ("rig_data", json!([])),
+        ]))
     }
 }
 
