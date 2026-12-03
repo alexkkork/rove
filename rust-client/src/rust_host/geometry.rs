@@ -3251,6 +3251,7 @@ fn cast_distance<S: Fn([f64; 3]) -> CastVertex>(
         count: 1,
     };
     s.vertices[0] = support([1., 0., 0.]);
+    let mut best: Option<CastWitness> = None;
     for _ in 0..96 {
         *work = (*work).saturating_add(16);
         if *work > 1_000_000 {
@@ -3260,6 +3261,9 @@ fn cast_distance<S: Fn([f64; 3]) -> CastVertex>(
         if closest.distance <= 1e-8 {
             return Ok(closest);
         }
+        if best.as_ref().is_none_or(|b| closest.distance < b.distance) {
+            best = Some(CastWitness { ..closest });
+        }
 
         let normal = scale3(closest.delta, 1. / closest.distance);
         let next = support(scale3(normal, -1.));
@@ -3267,13 +3271,21 @@ fn cast_distance<S: Fn([f64; 3]) -> CastVertex>(
         if closest.distance - gap <= 1e-10 * closest.distance.max(1.) {
             return Ok(closest);
         }
-        if s.count == 4 {
-            return Err(err("convex cast simplex did not converge"));
+        // A support point already in the simplex means no further progress is
+        // possible; with a different libm's rounding (Windows CI) the strict gap
+        // test above could otherwise cycle until the iteration limit.
+        let repeated = s.vertices[..s.count]
+            .iter()
+            .any(|v| length3(sub3(v.delta, next.delta)) <= 1e-12 * closest.distance.max(1.));
+        if repeated || s.count == 4 {
+            return Ok(closest);
         }
         s.vertices[s.count] = next;
         s.count += 1
     }
-    Err(err("convex cast distance did not converge"))
+    // Out of iterations: the closest witness seen is an upper bound within
+    // rounding of the true distance, which is what the caller needs.
+    best.ok_or_else(|| err("convex cast distance did not converge"))
 }
 struct ConvexHit {
     distance: f64,

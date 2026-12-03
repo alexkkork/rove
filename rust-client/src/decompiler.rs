@@ -228,16 +228,24 @@ fn locate_binary() -> Result<PathBuf, String> {
         if cfg!(target_os = "macos") { "macos" } else { std::env::consts::OS },
         std::env::consts::ARCH
     );
-    let pinned = manifest
-        .get("platforms")
-        .and_then(|p| p.get(&platform))
-        .unwrap_or(&manifest);
+    // Only a manifest without a per-platform table falls back to its
+    // top-level entry; one that has a table but no build for this platform
+    // has none (the top-level build is for another OS, e.g. on Windows).
+    let pinned = match manifest.get("platforms") {
+        Some(table) => table
+            .get(&platform)
+            .ok_or_else(|| format!("no pinned Tovek build for {platform}"))?,
+        None => &manifest,
+    };
     let binary = root.join(
         pinned["binary"]
             .as_str()
             .unwrap_or("vendor/Tovek/target/fastrel/luau-lifter"),
     );
     let contents = fs::read(&binary).map_err(|_| "pinned Tovek binary is unavailable")?;
+    if !native_executable(&contents) {
+        return Err(format!("pinned Tovek binary is not a {platform} executable"));
+    }
     if format!("{:x}", Sha256::digest(&contents))
         != pinned["binary_sha256"]
             .as_str()
@@ -246,6 +254,20 @@ fn locate_binary() -> Result<PathBuf, String> {
         return Err("decompiler checksum mismatch".into());
     }
     Ok(binary)
+}
+
+/// Whether `contents` starts like an executable this OS can run.
+fn native_executable(contents: &[u8]) -> bool {
+    if cfg!(windows) {
+        contents.starts_with(b"MZ")
+    } else if cfg!(target_os = "macos") {
+        matches!(
+            contents.get(..4),
+            Some([0xcf, 0xfa, 0xed, 0xfe]) | Some([0xca, 0xfe, 0xba, 0xbe]) | Some([0xfe, 0xed, 0xfa, 0xcf])
+        )
+    } else {
+        contents.starts_with(b"\x7fELF")
+    }
 }
 
 fn run_tovek(bytecode: &[u8]) -> Result<String, String> {
