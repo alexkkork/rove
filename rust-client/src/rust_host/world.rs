@@ -6558,6 +6558,7 @@ fn local_service_supported(class: &str) -> bool {
             | "InsertService"
             | "AssetService"
             | "GeometryService"
+            | "ExperienceService"
             | "ScriptContext"
             | "StarterPlayer"
             | "StarterGui"

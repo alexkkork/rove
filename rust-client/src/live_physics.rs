@@ -3006,6 +3006,11 @@ impl LocalPrediction {
         Some(feedback)
     }
 
+    /// The newest predicted root pose, sent or not.
+    pub fn last_frame(&self) -> Option<&PredictionFrame> {
+        self.frame.as_ref()
+    }
+
     /// The own character is in a `Workspace.AuthorityMode = Server` place:
     /// its prediction is local only (the server simulates it from input).
     pub fn server_authority(&self) -> bool {

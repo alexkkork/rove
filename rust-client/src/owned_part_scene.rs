@@ -1,5 +1,6 @@
 //! Small physics view of the received scene. Does not retain a world snapshot.
 use super::{owned_part_dynamics::Servo, physics_properties as received};
+pub(crate) use crate::rust_host::geometry::{primitives_overlap, PosedPrimitive};
 use rove_client_core::{
     physics::{received_rotation, OrientedBox, OrientedSurface},
     world::{ReadOnlyField, ReadOnlyNode, WorldView},
@@ -129,6 +130,29 @@ pub(crate) fn is_box(view: &WorldView, id: &str) -> bool {
         .is_some_and(|node| is_box_node(view, &node))
 }
 
+/// The solid a BasePart touches with, as Enum.PartType numbers (Ball 0,
+/// Block 1, Cylinder 2, Wedge 3, CornerWedge 4). MeshPart, UnionOperation and
+/// every other class use the oriented box of Size: Rove has no collision-
+/// fidelity hulls (an approximation; Roblox uses the part's CollisionFidelity).
+/// A Part whose Shape was never received is a Block only when its creation
+/// was complete (the constructor default).
+pub(crate) fn touch_shape(view: &WorldView, id: &str) -> Option<i64> {
+    let node = view.read_only_node(id)?;
+    touch_shape_node(view, &node)
+}
+
+fn touch_shape_node(view: &WorldView, node: &ReadOnlyNode) -> Option<i64> {
+    match node.class_name() {
+        "WedgePart" => Some(3),
+        "CornerWedgePart" => Some(4),
+        "Part" => match node.property("Shape").or_else(|| node.property("shape")) {
+            Some(v) => v.as_i64().filter(|v| (0..=4).contains(v)),
+            None => received::constructor_known(view, node.id()).then_some(1),
+        },
+        _ => Some(1),
+    }
+}
+
 fn node_bounds(view: &WorldView, node: &ReadOnlyNode) -> Option<OrientedBox> {
     let revision = |key| {
         node.metadata_field("property_revisions", key)
@@ -173,7 +197,7 @@ fn default_group_node(view: &WorldView, node: &ReadOnlyNode) -> bool {
     received::constructor_known(view, node.id())
 }
 
-fn default_group(view: &WorldView, id: &str) -> bool {
+pub(crate) fn default_group(view: &WorldView, id: &str) -> bool {
     view.read_only_node(id)
         .is_some_and(|node| default_group_node(view, &node))
 }
@@ -221,6 +245,10 @@ fn validate_collision_rows(rows: &[(u8, &str, u32)]) -> Option<bool> {
 
 // The isolated model currently handles Default against Default. Respect its
 // actual mask; unfamiliar groups remain unsupported instead of assuming yes.
+/// Whether the Default collision group collides with itself in `root`.
+pub(crate) fn default_collides(view: &WorldView, root: &str) -> Option<bool> {
+    default_collidable(view, root, None)
+}
 fn default_collidable(view: &WorldView, root: &str, service: Option<&str>) -> Option<bool> {
     if let Some(v) = view.get_property(root, "CollisionGroupData") {
         let raw = bytes(&v)?;
@@ -301,7 +329,164 @@ pub(crate) struct Item {
     pub bounds: Option<OrientedBox>,
     pub supported: bool,
     pub anchored: bool,
+    /// The touch solid (`touch_shape`); listeners only.
+    pub shape: Option<i64>,
 }
+impl Item {
+    /// Whether `source` shares volume with this listener's real solid.
+    pub fn overlaps(&self, source: &PosedPrimitive) -> bool {
+        let (Some(bounds), Some(shape)) = (self.bounds, self.shape) else {
+            return false;
+        };
+        let target = PosedPrimitive {
+            position: bounds.center,
+            rotation: bounds.rotation,
+            size: bounds.half_size.map(|v| v * 2.),
+            shape,
+        };
+        primitives_overlap(source, &target) == Some(true)
+    }
+}
+
+/// The listener `Item` for `id` (a part with a TouchTransmitter), when it can
+/// be touched: an anchored BasePart in a Workspace with CanTouch true. Same
+/// admission as `Scene::build`.
+fn listener_item(view: &WorldView, parents: &HashMap<String, String>, id: &str) -> Option<Item> {
+    let node = view.read_only_node(id)?;
+    if !isa(node.class_name(), "BasePart", parents)
+        || field(view, id, "Anchored") != Some(json!(true))
+        || field(view, id, "CanTouch") != Some(json!(true))
+    {
+        return None;
+    }
+    let shape = touch_shape_node(view, &node);
+    Some(Item {
+        id: id.into(),
+        workspace: node_workspace(view, &node)?,
+        bounds: node_bounds(view, &node),
+        supported: shape.is_some(),
+        anchored: true,
+        shape,
+    })
+}
+
+const INDEX_PENDING_LIMIT: usize = 16384;
+const INDEX_REFRESH_SECONDS: f64 = 1.0;
+
+/// Touch listeners kept up to date from replication instead of world scans:
+/// one scan for TouchTransmitters, then the created ids of each receipt.
+/// A full `Scene::build` scans the world twice (tens of ms in MM2) and
+/// creations arrive nearly every tick in busy places.
+#[derive(Default)]
+pub(crate) struct ListenerIndex {
+    scanned: bool,
+    /// TouchTransmitter id -> the part it listens on.
+    transmitters: HashMap<Arc<str>, Arc<str>>,
+    created: Vec<String>,
+    /// Ids whose touch-relevant fields changed since the items were built.
+    changed: bool,
+    items: Vec<Item>,
+    listener_ids: HashSet<Arc<str>>,
+    built_at: Option<f64>,
+    pub scans: u64,
+    pub builds: u64,
+}
+
+impl ListenerIndex {
+    pub fn observe(&mut self, rows: &[Value]) {
+        for action in rows {
+            match action["kind"].as_str() {
+                Some("create") => {
+                    let id = action["node"]["id"].as_str().or_else(|| action["id"].as_str());
+                    match id {
+                        Some(id) if self.created.len() < INDEX_PENDING_LIMIT => {
+                            self.created.push(id.to_owned())
+                        }
+                        _ => self.scanned = false,
+                    }
+                }
+                Some("remove" | "destroy") => {
+                    if let Some(id) = action["id"].as_str() {
+                        self.changed |=
+                            self.transmitters.contains_key(id) || self.listener_ids.contains(id);
+                    }
+                }
+                _ => {
+                    let Some(id) = action["id"].as_str() else { continue };
+                    if !(self.transmitters.contains_key(id) || self.listener_ids.contains(id)) {
+                        continue;
+                    }
+                    if let Some(fields) = action["fields"].as_object() {
+                        self.changed |= fields.keys().any(|k| {
+                            matches!(k.as_str(), "Parent" | "Anchored" | "CanTouch" | "Size" | "size"
+                                | "Shape" | "shape" | "CFrame" | "ReplicationPV")
+                        });
+                    } else {
+                        self.changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The current listeners. Rebuilt when one was created, changed or
+    /// removed, and at least every INDEX_REFRESH_SECONDS (an ancestor moved
+    /// out of the Workspace sends no row for the listener itself).
+    pub fn listeners(
+        &mut self,
+        view: &WorldView,
+        parents: &HashMap<String, String>,
+        now: f64,
+    ) -> &[Item] {
+        let mut dirty = self.changed;
+        if !self.scanned {
+            self.transmitters.clear();
+            view.for_each_node(|n| {
+                if n.class_name() == "TouchTransmitter" {
+                    if let ReadOnlyField::Value(p) = n.parent() {
+                        self.transmitters.insert(n.shared_id(), shared_node_id(view, p));
+                    }
+                }
+            });
+            self.created.clear();
+            self.scanned = true;
+            self.scans += 1;
+            dirty = true;
+        }
+        for id in std::mem::take(&mut self.created) {
+            if let Some(n) = view.read_only_node(&id).filter(|n| n.class_name() == "TouchTransmitter") {
+                if let ReadOnlyField::Value(p) = n.parent() {
+                    self.transmitters.insert(n.shared_id(), shared_node_id(view, p));
+                    dirty = true;
+                }
+            }
+        }
+        if dirty || self.built_at.is_none_or(|t| !(now - t < INDEX_REFRESH_SECONDS)) {
+            // Transmitters that left or moved follow the current world.
+            self.transmitters.retain(|t, _| view.class_name(t) == Some("TouchTransmitter"));
+            for (t, p) in self.transmitters.iter_mut() {
+                if let Some(parent) = view.parent(t) {
+                    if parent != p.as_ref() {
+                        *p = shared_node_id(view, parent);
+                    }
+                }
+            }
+            self.listener_ids = self.transmitters.values().cloned().collect();
+            self.items = self
+                .listener_ids
+                .iter()
+                .filter_map(|id| listener_item(view, parents, id))
+                .collect();
+            self.items.sort_by(|a, b| a.id.cmp(&b.id));
+            self.transmitters.shrink_to(self.transmitters.len() * 2);
+            self.changed = false;
+            self.built_at = Some(now);
+            self.builds += 1;
+        }
+        &self.items
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Scene {
     pub colliders: Vec<Item>,
@@ -388,12 +573,15 @@ impl Scene {
                 && anchored
                 && field(view, n.id(), "CanTouch") == Some(json!(true))
             {
+                // Any primitive or box-approximated solid can be touched.
+                let shape = touch_shape_node(view, &n);
                 out.listeners.push(Item {
                     id: n.id().into(),
                     workspace: Arc::clone(&root),
                     bounds,
-                    supported,
+                    supported: shape.is_some(),
                     anchored,
+                    shape,
                 });
             }
             if field(view, n.id(), "CanCollide") == Some(json!(true)) {
@@ -407,6 +595,7 @@ impl Scene {
                     bounds,
                     supported: supported && default_group_node(view, &n),
                     anchored,
+                    shape: None,
                 });
             }
         });

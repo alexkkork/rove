@@ -3430,6 +3430,79 @@ fn primitive_world_support(
         ],
     )
 }
+/// One posed primitive solid: Enum.PartType numbering (Ball 0, Block 1,
+/// Cylinder 2, Wedge 3, CornerWedge 4) and the part's full Size. `rotation`
+/// is row-major local-to-world, as received CFrames are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PosedPrimitive {
+    pub position: [f64; 3],
+    pub rotation: [f64; 9],
+    pub size: [f64; 3],
+    pub shape: i64,
+}
+
+impl PosedPrimitive {
+    /// The half extents `primitive_support` expects: a Ball is a sphere of
+    /// radius min(Size)/2, a Cylinder has its axis along local X with radius
+    /// min(Size.Y, Size.Z)/2 (checked with GetPartsInPart on a real server,
+    /// 3 Dec 2026, ~/luraph-agents/touch/overlap.lua).
+    fn support_half(&self) -> [f64; 3] {
+        let half = self.size.map(|v| v / 2.);
+        match self.shape {
+            0 => [half[0].min(half[1]).min(half[2]); 3],
+            2 => {
+                let r = half[1].min(half[2]);
+                [half[0], r, r]
+            }
+            _ => half,
+        }
+    }
+
+    fn world_support(&self, half: [f64; 3], axis: [f64; 3]) -> [f64; 3] {
+        let r = &self.rotation;
+        let local = primitive_support(half, self.shape, mul_t(*r, axis));
+        add3(
+            self.position,
+            [
+                r[0] * local[0] + r[1] * local[1] + r[2] * local[2],
+                r[3] * local[0] + r[4] * local[1] + r[5] * local[2],
+                r[6] * local[0] + r[7] * local[1] + r[8] * local[2],
+            ],
+        )
+    }
+}
+
+/// Whether two posed primitives share any volume (GJK distance on their
+/// Minkowski difference). Faces that only touch count as overlapping: the
+/// solids are closed sets. `None` for non-finite input or a solver that ran
+/// out of work.
+pub(crate) fn primitives_overlap(a: &PosedPrimitive, b: &PosedPrimitive) -> Option<bool> {
+    let finite = |p: &PosedPrimitive| {
+        p.position.iter().chain(&p.rotation).chain(&p.size).all(|v| v.is_finite())
+            && p.size.iter().all(|v| *v > 0.)
+            && (0..=4).contains(&p.shape)
+    };
+    if !finite(a) || !finite(b) {
+        return None;
+    }
+    let (ha, hb) = (a.support_half(), b.support_half());
+    // Bounding spheres first: most listener pairs are far apart.
+    let reach = length3(ha) + length3(hb);
+    if length3(sub3(a.position, b.position)) > reach {
+        return Some(false);
+    }
+    let support = |axis: [f64; 3]| {
+        let target = b.world_support(hb, scale3(axis, -1.));
+        CastVertex {
+            delta: sub3(a.world_support(ha, axis), target),
+            target,
+        }
+    };
+    let mut work = 0usize;
+    let closest = cast_distance(support, &mut work).ok()?;
+    Some(closest.distance <= 1e-7 * reach.max(1.))
+}
+
 fn sphere_box(center: [f64; 3], radius: f64, frame: &CFrameValue, half: [f64; 3]) -> bool {
     let d = [
         center[0] - frame.position[0],

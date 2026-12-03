@@ -364,6 +364,35 @@ impl UserData for LocalPages {
     }
 }
 
+/// Client calls games make that need only a well-formed answer here (found by
+/// the game sweep): friends/places queries give a finished, empty page set,
+/// GetFriendsOnline an empty list, voice is off, and bubble chat settings are
+/// accepted. (Real friend data would need a signed-in web call.)
+fn players_get_friends_async(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    if args.is_empty() || matches!(args.front(), Some(Value::Nil)) {
+        return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()));
+    }
+    Ok(MultiValue::from_vec(vec![Value::UserData(lua.create_userdata(LocalPages { class_name: "FriendPages" })?)]))
+}
+fn asset_get_game_places_async(lua: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::Result<MultiValue> {
+    Ok(MultiValue::from_vec(vec![Value::UserData(lua.create_userdata(LocalPages { class_name: "StandardPages" })?)]))
+}
+fn player_get_friends_online(lua: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::Result<MultiValue> {
+    Ok(MultiValue::from_vec(vec![Value::Table(lua.create_table()?)]))
+}
+fn chat_set_bubble_chat_settings(_: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    if !matches!(args.front(), Some(Value::Table(_))) {
+        return Err(mlua::Error::RuntimeError("Unable to cast value to Dictionary".into()));
+    }
+    Ok(MultiValue::new())
+}
+fn voice_is_enabled_for_user(_: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    if args.is_empty() || matches!(args.front(), Some(Value::Nil)) {
+        return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()));
+    }
+    Ok(MultiValue::from_vec(vec![Value::Boolean(false)]))
+}
+
 fn ensure_enums(lua: &Lua) -> mlua::Result<()> {
     if matches!(lua.globals().get::<Value>("Enum")?, Value::Nil) {
         super::enums::install(lua)?;
@@ -9431,6 +9460,11 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         text_service_get_text_size,
     );
     world::register_method(ctx, "TestService", "Message", test_service_message);
+    world::register_method(ctx, "Players", "GetFriendsAsync", players_get_friends_async);
+    world::register_method(ctx, "AssetService", "GetGamePlacesAsync", asset_get_game_places_async);
+    world::register_method(ctx, "Player", "GetFriendsOnline", player_get_friends_online);
+    world::register_method(ctx, "Chat", "SetBubbleChatSettings", chat_set_bubble_chat_settings);
+    world::register_method(ctx, "VoiceChatService", "IsVoiceEnabledForUserIdAsync", voice_is_enabled_for_user);
     for (name, method) in [
         ("GetTranslatorForPlayer", loc_translator as world::Method),
         ("GetTranslatorForPlayerAsync", loc_translator_async),

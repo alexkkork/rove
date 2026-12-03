@@ -361,6 +361,18 @@ impl OwnedPartPoses {
         }
         result
     }
+    /// Contact packet for the own character's touches this tick, if any.
+    pub fn character_contacts(
+        &mut self,
+        view: &WorldView,
+        parents: &HashMap<String, String>,
+        root_workspace: &str,
+        parts: &[crate::character_contacts::CharacterPart],
+        now: f64,
+    ) -> Option<Vec<u8>> {
+        self.simulation
+            .character_contacts(view, parents, root_workspace, parts, now)
+    }
     pub fn report(&self) -> Value {
         json!({"authored_pose_writes":self.accepted,"records_prepared":self.prepared,
             "pending_parts":self.pending.len(),"coalesced":self.coalesced,"rejected":self.rejected,

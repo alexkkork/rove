@@ -5,10 +5,9 @@ use crate::{
     owned_part_dynamics as dynamics,
     owned_part_scene::{self as scene, Scene},
 };
-use rove_client_core::{
-    physics::{oriented_boxes_overlap, OrientedBox},
-    replication_out::contact_step_batch,
-};
+use crate::character_contacts::CharacterPart;
+use rove_client_core::replication_out::contact_step_batch;
+use scene::PosedPrimitive;
 
 struct Body {
     intent: Value,
@@ -36,6 +35,22 @@ pub(crate) struct Simulation {
     skipped: BTreeMap<&'static str, u64>,
     last_contact_check: Value,
     contact_samples: Vec<Value>,
+    character: CharacterContacts,
+    listeners: scene::ListenerIndex,
+}
+/// Own-character touches: (character part, listener) pairs in contact, with
+/// both parts' creation sequences.
+#[derive(Default)]
+struct CharacterContacts {
+    active: BTreeMap<(String, String), (u64, u64)>,
+    checks: u64,
+    begins: u64,
+    ends: u64,
+    packets: u64,
+    parts: usize,
+    skipped: BTreeMap<&'static str, u64>,
+    samples: Vec<Value>,
+    listeners: usize,
 }
 impl Default for Simulation {
     fn default() -> Self {
@@ -55,6 +70,8 @@ impl Default for Simulation {
             skipped: BTreeMap::new(),
             last_contact_check: Value::Null,
             contact_samples: Vec::new(),
+            character: CharacterContacts::default(),
+            listeners: scene::ListenerIndex::default(),
         }
     }
 }
@@ -85,10 +102,11 @@ impl Simulation {
             let id=format!("{}:{}",frame.id>>32,frame.id as u32);
             updated.retain(|(a,_),_|a!=&id);
             let Some(root)=scene::workspace(view,&id) else {continue;};
-            if !scene::is_box(view,&id) || scene::field(view,&id,"CanTouch")!=Some(json!(true))
+            let Some(shape)=scene::touch_shape(view,&id) else {continue;};
+            if scene::field(view,&id,"CanTouch")!=Some(json!(true))
                 || scene::field(view,&root,"TouchesUseCollisionGroups")!=Some(json!(false)) {continue;}
             let Some(size)=scene::size(view,&id) else {continue;};
-            let Ok(query)=OrientedBox::new(frame.position,size.map(|v|v/2.),frame.rotation) else {continue;};
+            let query=PosedPrimitive{position:frame.position,rotation:frame.rotation,size,shape};
             let Some(generation)=view.read_only_node(&id).and_then(|n|n.created_sequence()) else {continue;};
             for target in &self.scene.listeners {
                 if target.workspace!=root || target.id==id || !target.supported {continue;}
@@ -96,7 +114,7 @@ impl Simulation {
                 let Some(other)=parse_guid(&target.id) else {continue;};
                 let Some(target_generation)=view.read_only_node(&target.id).and_then(|n|n.created_sequence()) else {continue;};
                 let pair=(id.clone(),target.id.clone());
-                let overlap=oriented_boxes_overlap(query,bounds);
+                let overlap=target.overlaps(&query);
                 if overlap {updated.insert(pair.clone(),(generation,target_generation));}
                 if overlap!=self.active.contains_key(&pair) {
                     transitions.push((((frame.id>>32)as u32,frame.id as u32),other,overlap));
@@ -139,6 +157,7 @@ impl Simulation {
         }
     }
     fn observe_scene_actions(&mut self, rows: &[Value]) {
+        self.listeners.observe(rows);
         for action in rows {
             if matches!(action["kind"].as_str(), Some("create" | "remove")) {
                 self.dirty = true;
@@ -170,6 +189,125 @@ impl Simulation {
     }
     fn skip(&mut self, reason: &'static str) {
         *self.skipped.entry(reason).or_default() += 1;
+    }
+    /// Touch transitions between the own character's parts (posed from the
+    /// predicted root) and anchored parts with touch listeners, as the
+    /// reliable channel 7 contact packet a real client sends for the parts it
+    /// simulates. `parts` empty (no character, not owned) forgets every
+    /// contact without inventing ends, like a stream-out.
+    pub fn character_contacts(
+        &mut self,
+        view: &WorldView,
+        parents: &HashMap<String, String>,
+        root_workspace: &str,
+        parts: &[CharacterPart],
+        now: f64,
+    ) -> Option<Vec<u8>> {
+        let c = &mut self.character;
+        c.parts = parts.len();
+        if parts.is_empty() {
+            c.active.clear();
+            return None;
+        }
+        c.checks += 1;
+        let skip = |c: &mut CharacterContacts, reason| *c.skipped.entry(reason).or_default() += 1;
+        // Roblox's default is false; with true, touches follow the collision
+        // matrix, which only the Default group against itself is known for.
+        let group_filtered =
+            scene::field(view, root_workspace, "TouchesUseCollisionGroups") == Some(json!(true));
+        let listeners = self.listeners.listeners(view, parents, now);
+        let c = &mut self.character;
+        c.listeners = listeners.len();
+        let generation = |id: &str| view.read_only_node(id).and_then(|n| n.created_sequence());
+        // A part that was removed or recreated, or a listener that stopped
+        // listening, ends the pair silently (the server forgot it too).
+        let current: HashMap<&str, u64> =
+            parts.iter().map(|p| (p.id.as_str(), p.generation)).collect();
+        c.active.retain(|(a, b), (ga, gb)| {
+            current.get(a.as_str()) == Some(ga)
+                && generation(b) == Some(*gb)
+                && scene::field(view, b, "Anchored") == Some(json!(true))
+                && scene::field(view, b, "CanTouch") == Some(json!(true))
+        });
+        let root = parts[0].pose.position;
+        let reach = parts
+            .iter()
+            .map(|p| {
+                let d: f64 = (0..3).map(|i| (p.pose.position[i] - root[i]).powi(2)).sum();
+                d.sqrt() + p.pose.size.iter().map(|v| v * v).sum::<f64>().sqrt() / 2.
+            })
+            .fold(0., f64::max);
+        let defaults_collide =
+            !group_filtered || scene::default_collides(view, root_workspace) == Some(true);
+        let mut updated = BTreeMap::new();
+        let mut transitions = Vec::new();
+        for target in listeners {
+            if target.workspace.as_ref() != root_workspace || current.contains_key(target.id.as_str())
+            {
+                continue;
+            }
+            let Some(bounds) = target.bounds else { continue };
+            let d: f64 = (0..3).map(|i| (bounds.center[i] - root[i]).powi(2)).sum();
+            let half: f64 = bounds.half_size.iter().map(|v| v * v).sum();
+            if d.sqrt() > reach + half.sqrt() {
+                continue;
+            }
+            let (Some(other), Some(target_generation)) =
+                (parse_guid(&target.id), generation(&target.id))
+            else {
+                continue;
+            };
+            if !target.supported {
+                skip(c, "listener_shape_unknown");
+                continue;
+            }
+            for part in parts {
+                if group_filtered
+                    && !(defaults_collide
+                        && scene::default_group(view, &part.id)
+                        && scene::default_group(view, &target.id))
+                {
+                    skip(c, "touch_collision_group_unsupported");
+                    continue;
+                }
+                let pair = (part.id.clone(), target.id.clone());
+                let overlap = target.overlaps(&part.pose);
+                if overlap {
+                    updated.insert(pair.clone(), (part.generation, target_generation));
+                }
+                if overlap != c.active.contains_key(&pair) {
+                    let Some(first) = parse_guid(&part.id) else { continue };
+                    transitions.push((first, other, overlap));
+                    if c.samples.len() < 8 {
+                        c.samples.push(json!({"source":part.id,"target":target.id,
+                            "source_position":part.pose.position,"source_shape":part.pose.shape,
+                            "target_center":bounds.center,"target_size":bounds.half_size.map(|v|v*2.),
+                            "target_shape":target.shape,"began":overlap}));
+                    }
+                }
+            }
+        }
+        if transitions.is_empty() {
+            c.active = updated;
+            return None;
+        }
+        if transitions.len() > 64 {
+            skip(c, "contact_transition_budget");
+            return None;
+        }
+        match rove_client_core::replication_out::contact_batch(&transitions) {
+            Ok(packet) => {
+                c.begins += transitions.iter().filter(|v| v.2).count() as u64;
+                c.ends += transitions.iter().filter(|v| !v.2).count() as u64;
+                c.packets += 1;
+                c.active = updated;
+                Some(packet)
+            }
+            Err(_) => {
+                skip(c, "contact_reference_invalid");
+                None
+            }
+        }
     }
     pub fn advance(
         &mut self,
@@ -301,12 +439,12 @@ impl Simulation {
                         && scene::field(view, &root, "TouchesUseCollisionGroups")
                             == Some(json!(false))
                     {
-                        let query = OrientedBox::new(
-                            body.frame.position,
-                            size.map(|v| v / 2.),
-                            body.frame.rotation,
-                        )
-                        .expect("validated physical box");
+                        let query = PosedPrimitive {
+                            position: body.frame.position,
+                            rotation: body.frame.rotation,
+                            size,
+                            shape: 1,
+                        };
                         for target in &self.scene.listeners {
                             if target.workspace != root || target.id == id || !target.supported {
                                 continue;
@@ -321,7 +459,7 @@ impl Simulation {
                                 continue;
                             };
                             let pair = (id.clone(), target.id.clone());
-                            let overlaps = oriented_boxes_overlap(query, bounds);
+                            let overlaps = target.overlaps(&query);
                             if overlaps {
                                 transitioned.insert(
                                     pair.clone(),
@@ -336,9 +474,11 @@ impl Simulation {
                             // A supported physical phase can begin and end a contact
                             // within one interval, including depenetration followed
                             // by separation. A teleport alone never reaches here.
-                            let start_box = OrientedBox::new(step_start.position,
-                                size.map(|v|v/2.),step_start.rotation).expect("validated physical box");
-                            let started_inside = oriented_boxes_overlap(start_box, bounds);
+                            let started_inside = target.overlaps(&PosedPrimitive {
+                                position: step_start.position,
+                                rotation: step_start.rotation,
+                                ..query
+                            });
                             let was_active = self.active.contains_key(&pair);
                             if let Some(other) = parse_guid(&target.id) {
                                 let first = ((body.frame.id >> 32) as u32, body.frame.id as u32);
@@ -396,6 +536,11 @@ impl Simulation {
             "discarded_wall_seconds":self.discarded_seconds,"contact_begins_prepared":self.begins,
             "contact_ends_prepared":self.ends,"active_contacts":self.active.len(),"skipped":self.skipped,
             "last_contact_check":self.last_contact_check,
+            "character_contacts":{"model":"own_character_rest_pose_primitive_overlap","checks":self.character.checks,
+                "parts":self.character.parts,"begins":self.character.begins,"ends":self.character.ends,
+                "packets":self.character.packets,"active":self.character.active.len(),
+                "listeners":self.character.listeners,"listener_scans":self.listeners.scans,"listener_builds":self.listeners.builds,
+                "skipped":self.character.skipped,"samples":self.character.samples},
             "contact_samples":self.contact_samples,
             "listener_samples":self.scene.listeners.iter().take(8).map(|v|json!({"id":v.id,"supported":v.supported,"bounds":v.bounds.map(|b|json!({"position":b.center,"half_size":b.half_size,"rotation":b.rotation}))})).collect::<Vec<_>>(),
             "native_solver_parity":false,"server_acceptance_confirmed":false})
@@ -449,6 +594,55 @@ mod scene_cache_tests {
         assert_eq!(simulation.scene_builds, 2);
         assert!(simulation.scene.listeners.is_empty());
         assert!(simulation.scene.colliders.is_empty());
+    }
+
+
+    /// The first node is the snapshot; the rest arrive as creations (which
+    /// carry a creation sequence, as received parts do).
+    fn created(nodes: Value) -> WorldStore {
+        let nodes = nodes.as_array().unwrap();
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":[nodes[0].clone()]})).unwrap();
+        let actions: Vec<_> = nodes[1..].iter().enumerate()
+            .map(|(i, n)| json!({"kind":"create","sequence":2 + i,"node":n})).collect();
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":1 + actions.len(),"actions":actions})).unwrap();
+        store
+    }
+
+    #[test]
+    fn character_contacts_begin_end_and_forget_removed_listeners() {
+        // A cylinder coin listener (anchored, CanCollide false) and a mesh limb.
+        let mut store = created(json!([
+            {"id":"1:1","class_name":"Workspace","received_creation_complete":true,"properties":{}},
+            {"id":"1:8","class_name":"Part","parent":"1:1","received_creation_complete":true,
+             "properties":{"Anchored":true,"CanTouch":true,"CanCollide":false,"Shape":2,"Size":{"$vector3":[1.2,2,2]},
+                "CFrame":{"$cframe":{"position":[0,2,0],"rotation":[0,0,1,0,1,0,-1,0,0]}}}},
+            {"id":"1:9","class_name":"TouchTransmitter","parent":"1:8","properties":{}},
+            {"id":"2:5","class_name":"MeshPart","parent":"1:1","properties":{"Size":{"$vector3":[1,1,1]}}}
+        ]));
+        let parents = HashMap::from([("Part".into(), "BasePart".into()), ("MeshPart".into(), "BasePart".into())]);
+        let limb = |x: f64, y: f64| crate::character_contacts::CharacterPart {
+            id: "2:5".into(), generation: 4,
+            pose: PosedPrimitive {position:[x,y,0.],rotation:[1.,0.,0.,0.,1.,0.,0.,0.,1.],size:[1.,1.,1.],shape:1},
+        };
+        let mut sim = Simulation::default();
+        let view = store.view();
+        assert_eq!(sim.character_contacts(&view, &parents, "1:1", &[limb(5., 2.)], 1.), None);
+        let began = sim.character_contacts(&view, &parents, "1:1", &[limb(0.5, 2.)], 2.).unwrap();
+        assert_eq!(began, rove_client_core::replication_out::contact_batch(&[((2,5),(1,8),true)]).unwrap());
+        // Staying inside sends nothing; inside the box corner but off the disc ends it.
+        assert_eq!(sim.character_contacts(&view, &parents, "1:1", &[limb(0.2, 2.)], 3.), None);
+        let ended = sim.character_contacts(&view, &parents, "1:1", &[limb(1.3, 3.3)], 4.).unwrap();
+        assert_eq!(ended, rove_client_core::replication_out::contact_batch(&[((2,5),(1,8),false)]).unwrap());
+        assert!(sim.character_contacts(&view, &parents, "1:1", &[limb(0., 2.)], 5.).is_some());
+        drop(view);
+        // The coin is collected (destroyed): no TouchEnded is invented.
+        let rows = vec![json!({"kind":"remove","sequence":10,"id":"1:8"})];
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":10,"actions":rows})).unwrap();
+        sim.observe_scene_actions(&rows);
+        assert_eq!(sim.character_contacts(&store.view(), &parents, "1:1", &[limb(5., 2.)], 6.), None);
+        assert_eq!(sim.report(false)["character_contacts"]["begins"], 2);
+        assert_eq!(sim.report(false)["character_contacts"]["ends"], 1);
+        assert_eq!(sim.report(false)["character_contacts"]["active"], 0);
     }
 
     #[test]

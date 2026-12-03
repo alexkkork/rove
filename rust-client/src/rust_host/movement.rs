@@ -498,20 +498,40 @@ pub(super) fn state_item(lua: &Lua, value: i32) -> mlua::Result<Value> {
         super::enums::enum_item(lua,"HumanoidStateType",name)?,
     ))
 }
-fn state_arg(value: &Value) -> mlua::Result<HumanoidStateItem> {
-    let Value::UserData(item) = value else {
-        return Err(err("expected HumanoidStateType"));
-    };
-    if super::enums::enum_item_matches(item, "HumanoidStateType").unwrap_or(false) {
-        let value = super::enums::enum_item_value(item)?;
-        let name = HUMANOID_STATES
+/// A HumanoidStateType argument, cast like Roblox (checked): an EnumItem, its
+/// number (15.5 -> 15) or its exact name. An unknown or wrongly cased name is
+/// `None`: the call is a silent no-op on Roblox. An out-of-range number or
+/// another type errors with "Unable to cast <type> to HumanoidStateType".
+fn state_arg(value: &Value) -> mlua::Result<Option<HumanoidStateItem>> {
+    let by_value = |v: i32, kind: &str| {
+        HUMANOID_STATES
             .iter()
-            .find(|(_, v)| *v == value)
-            .map(|(n, _)| *n)
-            .ok_or_else(|| err("invalid HumanoidStateType"))?;
-        return Ok(HumanoidStateItem { name, value });
+            .find(|(_, n)| *n == v)
+            .map(|(name, value)| Some(HumanoidStateItem { name, value: *value }))
+            .ok_or_else(|| err(format!("Unable to cast {kind} to HumanoidStateType")))
+    };
+    match value {
+        Value::UserData(item) => {
+            if super::enums::enum_item_matches(item, "HumanoidStateType").unwrap_or(false) {
+                let v = super::enums::enum_item_value(item)?;
+                return by_value(v, "EnumItem");
+            }
+            Err(err("Unable to cast EnumItem to HumanoidStateType"))
+        }
+        Value::Integer(n) => by_value(*n as i32, "double"),
+        Value::Number(n) if n.is_finite() => by_value(n.trunc() as i32, "double"),
+        Value::Number(_) => Err(err("Unable to cast double to HumanoidStateType")),
+        Value::String(text) => {
+            let text = text.to_str()?;
+            Ok(HUMANOID_STATES
+                .iter()
+                .find(|(name, _)| *name == &*text)
+                .map(|(name, value)| HumanoidStateItem { name, value: *value }))
+        }
+        Value::Boolean(_) => Err(err("Unable to cast bool to HumanoidStateType")),
+        Value::Nil => Err(err("Argument 1 missing or nil")),
+        _ => Err(err("Unable to cast value to HumanoidStateType")),
     }
-    Err(err("expected Enum.HumanoidStateType item"))
 }
 
 fn property(ctx: &WorldRef, id: &str, name: &str) -> mlua::Result<Json> {
@@ -834,7 +854,9 @@ fn humanoid_get_state_enabled(
     if args.len() != 1 {
         return Err(err("GetStateEnabled expects a HumanoidStateType"));
     }
-    let state = state_arg(&args[0])?;
+    let Some(state) = state_arg(&args[0])? else {
+        return Ok(MultiValue::from_vec(vec![Value::Boolean(true)]));
+    };
     let key = format!("__HumanoidStateEnabled_{}", state.value);
     let enabled = ctx
         .borrow()
@@ -858,7 +880,9 @@ fn humanoid_change_state(
     if args.len() != 1 {
         return Err(err("ChangeState expects a HumanoidStateType"));
     }
-    let state = state_arg(&args[0])?;
+    let Some(state) = state_arg(&args[0])? else {
+        return Ok(MultiValue::new());
+    };
     let node = ctx
         .borrow()
         .nodes
@@ -902,7 +926,9 @@ fn humanoid_set_state_enabled(
             "SetStateEnabled expects a HumanoidStateType and boolean",
         ));
     }
-    let state = state_arg(&args[0])?;
+    let Some(state) = state_arg(&args[0])? else {
+        return Ok(MultiValue::new());
+    };
     let Value::Boolean(enabled) = args[1] else {
         return Err(err("SetStateEnabled expects a boolean"));
     };

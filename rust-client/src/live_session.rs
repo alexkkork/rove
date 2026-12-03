@@ -68,6 +68,9 @@ use crate::live_physics::physics_hz;
 #[derive(Default)]
 struct PhysicsOutput {
     latest: Option<(PredictionFrame, Instant)>,
+    /// Own-character contact packets (reliable channel 7), in tick order.
+    /// Never coalesced: each carries begin/end history.
+    contacts: Vec<Vec<u8>>,
     produced: u64,
     coalesced: u64,
     /// (tick, server step) of input frames as the send loop stamped them,
@@ -955,6 +958,9 @@ struct ReceivedWorld {
     owned_parts: crate::owned_part_poses::OwnedPartPoses,
     ready_owned_parts: Vec<(u64, Vec<u8>, u32)>,
     ready_physics_contacts: Vec<Vec<u8>>,
+    /// Own-character contact packets, sent after the physics frame of their tick.
+    ready_character_contacts: Vec<Vec<u8>>,
+    character_contacts_dropped: u64,
     owned_part_clock: SimulationStepClock,
     prediction_started: Instant,
     /// The server's world step, from the replicated `server_step` items
@@ -1068,6 +1074,8 @@ impl ReceivedWorld {
             owned_parts: crate::owned_part_poses::OwnedPartPoses::default(),
             ready_owned_parts: Vec::new(),
             ready_physics_contacts: Vec::new(),
+            ready_character_contacts: Vec::new(),
+            character_contacts_dropped: 0,
             owned_part_clock: SimulationStepClock::new(),
             prediction_started: Instant::now(),
             input_clock: Default::default(),
@@ -1838,6 +1846,12 @@ impl ReceivedWorld {
             .entry("character_prediction")
             .or_default()
             .observe(stage);
+        let stage = Instant::now();
+        self.prepare_character_contacts(&view, &player, local_owner);
+        self.stage_timings
+            .entry("character_contacts")
+            .or_default()
+            .observe(stage);
         if frame.as_ref().is_some_and(|f| f.fixed_steps > 0) {
             self.milestones.mark("first_character_frame");
         }
@@ -1847,6 +1861,52 @@ impl ReceivedWorld {
                 .map_err(|_| "physics-feedback-queue-failed")?;
         }
         Ok(frame)
+    }
+
+    /// Touches between the own character's parts and anchored touch
+    /// listeners, reported like a real client reports contacts for the parts
+    /// it simulates. Only while this client simulates the character: it owns
+    /// the root and the place is not server-authority (there the server
+    /// simulates, and detects, the character's touches itself).
+    fn prepare_character_contacts(
+        &mut self,
+        view: &rove_client_core::world::WorldView,
+        player: &str,
+        local_owner: u64,
+    ) {
+        let guid = |id: u64| format!("{}:{}", id >> 32, id as u32);
+        let posed = (local_owner != u64::MAX && !self.prediction.server_authority())
+            .then(|| self.prediction.last_frame().copied())
+            .flatten()
+            .and_then(|frame| {
+                let root = guid(frame.binding.root_part_id);
+                let character = guid(frame.binding.character_id);
+                // The binding is for this player's current character.
+                (locate_character(view, player).as_deref() == Some(character.as_str())
+                    && network_owner_id(view, &root) == Some(local_owner))
+                .then_some(())?;
+                let workspace = crate::owned_part_scene::workspace(view, &root)?;
+                let parts = crate::character_contacts::character_parts(
+                    view,
+                    &self.rpc_class_parents,
+                    &character,
+                    &root,
+                    (frame.position, frame.rotation),
+                );
+                Some((workspace, parts))
+            });
+        let (workspace, parts) = posed.unwrap_or_else(|| (Arc::from(""), Vec::new()));
+        if let Some(packet) =
+            self.owned_parts
+                .character_contacts(view, &self.rpc_class_parents, &workspace, &parts,
+                    self.prediction_started.elapsed().as_secs_f64())
+        {
+            if self.ready_character_contacts.len() < 1024 {
+                self.ready_character_contacts.push(packet);
+            } else {
+                self.character_contacts_dropped += 1;
+            }
+        }
     }
 
     fn flush_rpc_outbound(&mut self) -> Result<(), &'static str> {
@@ -2286,6 +2346,7 @@ impl ReceivedWorld {
             "remote_rpc_pending":self.rpc.as_ref().map_or(0,RpcSession::pending_len),
             "unconsumed_receipts":{"remote_events":self.events,"streaming_regions":self.regions,
                 "property_acknowledgements":self.property_acks.report()["pending"],"metadata":self.metadata}});
+        report["character_contacts_dropped"] = json!(self.character_contacts_dropped);
         report["input_packets_built"] = json!(self.input_packets_built);
         report["input_server_step_rate"] = json!(self.input_clock.snapshot().map(|clock| clock.rate()));
         let (count, low, high, last) = self.isr_step_vs_clock;
@@ -3096,6 +3157,12 @@ fn worker(
                 } else {
                     output.latest = None;
                 }
+                if output.contacts.len() < 1024 {
+                    output.contacts.append(&mut world.ready_character_contacts);
+                } else {
+                    world.character_contacts_dropped += world.ready_character_contacts.len() as u64;
+                    world.ready_character_contacts.clear();
+                }
             } else {
                 world.physics_error = Some("physics-output-unavailable");
             }
@@ -3605,6 +3672,7 @@ pub fn run_with_options(
         let send_owned_parts=std::env::var_os("ROVE_SEND_OWNED_PARTS").is_some();
         let mut owned_part_packets_sent=0u64;
         let mut physics_contacts_sent=0u64;
+        let mut character_contacts_sent=0u64;
         let mut physics_stale_frames=0u64;
         let session_result=async {
             clock.initialize_replicator().map_err(|_| "wire-clock-init-failed")?;
@@ -3668,7 +3736,10 @@ pub fn run_with_options(
                             }
                         }
                         ping_writer.flush(&mut ping_responder,&mut ping_telemetry,&sender,&connection).await?;
-                        let physics_frame = physics_output.lock().map_err(|_| "physics-output-unavailable")?.latest.take();
+                        let (physics_frame,character_contacts) = {
+                            let mut output=physics_output.lock().map_err(|_| "physics-output-unavailable")?;
+                            (output.latest.take(),std::mem::take(&mut output.contacts))
+                        };
                         if let Some((frame,produced_at))=physics_frame {
                             if produced_at.elapsed()>Duration::from_millis(250) {
                                 physics_stale_frames+=1;
@@ -3692,6 +3763,12 @@ pub fn run_with_options(
                                     .map_err(|_| "physics-send-failed")?;
                                 physics_send_returns+=1;
                             }
+                        }
+                        // After the frame that put the character there, as the
+                        // real client orders a step's pose before its contacts.
+                        for payload in character_contacts {
+                            sender.send(4,7,&payload).await.map_err(|_|"character-contact-send-failed")?;
+                            character_contacts_sent+=1;
                         }
                         if let Some(packet)=sync.due(&clock).map_err(|_| "time-sync-clock-failed")? {
                             sync_sequence+=1;
@@ -3941,6 +4018,7 @@ pub fn run_with_options(
         report["remote_server_calls_sent"]=json!(remote_server_calls_sent);
         report["script_contacts_sent"]=json!(script_contacts_sent);
         report["physics_contact_packets_sent"]=json!(physics_contacts_sent);
+        report["character_contact_packets_sent"]=json!(character_contacts_sent);
         let mut physics=report["local_prediction"].clone();
         physics["enabled"]=json!(physics_enabled);
         physics["error"]=report["physics_error"].clone();
