@@ -904,11 +904,25 @@ fn firesignal(lua: &Lua, args: MultiValue) -> Result<()> {
     if is_destroyed(&handle, &hub) {
         return Ok(());
     }
+    // Connections made in Actor VMs to the same instance's signal run too, each
+    // in its own Actor with the arguments copied across like any cross-VM event.
+    if let Some(world) = handle.world.upgrade() {
+        super::actors::firesignal_in_actors(lua, &world, &handle.key.1, &handle.key.2, &args)?;
+    }
+    deliver_firesignal(lua, &hub, key_ref(&handle.key), args)
+}
 
+/// `firesignal` for the connections this VM made to `id`'s `key` signal in
+/// `ctx` (an Actor VM receiving a root VM's firesignal).
+pub(crate) fn firesignal_local(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, args: MultiValue) -> Result<()> {
+    let hub = app_hub(lua)?;
+    deliver_firesignal(lua, &hub, SignalKeyRef(world_key(ctx), id, key), args)
+}
+
+fn deliver_firesignal(lua: &Lua, hub: &SignalHubRef, kref: SignalKeyRef<'_>, args: MultiValue) -> Result<()> {
     let mut deliveries = Vec::new();
     {
         let mut state = hub.borrow_mut();
-        let kref = key_ref(&handle.key);
         state.prune_ref(lua, kref);
         let ids = state
             .signals

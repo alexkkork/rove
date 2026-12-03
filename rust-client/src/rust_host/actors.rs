@@ -407,6 +407,63 @@ pub(crate) fn foreign_connections(
     Ok(result)
 }
 
+/// The Actor side of an executor `firesignal` called in the root VM: every Actor
+/// VM whose world has the instance runs the connections it made to that signal,
+/// queued in its own threads. Arguments cross like any event between VMs: copied
+/// (new tables), Instances resolved by id in the Actor's world, nil count kept;
+/// a value that cannot cross (a function, a thread) arrives as nil.
+pub(crate) fn firesignal_in_actors(
+    lua: &Lua,
+    world: &WorldRef,
+    instance_id: &str,
+    signal_name: &str,
+    args: &MultiValue,
+) -> Result<()> {
+    if actor_id(lua).is_some() {
+        return Ok(());
+    }
+    let Some(runtime) = lua.app_data_ref::<RuntimeRef>().map(|r| r.clone()) else {
+        return Ok(());
+    };
+    let actors = {
+        let runtime = runtime.borrow();
+        runtime
+            .actor_order
+            .iter()
+            .filter_map(|id| runtime.actors.get(id).cloned())
+            .collect::<Vec<_>>()
+    };
+    if actors.is_empty() {
+        return Ok(());
+    }
+    let Ok(caller) = context(lua) else {
+        return Ok(());
+    };
+    let mut bytes = MAX_MESSAGE_BYTES;
+    let mut items = MAX_MESSAGE_ITEMS;
+    let mut ancestors = HashSet::new();
+    let encoded = args
+        .iter()
+        .map(|value| {
+            encode_value(lua, world, &caller, value, &mut bytes, &mut items, &mut ancestors, 0)
+                .unwrap_or(Json::Null)
+        })
+        .collect::<Vec<_>>();
+    for actor in actors {
+        let Ok(actor) = actor.try_borrow() else { continue };
+        if !actor.world.borrow().nodes.is_live(instance_id) {
+            continue;
+        }
+        let actor_ctx = context(&actor.lua)?;
+        let mut decoded = MultiValue::with_capacity(encoded.len());
+        for value in &encoded {
+            decoded.push_back(decode_value(&actor.lua, &actor.world, &actor_ctx, value).unwrap_or(Value::Nil));
+        }
+        signals::firesignal_local(&actor.lua, &actor.world, instance_id, signal_name, decoded)?;
+    }
+    Ok(())
+}
+
 /// Visit the live Actor VMs in their stable runtime order without holding the
 /// runtime map borrow while the callback runs.
 pub fn for_each_actor(

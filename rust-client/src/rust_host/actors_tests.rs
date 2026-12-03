@@ -752,3 +752,64 @@ fn parallel_and_actor_executor_globals_are_marked_and_excluded_from_getrenv_and_
         .unwrap();
     assert!(ok);
 }
+
+/// Myriad's firesignal actor cases: an executor `firesignal` in the root VM also runs the
+/// :Once/:Wait connections an Actor VM made to the same BindableEvent, each in its own
+/// thread, with copied arguments (new table, Instance resolved in the Actor, nil kept).
+#[test]
+fn firesignal_from_root_runs_actor_vm_connections() {
+    let (root, world, pool) = setup();
+    let root_sched = root.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+    root.load(
+        r##"
+        event = Instance.new("BindableEvent")
+        event.Name = "MYRIAD_FIRESIGNAL"
+        truss = Instance.new("TrussPart", event)
+        truss.Name = string.char(200, 255, 65, 1)
+        -- Roblox (checked) reads a Name back byte for byte, UTF-8 or not.
+        assert(truss.Name == string.char(200, 255, 65, 1) and tostring(truss) == truss.Name)
+        event.Parent = workspace
+        shared_table = {}
+        run_on_actor(workspace.worker, [[
+            local event = workspace:WaitForChild("MYRIAD_FIRESIGNAL")
+            local function report(kind, ...)
+                local n = select("#", ...)
+                local text, part, hole, tbl = ...
+                local result
+                if typeof(part) ~= "Instance" or text ~= part.Name or text ~= string.char(200, 255, 65, 1) then
+                    result = "ERROR_" .. kind .. "2"
+                elseif type(tbl) ~= "table" or tbl.mark ~= 7 then
+                    result = "ERROR_" .. kind .. "3"
+                elseif n ~= 4 or hole ~= nil then
+                    result = "ERROR_" .. kind .. "4"
+                elseif debug.info(3, "f") then
+                    result = "ERROR_" .. kind .. "5"
+                else
+                    result = "OK"
+                end
+                local value = Instance.new("StringValue")
+                value.Name = kind
+                value.Value = result
+                value.Parent = part
+            end
+            event.Event:Once(function(...) report("O", ...) end)
+            task.spawn(function() report("W", event.Event:Wait()) end)
+        ]])
+    "##,
+    )
+    .exec()
+    .unwrap();
+    advance(&root, &world, &pool);
+    root.load(r#"firesignal(event.Event, truss.Name, truss, nil, {mark = 7})"#)
+        .exec()
+        .unwrap();
+    for _ in 0..3 {
+        advance(&root, &world, &pool);
+        scheduler::step(&root, &root_sched, Instant::now(), Duration::from_millis(20));
+    }
+    let (once, wait): (String, String) = root
+        .load(r#"return truss:FindFirstChild("O").Value, truss:FindFirstChild("W").Value"#)
+        .eval()
+        .unwrap();
+    assert_eq!((once.as_str(), wait.as_str()), ("OK", "OK"));
+}

@@ -2699,6 +2699,40 @@ fn apply_actor_overlay(node: &mut Node, actor_node: &Node) {
     compact_node_data(node);
 }
 
+/// Name text for name bytes: valid UTF-8 stays as is; each other byte `b` (always
+/// 0x80..=0xFF) becomes the private-use character U+10FF00 + b, which
+/// `name_bytes` turns back into that byte, so a name reads back as assigned.
+pub(crate) fn name_text_from_bytes(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        for &byte in chunk.invalid() {
+            text.push(char::from_u32(NAME_BYTE_BASE + u32::from(byte)).unwrap_or('\u{FFFD}'));
+        }
+    }
+    text
+}
+
+/// The bytes a name text stands for (see `name_text_from_bytes`).
+pub(crate) fn name_bytes(text: &str) -> std::borrow::Cow<'_, [u8]> {
+    if !text.chars().any(|c| (NAME_BYTE_BASE + 0x80..=NAME_BYTE_BASE + 0xFF).contains(&(c as u32))) {
+        return std::borrow::Cow::Borrowed(text.as_bytes());
+    }
+    let mut bytes = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        let code = c as u32;
+        if (NAME_BYTE_BASE + 0x80..=NAME_BYTE_BASE + 0xFF).contains(&code) {
+            bytes.push((code - NAME_BYTE_BASE) as u8);
+        } else {
+            let mut buffer = [0u8; 4];
+            bytes.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
+        }
+    }
+    std::borrow::Cow::Owned(bytes)
+}
+
+const NAME_BYTE_BASE: u32 = 0x10_FF00;
+
 fn joint_topology_property(key: &str) -> bool {
     matches!(
         key,
@@ -7540,7 +7574,7 @@ impl UserData for InstanceHandle {
             let ctx = this.ctx()?;
             let world = ctx.borrow();
             match world.nodes.header_name(&this.id) {
-                Some(name) => lua.create_string(name.as_ref()),
+                Some(name) => lua.create_string(name_bytes(&name)),
                 None => lua.create_string(""),
             }
         });
@@ -7557,12 +7591,13 @@ impl UserData for InstanceHandle {
                     )))
                 }
                 // Roblox (checked on a server) keeps the bytes up to the first NUL, and
-                // takes bytes that are no UTF-8 (`string.char(200, 255)`) without
-                // complaint. Rove's names are text, so those bytes read back as U+FFFD.
+                // takes bytes that are no UTF-8 (`string.char(200, 255)`) and reads
+                // them back unchanged (checked: Name == the assigned bytes). Rove's
+                // names are text: such bytes are kept as `name_text_from_bytes` marks.
                 Value::String(name) => {
                     let bytes = name.as_bytes();
                     let end = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
-                    String::from_utf8_lossy(&bytes[..end.min(100)]).into_owned()
+                    name_text_from_bytes(&bytes[..end.min(100)])
                 }
                 other => {
                     return Err(mlua::Error::RuntimeError(format!(
@@ -8142,14 +8177,13 @@ impl UserData for InstanceHandle {
                 set_property(lua, &ctx, &this.id, key, json)
             },
         );
-        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+        methods.add_meta_method(MetaMethod::ToString, |lua, this, ()| {
             let ctx = this.ctx()?;
             let world = ctx.borrow();
-            Ok(world
-                .nodes
-                .header_name(&this.id)
-                .map(std::borrow::Cow::into_owned)
-                .unwrap_or_else(|| "<destroyed Instance>".into()))
+            match world.nodes.header_name(&this.id) {
+                Some(name) => lua.create_string(name_bytes(&name)),
+                None => lua.create_string("<destroyed Instance>"),
+            }
         });
         methods.add_method("GetChildren", |lua, this, ()| {
             let ctx = this.ctx()?;
