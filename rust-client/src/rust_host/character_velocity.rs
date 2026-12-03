@@ -29,20 +29,25 @@ pub(super) fn local_root(ctx: &WorldRef) -> Option<(String, String, String)> {
 
 pub(super) fn character_root_of_model(ctx: &WorldRef, character: &str) -> Option<String> {
     let children = world::children(ctx, character);
-    let root = children
+    let valid_root = |id: &str| {
+        is_basepart(ctx, id) && ctx.borrow().nodes.live_parent(id).as_deref() == Some(character)
+    };
+    children
         .iter()
         .find(|child| world::is_a(ctx, child, "Humanoid"))
         .and_then(|humanoid| property(ctx, humanoid, "RootPart").ok())
         .and_then(|value| value["$ref"].as_str().map(str::to_owned))
+        .filter(|id| valid_root(id))
         .or_else(|| {
             property(ctx, character, "PrimaryPart")
                 .ok()
                 .and_then(|v| v["$ref"].as_str().map(str::to_owned))
+                .filter(|id| valid_root(id))
         })
         .or_else(|| {
             for candidate_name in ["HumanoidRootPart", "Torso", "UpperTorso"] {
                 if let Some(found) = children.iter().find(|child| {
-                    is_basepart(ctx, child)
+                    valid_root(child)
                         && ctx
                             .borrow()
                             .nodes
@@ -53,10 +58,7 @@ pub(super) fn character_root_of_model(ctx: &WorldRef, character: &str) -> Option
                 }
             }
             None
-        })?;
-    (is_basepart(ctx, &root)
-        && ctx.borrow().nodes.live_parent(&root).as_deref() == Some(character))
-    .then_some(root)
+        })
 }
 
 fn find_root(ctx: &WorldRef, candidate: Option<&str>) -> Option<(String, String, String)> {

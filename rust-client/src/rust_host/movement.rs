@@ -2049,6 +2049,22 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
 /// Applies an engine pose command using the existing C++-compatible shape.
 /// Returns the normal status JSON so the session layer can report stale IDs.
 pub fn apply_engine_poses(ctx: &WorldRef, batch: &Json) -> Result<Json, String> {
+    match prepare_engine_poses(ctx, batch)? {
+        PreparedEnginePoses::NonApplied(status) => Ok(status),
+        PreparedEnginePoses::Ready(writes) => commit_engine_pose_writes(ctx, &writes),
+    }
+}
+
+pub(crate) enum PreparedEnginePoses {
+    NonApplied(Json),
+    Ready(Vec<(String, CFrameValue)>),
+}
+
+/// Validates an engine pose batch once without mutating the world.
+pub(crate) fn prepare_engine_poses(
+    ctx: &WorldRef,
+    batch: &Json,
+) -> Result<PreparedEnginePoses, String> {
     let invalid = || "invalid engine pose batch".to_owned();
     if batch.as_object().is_none_or(|o| {
         o.len() != 3
@@ -2071,7 +2087,9 @@ pub fn apply_engine_poses(ctx: &WorldRef, batch: &Json) -> Result<Json, String> 
         .and_then(Json::as_str)
         .map(str::to_owned);
     let Some(local_player) = local_player else {
-        return Ok(json!({"status":"stale_character","frames_applied":0}));
+        return Ok(PreparedEnginePoses::NonApplied(
+            json!({"status":"stale_character","frames_applied":0}),
+        ));
     };
     if world::get_property(ctx, &local_player, "Character")
         .ok()
@@ -2079,31 +2097,33 @@ pub fn apply_engine_poses(ctx: &WorldRef, batch: &Json) -> Result<Json, String> 
         .as_deref()
         != Some(character)
     {
-        return Ok(json!({"status":"stale_character","frames_applied":0}));
+        return Ok(PreparedEnginePoses::NonApplied(
+            json!({"status":"stale_character","frames_applied":0}),
+        ));
+    }
+    if !ctx.borrow().nodes.is_live(character) {
+        return Ok(PreparedEnginePoses::NonApplied(
+            json!({"status":"stale_character","frames_applied":0}),
+        ));
     }
     if class(ctx, character).map_err(|e| e.to_string())? != "Model" {
         return Err("engine pose Character is unavailable".into());
     }
-    let root_node = ctx.borrow().nodes.get(root).cloned();
-    let primary = world::get_property(ctx, character, "PrimaryPart")
-        .ok()
-        .and_then(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned));
-    let char_root = character_velocity::character_root_of_model(ctx, character);
-    // The physics root is the character's assembly root: usually
-    // HumanoidRootPart, but games with custom colliders (Crossroads'
-    // cylinder colliders) root the assembly in another part of the model.
-    let _ = (&primary, &char_root);
     // The predictor's binding can outlive its root by one batch: on death or
     // respawn the server destroys or replaces the root (Crossroads does this
     // while Player.Character still names the model). Roblox just stops
     // simulating a removed part, so the batch is stale, not a session error.
-    if root_node.as_ref().is_none_or(|n| n.destroyed || !is_basepart(ctx, root)) {
-        return Ok(json!({"status":"stale_character","frames_applied":0}));
+    if !ctx.borrow().nodes.is_live(root) || !is_basepart(ctx, root) {
+        return Ok(PreparedEnginePoses::NonApplied(
+            json!({"status":"stale_character","frames_applied":0}),
+        ));
     }
     // A root outside the character model (custom collider rigs weld one in
     // from elsewhere) is not ours to pose: skip the frame without an error.
     if !is_descendant_by_parent(ctx, root, character) {
-        return Ok(json!({"status":"foreign_root","frames_applied":0}));
+        return Ok(PreparedEnginePoses::NonApplied(
+            json!({"status":"foreign_root","frames_applied":0}),
+        ));
     }
     let mut seen = std::collections::HashSet::new();
     let mut writes = Vec::new();
@@ -2120,9 +2140,13 @@ pub fn apply_engine_poses(ctx: &WorldRef, batch: &Json) -> Result<Json, String> 
         let decoded = cframe_from_json_lenient(cf).map_err(|e| e.to_string())?;
         // A limb removed (or moved out of the model) since the frame was made
         // makes the whole batch stale; nothing is committed.
-        let live = ctx.borrow().nodes.get(id).is_some_and(|node| !node.destroyed);
-        if !live || !is_descendant_by_parent(ctx, id, character) || !is_basepart(ctx, id) {
-            return Ok(json!({"status":"stale_character","frames_applied":0}));
+        if !ctx.borrow().nodes.is_live(id)
+            || !is_descendant_by_parent(ctx, id, character)
+            || !is_basepart(ctx, id)
+        {
+            return Ok(PreparedEnginePoses::NonApplied(
+                json!({"status":"stale_character","frames_applied":0}),
+            ));
         }
         root_included |= id == root;
         writes.push((id.to_owned(), decoded));
@@ -2130,8 +2154,12 @@ pub fn apply_engine_poses(ctx: &WorldRef, batch: &Json) -> Result<Json, String> 
     if !root_included {
         return Err("engine pose batch is missing its root frame".into());
     }
+    Ok(PreparedEnginePoses::Ready(writes))
+}
+
+fn commit_engine_pose_writes(ctx: &WorldRef, writes: &[(String, CFrameValue)]) -> Result<Json, String> {
     // Validate the entire batch before committing any part.
-    for (id, frame) in &writes {
+    for (id, frame) in writes {
         for (key, value) in part_fields(frame) {
             world::set_engine_property(ctx, id, key, value, None).map_err(|e| e.to_string())?;
         }
@@ -2145,6 +2173,14 @@ pub fn apply_engine_poses(ctx: &WorldRef, batch: &Json) -> Result<Json, String> 
 /// (`world::clear_received_property_override`).
 pub fn hold_predicted_pose(ctx: &WorldRef, batch: &Json, hold: bool) {
     let Some(root) = batch.get("root_id").and_then(Json::as_str) else { return };
+    if !hold
+        && !ctx
+            .borrow()
+            .nodes
+            .local_data_matches(root, |n, _| n.local_overrides.contains_key(PREDICTED_POSE))
+    {
+        return;
+    }
     if let Some(node) = ctx.borrow_mut().nodes.get_mut(root) {
         if hold {
             node.local_overrides.insert(PREDICTED_POSE.into(), Json::Bool(true));
@@ -2154,12 +2190,54 @@ pub fn hold_predicted_pose(ctx: &WorldRef, batch: &Json, hold: bool) {
     }
 }
 
+/// Releases `__PredictedPose` on a stale/foreign batch's root unless the
+/// current live `LocalPlayer.Character` is a different model that owns it.
+pub fn release_stale_predicted_pose(ctx: &WorldRef, batch: &Json) {
+    let Some(character) = batch.get("character_id").and_then(Json::as_str) else { return };
+    let Some(root) = batch.get("root_id").and_then(Json::as_str) else { return };
+    let local_player = ctx
+        .borrow()
+        .snapshot
+        .get("local_player")
+        .and_then(Json::as_str)
+        .map(str::to_owned);
+    if let Some(local_player) = local_player {
+        if let Some(current_char) = world::get_property(ctx, &local_player, "Character")
+            .ok()
+            .and_then(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned))
+        {
+            let owned_by_current = current_char != character
+                && {
+                    let w = ctx.borrow();
+                    w.nodes.is_live(&current_char)
+                        && w.nodes.class_name(&current_char) == Some("Model")
+                }
+                && is_descendant_by_parent(ctx, root, &current_char);
+            if owned_by_current {
+                return;
+            }
+        }
+    }
+    hold_predicted_pose(ctx, batch, false);
+}
+
 /// Local marker on a root whose pose comes from server-authority prediction.
 pub(crate) const PREDICTED_POSE: &str = "__PredictedPose";
 
 /// Session-facing variant that forwards physics observations to Actor VMs.
 pub fn apply_engine_poses_with_lua(lua: &Lua, ctx: &WorldRef, batch: &Json) -> mlua::Result<Json> {
     pose_events::apply(lua, ctx, batch, pose_events::POSE_KEYS, None, || apply_engine_poses(ctx, batch))
+}
+
+pub(crate) fn commit_engine_poses_with_lua(
+    lua: &Lua,
+    ctx: &WorldRef,
+    batch: &Json,
+    writes: &[(String, CFrameValue)],
+) -> mlua::Result<Json> {
+    pose_events::apply(lua, ctx, batch, pose_events::POSE_KEYS, None, || {
+        commit_engine_pose_writes(ctx, writes)
+    })
 }
 fn is_descendant_by_parent(ctx: &WorldRef, id: &str, ancestor: &str) -> bool {
     let world = ctx.borrow();
@@ -2413,6 +2491,11 @@ mod pose_events;
 #[path = "humanoid_feedback.rs"]
 mod feedback;
 pub use feedback::apply as apply_physics_feedback;
+pub use feedback::apply_status as apply_physics_feedback_status;
+pub(crate) use feedback::{
+    commit_prepared as commit_prepared_physics_feedback, prepare as prepare_physics_feedback,
+    Prepared as PreparedPhysicsFeedback,
+};
 
 #[cfg(test)]
 #[path = "movement_tests.rs"]
