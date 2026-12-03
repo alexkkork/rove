@@ -1250,7 +1250,7 @@ fn nested_automatic_size_grows_with_content() {
         local pg = game:GetService("Players").tester.PlayerGui
         local sg = Instance.new("ScreenGui", pg)
         local out = {}
-        for _, withList in {false} do
+        for _, withList in {false, true} do
             local outer = Instance.new("Frame") outer.Size = UDim2.fromOffset(300, 0)
             outer.AutomaticSize = Enum.AutomaticSize.Y outer.Parent = sg
             if withList then Instance.new("UIListLayout", outer) end
@@ -1260,7 +1260,7 @@ fn nested_automatic_size_grows_with_content() {
             table.insert(out, tostring(withList) .. ":" .. tostring(outer.AbsoluteSize) .. "/" .. tostring(mid.AbsoluteSize))
         end
         local got = table.concat(out, " ")
-        assert(got == "false:300, 20/300, 20", got)
+        assert(got == "false:300, 20/300, 20 true:300, 20/300, 20", got)
         "#,
     )
     .exec()

@@ -137,10 +137,12 @@ pub(super) fn prepare(ctx: &WorldRef, id: &str, frame: &CFrameValue) -> mlua::Re
             return None;
         }
         let raw = node.projected.as_ref()?.raw();
-        // The sender only moves parts the server knows as unanchored
-        // ("part_not_known_unanchored"); a local move of an anchored map part
-        // (a game's door animation) is local only, like on a real client.
-        if raw.property_bool("Anchored") != Some(false) {
+        // A local move of an anchored map part (a game's door animation) is
+        // local only, like on a real client. Anchored=false is the default and
+        // is usually left out of what the server sends, so only a part known
+        // to be anchored is skipped (treating a missing value as anchored kept
+        // every default unanchored part from replicating; sUNC hung at CP9).
+        if raw.property_bool("Anchored") == Some(true) {
             return None;
         }
         let created = raw.created_sequence()?;

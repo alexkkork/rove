@@ -2150,6 +2150,30 @@ fn apply_list_layout(
             w = w.clamp(min[0], max[0]);
             h = h.clamp(min[1], max[1]);
         }
+        // An AutomaticSize item takes its content size in the list (Roblox
+        // stacks the grown frame), not just its authored Size.
+        if child_props.automatic_size != 0 && !class_is(ctx, &child, "ScrollingFrame") {
+            if let Some((px, py)) = child_props.position {
+                let display = DisplayInfo::from_world(&ctx.borrow());
+                let base = Box2 { w, h, scale, attached: true, ..Box2::default() };
+                if let Ok(grown) = automatic_size(
+                    ctx,
+                    &child,
+                    &child,
+                    display,
+                    area,
+                    (px, py),
+                    child_props.anchor,
+                    own_scale,
+                    child_props.automatic_size,
+                    base,
+                    scratch,
+                ) {
+                    w = grown.w;
+                    h = grown.h;
+                }
+            }
+        }
         if let Some(aspect) = child_aspect {
             apply_aspect_ratio_mod(aspect, &mut w, &mut h, true)?;
         }
