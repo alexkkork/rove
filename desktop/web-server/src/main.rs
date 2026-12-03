@@ -62,6 +62,10 @@ type Res<T> = Result<T, String>;
 // ---------- configuration ----------
 
 struct Config {
+    /// ROVE_WEB_KEEP_ACCOUNTS=<dir>: a private single-user server (rovesource
+    /// /play) keeps accounts in an encrypted vault file there, so they stay
+    /// across sessions, restarts and browsers. Off on the public server.
+    keep_accounts: Option<PathBuf>,
     worker: PathBuf,
     data_root: PathBuf,
     profile_root: PathBuf,
@@ -108,6 +112,7 @@ impl Config {
             max_sessions: env_num("ROVE_MAX_SESSIONS", 300),
             max_sessions_per_ip: env_num("ROVE_MAX_SESSIONS_PER_IP", 4),
             max_accounts_per_session: env_num("ROVE_MAX_ACCOUNTS_PER_SESSION", 20),
+            keep_accounts: std::env::var_os("ROVE_WEB_KEEP_ACCOUNTS").filter(|v| !v.is_empty()).map(PathBuf::from),
             origins: std::env::var("ROVE_ORIGINS")
                 .unwrap_or_else(|_| "https://rovesource.vercel.app".into())
                 .split(',')
@@ -416,7 +421,18 @@ impl App {
             ip,
             dir,
             profile,
-            vault: Mutex::new(Vault::memory()),
+            vault: Mutex::new(match (&self.cfg.keep_accounts, &owner) {
+                (Some(dir), None) => {
+                    let dir = util::private_dir(dir)?;
+                    if !dir.join("vault.key").exists() {
+                        let mut key = [0u8; 32];
+                        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut key);
+                        util::write_private_atomic(&dir.join("vault.key"), base64::Engine::encode(&base64::engine::general_purpose::STANDARD, key).as_bytes())?;
+                    }
+                    Vault::open(&dir)?
+                }
+                _ => Vault::memory(),
+            }),
             library: Mutex::new(library),
             user_identifier,
             manager,
@@ -867,6 +883,18 @@ fn prefetch_game_pages(app: &Arc<App>, results: &Value) {
 }
 
 async fn dispatch(app: &Arc<App>, s: &Arc<Session>, cmd: &str, args: Value) -> Res<Value> {
+    if cmd.starts_with("accounts_") && app.cfg.keep_accounts.is_some() {
+        let result = run(app, s, cmd, args).await;
+        // Kept accounts: write the vault after every change. (A session
+        // that ended has an emptied vault in memory; never save that.)
+        let vault = s.vault.lock().unwrap();
+        if !vault.accounts.is_empty() || cmd == "accounts_remove" {
+            if let Err(e) = vault.save() {
+                eprintln!("could not save kept accounts: {e}");
+            }
+        }
+        return result;
+    }
     let Some(ttl) = cache_ttl(cmd) else { return run(app, s, cmd, args).await };
     let key = cache_key(cmd, &args);
     if let Some((at, ttl, value)) = app.cache.lock().unwrap().get(&key).cloned() {
