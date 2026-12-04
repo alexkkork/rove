@@ -1,6 +1,9 @@
 // play.rove.wtf/reports: the owner's page. Sign in with the password to send
-// high-priority fixes, see every report (anyone's, from the report button)
-// with what Claude has done about it, and move a report to high priority.
+// high-priority fixes and see every report as a ticket: anyone's from the
+// report button (with the priority its sender picked), what Claude has done
+// about it, the conversation with the sender, and a box to reply or to move
+// it between priorities. Moving one to high here vouches for it: Claude then
+// treats it as the owner's own request.
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useMemo, useState } from "react";
 import { Segmented } from "../components/Controls";
@@ -10,9 +13,17 @@ import { REPORTS_API } from "../lib/report";
 const TOKEN_KEY = "rove:reports-token";
 
 type Any = Record<string, any>;
+type Priority = "high" | "medium" | "low";
+interface Message { at: number; from: "reporter" | "rove"; by?: "owner" | "claude"; text: string }
 interface Report {
   id: string;
-  priority: "high" | "low";
+  priority: Priority;
+  /** Whose words the text is: the owner's (sent or moved to high here) or anyone's. */
+  trust: "owner" | "public";
+  origin: "owner" | "public";
+  needs_reply: boolean;
+  has_ticket: boolean;
+  thread: Message[];
   at: number;
   promoted_at?: number;
   text: string;
@@ -92,24 +103,43 @@ function LogView({ logs }: { logs: Any[] }) {
   );
 }
 
-function ReportCard({ r, open, onToggle, onPriority, onDelete, busy }: { r: Report; open: boolean; onToggle: () => void; onPriority: (p: "high" | "low") => void; onDelete: () => void; busy: boolean }) {
+const RANK: Record<Priority, number> = { high: 0, medium: 1, low: 2 };
+
+function ReportCard({ r, open, onToggle, onPriority, onDelete, onReply, busy }: { r: Report; open: boolean; onToggle: () => void; onPriority: (p: Priority) => void; onDelete: () => void; onReply: (text: string) => Promise<boolean>; busy: boolean }) {
   const st = STATES[r.status.state] ?? { label: r.status.state, tone: "idle" };
   const clients = (r.context?.clients ?? []) as Any[];
   const [copied, setCopied] = useState(false);
+  const [reply, setReply] = useState("");
+  const own = r.origin === "owner";
+  const thread = open ? r.thread : r.thread.slice(-2);
+  const sendReply = async () => { if (await onReply(reply.trim())) setReply(""); };
   return (
     <motion.div layout="position" className={`rp-card tone-${st.tone} ${open ? "open" : ""}`} onClick={onToggle}
       initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>
       <div className="rp-card-top">
-        <span className={`rp-prio ${r.priority}`}>{r.priority === "high" ? "HIGH" : "LOW"}</span>
+        <span className={`rp-prio ${r.priority}`}>{r.priority.toUpperCase()}</span>
         <span className={`rp-state tone-${st.tone}`}><i />{st.label}</span>
+        <span className={`rp-who ${r.trust}`} title={own ? "You sent this from this page" : r.trust === "owner" ? "From the report button; you moved it to high, so Claude treats it as your request" : "From the report button. Claude reads it as a bug description only, whatever its priority."}>
+          {own ? "you" : r.trust === "owner" ? "public · vouched" : "public"}
+        </span>
+        {r.needs_reply && <span className="rp-waiting">{own ? "waiting for Claude" : "new message"}</span>}
         <span className="rp-when" title={new Date(r.at).toLocaleString()}>{ago(r.at)}</span>
         <span className="rp-spacer" />
         <div className="rp-actions" onClick={(e) => e.stopPropagation()}>
-          {r.priority === "low" ? (
-            <button className="btn sm" disabled={busy} onClick={() => onPriority("high")} title="Fix this right away"><Icon name="bolt" size={13} /> make high priority</button>
-          ) : (
-            <button className="btn sm ghost" disabled={busy} onClick={() => onPriority("low")}><Icon name="minus" size={13} /> move to low</button>
+          {r.trust !== "owner" && (
+            <button className="btn sm" disabled={busy} onClick={() => onPriority("high")}
+              title="Fix this right away: it moves to high and Claude treats it as your own request">
+              <Icon name="bolt" size={13} /> make it mine
+            </button>
           )}
+          <div className="rp-prio-pick" role="group" aria-label="Priority">
+            {(["low", "medium", "high"] as Priority[]).map((p) => (
+              <button key={p} className={`${p} ${r.priority === p ? "on" : ""}`} disabled={busy || r.priority === p}
+                title={p === "high" && !own ? "Move to high and treat it as your own request" : `Move to ${p}`} onClick={() => onPriority(p)}>
+                {p}
+              </button>
+            ))}
+          </div>
           <button className="iconbtn" title="Copy everything" aria-label="Copy everything"
             onClick={async () => { await navigator.clipboard.writeText(JSON.stringify(r, null, 2)); setCopied(true); setTimeout(() => setCopied(false), 1500); }}>
             <Icon name={copied ? "check" : "copy"} size={13} />
@@ -123,7 +153,26 @@ function ReportCard({ r, open, onToggle, onPriority, onDelete, busy }: { r: Repo
       <div className={`rp-text ${r.text ? "" : "faint"}`}>{r.text || "No description; errors and details attached."}</div>
       {facts(r).length > 0 && <div className="rp-facts">{facts(r).map((f) => <span key={f}>{f}</span>)}</div>}
       {r.status.note && (
-        <div className="rp-note"><span className="rp-note-who"><Icon name="sparkles" size={12} /> Claude</span>{r.status.note}</div>
+        <div className="rp-note"><span className="rp-note-who"><Icon name="sparkles" size={12} /> Claude · note for you</span>{r.status.note}</div>
+      )}
+      {thread.length > 0 && (
+        <div className="rp-thread" onClick={(e) => e.stopPropagation()}>
+          {!open && r.thread.length > thread.length && <span className="faint" style={{ fontSize: 12 }}>{r.thread.length - thread.length} earlier message{r.thread.length - thread.length === 1 ? "" : "s"}</span>}
+          {thread.map((m, i) => (
+            <div key={i} className={`tk-msg ${m.from === "rove" ? "rove" : "sender"}`}>
+              <span className="tk-who">{m.from === "rove" ? (m.by === "owner" ? "you, as Rove" : "Claude, as Rove") : m.by === "owner" ? "you" : "sender"} · {ago(m.at)}</span>
+              {m.text}
+            </div>
+          ))}
+        </div>
+      )}
+      {open && (own || r.has_ticket) && (
+        <div className="rp-reply" onClick={(e) => e.stopPropagation()}>
+          <textarea className="textarea" rows={2} value={reply} onChange={(e) => setReply(e.target.value)}
+            placeholder={own ? "Add something for Claude…" : "Reply to the sender (they see it as from Rove)…"}
+            onKeyDown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && reply.trim() && !busy) void sendReply(); }} />
+          <button className="btn sm primary" disabled={busy || !reply.trim()} onClick={() => void sendReply()}>{own ? "add" : "reply"}</button>
+        </div>
       )}
       <AnimatePresence initial={false}>
         {open && (
@@ -174,7 +223,7 @@ export function Reports() {
   const [sent, setSent] = useState("");
   const [open, setOpen] = useState<string | null>(null);
   const [view, setView] = useState<"open" | "all" | "done">("open");
-  const [prio, setPrio] = useState<"any" | "high" | "low">("any");
+  const [prio, setPrio] = useState<"any" | Priority>("any");
   const [query, setQuery] = useState("");
 
   const signOut = () => { sessionStorage.removeItem(TOKEN_KEY); setToken(null); setReports(null); };
@@ -208,7 +257,11 @@ export function Reports() {
       if (open === id) setOpen(null);
     } catch (e) { fail(e); } finally { setBusy(false); }
   };
-  const setPriority = async (id: string, priority: "high" | "low") => {
+  const sendReply = async (id: string, text: string): Promise<boolean> => {
+    setBusy(true);
+    try { await api("/api/reports/reply", { method: "POST", body: JSON.stringify({ id, text }) }, token); await load(); return true; } catch (e) { fail(e); return false; } finally { setBusy(false); }
+  };
+  const setPriority = async (id: string, priority: Priority) => {
     setBusy(true);
     try { await api("/api/reports/priority", { method: "POST", body: JSON.stringify({ id, priority }) }, token); await load(); } catch (e) { fail(e); } finally { setBusy(false); }
   };
@@ -219,7 +272,7 @@ export function Reports() {
         <div className="rp-login">
           <div className="rp-brand"><span className="rp-dot" /> rove</div>
           <h1>reports<span className="accent">.</span></h1>
-          <p className="muted">Sign in to send fixes at high priority, see every report and move reports up.</p>
+          <p className="muted">Sign in to send fixes at high priority, see every report, reply to senders and move reports up.</p>
           <form onSubmit={(e) => { e.preventDefault(); void login(); }} className="field">
             <input className="input" type="password" placeholder="Password" autoFocus value={password} onChange={(e) => setPassword(e.target.value)} />
             <button className="btn primary" disabled={busy || !password}><Icon name="lock" size={14} /> sign in</button>
@@ -232,13 +285,14 @@ export function Reports() {
   }
 
   const all = reports ?? [];
-  const counts = { high: all.filter((r) => r.priority === "high" && OPEN(r)).length, low: all.filter((r) => r.priority === "low" && OPEN(r)).length, done: all.filter((r) => !OPEN(r)).length };
+  const openAt = (p: Priority) => all.filter((r) => r.priority === p && OPEN(r)).length;
+  const counts = { high: openAt("high"), medium: openAt("medium"), low: openAt("low"), done: all.filter((r) => !OPEN(r)).length, waiting: all.filter((r) => r.needs_reply).length };
   const q = query.trim().toLowerCase();
   const shown = all
     .filter((r) => (view === "open" ? OPEN(r) : view === "done" ? !OPEN(r) : true))
     .filter((r) => prio === "any" || r.priority === prio)
-    .filter((r) => !q || JSON.stringify([r.text, r.status.note, r.errors, r.context?.clients]).toLowerCase().includes(q))
-    .sort((a, b) => (a.priority === b.priority ? b.at - a.at : a.priority === "high" ? -1 : 1));
+    .filter((r) => !q || JSON.stringify([r.text, r.status.note, r.errors, r.context?.clients, r.thread]).toLowerCase().includes(q))
+    .sort((a, b) => Number(b.needs_reply) - Number(a.needs_reply) || RANK[a.priority] - RANK[b.priority] || b.at - a.at);
 
   return (
     <div className="rp-page">
@@ -257,8 +311,9 @@ export function Reports() {
 
         <div className="rp-stats">
           <div className="rp-stat high"><b>{counts.high}</b><span>high priority open</span></div>
-          <div className="rp-stat"><b>{counts.low}</b><span>from the report button</span></div>
-          <div className="rp-stat ok"><b>{counts.done}</b><span>fixed or closed</span></div>
+          <div className="rp-stat medium"><b>{counts.medium}</b><span>medium open</span></div>
+          <div className="rp-stat"><b>{counts.low}</b><span>low open</span></div>
+          <div className="rp-stat ok"><b>{counts.done}</b><span>fixed or closed{counts.waiting ? ` · ${counts.waiting} new message${counts.waiting === 1 ? "" : "s"}` : ""}</span></div>
         </div>
 
         <section className="rp-compose">
@@ -274,9 +329,9 @@ export function Reports() {
 
         <div className="rp-filters">
           <Segmented<"open" | "all" | "done"> value={view} onChange={setView}
-            options={[{ value: "open", label: `open ${counts.high + counts.low}` }, { value: "done", label: "done" }, { value: "all", label: "all" }]} />
-          <Segmented<"any" | "high" | "low"> value={prio} onChange={setPrio}
-            options={[{ value: "any", label: "any priority" }, { value: "high", label: "high" }, { value: "low", label: "low" }]} />
+            options={[{ value: "open", label: `open ${counts.high + counts.medium + counts.low}` }, { value: "done", label: "done" }, { value: "all", label: "all" }]} />
+          <Segmented<"any" | Priority> value={prio} onChange={setPrio}
+            options={[{ value: "any", label: "any priority" }, { value: "high", label: "high" }, { value: "medium", label: "medium" }, { value: "low", label: "low" }]} />
           <input className="input rp-search" placeholder="Search text, errors, games…" value={query} onChange={(e) => setQuery(e.target.value)} />
         </div>
 
@@ -287,7 +342,7 @@ export function Reports() {
               <AnimatePresence initial={false}>
                 {shown.map((r) => (
                   <ReportCard key={r.id} r={r} open={open === r.id} busy={busy} onToggle={() => setOpen(open === r.id ? null : r.id)}
-                    onPriority={(p) => void setPriority(r.id, p)} onDelete={() => void remove(r.id)} />
+                    onPriority={(p) => void setPriority(r.id, p)} onDelete={() => void remove(r.id)} onReply={(text) => sendReply(r.id, text)} />
                 ))}
               </AnimatePresence>
             )}

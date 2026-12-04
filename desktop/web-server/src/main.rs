@@ -636,7 +636,42 @@ async fn file_upload(AxState(app): AxState<Arc<App>>, headers: HeaderMap, Query(
     }
 }
 
-/// POST /api/report: a problem report from anyone (low priority).
+/// POST /api/tickets {tickets: [{id, key}]}: the sender's view of their own reports.
+async fn tickets_get(AxState(app): AxState<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    match app.reports.tickets(client_ip(&headers, peer), &body["tickets"]) {
+        Ok(v) => ok(v),
+        Err(e) => fail(StatusCode::TOO_MANY_REQUESTS, e),
+    }
+}
+
+/// POST /api/ticket/message {id, key, text}: the sender adds a message.
+async fn ticket_message(AxState(app): AxState<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    match app.reports.ticket_message(client_ip(&headers, peer), body["id"].as_str().unwrap_or(""), body["key"].as_str().unwrap_or(""), body["text"].as_str().unwrap_or("")) {
+        Ok(v) => ok(v),
+        Err(e) => fail(StatusCode::OK, e),
+    }
+}
+
+/// POST /api/ticket/priority {id, key, priority}: the sender says how urgent it is.
+async fn ticket_priority(AxState(app): AxState<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    match app.reports.ticket_priority(client_ip(&headers, peer), body["id"].as_str().unwrap_or(""), body["key"].as_str().unwrap_or(""), &body["priority"]) {
+        Ok(v) => ok(v),
+        Err(e) => fail(StatusCode::OK, e),
+    }
+}
+
+/// POST /api/reports/reply {id, text} (signed in): the owner answers a ticket.
+async fn reports_reply(AxState(app): AxState<Arc<App>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !app.reports.token_ok(reports_token(&headers)) {
+        return fail(StatusCode::UNAUTHORIZED, "signed-out");
+    }
+    match app.reports.reply(body["id"].as_str().unwrap_or(""), body["text"].as_str().unwrap_or("")) {
+        Ok(v) => ok(v),
+        Err(e) => fail(StatusCode::OK, e),
+    }
+}
+
+/// POST /api/report: a problem report from anyone; the reply is their ticket (id and key).
 async fn report_send(AxState(app): AxState<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     match app.reports.submit(client_ip(&headers, peer), false, &body) {
         Ok(v) => ok(v),
@@ -667,13 +702,12 @@ async fn reports_send(AxState(app): AxState<Arc<App>>, ConnectInfo(peer): Connec
     }
 }
 
-/// POST /api/reports/priority {id, priority: "high"|"low"} (signed in).
+/// POST /api/reports/priority {id, priority: "high"|"medium"|"low"} (signed in).
 async fn reports_priority(AxState(app): AxState<Arc<App>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if !app.reports.token_ok(reports_token(&headers)) {
         return fail(StatusCode::UNAUTHORIZED, "signed-out");
     }
-    let high = body["priority"].as_str() == Some("high");
-    match app.reports.set_priority(body["id"].as_str().unwrap_or(""), high) {
+    match app.reports.set_priority(body["id"].as_str().unwrap_or(""), &body["priority"]) {
         Ok(v) => ok(v),
         Err(e) => fail(StatusCode::BAD_REQUEST, e),
     }
@@ -1991,6 +2025,10 @@ async fn main() {
         .route("/api/reports/list", get(reports_list))
         .route("/api/reports/priority", post(reports_priority))
         .route("/api/reports/delete", post(reports_delete))
+        .route("/api/reports/reply", post(reports_reply))
+        .route("/api/tickets", post(tickets_get))
+        .route("/api/ticket/message", post(ticket_message))
+        .route("/api/ticket/priority", post(ticket_priority))
         .layer(RequestBodyLimitLayer::new(2 * 1024 * 1024))
         .route("/api/vault/export", get(owner_rpc::export))
         .merge(

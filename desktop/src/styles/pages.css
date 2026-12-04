@@ -293,6 +293,36 @@
 /* Report dialog and play.rove.wtf/reports. */
 .report-errors { max-height: 180px; overflow: auto; font-size: 11.5px; line-height: 1.5; padding: 10px 12px; border-radius: 10px; background: var(--bg-3); display: grid; gap: 4px; word-break: break-word; }
 
+/* Your reports (tickets) inside the report dialog, and the dot that says Rove replied. */
+.tk-dot { display: inline-block; width: 7px; height: 7px; margin-left: 6px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 8px var(--accent); vertical-align: middle; }
+.tk-tabs { display: flex; }
+.tk-list { display: grid; gap: 8px; max-height: min(56vh, 520px); overflow-y: auto; padding-right: 2px; }
+.tk-empty { padding: 28px 16px; text-align: center; color: var(--muted); font-size: 13.5px; line-height: 1.5; border: 1px dashed var(--line-strong); border-radius: 12px; }
+.tk-hint { font-size: 12.5px; color: var(--muted); line-height: 1.5; }
+.tk-card { position: relative; border: 1px solid var(--line); border-radius: 12px; background: var(--bg-3); padding: 10px 12px 10px 16px; display: grid; gap: 7px; overflow: hidden; transition: border-color .2s; }
+.tk-card::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--line-strong); }
+.tk-card.tone-warn::before { background: var(--amber); }
+.tk-card.tone-ok::before { background: var(--green); }
+.tk-card.tone-info::before { background: var(--teal); }
+.tk-card.tone-ask::before { background: var(--accent); }
+.tk-card:hover, .tk-card.open { border-color: var(--line-strong); }
+.tk-top { display: flex; align-items: center; gap: 9px; width: 100%; text-align: left; flex-wrap: wrap; }
+.tk-new { font-size: 11px; font-weight: 600; color: var(--accent); padding: 2px 7px; border-radius: 999px; background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.tk-text { white-space: pre-wrap; word-break: break-word; font-size: 13.5px; line-height: 1.5; cursor: pointer; }
+.tk-card:not(.open) .tk-text { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.tk-body { display: grid; gap: 9px; padding-top: 2px; }
+.tk-thread { display: grid; gap: 6px; max-height: 260px; overflow-y: auto; padding: 2px; }
+.tk-msg { display: grid; gap: 3px; max-width: 88%; padding: 8px 11px; border-radius: 12px; font-size: 13.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+.tk-msg.you { justify-self: end; background: var(--raised); border-bottom-right-radius: 4px; }
+.tk-msg.rove { justify-self: start; background: color-mix(in srgb, var(--accent) 11%, var(--bg-2)); border: 1px solid color-mix(in srgb, var(--accent) 24%, transparent); border-bottom-left-radius: 4px; }
+.tk-who { font-size: 11px; font-weight: 600; color: var(--faint); }
+.tk-msg.rove .tk-who { color: var(--accent); }
+.tk-reply { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: end; }
+.tk-reply .textarea { font-family: inherit; font-size: 13.5px; min-height: 0; }
+.tk-urgency { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12.5px; }
+.tk-urgency-hint { flex: 1; min-width: 160px; }
+.tk-id { margin-left: auto; font-size: 11px; }
+
 /* The app keeps body overflow hidden (it scrolls inside panels), so this page
    scrolls itself: a fixed-height box with its own scrollbar. */
 .rp-page { height: 100%; overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 40px 20px 80px; background: var(--bg); color: var(--text); }
@@ -303,7 +333,24 @@
 .rp-head h1, .rp-login h1 { margin: 6px 0 0; font-size: 44px; letter-spacing: -.03em; font-weight: 600; }
 .rp-head-actions { display: flex; align-items: center; gap: 8px; }
 
-.rp-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.rp-stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+@media (max-width: 640px) { .rp-stats { grid-template-columns: repeat(2, 1fr); } }
+.rp-stat.medium b { color: var(--amber); }
+.rp-who { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: var(--well); color: var(--muted); }
+.rp-who.owner { color: var(--accent); background: color-mix(in srgb, var(--accent) 13%, transparent); }
+.rp-waiting { font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 999px; color: var(--amber); background: color-mix(in srgb, var(--amber) 15%, transparent); }
+.rp-prio-pick { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.rp-prio-pick button { height: 28px; padding: 0 9px; font-size: 11.5px; font-family: var(--mono); color: var(--faint); transition: background .15s, color .15s; }
+.rp-prio-pick button:hover:not(:disabled) { color: var(--text); background: var(--bg-3); }
+.rp-prio-pick button.on { color: var(--text); background: var(--raised); }
+.rp-prio-pick button.on.high { color: var(--red); }
+.rp-prio-pick button.on.medium { color: var(--amber); }
+.rp-thread { display: grid; gap: 6px; cursor: default; }
+.rp-thread .tk-msg { max-width: 92%; }
+.rp-thread .tk-msg.sender { justify-self: start; background: var(--raised); border-bottom-left-radius: 4px; }
+.rp-thread .tk-msg.rove { justify-self: end; border-bottom-left-radius: 12px; border-bottom-right-radius: 4px; }
+.rp-reply { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: end; cursor: default; }
+.rp-reply .textarea { font-family: inherit; font-size: 13.5px; }
 .rp-stat { padding: 14px 16px; border: 1px solid var(--line); border-radius: 14px; background: var(--bg-2); display: grid; gap: 2px; }
 .rp-stat b { font-size: 28px; font-weight: 600; letter-spacing: -.02em; }
 .rp-stat span { font-size: 12.5px; color: var(--muted); }
@@ -331,6 +378,7 @@
 .rp-actions { display: flex; gap: 6px; align-items: center; }
 .rp-prio { font-family: var(--mono); font-size: 10.5px; font-weight: 700; letter-spacing: .08em; padding: 3px 7px; border-radius: 6px; background: var(--well); color: var(--muted); }
 .rp-prio.high { background: color-mix(in srgb, var(--red) 18%, transparent); color: var(--red); }
+.rp-prio.medium { background: color-mix(in srgb, var(--amber) 18%, transparent); color: var(--amber); }
 .rp-state { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); }
 .rp-state i { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); }
 .rp-state.tone-warn i { background: var(--amber); box-shadow: 0 0 8px var(--amber); }

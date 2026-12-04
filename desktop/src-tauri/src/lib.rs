@@ -113,14 +113,12 @@ fn open_data_dir(state: State<'_, AppState>) -> Res<()> {
         .map_err(|e| e.to_string())
 }
 
-/// "Report a problem" from the desktop app: sent to Rove's server (the same
-/// queue as the web app's report button). From Rust, so the webview's CSP
-/// and the server's browser-origin list don't apply.
-#[tauri::command]
-async fn report_send(text: String, errors: Value, context: Value) -> Res<Value> {
-    let body = json!({ "text": text, "errors": errors, "context": context });
+/// One call to Rove's reports server (the same tickets as the web app's
+/// report button). From Rust, so the webview's CSP and the server's
+/// browser-origin list don't apply.
+async fn reports_post(path: &str, body: Value) -> Res<Value> {
     let reply = reqwest::Client::new()
-        .post("https://149-28-67-232.sslip.io/api/report")
+        .post(format!("https://149-28-67-232.sslip.io{path}"))
         .json(&body)
         .timeout(std::time::Duration::from_secs(20))
         .send()
@@ -130,8 +128,31 @@ async fn report_send(text: String, errors: Value, context: Value) -> Res<Value> 
     if value["ok"] == true {
         Ok(value["data"].clone())
     } else {
-        Err(value["error"].as_str().unwrap_or("The report wasn't sent").to_owned())
+        Err(value["error"].as_str().unwrap_or("Rove's server refused that").to_owned())
     }
+}
+
+/// "Report a problem" from the desktop app. The reply is the report's
+/// ticket: its id and the key that lets this app follow it.
+#[tauri::command]
+async fn report_send(text: String, errors: Value, context: Value, priority: Option<String>) -> Res<Value> {
+    reports_post("/api/report", json!({ "text": text, "errors": errors, "context": context, "priority": priority })).await
+}
+
+/// This app's own reports: status, priority and replies.
+#[tauri::command]
+async fn tickets_get(tickets: Value) -> Res<Value> {
+    reports_post("/api/tickets", json!({ "tickets": tickets })).await
+}
+
+#[tauri::command]
+async fn ticket_message(id: String, key: String, text: String) -> Res<Value> {
+    reports_post("/api/ticket/message", json!({ "id": id, "key": key, "text": text })).await
+}
+
+#[tauri::command]
+async fn ticket_priority(id: String, key: String, priority: String) -> Res<Value> {
+    reports_post("/api/ticket/priority", json!({ "id": id, "key": key, "priority": priority })).await
 }
 
 #[tauri::command]
@@ -956,6 +977,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             report_send,
+            tickets_get,
+            ticket_message,
+            ticket_priority,
             files_list,
             file_read,
             file_write,

@@ -31,29 +31,176 @@ if (typeof window !== "undefined") {
   window.addEventListener("unhandledrejection", (e) => noteError("page", `unhandled: ${String((e.reason as Error)?.message ?? e.reason)}`));
 }
 
-/** The report dialog: open from anywhere, optionally with an error filled in. */
-export const useReport = create<{ open: boolean; prefill: string; show: (prefill?: string) => void; hide: () => void }>((set) => ({
+export type Priority = "low" | "medium" | "high";
+export interface TicketMessage { at: number; from: "you" | "rove"; text: string }
+/** One of this browser's own reports, as Rove's server shows it to its sender. */
+export interface Ticket {
+  id: string;
+  at: number;
+  priority: Priority;
+  text: string;
+  state: string;
+  state_at?: number;
+  thread: TicketMessage[];
+  gone?: boolean;
+}
+
+/** The report dialog: open from anywhere, on a new report (optionally with an
+ *  error filled in) or on the sender's own reports. */
+export const useReport = create<{
+  open: boolean;
+  prefill: string;
+  tab: "new" | "mine";
+  focus: string | null;
+  show: (prefill?: string) => void;
+  showMine: (focus?: string | null) => void;
+  setTab: (tab: "new" | "mine") => void;
+  hide: () => void;
+}>((set) => ({
   open: false,
   prefill: "",
-  show: (prefill = "") => set({ open: true, prefill }),
-  hide: () => set({ open: false, prefill: "" }),
+  tab: "new",
+  focus: null,
+  show: (prefill = "") => set({ open: true, prefill, tab: "new", focus: null }),
+  showMine: (focus = null) => set({ open: true, prefill: "", tab: "mine", focus }),
+  setTab: (tab) => set({ tab }),
+  hide: () => set({ open: false, prefill: "", focus: null }),
 }));
 
-export async function sendReport(text: string, errors: SeenError[], context: Record<string, unknown>): Promise<string> {
-  if ("__TAURI_INTERNALS__" in window) {
-    // The desktop app sends it from Rust (lib.rs report_send).
+const inDesktopApp = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+/** One call to Rove's reports server: from Rust in the desktop app (the
+ *  webview's CSP and the server's browser-origin list don't apply there),
+ *  with fetch on the web. */
+async function reportsCall<T>(command: string, path: string, body: Record<string, unknown>): Promise<T> {
+  if (inDesktopApp) {
     const { call } = await import("./ipc");
-    const data = await call<{ id: string }>("report_send", { text, errors, context });
-    return data.id;
+    return call<T>(command, body);
   }
-  const r = await fetch(`${REPORTS_API}/api/report`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ text, errors, context }),
-  });
-  const reply = (await r.json().catch(() => ({ ok: false, error: "Rove's server didn't answer" }))) as { ok: boolean; data?: { id: string }; error?: string };
-  if (!reply.ok) throw new Error(reply.error || "The report wasn't sent");
-  return reply.data!.id;
+  const r = await fetch(`${REPORTS_API}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const reply = (await r.json().catch(() => ({ ok: false, error: "Rove's server didn't answer" }))) as { ok: boolean; data?: T; error?: string };
+  if (!reply.ok) throw new Error(reply.error || "Something went wrong");
+  return reply.data as T;
+}
+
+// The reports this browser sent: id + the key only it holds. `seen` is the
+// newest reply or status change the person has looked at.
+interface Held { id: string; key: string; at: number; seen: number }
+const HELD_KEY = "rove:tickets";
+const MAX_HELD = 40;
+
+function held(): Held[] {
+  try {
+    const list = JSON.parse(localStorage.getItem(HELD_KEY) ?? "[]") as Held[];
+    return Array.isArray(list) ? list.filter((h) => h && typeof h.id === "string" && typeof h.key === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveHeld(list: Held[]) {
+  try {
+    localStorage.setItem(HELD_KEY, JSON.stringify(list.slice(-MAX_HELD)));
+  } catch {
+    // Private windows: tickets then last only for this visit.
+  }
+}
+
+/** When Rove last did something on a ticket: a reply or a status change. */
+function roveActivity(t: Ticket): number {
+  const replies = t.thread.filter((m) => m.from === "rove").map((m) => m.at);
+  return Math.max(t.state !== "new" ? (t.state_at ?? 0) : 0, ...replies, 0);
+}
+
+export const TICKET_OPEN = (t: Ticket) => !["fixed", "wontfix"].includes(t.state);
+
+export const useTickets = create<{
+  tickets: Ticket[];
+  /** Ticket ids with a reply or status change not looked at yet. */
+  unread: string[];
+  loaded: boolean;
+  error: string;
+  refresh: (quiet?: boolean) => Promise<void>;
+  markSeen: () => void;
+  put: (t: Ticket) => void;
+}>((set, get) => ({
+  tickets: [],
+  unread: [],
+  loaded: false,
+  error: "",
+  refresh: async (quiet = false) => {
+    const mine = held();
+    if (!mine.length) return set({ tickets: [], unread: [], loaded: true, error: "" });
+    try {
+      const rows = await reportsCall<Ticket[]>("tickets_get", "/api/tickets", { tickets: mine.map(({ id, key }) => ({ id, key })) });
+      const gone = new Set(rows.filter((t) => t.gone).map((t) => t.id));
+      if (gone.size) saveHeld(mine.filter((h) => !gone.has(h.id)));
+      const tickets = rows.filter((t) => !t.gone).sort((a, b) => b.at - a.at);
+      const before = new Set(get().unread);
+      const unread = tickets.filter((t) => roveActivity(t) > (mine.find((h) => h.id === t.id)?.seen ?? 0)).map((t) => t.id);
+      set({ tickets, unread, loaded: true, error: "" });
+      // Say so once when something new arrives while the dialog is closed.
+      const fresh = unread.filter((id) => !before.has(id));
+      if (quiet && fresh.length && !useReport.getState().open) {
+        const t = tickets.find((x) => x.id === fresh[0])!;
+        const last = [...t.thread].reverse().find((m) => m.from === "rove");
+        const store = (window as unknown as { __roveStore?: () => Record<string, any> }).__roveStore?.();
+        store?.toast?.("ok", t.state === "fixed" ? "Your report was fixed" : "Rove replied to your report", last?.text.slice(0, 140) ?? t.text.slice(0, 140), {
+          label: "open",
+          run: () => useReport.getState().showMine(t.id),
+        });
+      }
+    } catch (e) {
+      set({ loaded: true, error: String((e as Error).message ?? e) });
+    }
+  },
+  markSeen: () => {
+    const now = Date.now();
+    saveHeld(held().map((h) => ({ ...h, seen: now })));
+    set({ unread: [] });
+  },
+  put: (t) => set((s) => ({ tickets: s.tickets.some((x) => x.id === t.id) ? s.tickets.map((x) => (x.id === t.id ? t : x)) : [t, ...s.tickets] })),
+}));
+
+let polling = false;
+/** Checks this browser's open reports for replies: once now, then every
+ *  minute while the page is visible and there is something to wait for. */
+export function watchTickets() {
+  if (polling || typeof window === "undefined") return;
+  polling = true;
+  const check = () => {
+    if (document.visibilityState !== "visible" || !held().length) return;
+    const { tickets, loaded } = useTickets.getState();
+    // Closed tickets are checked far less often: someone may still write back.
+    if (loaded && tickets.length && !tickets.some(TICKET_OPEN) && Math.random() > 0.1) return;
+    void useTickets.getState().refresh(true);
+  };
+  setTimeout(check, 3000);
+  setInterval(check, 60_000);
+  document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && check());
+}
+
+/** Sends a report and keeps its ticket. */
+export async function sendReport(text: string, errors: SeenError[], context: Record<string, unknown>, priority: Priority = "low"): Promise<string> {
+  const data = await reportsCall<{ id: string; key?: string | null; at?: number }>("report_send", "/api/report", { text, errors, context, priority });
+  if (data.key) {
+    const at = data.at ?? Date.now();
+    saveHeld([...held(), { id: data.id, key: data.key, at, seen: at }]);
+    useTickets.getState().put({ id: data.id, at, priority, text, state: "new", thread: [] });
+  }
+  return data.id;
+}
+
+function keyOf(id: string): string {
+  return held().find((h) => h.id === id)?.key ?? "";
+}
+
+export async function ticketMessage(id: string, text: string): Promise<void> {
+  useTickets.getState().put(await reportsCall<Ticket>("ticket_message", "/api/ticket/message", { id, key: keyOf(id), text }));
+}
+
+export async function ticketPriority(id: string, priority: Priority): Promise<void> {
+  useTickets.getState().put(await reportsCall<Ticket>("ticket_priority", "/api/ticket/priority", { id, key: keyOf(id), priority }));
 }
 
 /** Everything the app knows that could help fix a problem: clients (game,

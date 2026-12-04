@@ -8,7 +8,7 @@ import { Avatar, StatusDot } from "./Controls";
 import { Icon } from "./Icon";
 import { useWizard } from "../wizard-ai/agent";
 import { call, inApp, inWeb } from "../lib/ipc";
-import { useReport } from "../lib/report";
+import { useReport, useTickets } from "../lib/report";
 import { WizardSprite } from "../tour/Wizard";
 
 export const NAV: { page: Page; label: string; key: string }[] = [
@@ -30,6 +30,7 @@ export function TopBar() {
   const stopAll = useStore((s) => s.stopAll);
   const setPalette = useStore((s) => s.setPalette);
   const running = instances.filter(live);
+  const unreadTickets = useTickets((s) => s.unread.length);
   return (
     <header className="topbar" data-tauri-drag-region>
       <div className="brand" data-tauri-drag-region>
@@ -50,8 +51,9 @@ export function TopBar() {
           <WizardSprite pose="idle" scale={0.5} />
         </button>
         {(inWeb || inApp) && (
-          <button className="kbd-hint" onClick={() => useReport.getState().show()} title="Report a problem" aria-label="Report a problem">
-            <Icon name="upload" size={14} /> report
+          <button className="kbd-hint" onClick={() => (unreadTickets ? useReport.getState().showMine() : useReport.getState().show())}
+            title={unreadTickets ? "Rove replied to your report" : "Report a problem"} aria-label={unreadTickets ? "Rove replied to your report" : "Report a problem"}>
+            <Icon name="upload" size={14} /> report{unreadTickets > 0 && <i className="tk-dot" />}
           </button>
         )}
         <ClipboardHistory />
