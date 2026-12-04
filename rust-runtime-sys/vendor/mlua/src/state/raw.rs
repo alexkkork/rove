@@ -1107,6 +1107,18 @@ impl RawLua {
         }
     }
 
+    /// Rove: true when at least 8 MiB remain under the memory limit (and the
+    /// limit was not just hit), so a small allocation cannot raise.
+    pub(crate) unsafe fn ample_memory_headroom(&self) -> bool {
+        let mem_state = MemoryState::get(self.state());
+        if mem_state.is_null() {
+            return false;
+        }
+        let limit = (*mem_state).memory_limit();
+        let used = (*mem_state).used_memory();
+        limit > 0 && limit > used && limit - used > 8 * 1024 * 1024 && !MemoryState::limit_reached(self.state())
+    }
+
     pub(crate) unsafe fn make_userdata<T>(&self, data: UserDataStorage<T>) -> Result<AnyUserData>
     where
         T: UserData + 'static,
@@ -1157,7 +1169,11 @@ impl RawLua {
 
         // We generate metatable first to make sure it *always* available when userdata pushed
         let mt_id = get_metatable_id()?;
-        let protect = !self.unlikely_memory_error();
+        // Rove: a small userdata can't reach the memory limit while plenty of
+        // room is left under it, so it needs no protected call (a third of the
+        // cost of every CFrame or Vector2 a script reads).
+        let protect = !self.unlikely_memory_error()
+            && !(std::mem::size_of::<UserDataStorage<T>>() < 64 * 1024 && self.ample_memory_headroom());
         push_userdata(state, data, protect)?;
         ffi::lua_rawgeti(state, ffi::LUA_REGISTRYINDEX, mt_id as _);
         ffi::lua_setmetatable(state, -2);
