@@ -11,6 +11,16 @@
 //! part of the client's tree, `Modules.Common`, at the pinned client version.
 //! Each `.lua` file is a ModuleScript and each directory a Folder, as in the
 //! client. Without those files `Modules` is empty.
+//!
+//! A second, optional set, `core-scripts-removed` (the folder
+//! `core-scripts/removed`), holds modules Roblox has since removed from the
+//! client, at the last text it published. Scripts written against older
+//! clients still name them: the UNC environment check reads
+//! `Modules.Common.Constants` for its getscriptclosure test, and Roblox removed
+//! that module in client 0.657 (January 2025), so on a current client that
+//! check fails with "Constants is not a valid member". With that folder in
+//! place such scripts find the module; without it CoreGui has exactly the
+//! pinned client's modules. Whoever runs Rove chooses by placing the folder.
 
 use serde_json::{json, Value as Json};
 use std::{path::Path, sync::Arc};
@@ -26,7 +36,26 @@ pub(super) struct Module {
 
 /// The modules the content folder `root` provides.
 pub(super) fn modules_in(root: Option<&Path>) -> Vec<Module> {
-    modules(crate::roblox_content::load(root, "core-scripts"))
+    let pinned = modules(crate::roblox_content::load(root, "core-scripts"));
+    if pinned.is_empty() {
+        return pinned;
+    }
+    with_removed(pinned, modules(crate::roblox_content::load(root, "core-scripts-removed")))
+}
+
+/// The client's modules and, beside them, the removed ones. A removed module
+/// never takes the place of one the pinned client has, and there are none
+/// without the client's own tree (they require modules of it).
+pub(super) fn with_removed(mut pinned: Vec<Module>, removed: Vec<Module>) -> Vec<Module> {
+    if pinned.is_empty() {
+        return pinned;
+    }
+    for module in removed {
+        if pinned.iter().all(|kept| kept.path != module.path) {
+            pinned.push(module);
+        }
+    }
+    pinned
 }
 
 /// `files` are `(path with .lua, text)` as the client's CoreScripts folder has them.

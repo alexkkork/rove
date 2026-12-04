@@ -166,6 +166,24 @@
           "git_blob_sha1": "58758839601fbaddad2d76df05a3b4105d7723ea"
         }
       ]
+    },
+    "core-scripts-removed": {
+      "folder": "core-scripts/removed",
+      "optional": true,
+      "client_version": "0.656.0.6560679",
+      "commit": "c24988084b1faaa79a116b15c94c7211e929c585",
+      "removed_in_client_version": "0.657.0.6570603",
+      "removed_by_commit": "a0e99bb7a1f51c6abae166f45290e7b5d3c7eaf3",
+      "repository_root": "scripts/CoreScripts",
+      "scope": "Modules Roblox has removed from the client, at the last text it published. Not part of the pinned client; used only when this folder is present.",
+      "files": [
+        {
+          "path": "Modules/Common/Constants.lua",
+          "bytes": 2083,
+          "sha256": "47f348200653804418079d90e96fa4957564a8daf5f202678af02311fed5b571",
+          "git_blob_sha1": "62dc9d44b27bb94c599ccbe0ef949abc29b375a1"
+        }
+      ]
     }
   }
 }

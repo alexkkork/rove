@@ -1,4 +1,4 @@
-use super::{modules, modules_in, Module, TEST_MODULES};
+use super::{modules, modules_in, with_removed, Module, TEST_MODULES};
 use crate::roblox_content::{self, tests::TestContent};
 use crate::rust_host::{install_bindings, scheduler, world::World};
 use mlua::Lua;
@@ -122,7 +122,7 @@ fn core_gui_holds_the_pinned_common_modules() {
     let Some(root) = roblox_content::tests::installed("core-scripts", "core_gui_holds_the_pinned_common_modules") else {
         return;
     };
-    let found = modules_in(Some(&root));
+    let found = modules(roblox_content::load(Some(&root), "core-scripts"));
     assert_eq!(found.len(), roblox_content::set("core-scripts").unwrap().files.len());
     let paths: Vec<String> = found.iter().map(|module| module.path.clone()).collect();
     let (lua, scheduler) = vm(found);
@@ -212,6 +212,88 @@ fn roblox_flag_modules_can_be_required() {
         assert(getrenv().require(flags.GetFFlagEnableInGameMenuDurationLogger)() == false)
         assert(getrenv().require(flags.FFlagInExperienceRequestProfileSettings) == false)
         assert(type(getrenv().require(flags.FStringRoCaptchaUniverseIds)) == "string")
+        "#,
+    );
+}
+
+#[test]
+fn removed_modules_join_the_tree_without_replacing_any() {
+    let pinned = TestContent::new(
+        "core-pinned",
+        "core-scripts/0.0.0.1",
+        &[("Modules/Common/Kept.lua", "return 'pinned'\n")],
+    );
+    let removed = TestContent::new(
+        "core-removed",
+        "core-scripts/removed",
+        &[("Modules/Common/Kept.lua", "return 'removed'\n"), ("Modules/Common/Gone.lua", "return 'gone'\n")],
+    );
+    let read = |content: &TestContent| modules(roblox_content::read(&content.root, &content.set).unwrap());
+    // none without the client's own modules
+    assert!(with_removed(Vec::new(), read(&removed)).is_empty());
+    let (lua, scheduler) = vm(with_removed(read(&pinned), read(&removed)));
+    run(
+        &lua,
+        &scheduler,
+        r#"
+        local common = game:GetService("CoreGui").RobloxGui.Modules.Common
+        assert(#common:GetChildren() == 2)
+        assert(getrenv().require(common.Kept) == "pinned")
+        assert(getrenv().require(common.Gone) == "gone")
+        "#,
+    );
+    let pinned_set = roblox_content::set("core-scripts").unwrap();
+    for file in &roblox_content::set("core-scripts-removed").unwrap().files {
+        assert!(pinned_set.files.iter().all(|kept| kept.path != file.path), "{}", file.path);
+    }
+}
+
+/// The UNC environment check's getscriptclosure test, as written there. The
+/// module it names left the Roblox client in 0.657; it is there only when the
+/// optional `core-scripts/removed` folder is.
+#[test]
+fn the_removed_constants_module_loads_like_the_unc_check_expects() {
+    const TEST: &str = "the_removed_constants_module_loads_like_the_unc_check_expects";
+    let Some(root) = roblox_content::tests::installed("core-scripts", TEST) else {
+        return;
+    };
+    // the pinned client alone does not have it
+    let (lua, scheduler) = vm(modules(roblox_content::load(Some(&root), "core-scripts")));
+    run(
+        &lua,
+        &scheduler,
+        r#"assert(game:GetService("CoreGui").RobloxGui.Modules.Common:FindFirstChild("Constants") == nil)"#,
+    );
+    if roblox_content::tests::installed("core-scripts-removed", TEST).is_none() {
+        return;
+    }
+    let (lua, scheduler) = vm(modules_in(Some(&root)));
+    run(
+        &lua,
+        &scheduler,
+        r#"
+        local function shallowEqual(t1, t2)
+            if t1 == t2 then return true end
+            local UNIQUE_TYPES = { ["function"] = true, ["table"] = true, ["userdata"] = true, ["thread"] = true }
+            for k, v in pairs(t1) do
+                if UNIQUE_TYPES[type(v)] then
+                    if type(t2[k]) ~= type(v) then return false end
+                elseif t2[k] ~= v then return false end
+            end
+            for k, v in pairs(t2) do
+                if UNIQUE_TYPES[type(v)] then
+                    if type(t2[k]) ~= type(v) then return false end
+                elseif t1[k] ~= v then return false end
+            end
+            return true
+        end
+        local module = game:GetService("CoreGui").RobloxGui.Modules.Common.Constants
+        local constants = getrenv().require(module)
+        local generated = getscriptclosure(module)()
+        assert(constants ~= generated, "Generated module should not match the original")
+        assert(shallowEqual(constants, generated), "Generated constant table should be shallow equal to the original")
+        assert(constants.COLORS.SLATE == Color3.fromRGB(35, 37, 39) and constants.BUTTON_HEIGHT == 36)
+        assert(constants.VIP_SERVER == "VIPServer")
         "#,
     );
 }
