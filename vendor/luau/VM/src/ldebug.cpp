@@ -279,6 +279,9 @@ int lua_getinfo(lua_State* L, int level, const char* what, lua_Debug* ar)
         // auxgetinfo fills ar and optionally requests to put closure on stack
         if (Closure* fcl = auxgetinfo(L, what, ar, f, ci))
         {
+            // Rove: a frame of a host-internal helper never gives out the
+            // helper itself (ldo.h).
+            fcl = rove_scriptvisible_closure(L, fcl);
             luaC_threadbarrier(L);
             setclvalue(L, L->top, fcl);
             incr_top(L);

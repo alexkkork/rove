@@ -26,6 +26,12 @@ use {futures_util::task::noop_waker_ref, std::ptr::NonNull, std::task::Waker};
 
 use super::{Lua, WeakLua};
 
+// Rove (vendor/luau ldo.cpp): a C function whose closures scripts never get.
+#[cfg(feature = "luau")]
+unsafe extern "C-unwind" {
+    pub(crate) fn rove_hide_cfunction(f: ffi::lua_CFunction);
+}
+
 // Unique key to store `ExtraData` in the registry
 static EXTRA_REGISTRY_KEY: u8 = 0;
 
@@ -62,6 +68,10 @@ pub(crate) struct ExtraData {
     pub(super) ref_stack_size: c_int,
     pub(super) ref_stack_top: c_int,
     pub(super) ref_free: Vec<c_int>,
+    // Rove: the protected-call helper closures, one per helper function for
+    // the VM's lifetime, by function address -> slot in the ref thread.
+    #[cfg(feature = "luau")]
+    pub(super) protected_helpers: FxHashMap<usize, c_int>,
 
     // Pool of `WrappedFailure` enums in the ref thread (as userdata)
     pub(super) wrapped_failure_pool: Vec<c_int>,
@@ -159,6 +169,8 @@ impl ExtraData {
         // Store `error_traceback` function on the ref stack
         #[cfg(any(feature = "lua51", feature = "luajit", feature = "luau"))]
         {
+            #[cfg(feature = "luau")]
+            rove_hide_cfunction(crate::util::error_traceback);
             ffi::lua_pushcfunction(ref_thread, crate::util::error_traceback);
             assert_eq!(ffi::lua_gettop(ref_thread), Self::ERROR_TRACEBACK_IDX);
         }
@@ -187,6 +199,8 @@ impl ExtraData {
             ref_stack_size: ffi::LUA_MINSTACK - REF_STACK_RESERVE,
             ref_stack_top: ffi::lua_gettop(ref_thread),
             ref_free: Vec::new(),
+            #[cfg(feature = "luau")]
+            protected_helpers: FxHashMap::default(),
             wrapped_failure_pool: Vec::with_capacity(WRAPPED_FAILURE_POOL_DEFAULT_CAPACITY),
             wrapped_failure_top: 0,
             #[cfg(feature = "async")]
@@ -281,6 +295,49 @@ impl ExtraData {
     #[inline(always)]
     pub(super) unsafe fn weak(&self) -> &WeakLua {
         self.weak.assume_init_ref()
+    }
+
+    /// Rove: pushes the error handler and the helper closure for `f` that a
+    /// protected call needs onto `state`, without allocating: each helper is
+    /// made once per VM. They live in the ref thread, which no script can
+    /// read: not in the registry, where `getreg()` showed them, because a
+    /// script that called one would crash the VM (it reads its argument as a
+    /// raw pointer); `rove_hide_cfunction` keeps them out of heap snapshots
+    /// (`getgc`) and stack inspection as well.
+    ///
+    /// Returns false when the ref thread cannot take another value.
+    #[cfg(feature = "luau")]
+    #[inline]
+    pub(crate) unsafe fn push_protected_helpers(
+        this: *mut Self,
+        state: *mut ffi::lua_State,
+        f: ffi::lua_CFunction,
+    ) -> bool {
+        let index = match (*this).protected_helpers.get(&(f as usize)) {
+            Some(&index) => index,
+            None => match Self::cache_protected_helper(this, state, f) {
+                Some(index) => index,
+                None => return false,
+            },
+        };
+        ffi::lua_xpush((*this).ref_thread, state, Self::ERROR_TRACEBACK_IDX);
+        ffi::lua_xpush((*this).ref_thread, state, index);
+        true
+    }
+
+    #[cfg(feature = "luau")]
+    #[cold]
+    unsafe fn cache_protected_helper(
+        this: *mut Self,
+        state: *mut ffi::lua_State,
+        f: ffi::lua_CFunction,
+    ) -> Option<c_int> {
+        rove_hide_cfunction(f);
+        let ref_thread = (*this).ref_thread;
+        MemoryState::relax_limit_with(state, || ffi::lua_pushcfunction(ref_thread, f));
+        let index = (*this).try_ref_stack_pop().ok()?;
+        (*this).protected_helpers.insert(f as usize, index);
+        Some(index)
     }
 
     /// Like `try_ref_stack_pop`, but panics if the auxiliary stack cannot grow.

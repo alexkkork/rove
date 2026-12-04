@@ -251,6 +251,8 @@ mod errors_tests;
 #[cfg(test)]
 mod env_fidelity_tests;
 #[cfg(test)]
+mod host_helper_closures_tests;
+#[cfg(test)]
 mod host_io_tests;
 #[cfg(test)]
 mod host_tests;
