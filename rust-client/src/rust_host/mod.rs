@@ -15,6 +15,7 @@ pub(crate) mod property_events;
 pub mod bindables;
 pub mod camera;
 pub mod cframe;
+mod fast_paths;
 pub(crate) mod collection_events;
 pub(crate) mod curves;
 pub mod closures;

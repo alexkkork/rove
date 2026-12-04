@@ -655,6 +655,10 @@ pub fn install(lua: &Lua) -> Result<()> {
             })?,
         )?;
     }
+    {
+        let new: mlua::Function = v2.raw_get("new")?;
+        v2.set("new", super::fast_paths::wrap(lua, new, None, fast::vector2_new)?)?;
+    }
     v2.set_readonly(true);
     globals.set("Vector2", v2)?;
     let col = lua.create_table()?;
@@ -815,6 +819,26 @@ fn native_vector_wrap(
     wrap: unsafe extern "C-unwind" fn(*mut mlua::ffi::lua_State),
 ) -> Result<mlua::Function> {
     unsafe { lua.exec_raw::<mlua::Function>(function, |state| wrap(state)) }
+}
+
+/// Native front end (see `fast_paths`) for `Vector2.new`, with the
+/// conversions of the function it stands in front of.
+mod fast {
+    use super::super::fast_paths::{self, push_new, METATABLE};
+    use super::Vector2;
+    use mlua::ffi::lua_State;
+    use std::os::raw::c_int;
+
+    pub(super) unsafe extern "C-unwind" fn vector2_new(state: *mut lua_State) -> c_int {
+        if fast_paths::metatable_known(state) {
+            if let (Some(x), Some(y)) = (fast_paths::number_or_absent(state, 1), fast_paths::number_or_absent(state, 2)) {
+                if push_new(state, METATABLE, Vector2::new(x, y)) {
+                    return 1;
+                }
+            }
+        }
+        fast_paths::fallback_learning(state)
+    }
 }
 
 fn install_vector3(lua: &Lua) -> Result<()> {

@@ -10,6 +10,7 @@
 #include "lmem.h"
 #include "ltm.h"
 #include "ltable.h"
+#include "ldebug.h"
 #include <Luau/Bytecode.h>
 #include <cmath>
 #include <cstdint>
@@ -462,6 +463,16 @@ int islclosure(lua_State* L) {
 void begin_nonyieldable(lua_State* L) { L->nCcalls++; }
 void end_nonyieldable(lua_State* L) { L->nCcalls--; }
 
+// The method name whose member lookup a __namecall function is making right
+// now (see rove_vm_index_by_namecall): the lookup is `obj:name(...)` even
+// though no NAMECALL instruction is running it.
+thread_local const TString* rove_namecall_lookup = nullptr;
+struct NamecallLookup {
+    const TString* previous;
+    explicit NamecallLookup(const TString* name) : previous(rove_namecall_lookup) { rove_namecall_lookup = name; }
+    ~NamecallLookup() { rove_namecall_lookup = previous; }
+};
+
 int instance_namecall(lua_State* L) {
     const int argc = lua_gettop(L);
     if (argc < 1) {
@@ -482,7 +493,10 @@ int instance_namecall(lua_State* L) {
     // costs the script no C-call depth (see luaD_checkCstack in ldo.cpp).
     rove_mark_host_frame(L);
     begin_nonyieldable(L);
-    lua_gettable(L, 1);
+    {
+        NamecallLookup lookup(method);
+        lua_gettable(L, 1);
+    }
     end_nonyieldable(L);
     if (!lua_isfunction(L, -1)) {
         lua_pushliteral(L, "attempt to call missing method '");
@@ -571,6 +585,19 @@ int hookmetamethod(lua_State* L) {
     return 1;
 }
 
+extern "C" int rove_vm_index_by_namecall(lua_State* L, const char* key, size_t key_len);
+
+// A nested call made on the script's behalf from a native member function:
+// it costs the script no extra C-call level, and may use the call-stack
+// slack near the limit like any host frame (obfuscators probe both edges).
+static void host_call(lua_State* L, int nargs, int nresults) {
+    rove_mark_host_frame(L);
+    const bool neutral = L->nCcalls > 0;
+    if (neutral) L->nCcalls--;
+    lua_call(L, nargs, nresults);
+    if (neutral) L->nCcalls++;
+}
+
 // Instance __index: one native function, as on Roblox, around mlua's member
 // lookup helper (upvalue 1). A key that is not a string fails here, from
 // this frame: scripts find Roblox's __index as the C function at level 2 of
@@ -584,17 +611,133 @@ int instance_index(lua_State* L) {
         const char* name = type == LUA_TVECTOR ? "Vector3" : luaT_objtypename(L, luaA_toobject(L, 2));
         luaL_error(L, "invalid argument #2 (string expected, got %s)", name);
     }
+    // Upvalues: 1 the generated member-lookup helper (mlua's =__mlua_index),
+    // 2 the type's field getters, 3 its methods, 4 the host's own __index.
+    // The helper's steps for a string key are done here, in its order: a
+    // field getter's value, else a method, else the host's __index. (As a
+    // Luau function it was a fifth of every property read and method call.)
+    const TValue* getters = luaA_toobject(L, lua_upvalueindex(2));
+    const TValue* methods = luaA_toobject(L, lua_upvalueindex(3));
+    if (ttistable(getters) && ttistable(methods) && lua_isfunction(L, lua_upvalueindex(4))) {
+        const TString* key = tsvalue(luaA_toobject(L, 2));
+        const TValue* getter = luaH_getstr(hvalue(getters), const_cast<TString*>(key));
+        if (ttisnil(getter)) {
+            const TValue* method = luaH_getstr(hvalue(methods), const_cast<TString*>(key));
+            if (!ttisnil(method)) {
+                luaA_pushvalue(L, method);
+                return 1;
+            }
+            lua_pushvalue(L, lua_upvalueindex(4));
+            lua_insert(L, 1);
+            host_call(L, 2, 1);
+            return 1;
+        }
+        if (ttisfunction(getter)) {
+            luaA_pushvalue(L, getter);
+            lua_pushvalue(L, 1);
+            host_call(L, 1, 1);
+            if (lua_isfunction(L, -1) || !rove_vm_index_by_namecall(L, getstr(key), key->len)) return 1;
+            // obj:Name(): a property called as a method is no member. The
+            // class and full name come straight from their own getter and
+            // method (looked up as members they would be taken for part of
+            // the same obj:Name() call).
+            lua_pop(L, 1);
+            lua_rawgetfield(L, lua_upvalueindex(2), "ClassName");
+            lua_rawgetfield(L, lua_upvalueindex(3), "GetFullName");
+            if (lua_isfunction(L, -1) && lua_isfunction(L, -2)) {
+                lua_pushvalue(L, 1);
+                host_call(L, 1, 1);  // full name
+                lua_insert(L, -2);
+                lua_pushvalue(L, 1);
+                host_call(L, 1, 1);  // class name
+                const int cls = lua_gettop(L);
+                lua_pushvalue(L, 2);
+                lua_pushliteral(L, " is not a valid member of ");
+                lua_pushvalue(L, cls);
+                lua_pushliteral(L, " \"");
+                lua_pushvalue(L, cls - 1);
+                lua_pushliteral(L, "\"");
+                lua_concat(L, 6);
+                lua_error(L);
+            }
+            lua_settop(L, 2);
+        }
+    }
     lua_pushvalue(L, lua_upvalueindex(1));
     lua_insert(L, 1);
-    // Roblox's lookup is this one frame: the helper costs the script no
-    // extra C-call level, and may use the call-stack slack near the limit
-    // like any host frame (obfuscators probe both edges).
-    rove_mark_host_frame(L);
-    const bool neutral = L->nCcalls > 0;
-    if (neutral) L->nCcalls--;
-    lua_call(L, 2, 1);
-    if (neutral) L->nCcalls++;
+    host_call(L, 2, 1);
     return 1;
+}
+
+// Whether hookfunction (or hookmetamethod on a Lua metamethod) replaced this
+// function's body: the function object is the same, but calling it runs the
+// hook.
+static bool hooked_in_place(const Closure* cl) {
+    return cl->isC ? cl->c.f == hook_target : (cl->l.p->execflags & PEF_HOOK_FORWARD) != 0;
+}
+
+// __namecall of Instance and of every host datatype with methods (upvalues:
+// 1 the type's methods, 2 its field getters or nil, 3 its __index). Roblox
+// dispatches obj:Method(...) through a native __namecall too. The method is
+// what `obj.Method` gives, found without the lookup when the metatable's
+// __index is still the type's own and unhooked (an executor hook of __index
+// sees every lookup, as before) and the name is one of the type's methods; it then runs
+// in this very frame, so it sees the same call stack as when the VM called
+// it right after looking it up. (The lookup was a Luau helper call, plus a
+// fresh copy of the function for the datatypes that hand those out.)
+int userdata_namecall(lua_State* L) {
+    const int argc = lua_gettop(L);
+    if (argc < 1) {
+        lua_pushliteral(L, "expected ':' not '.' calling member function");
+        lua_error(L);
+    }
+    TString* method = L->namecall;
+    if (!method) {
+        lua_pushliteral(L, "namecall method is unavailable");
+        lua_error(L);
+    }
+    const TValue* self = luaA_toobject(L, 1);
+    const TValue* methods = luaA_toobject(L, lua_upvalueindex(1));
+    const TValue* getters = luaA_toobject(L, lua_upvalueindex(2));
+    const TValue* found = nullptr;
+    if (ttisuserdata(self) && uvalue(self)->metatable && ttistable(methods)) {
+        const TValue* index = luaH_getstr(uvalue(self)->metatable, L->global->tmname[TM_INDEX]);
+        if (luaO_rawequalObj(index, luaA_toobject(L, lua_upvalueindex(3))) && ttisfunction(index) && !hooked_in_place(clvalue(index)) &&
+            (!ttistable(getters) || ttisnil(luaH_getstr(hvalue(getters), method)))) {
+            const TValue* own = luaH_getstr(hvalue(methods), method);
+            if (ttisfunction(own)) found = own;
+        }
+    }
+    if (!found) {
+        lua_rawcheckstack(L, 2);
+        setsvalue(L, L->top, method);
+        L->top++;
+        begin_nonyieldable(L);
+        {
+            NamecallLookup lookup(method);
+            lua_gettable(L, 1);
+        }
+        end_nonyieldable(L);
+        // What the VM reports when a method lookup gives no function.
+        if (lua_isnil(L, -1))
+            luaL_error(L, "attempt to call missing method '%s' of %s", getstr(method), luaT_objtypename(L, luaA_toobject(L, 1)));
+        if (!lua_isfunction(L, -1)) {
+            // Roblox's own datatypes: "X is not a valid member of CFrame".
+            luaG_rovenamecallcheck(L, luaA_toobject(L, 1), method);
+            luaL_error(L, "attempt to call a %s value", luaT_objtypename(L, luaA_toobject(L, -1)));
+        }
+        found = luaA_toobject(L, -1);
+    }
+    Closure* target = clvalue(found);
+    if (target->isC) {
+        // Become the method: its closure takes this frame's function slot
+        // (upvalues, continuation and debug name are read from there).
+        setobj2s(L, L->ci->func, found);
+        lua_settop(L, argc);
+        return target->c.f(L);
+    }
+    lua_insert(L, 1);
+    return lua_callyieldable(L, argc, LUA_MULTRET);
 }
 
 // Executor job environment __index (upvalues: executor globals, engine
@@ -1149,6 +1292,10 @@ extern "C" int rove_vm_called_by_namecall(lua_State* L) {
 // fails with "Name is not a valid member of DataModel" instead of calling
 // the property's value.
 extern "C" int rove_vm_index_by_namecall(lua_State* L, const char* key, size_t key_len) {
+    // A __namecall function is looking this member up for obj:key(...).
+    if (rove_namecall_lookup != nullptr && rove_namecall_lookup->len == key_len &&
+        std::memcmp(getstr(rove_namecall_lookup), key, key_len) == 0)
+        return 1;
     // The native frames on top are the __index callback itself and the
     // host's protected call around this check.
     CallInfo* ci = L->ci;
@@ -1370,6 +1517,11 @@ static int vector_fallback(lua_State* L, int nargs, int nresults) {
     return nresults == LUA_MULTRET ? lua_gettop(L) : nresults;
 }
 
+// The same fallback for the host's own native front ends (fast_paths.rs).
+extern "C" int rove_vm_fast_fallback(lua_State* L, int nargs, int nresults) {
+    return vector_fallback(L, nargs, nresults);
+}
+
 static int vector3_new(lua_State* L) {
     const int n = lua_gettop(L);
     float c[3] = {0.0f, 0.0f, 0.0f};
@@ -1500,10 +1652,42 @@ extern "C" int rove_vm_rawset_array_slot(lua_State* L) {
     return 1;
 }
 
-// Replaces the function on top (an Instance metatable's generated __index)
-// with the native instance_index around it.
+// Replaces the four values on top (an Instance metatable's generated __index,
+// its field getters, its methods and the host's own __index) with the native
+// instance_index over them.
 extern "C" void rove_vm_wrap_instance_index(lua_State* L) {
-    lua_pushcclosurek(L, instance_index, nullptr, 1, nullptr);
+    lua_pushcclosurek(L, instance_index, nullptr, 4, nullptr);
+}
+
+// Pops the type's methods, field getters and __index; pushes its __namecall.
+extern "C" void rove_vm_make_userdata_namecall(lua_State* L) {
+    lua_pushcclosurek(L, userdata_namecall, "Rove.__namecall", 3, continuation);
+}
+
+namespace {
+// Engine globals __index (upvalue: the VM's globals table). The DataModel and
+// Workspace can arrive after the engine table is built, so `game` and
+// `workspace` are read from the live globals; every other missing name is
+// nil. Every `game` or `workspace` a game script mentions comes through here
+// (as a host callback it cost about forty times a table read).
+int engine_env_index(lua_State* L) {
+    if (lua_type(L, 2) == LUA_TSTRING) {
+        size_t len = 0;
+        const char* name = lua_tolstring(L, 2, &len);
+        if ((len == 4 && std::memcmp(name, "game", 4) == 0) || (len == 9 && std::memcmp(name, "workspace", 9) == 0)) {
+            lua_pushvalue(L, 2);
+            lua_rawget(L, lua_upvalueindex(1));
+            return 1;
+        }
+    }
+    lua_pushnil(L);
+    return 1;
+}
+} // namespace
+
+// Replaces the globals table on top with the engine globals' __index.
+extern "C" void rove_vm_make_engine_env_index(lua_State* L) {
+    lua_pushcclosurek(L, engine_env_index, nullptr, 1, nullptr);
 }
 
 // Pops executor globals, engine globals and the shared-value table; pushes the
