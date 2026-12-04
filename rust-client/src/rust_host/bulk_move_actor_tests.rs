@@ -31,7 +31,7 @@ fn bulk_budget_failure_preserves_every_component_and_last_pose() {
     .unwrap();
     root.borrow_mut().effects.insert(
         "mutations".into(),
-        json!(vec![json!({"kind":"test-padding"}); 16_384]),
+        json!(vec![json!({"kind":"test-padding"}); 65_536]),
     );
     lua.load(r#"
         assert(not pcall(function()workspace:BulkMoveTo({workspace.A,workspace.C},{CFrame.new(100,0,0),CFrame.new(300,0,0)})end))

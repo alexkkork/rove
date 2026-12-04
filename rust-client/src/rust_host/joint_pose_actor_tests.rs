@@ -123,7 +123,7 @@ fn joint_budget_failures_do_not_change_offsets_parts_or_pending_targets() {
         let (vm, world, limit) = if actor_mode {
             (&alua, &actor, 4096)
         } else {
-            (&lua, &root, 16384)
+            (&lua, &root, 65536)
         };
         world.borrow_mut().effects.insert(
             "mutations".into(),
@@ -154,7 +154,7 @@ fn failed_deferred_transaction_keeps_last_applied_pose_and_can_retry() {
         .unwrap();
     root.borrow_mut().effects.insert(
         "mutations".into(),
-        json!(vec![json!({"kind":"test-padding"}); 16384]),
+        json!(vec![json!({"kind":"test-padding"}); 65536]),
     );
     movement::flush_joint_poses(&lua, &root).unwrap();
     assert_eq!(

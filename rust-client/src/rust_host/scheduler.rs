@@ -990,6 +990,11 @@ fn enqueue_inner(
 
 /// Returns the current scheduler-tracked coroutine's identity. Untracked host
 /// and direct `coroutine.create` threads use the native default identity 8.
+/// See `deadline_interrupt::request_preemption`.
+pub(crate) fn request_preemption() {
+    deadline_interrupt::request_preemption();
+}
+
 pub fn thread_identity(lua: &Lua) -> i64 {
     let current = lua.current_thread();
     if let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() {

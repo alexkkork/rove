@@ -162,7 +162,7 @@ fn mutation_budget_failure_changes_no_attachment_fields() {
     rig(&lua, &root, &actor);
     root.borrow_mut().effects.insert(
         "mutations".into(),
-        json!(vec![json!({"kind":"test-padding"}); 16_384]),
+        json!(vec![json!({"kind":"test-padding"}); 65_536]),
     );
     lua.load(r#"
         local a=workspace.Rig.Point;local before=a.CFrame

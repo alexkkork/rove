@@ -20,7 +20,9 @@ const MARKER_KEY_C: &[u8] = b"__rove_host_deadline_interrupt";
 
 struct Budget {
     callbacks: *mut ffi::lua_Callbacks,
-    deadline: Instant,
+    /// The VM's main thread, for the interrupt countdown.
+    main_state: *mut ffi::lua_State,
+    deadline: Cell<Instant>,
     hard_deadline: Instant,
     preempted: Cell<bool>,
     aborted: Cell<bool>,
@@ -69,7 +71,7 @@ unsafe extern "C-unwind" fn interrupt(state: *mut ffi::lua_State, gc: i32) {
     budget.stride.set(stride);
     unsafe { rove_vm_set_interrupt_countdown(state, stride as _) };
     budget.last_read.set(now);
-    if now >= budget.deadline {
+    if now >= budget.deadline.get() {
         if unsafe { ffi::lua_isyieldable(state) } != 0
             && unsafe { rove_vm_preempt_held() } == 0
             && unsafe { ffi::lua_checkstack(state, 2) } != 0
@@ -108,6 +110,20 @@ unsafe extern "C-unwind" fn interrupt(state: *mut ffi::lua_State, gc: i32) {
     }
 }
 
+/// Ends the running task's slice at its next interrupt point, as if its time
+/// budget had run out: the task yields to the scheduler (when it can) and
+/// resumes in a later frame. For a host that needs the frame to finish before
+/// it can take more work (a full mutation journal).
+pub(super) fn request_preemption() {
+    let budget = ACTIVE.with(Cell::get);
+    if budget.is_null() {
+        return;
+    }
+    let budget = unsafe { &*budget };
+    budget.deadline.set(Instant::now());
+    unsafe { rove_vm_set_interrupt_countdown(budget.main_state, 1) };
+}
+
 pub(super) struct DeadlineInterrupt {
     budget: Box<Budget>,
     previous: Interrupt,
@@ -141,7 +157,8 @@ impl DeadlineInterrupt {
         }
         let budget = Box::new(Budget {
             callbacks,
-            deadline,
+            main_state,
+            deadline: Cell::new(deadline),
             hard_deadline: hard_deadline.max(deadline),
             preempted: Cell::new(false),
             aborted: Cell::new(false),

@@ -276,8 +276,16 @@ pub(crate) fn apply_pose_command(
         Some(Json::Array(rows)) => Some(rows),
         _ => return Err(error("invalid pending mutation journal")),
     };
-    if existing.map_or(0, Vec::len) + rows.len() > max_rows {
-        return Err(error("pose mutation row limit exceeded"));
+    let pending = existing.map_or(0, Vec::len) + rows.len();
+    if pending > max_rows {
+        // Roblox has no per-frame limit on moves. The journal empties when the
+        // frame ends, so past the soft limit the running script is paused at
+        // its next interrupt point (as its time budget would) and carries on
+        // next frame; only far past it, or in an Actor, does the write fail.
+        if actor || pending > max_rows * 4 {
+            return Err(error("pose mutation row limit exceeded"));
+        }
+        super::super::scheduler::request_preemption();
     }
     let mut size = Counter {
         bytes: 0,
@@ -380,7 +388,7 @@ mod tests {
     }
     #[test]
     fn invalid_or_full_pending_journal_rejects_before_writing() {
-        for journal in [json!("invalid"), Json::Array(vec![json!({}); 16_384])] {
+        for journal in [json!("invalid"), Json::Array(vec![json!({}); 65_536])] {
             let w = setup();
             w.borrow_mut()
                 .effects
@@ -389,6 +397,17 @@ mod tests {
             assert!(w.borrow().nodes["part"].local_overrides.is_empty());
             assert_eq!(w.borrow().effects["mutations"], journal);
         }
+    }
+    #[test]
+    fn root_journal_past_its_soft_limit_still_takes_moves() {
+        // Roblox has no per-frame move limit: past 16384 rows the script is
+        // paused for the frame instead of failing (see apply_pose_command).
+        let w = setup();
+        w.borrow_mut()
+            .effects
+            .insert("mutations".into(), Json::Array(vec![json!({}); 16_384]));
+        assert!(apply_pose_batch(&w, &[write("part")], true).is_ok());
+        assert!(!w.borrow().nodes["part"].local_overrides.is_empty());
     }
     #[test]
     fn actor_aggregate_byte_limit_rejects_before_writing() {
