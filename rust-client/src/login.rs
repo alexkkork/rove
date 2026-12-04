@@ -10,6 +10,51 @@ use std::{fmt, str};
 pub const MAX_FRAME: usize = 8 * 1024 * 1024;
 const BUILD_SEED: u32 = 1_966_058_251;
 const VERSION: u32 = 36;
+
+/// What the login packets carry that is fixed inside one Roblox client build:
+/// the build's key (stored ROT13-encoded in the client), a stored word `A`
+/// and `B`, the stored word `C8`, and three outputs of the client's bit-mixing
+/// function. They change with every Roblox release, and game servers stop
+/// accepting older builds' values some time after a release (the session is
+/// closed with code 280, "your version of Roblox may be out of date").
+///
+/// Read from RobloxPlayer 0.749.0.7491426 (macOS arm64, version-b1d67a8b6a484cff)
+/// by running the client's own functions in an emulator; the ticket checksum
+/// template was checked against the client's function for 64 inputs. The two
+/// stored words `BUILD_SEED` (C0) and `CHECKSUM_CONSTANT` (C4) have not changed
+/// between 0.747 and 0.749.
+struct BuildKeys {
+    key_rot13: &'static str,
+    /// The stored word `A`: first in packet 144 and in the build identifier.
+    a: u32,
+    /// The stored word `B`: last in packet 144.
+    b: u32,
+    /// The stored word `C8`.
+    c8: u32,
+    /// mix(C0 * K)
+    mix_seed: u32,
+    /// mix(C0 * C4 * K)
+    mix_both: u32,
+    /// mix(C0 * C4 * K2)
+    mix_both_second: u32,
+    /// The multiplier `K`; the ticket checksum's flags are C0 * (C4 + K).
+    multiplier: u32,
+    /// The mask the identifier applies to each byte of `A`.
+    a_byte_mask: u32,
+}
+
+const BUILD: BuildKeys = BuildKeys {
+    key_rot13: "88071r6o1r714q9231nn15rsp6797343s03s7pr8",
+    a: 0x6cb6_c89c,
+    b: 0x5b46_6289,
+    c8: 0x69d2_075a,
+    mix_seed: 0xac81_39ab,
+    mix_both: 0xce47_87c0,
+    mix_both_second: 0xf11e_d076,
+    multiplier: 0x4fa9_05db,
+    a_byte_mask: 0xfe,
+};
+const CHECKSUM_CONSTANT: u32 = 0x557b_b5d7;
 const SUPPORTED_BYTECODE: &[u8] = &[6, 9, 13, 14];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -401,17 +446,24 @@ pub fn protocol_sync(
     }
     packet.extend_from_slice(&0u16.to_le_bytes());
     packet.extend_from_slice(&encode_string(&encoded_info)?);
-    for constant in [
-        0x85cb_1f5e_u32,
-        0xbf90_7b98,
-        0x8ab1_a79e,
-        0x85cb_1f5e,
-        0x1149_6016,
-        0xcbeffe78,
-    ] {
+    for constant in protocol_sync_words(&BUILD) {
         packet.extend_from_slice(&constant.to_le_bytes());
     }
     Ok(packet)
+}
+
+/// The words that end packet 144. The client writes `A` once more after a
+/// word whenever the matching bits of `A` are all clear.
+fn protocol_sync_words(build: &BuildKeys) -> Vec<u32> {
+    let a = build.a;
+    let mut words = vec![a];
+    for (bits, word) in [(0xc, build.c8), (0x50, build.mix_seed), (0xa0, build.mix_both_second), (0x900, build.b)] {
+        if a & bits == 0 {
+            words.push(a);
+        }
+        words.push(word);
+    }
+    words
 }
 
 fn rol32(value: u32, count: u32) -> u32 {
@@ -475,10 +527,10 @@ pub fn ticket_hash(data: &[u8], seed: u32) -> u32 {
 /// Public client checksum permutation used in packet 138.
 pub fn ticket_checksum(mut value: u32) -> u32 {
     let seed = BUILD_SEED;
-    let constant = 0x557b_b5d7;
-    let flags = seed.wrapping_mul(0x0729_bbaa) & 0xffff;
+    let constant = CHECKSUM_CONSTANT;
+    let flags = seed.wrapping_mul(constant.wrapping_add(BUILD.multiplier)) & 0xffff;
     value = ror32(
-        value.wrapping_add(constant),
+        value.wrapping_add(if flags & 1 != 0 { seed } else { constant }),
         if flags & 2 != 0 { 25 } else { 7 },
     );
     value = value.wrapping_sub(if flags & 4 != 0 { seed } else { constant });
@@ -522,7 +574,7 @@ pub fn ticket_checksum(mut value: u32) -> u32 {
 }
 
 fn build_identifier() -> String {
-    let mut identifier = String::from("2p2q778rnqo4263sp76os47q2s3s6717ro2nsr41")
+    let mut identifier = String::from(BUILD.key_rot13)
         .chars()
         .map(|character| match character {
             'a'..='m' => ((character as u8) + 13) as char,
@@ -534,11 +586,11 @@ fn build_identifier() -> String {
         .collect::<String>();
     identifier.push('!');
     for shift in [0, 8, 16, 24] {
-        for (index, word) in [0x85cb_1f5e_u32, 0xbf90_7b98, 0x8ab1_a79e, 0x6133_538c]
+        for (index, word) in [BUILD.a, BUILD.c8, BUILD.mix_seed, BUILD.mix_both]
             .iter()
             .enumerate()
         {
-            let mask = if index == 0 { 0xdf } else { 0xff };
+            let mask = if index == 0 { BUILD.a_byte_mask } else { 0xff };
             identifier.push_str(&format!("{:02x}", (word >> shift) & mask));
         }
     }
@@ -604,7 +656,8 @@ pub fn verification_packet() -> Result<Vec<u8>, LoginCodecError> {
     Ok(verification_with_nonce(nonce))
 }
 fn verification_with_nonce(nonce:u32)->Vec<u8> {
-    let constant=0x1f5e_a79eu32 ^ 0x1149_6016;
+    // The client's own mix: A's low half over mix(C0 * K)'s, then mix(C0 * C4 * K2).
+    let constant=((BUILD.a << 16) | (BUILD.mix_seed & 0xffff)) ^ BUILD.mix_both_second;
     let value=(u64::from(nonce)<<32)|u64::from(nonce^constant);
     let mut packet=vec![146];packet.extend(encode_signed(value as i64));packet
 }
@@ -630,11 +683,36 @@ mod tests {
 
     #[test]
     fn native_verification_nonce_vectors_match_existing_codec() {
-        for (nonce,hex) in [(0,"92909ebee101"),(1,"92929ebee121"),
-            (0x80000000,"92efe1c19eeeffffffff01"),(u32::MAX,"92919ebee101")] {
-            assert_eq!(verification_with_nonce(nonce),unhex(hex));
+        // 0x3982e9dd is what the 0.749 client's own function returns (run in
+        // an emulator); the packet is the nonce over itself xor that value.
+        for nonce in [0u32, 1, 0x8000_0000, u32::MAX] {
+            let value = (u64::from(nonce) << 32) | u64::from(nonce ^ 0x3982_e9dd);
+            let mut expected = vec![146];
+            expected.extend(encode_signed(value as i64));
+            assert_eq!(verification_with_nonce(nonce), expected);
         }
         assert_eq!(verification_packet().unwrap()[0],146);
+    }
+
+    /// The build's values as the 0.749.0.7491426 client produces them: its
+    /// identifier, the words ending packet 144 and its ticket checksum (the
+    /// expected outputs came from running the client's own function).
+    #[test]
+    fn login_values_match_the_0_749_client() {
+        assert_eq!(
+            build_identifier(),
+            "88071e6b1e714d9231aa15efc6797343f03f7ce8!9c5aabc0c8073987b6d281476c69acce."
+        );
+        assert_eq!(
+            protocol_sync_words(&BUILD),
+            vec![0x6cb6_c89c, 0x69d2_075a, 0xac81_39ab, 0xf11e_d076, 0x5b46_6289]
+        );
+        for (input, output) in [(0u32, 1_325_142_383u32), (1, 2_839_150_219), (0x1234_5678, 3_109_762_706)] {
+            assert_eq!(ticket_checksum(input), output);
+        }
+        // The rule that repeats A: Rove's previous build (A = 0x85cb1f5e) sent it twice.
+        let previous = BuildKeys { a: 0x85cb_1f5e, c8: 0xbf90_7b98, mix_seed: 0x8ab1_a79e, mix_both_second: 0x1149_6016, b: 0xcbef_fe78, ..BUILD };
+        assert_eq!(protocol_sync_words(&previous), vec![0x85cb_1f5e, 0xbf90_7b98, 0x8ab1_a79e, 0x85cb_1f5e, 0x1149_6016, 0xcbef_fe78]);
     }
 
     #[test]
