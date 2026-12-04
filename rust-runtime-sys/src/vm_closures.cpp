@@ -165,6 +165,22 @@ int hook_target(lua_State* L) {
     return lua_callyieldable(L, argc, LUA_MULTRET);
 }
 
+// Minimal 1-interval line table so active-frame debug.info(level, "l")
+// reports linedefined rather than 0, matching lvmload.cpp allocation layout.
+void init_single_lineinfo(lua_State* L, Proto* p, int code_count, int linedefined) {
+    p->linedefined = linedefined;
+    if (code_count <= 0) return;
+    p->linegaplog2 = 3;
+    const int abs_offset = (code_count + 3) & ~3;
+    const int intervals = ((code_count - 1) >> 3) + 1;
+    const int size_lineinfo = abs_offset + intervals * int(sizeof(int));
+    p->lineinfo = luaM_newarray(L, size_lineinfo, uint8_t, p->memcat);
+    p->sizelineinfo = size_lineinfo;
+    std::memset(p->lineinfo, 0, size_lineinfo);
+    p->abslineinfo = reinterpret_cast<int*>(p->lineinfo + abs_offset);
+    for (int i = 0; i < intervals; ++i) p->abslineinfo[i] = linedefined;
+}
+
 // Forward a hooked Lua closure through a 5-instruction vararg stub while
 // preserving the target's prototype identity (executor marker, source,
 // linedefined, debugname, nups, and original arity/vararg flag in hook_numparams
@@ -194,17 +210,7 @@ Proto* forwarding_prototype(lua_State* L, int replacement, Proto* original) {
     p->code[4] = LOP_RETURN;
     p->codeentry = p->code;
 
-    // Minimal 1-interval line table so active-frame debug.info(level, "l")
-    // reports linedefined rather than 0, matching lvmload.cpp allocation layout.
-    p->linegaplog2 = 3;
-    constexpr int kAbsOffset = (kCodeCount + 3) & ~3;
-    constexpr int kIntervals = ((kCodeCount - 1) >> 3) + 1;
-    const int size_lineinfo = kAbsOffset + kIntervals * int(sizeof(int));
-    p->lineinfo = luaM_newarray(L, size_lineinfo, uint8_t, p->memcat);
-    p->sizelineinfo = size_lineinfo;
-    std::memset(p->lineinfo, 0, size_lineinfo);
-    p->abslineinfo = reinterpret_cast<int*>(p->lineinfo + kAbsOffset);
-    p->abslineinfo[0] = original->linedefined;
+    init_single_lineinfo(L, p, kCodeCount, original->linedefined);
 
     p->k = luaM_newarray(L, 1, TValue, p->memcat);
     p->sizek = 1;
@@ -215,7 +221,6 @@ Proto* forwarding_prototype(lua_State* L, int replacement, Proto* original) {
     if (p->source) luaC_objbarrier(L, p, p->source);
     p->debugname = original->debugname;
     if (p->debugname) luaC_objbarrier(L, p, p->debugname);
-    p->linedefined = original->linedefined;
     p->userdata = original->userdata;
     return p;
 }
@@ -324,21 +329,48 @@ int isfunctionhooked(lua_State* L) {
     return 1;
 }
 
+bool has_debug_name(lua_State* L, int index) {
+    if (lua_isnoneornil(L, index)) return false;
+    luaL_checktype(L, index, LUA_TSTRING);
+    const TString* ts = tsvalue(luaA_toobject(L, index));
+    return ts->len != 0 && getstr(ts)[0] != '\0';
+}
+
+TString* intern_debug_name(lua_State* L, int index) {
+    // Call only after luaC_checkGC + luaC_threadbarrier (or lua_pushcclosurek)
+    // so a truncated TString cannot be collected before attachment.
+    TString* ts = tsvalue(luaA_toobject(L, index));
+    const char* raw = getstr(ts);
+    const size_t c_len = std::strlen(raw);
+    return c_len == ts->len ? ts : luaS_newlstr(L, raw, c_len);
+}
+
 int newcclosure(lua_State* L) {
     luaL_checktype(L, 1, LUA_TFUNCTION);
-    const char* debug_name = luaL_optstring(L, 2, "newcclosure");
-    if (lua_iscfunction(L, 1)) {
+    const bool has_name = has_debug_name(L, 2);
+    if (!has_name && lua_iscfunction(L, 1)) {
         lua_pushvalue(L, 1);
         return 1;
     }
-    lua_pushcclosurek(L, call_wrapped, debug_name, 0, wrapped_continuation);
+    lua_pushcclosurek(L, call_wrapped, nullptr, 0, wrapped_continuation);
+    Closure* cl = clvalue(luaA_toobject(L, -1));
+    if (has_name) {
+        TString* debug_name = intern_debug_name(L, 2);
+        cl->c.debugname = debug_name;
+        luaC_objbarrier(L, cl, debug_name);
+    }
     registry_table(L, kWrapped);
     lua_pushvalue(L, -2);
     lua_pushvalue(L, 1);
     lua_rawset(L, -3);
     lua_pop(L, 1);
-    lua_getfenv(L, 1);
-    lua_setfenv(L, -2);
+    if (lua_iscfunction(L, 1)) {
+        cl->env = L->gt;
+        luaC_objbarrier(L, cl, cl->env);
+    } else {
+        lua_getfenv(L, 1);
+        lua_setfenv(L, -2);
+    }
     rove_vm_closures_mark(L, -1);
     return 1;
 }
@@ -351,6 +383,54 @@ int isnewcclosure(lua_State* L) {
     const bool result = lua_isfunction(L, -1);
     lua_pop(L, 2);
     lua_pushboolean(L, result);
+    return 1;
+}
+
+int newlclosure(lua_State* L) {
+    luaL_checktype(L, 1, LUA_TFUNCTION);
+    const bool has_name = has_debug_name(L, 2);
+    luaC_checkGC(L);
+    luaC_threadbarrier(L);
+    luaL_checkstack(L, 1, "newlclosure");
+
+    TString* debug_name = has_name ? intern_debug_name(L, 2) : nullptr;
+    TString* source = luaS_new(L, "=[C]");
+    Proto* p = luaF_newproto(L);
+    p->funid = L->global->lastprotoid == 0 ? 0 : L->global->lastprotoid++;
+    p->nups = 1;
+    p->numparams = 0;
+    p->is_vararg = 1;
+    p->maxstacksize = 2;
+
+    constexpr int kCodeCount = 5;
+    p->code = luaM_newarray(L, kCodeCount, Instruction, p->memcat);
+    p->sizecode = kCodeCount;
+    p->code[0] = LOP_PREPVARARGS;
+    p->code[1] = LOP_GETUPVAL;
+    p->code[2] = LOP_GETVARARGS | (1u << 8);
+    p->code[3] = LOP_CALL;
+    p->code[4] = LOP_RETURN;
+    p->codeentry = p->code;
+    init_single_lineinfo(L, p, kCodeCount, 1);
+
+    p->source = source;
+    luaC_objbarrier(L, p, source);
+    if (debug_name) {
+        p->debugname = debug_name;
+        luaC_objbarrier(L, p, debug_name);
+    }
+    p->userdata = &executor_prototype;
+
+    Closure* target = clvalue(luaA_toobject(L, 1));
+    LuaTable* env = target->isC ? L->gt : target->env;
+    Closure* cl = luaF_newLclosure(L, 1, env, p);
+    luaC_objbarrier(L, cl, p);
+    luaC_objbarrier(L, cl, cl->env);
+    setobj(L, &cl->l.uprefs[0], luaA_toobject(L, 1));
+    luaC_barrier(L, cl, &cl->l.uprefs[0]);
+    TValue value{};
+    setclvalue(L, &value, cl);
+    luaA_pushvalue(L, &value);
     return 1;
 }
 
@@ -839,9 +919,9 @@ extern "C" void rove_vm_closures_install(lua_State* L) {
              {"replaceclosure", hookfunction}, {"restorefunction", restorefunction},
              {"hookmetamethod", hookmetamethod}, {"clonefunction", clonefunction},
              {"clonefunc", clonefunction}, {"newcclosure", newcclosure},
-             {"isnewcclosure", isnewcclosure}, {"iscclosure", iscclosure},
-             {"islclosure", islclosure}, {"isexecutorclosure", isexecutorclosure},
-             {"getnamecallmethod", getnamecallmethod},
+             {"isnewcclosure", isnewcclosure}, {"newlclosure", newlclosure},
+             {"iscclosure", iscclosure}, {"islclosure", islclosure},
+             {"isexecutorclosure", isexecutorclosure}, {"getnamecallmethod", getnamecallmethod},
              {"setnamecallmethod", setnamecallmethod}, {"restorefunc", restorefunction},
              {"isfunctionhooked", isfunctionhooked}}) {
         lua_pushcfunction(L, item.second, item.first);
