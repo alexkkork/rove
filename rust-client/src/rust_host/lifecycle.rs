@@ -2352,7 +2352,10 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
                     // Moving into an Actor or any other place doesn't stop it
                     // either (the sUNC game's "Wow?" script hops through a new
                     // Actor and back).
-                    eligible_flag || matches!(reason, "outside_game"),
+                    // Only when the script itself has no parent: a script
+                    // inside a removed model (a character's Animate) stops.
+                    eligible_flag
+                        || (reason == "outside_game" && world.nodes.parent(&id).flatten().is_none()),
                     if initial_ready {
                         reason
                     } else {

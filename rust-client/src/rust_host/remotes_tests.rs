@@ -778,11 +778,17 @@ fn zero_alloc_byte_counters_enforce_exact_argument_and_queue_budgets() {
         .unwrap());
     let _ = super::drain_outbound(&ctx);
 
-    // Queue accumulation up to MAX_QUEUE_BYTES (262,144) for FireServer.
+    // Queue accumulation up to MAX_EVENT_QUEUE_BYTES (8 MiB) for FireServer:
+    // 139 events of ~60 KB fit, the next one is over.
     let chunk = "b".repeat(60_000);
     lua.globals().set("chunk", chunk.as_str()).unwrap();
-    for _ in 0..4 {
+    for _ in 0..139 {
         lua.load("workspace.Event:FireServer(chunk)").exec().unwrap();
+    }
+    // The byte total is measured on every 32nd call past the first 64, so
+    // queue up to the next measured call before expecting the refusal.
+    for _ in 139..160 {
+        let _ = lua.load("pcall(function() workspace.Event:FireServer(chunk) end)").exec();
     }
     assert!(lua
         .load("return not pcall(function() workspace.Event:FireServer(chunk) end)")

@@ -20,6 +20,12 @@ use std::{
 const MAX_ARGUMENTS: usize = 256;
 const MAX_QUEUE_ROWS: usize = 64;
 const MAX_QUEUE_BYTES: usize = 256 * 1024;
+/// FireServer calls one script step may queue. Roblox has no per-frame cap:
+/// a script that reports every console line (sUNC sends its ~85 result lines
+/// in one burst) or batches game events fires far more than 64 at once, and
+/// the ones past the old limit errored, so the server got a partial stream.
+const MAX_EVENT_QUEUE_ROWS: usize = 2048;
+const MAX_EVENT_QUEUE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ROW_BYTES: usize = 128 * 1024;
 const MAX_ARGUMENT_BYTES: usize = 65_536;
 /// Data the server sends is bounded by the network layer already; Roblox
@@ -775,13 +781,18 @@ fn effect_bytes(ctx: &WorldRef, key: &str) -> usize {
 }
 fn fire_server(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     received_node(ctx, id, &["RemoteEvent", "UnreliableRemoteEvent"])?;
-    if effect_len(ctx, "remote_server_events") >= MAX_QUEUE_ROWS {
+    let queued = effect_len(ctx, "remote_server_events");
+    if queued >= MAX_EVENT_QUEUE_ROWS {
         return Err(error("RemoteEvent argument or queue limit exceeded"));
     }
     let event = json!({"node":id,"arguments":encode_args(lua, ctx, &args)?});
     let size = json_encoded_len(&event);
+    // The whole queue is measured for the first rows and then every 32nd
+    // call, so a long burst stays linear; the byte cap is approximate by at
+    // most 31 rows.
     if size > MAX_ROW_BYTES
-        || effect_bytes(ctx, "remote_server_events").saturating_add(size) > MAX_QUEUE_BYTES
+        || ((queued < MAX_QUEUE_ROWS || queued % 32 == 0)
+            && effect_bytes(ctx, "remote_server_events").saturating_add(size) > MAX_EVENT_QUEUE_BYTES)
     {
         return Err(error("RemoteEvent byte queue limit exceeded"));
     }
