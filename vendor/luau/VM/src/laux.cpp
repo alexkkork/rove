@@ -394,6 +394,11 @@ void luaL_traceback(lua_State* L, lua_State* L1, const char* msg, int level)
         if (strcmp(ar.what, "C") == 0)
             continue;
 
+        // Rove: host glue chunks named "=[C]" stand in for Roblox's native
+        // functions (require, wait), whose frames a traceback never shows.
+        if (ar.source && strcmp(ar.short_src, "[C]") == 0)
+            continue;
+
         if (ar.source)
             luaL_addstring(&buf, ar.short_src);
 
