@@ -458,3 +458,340 @@ fn hookfunction_lua_target_preserves_proto_identity_arity_varargs_yields_and_gc(
     assert!(getarg_ok);
     Ok(())
 }
+
+#[test]
+fn newcclosure_omits_default_debug_name_and_validates_name_arg() -> Result<()> {
+    let lua = Lua::new();
+    unsafe {
+        lua.exec_raw::<()>((), |state| {
+            rove_vm_closures_install(state);
+        })?;
+    }
+    let debug_name_is_null = lua.create_function(|lua, func: rove_runtime_sys::mlua::Function| unsafe {
+        lua.exec_raw::<bool>((func,), |state| {
+            let mut ar: rove_runtime_sys::ffi::lua_Debug = std::mem::zeroed();
+            let ok = rove_runtime_sys::ffi::lua_getinfo(state, -1, c"n".as_ptr(), &mut ar);
+            rove_runtime_sys::ffi::lua_pop(state, 1);
+            rove_runtime_sys::ffi::lua_pushboolean(state, if ok != 0 && ar.name.is_null() { 1 } else { 0 });
+        })
+    })?;
+    lua.globals().set("debug_name_is_null", debug_name_is_null)?;
+    let ok: bool = lua
+        .load(
+            r#"
+            local unnamed = newcclosure(function(x)
+                return debug.info(2, "n"), x + 1
+            end)
+            assert(debug_name_is_null(unnamed) and debug.info(unnamed, "n") == "")
+            local active_n, val = unnamed(41)
+            assert(active_n == "" and val == 42)
+
+            local with_nil = newcclosure(function() return 1 end, nil)
+            assert(debug_name_is_null(with_nil) and debug.info(with_nil, "n") == "")
+
+            local with_empty = newcclosure(function()
+                return debug.info(2, "n")
+            end, "")
+            assert(debug_name_is_null(with_empty) and debug.info(with_empty, "n") == "")
+            assert(with_empty() == "")
+
+            local with_nul = newcclosure(function()
+                return debug.info(2, "n")
+            end, "\0")
+            assert(debug_name_is_null(with_nul) and debug.info(with_nul, "n") == "")
+            assert(with_nul() == "")
+
+            local with_embedded_nul = newcclosure(function() return 1 end, "foo\0bar")
+            assert(not debug_name_is_null(with_embedded_nul) and debug.info(with_embedded_nul, "n") == "foo")
+
+            local named = newcclosure(function()
+                return debug.info(2, "n")
+            end, "custom_probe")
+            assert(not debug_name_is_null(named) and debug.info(named, "n") == "custom_probe")
+            assert(named() == "custom_probe")
+
+            local wrapped_named_c = newcclosure(tostring, "custom_tostring")
+            assert(wrapped_named_c ~= tostring and iscclosure(wrapped_named_c) and isnewcclosure(wrapped_named_c) and isexecutorclosure(wrapped_named_c))
+            assert(debug.info(wrapped_named_c, "n") == "custom_tostring")
+            assert(wrapped_named_c(123) == "123")
+
+            local sandbox = setmetatable({}, { __index = _G })
+            local co_c = coroutine.create(function()
+                setfenv(0, sandbox)
+                local w_sb = newcclosure(tostring, "sb_tostring")
+                assert(getfenv(w_sb) == sandbox and getfenv(w_sb) == getfenv(tostring))
+                return true
+            end)
+            local co_c_ok, co_c_res = coroutine.resume(co_c)
+            assert(co_c_ok and co_c_res)
+
+            local cloned_unnamed = clonefunction(unnamed)
+            local cloned_named = clonefunction(named)
+            assert(debug_name_is_null(cloned_unnamed) and debug.info(cloned_unnamed, "n") == "")
+            assert(debug.info(cloned_named, "n") == "custom_probe")
+
+            hookfunction(unnamed, function(x) return x * 2 end)
+            assert(debug_name_is_null(unnamed) and debug.info(unnamed, "n") == "" and unnamed(5) == 10)
+            restorefunction(unnamed)
+            local r_n, r_v = unnamed(5)
+            assert(debug_name_is_null(unnamed) and debug.info(unnamed, "n") == "" and r_n == "" and r_v == 6)
+
+            assert(newcclosure(print) == print and not isnewcclosure(print))
+            assert(newcclosure(print, nil) == print and newcclosure(print, "") == print and newcclosure(print, "\0") == print)
+            assert(not pcall(newcclosure, function() end, 123))
+            assert(not pcall(newcclosure, function() end, {}))
+            assert(not pcall(newcclosure, function() end, true))
+            assert(not pcall(newcclosure, print, 123))
+            return true
+        "#,
+        )
+        .eval()?;
+    assert!(ok);
+    Ok(())
+}
+
+#[test]
+fn newlclosure_wraps_c_and_lua_functions_and_preserves_proto_upvalue_yields_and_gc() -> Result<()> {
+    let lua = Lua::new();
+    unsafe {
+        lua.exec_raw::<()>((), |state| {
+            rove_vm_closures_install(state);
+        })?;
+    }
+    let proto_id_of = lua.create_function(|lua, func: rove_runtime_sys::mlua::Function| unsafe {
+        lua.exec_raw::<i32>((func,), |state| {
+            let mut ar: rove_runtime_sys::ffi::lua_Debug = std::mem::zeroed();
+            let ok = rove_runtime_sys::ffi::lua_getinfo(state, -1, c"p".as_ptr(), &mut ar);
+            rove_runtime_sys::ffi::lua_pop(state, 1);
+            rove_runtime_sys::ffi::lua_pushinteger(
+                state,
+                if ok != 0 { ar.protoid as rove_runtime_sys::ffi::lua_Integer } else { 0 },
+            );
+        })
+    })?;
+    lua.globals().set("proto_id_of", proto_id_of)?;
+    let ok: bool = lua
+        .load(
+            r##"
+            -- 1) Rejects non-function arg #1 and non-string arg #2 cleanly.
+            assert(not pcall(newlclosure))
+            assert(not pcall(newlclosure, nil))
+            assert(not pcall(newlclosure, 123))
+            assert(not pcall(newlclosure, "str"))
+            assert(not pcall(newlclosure, {}))
+            assert(not pcall(newlclosure, function() end, 123))
+            assert(not pcall(newlclosure, function() end, {}))
+            assert(not pcall(newlclosure, print, false))
+
+            -- newlclosure itself is marked and named.
+            assert(iscclosure(newlclosure) and isexecutorclosure(newlclosure))
+            assert(debug.info(newlclosure, "n") == "newlclosure")
+
+            -- 2) Always creates a new executor-marked Lua closure for both C and Lua targets.
+            local wrapped_c = newlclosure(tostring)
+            assert(wrapped_c ~= tostring)
+            assert(islclosure(wrapped_c) and not iscclosure(wrapped_c))
+            assert(not isnewcclosure(wrapped_c) and isexecutorclosure(wrapped_c))
+            assert(wrapped_c(99) == "99")
+
+            local wrapped_from_nil_name = newlclosure(tostring, nil)
+            assert(islclosure(wrapped_from_nil_name) and debug.info(wrapped_from_nil_name, "n") == "")
+
+            local function orig_lua(a, b, ...)
+                return select("#", ...), a, b, ...
+            end
+            assert(not isexecutorclosure(orig_lua))
+            local wrapped_lua = newlclosure(orig_lua)
+            assert(wrapped_lua ~= orig_lua)
+            assert(islclosure(wrapped_lua) and not iscclosure(wrapped_lua))
+            assert(not isnewcclosure(wrapped_lua) and isexecutorclosure(wrapped_lua))
+
+            -- Wrapping a newcclosure yields a distinct Lua closure.
+            local nc = newcclosure(function(x) return x * 2 end)
+            local wrapped_nc = newlclosure(nc)
+            assert(wrapped_nc ~= nc and islclosure(wrapped_nc) and not isnewcclosure(wrapped_nc) and isexecutorclosure(wrapped_nc))
+            assert(wrapped_nc(21) == 42)
+
+            -- 3) debug.info("slna") both by value and on active frame (default unnamed + custom name).
+            local s, l, n, np, va = debug.info(wrapped_lua, "slna")
+            assert(s == "[C]" and l == 1 and n == "" and np == 0 and va == true)
+
+            local named_l = newlclosure(function()
+                return debug.info(2, "slna")
+            end, "custom_l_name")
+            local vs, vl, vn, vnp, vva = debug.info(named_l, "slna")
+            assert(vs == "[C]" and vl == 1 and vn == "custom_l_name" and vnp == 0 and vva == true)
+            local as, al, an, anp, ava = named_l()
+            assert(as == "[C]" and al == 1 and an == "custom_l_name" and anp == 0 and ava == true)
+
+            -- 4) Preserves exact arg count (nil holes), multi-returns (trailing nils), and errors.
+            local pack_target = newlclosure(function(...)
+                local n_args = select("#", ...)
+                local a, b, c, d = ...
+                return n_args, a, b, c, d, nil
+            end)
+            local r = table.pack(pack_target("first", nil, "third"))
+            assert(r.n == 6 and r[1] == 3 and r[2] == "first" and r[3] == nil and r[4] == "third" and r[5] == nil and r[6] == nil)
+            local r0 = table.pack(pack_target())
+            assert(r0.n == 6 and r0[1] == 0)
+
+            local failing = newlclosure(function() error("lclosure_boom") end)
+            local fok, ferr = pcall(failing)
+            assert(not fok and string.find(tostring(ferr), "lclosure_boom", 1, true) ~= nil)
+
+            -- 5) Environment inheritance (target env -> wrapper env).
+            local custom_env = setmetatable({ custom_val = 777 }, { __index = _G })
+            local env_fn = function() return custom_val end
+            setfenv(env_fn, custom_env)
+            local wrapped_env = newlclosure(env_fn)
+            assert(getfenv(wrapped_env) == custom_env and wrapped_env() == 777)
+
+            -- 6) Yielding: newlclosure(coroutine.yield) and yielding Lua closure.
+            local wrapped_yield = newlclosure(coroutine.yield)
+            assert(islclosure(wrapped_yield) and isexecutorclosure(wrapped_yield))
+            local co_y = coroutine.create(function(x)
+                local a, b, c = wrapped_yield("yield1", nil, x)
+                return a, b, c
+            end)
+            local y1_ok, y1_a, y1_b, y1_c = coroutine.resume(co_y, "yield3")
+            assert(y1_ok and y1_a == "yield1" and y1_b == nil and y1_c == "yield3")
+            local y2_ok, y2_a, y2_b, y2_c = coroutine.resume(co_y, "resA", nil, "resC")
+            assert(y2_ok and y2_a == "resA" and y2_b == nil and y2_c == "resC")
+
+            local wrapped_lua_yield = newlclosure(function(v)
+                local got = coroutine.yield(v + 10)
+                return got + 5, nil
+            end)
+            local co_ly = coroutine.create(function()
+                return wrapped_lua_yield(3)
+            end)
+            local ly1_ok, ly1_v = coroutine.resume(co_ly)
+            assert(ly1_ok and ly1_v == 13)
+            local ly2 = table.pack(coroutine.resume(co_ly, 100))
+            assert(ly2.n == 3 and ly2[1] == true and ly2[2] == 105 and ly2[3] == nil)
+
+            -- 7) clonefunction, hookfunction, restorefunction, and hook-with-newlclosure.
+            local cloned = clonefunction(wrapped_lua)
+            assert(cloned ~= wrapped_lua and islclosure(cloned) and isexecutorclosure(cloned))
+            assert(getfenv(cloned) == getfenv(wrapped_lua))
+            local c_n, c_a, c_b, c_c = cloned(1, 2, "tail")
+            assert(c_n == 1 and c_a == 1 and c_b == 2 and c_c == "tail")
+
+            local prev = hookfunction(wrapped_lua, function(a, b, ...)
+                return "hooked", a, b, select("#", ...)
+            end)
+            assert(isexecutorclosure(wrapped_lua))
+            local hk, h_a, h_b, h_n = wrapped_lua(10, 20, "x", "y")
+            assert(hk == "hooked" and h_a == 10 and h_b == 20 and h_n == 2)
+            local pn, pa, pb, pc = prev(10, 20, "z")
+            assert(pn == 1 and pa == 10 and pb == 20 and pc == "z")
+            restorefunction(wrapped_lua)
+            local rn, ra, rb, rc = wrapped_lua(5, 6, "r")
+            assert(rn == 1 and ra == 5 and rb == 6 and rc == "r")
+
+            local target_fn = function(x) return x + 1 end
+            hookfunction(target_fn, newlclosure(function(x) return x + 100 end))
+            assert(target_fn(4) == 104)
+            restorefunction(target_fn)
+            assert(target_fn(4) == 5)
+
+            -- 8) Aggressive GC stress when only the newlclosure wrapper roots its inner target + dynamic name.
+            local weak_inner = setmetatable({}, { __mode = "v" })
+            local wrappers = {}
+            for i = 1, 25 do
+                local captured_tag = "inner_" .. tostring(i)
+                local inner = function(v) return captured_tag .. ":" .. tostring(v) end
+                weak_inner[i] = inner
+                local dyn_name = "dyn_l_" .. tostring(i)
+                wrappers[i] = newlclosure(inner, dyn_name)
+                collectgarbage("step", 50)
+            end
+            collectgarbage("collect")
+            for i = 1, 25 do
+                assert(weak_inner[i] ~= nil, "inner target prematurely collected at " .. tostring(i))
+                assert(debug.info(wrappers[i], "n") == "dyn_l_" .. tostring(i))
+                assert(wrappers[i]("ok") == "inner_" .. tostring(i) .. ":ok")
+            end
+            wrappers = nil
+            collectgarbage("collect")
+            collectgarbage("collect")
+            for i = 1, 25 do
+                assert(weak_inner[i] == nil, "wrapped target leaked after wrapper dropped at " .. tostring(i))
+            end
+
+            -- 9) protoid != 0, empty "" debugname traceback, setfenv(0, sandbox) C-target env isolation,
+            --    setfenv(wl, new_env), direct coroutine.create(wl), 0-return, pcall/xpcall, newcclosure(wl), and >255 varargs.
+            local p1 = newlclosure(tostring)
+            local p2 = newlclosure(tostring)
+            assert(proto_id_of(p1) ~= 0 and proto_id_of(p2) ~= 0 and proto_id_of(p1) ~= proto_id_of(p2))
+
+            local empty_l = newlclosure(function() return debug.traceback("", 2) end, "")
+            assert(debug.info(empty_l, "n") == "")
+            local empty_l_trace = empty_l()
+            assert(string.find(empty_l_trace, "function ", 1, true) == nil, "empty newlclosure debugname leaked 'function ' into traceback: " .. tostring(empty_l_trace))
+
+            local nul_l = newlclosure(function() return debug.traceback("", 2) end, "\0")
+            assert(debug.info(nul_l, "n") == "")
+            local nul_l_trace = nul_l()
+            assert(string.find(nul_l_trace, "function ", 1, true) == nil, "leading-NUL newlclosure debugname leaked 'function ' into traceback: " .. tostring(nul_l_trace))
+
+            local emb_l = newlclosure(function() return debug.info(2, "n") end, "foo\0bar")
+            assert(debug.info(emb_l, "n") == "foo" and emb_l() == "foo")
+
+            local root_env = getfenv(0)
+            local sandbox = setmetatable({ only_in_sandbox = "yes" }, { __index = root_env })
+            local co_env = coroutine.create(function()
+                setfenv(0, sandbox)
+                local wt = newlclosure(tostring)
+                assert(getfenv(wt) == sandbox and getfenv(wt) ~= root_env and getfenv(wt) == getfenv(tostring))
+                setfenv(wt, root_env)
+                assert(getfenv(wt) == root_env)
+                return true
+            end)
+            local env_ok, env_res = coroutine.resume(co_env)
+            assert(env_ok and env_res)
+
+            local zero_ret = newlclosure(function() end)
+            assert(table.pack(zero_ret()).n == 0)
+
+            local direct_y = newlclosure(function(x)
+                local r = coroutine.yield(x + 1)
+                return r * 2
+            end)
+            local co_direct = coroutine.create(direct_y)
+            local cd1, cv1 = coroutine.resume(co_direct, 9)
+            assert(cd1 and cv1 == 10)
+            local cd2, cv2 = coroutine.resume(co_direct, 21)
+            assert(cd2 and cv2 == 42)
+
+            local co_pcall = coroutine.create(function()
+                local ok_pc, v_pc = pcall(direct_y, 4)
+                return ok_pc, v_pc
+            end)
+            local pc1_ok, pc1_val = coroutine.resume(co_pcall)
+            assert(pc1_ok and pc1_val == 5)
+            local pc2_ok, pc2_in_ok, pc2_val = coroutine.resume(co_pcall, 15)
+            assert(pc2_ok and pc2_in_ok and pc2_val == 30)
+
+            local x_ok, x_msg = xpcall(newlclosure(function() error("xp_boom") end), function(e) return "caught:" .. tostring(e) end)
+            assert(not x_ok and string.find(x_msg, "caught:", 1, true) ~= nil)
+
+            local nc_over_wl = newcclosure(newlclosure(function(a, b) return a + b, nil end))
+            local nc_pack = table.pack(nc_over_wl(12, 30))
+            assert(nc_pack.n == 2 and nc_pack[1] == 42 and nc_pack[2] == nil)
+
+            local wide_in = {}
+            for i = 1, 260 do wide_in[i] = i end
+            local wide_l = newlclosure(function(...)
+                return select("#", ...), select(1, ...), select(260, ...)
+            end)
+            local wc, w1, w260 = wide_l(table.unpack(wide_in, 1, 260))
+            assert(wc == 260 and w1 == 1 and w260 == 260)
+
+            return true
+        "##,
+        )
+        .eval()?;
+    assert!(ok);
+    Ok(())
+}
