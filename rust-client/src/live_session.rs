@@ -935,7 +935,6 @@ struct ReceivedWorld {
     client_property_versions: rove_client_core::client_properties::ClientPropertyVersions,
     client_properties_sent: u64,
     simulation_clock: SimulationStepClock,
-    ready_property_ack: Option<PreparedPropertyAcks>,
     streaming_ready_sent: bool,
     ready_streaming_resume: Option<Vec<u8>>,
     pending_focus: Option<Vec<u8>>,
@@ -1054,7 +1053,6 @@ impl ReceivedWorld {
             client_property_versions: Default::default(),
             client_properties_sent: 0,
             simulation_clock: SimulationStepClock::new(),
-            ready_property_ack: None,
             streaming_ready_sent: false,
             ready_streaming_resume: None,
             pending_focus: None,
@@ -1491,7 +1489,6 @@ impl ReceivedWorld {
         payload: &[u8],
         local_clock_word: u32,
     ) -> Result<Vec<Vec<u8>>, &'static str> {
-        self.ready_property_ack = None;
         self.ready_streaming_resume = None;
         self.ready_rpc_outbound.clear();
         let stage = Instant::now();
@@ -1614,10 +1611,6 @@ impl ReceivedWorld {
             .map_err(|_| "property-acknowledgement-rejected")?;
         self.client_property_versions
             .observe(schema, &view, &entry.value.property_changes);
-        self.ready_property_ack = self
-            .property_acks
-            .prepare(&view)
-            .map_err(|_| "property-acknowledgement-prepare-failed")?;
         self.ready_streaming_resume = self.prepare_streaming_resume()?;
         self.stage_timings.entry("receipt_observers").or_default().observe(stage);
         let stage = Instant::now();
@@ -1911,6 +1904,15 @@ impl ReceivedWorld {
                 self.character_contacts_dropped += 1;
             }
         }
+    }
+
+    fn prepare_property_acks(&mut self) -> Result<Option<PreparedPropertyAcks>, &'static str> {
+        let Some(view) = self.core.world_view() else {
+            return Ok(None);
+        };
+        self.property_acks
+            .prepare(&view)
+            .map_err(|_| "property-acknowledgement-prepare-failed")
     }
 
     fn flush_rpc_outbound(&mut self) -> Result<(), &'static str> {
@@ -3057,6 +3059,26 @@ fn emit_rpc_outbound(
         .map_err(|_| "session-stopped-before-send")
 }
 
+fn emit_property_acks(
+    world: &mut ReceivedWorld,
+    outgoing: &mpsc::UnboundedSender<Effect>,
+    reply_budget: &Arc<Semaphore>,
+) -> Result<(), &'static str> {
+    let Some(prepared) = world.prepare_property_acks()? else {
+        return Ok(());
+    };
+    let permit = reply_budget
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| "reply-queue-limit")?;
+    outgoing
+        .send(Effect::PropertyAck {
+            prepared,
+            _budget: permit,
+        })
+        .map_err(|_| "session-stopped-before-send")
+}
+
 fn worker(
     mut auth: ProgramAuth,
     user_id: u64,
@@ -3211,6 +3233,7 @@ fn worker(
                     world
                         .flush_rpc_outbound()
                         .and_then(|_| emit_rpc_outbound(&mut world, &outgoing, &reply_budget))
+                        .and_then(|_| emit_property_acks(&mut world, &outgoing, &reply_budget))
                 };
                 if let Err(error) = result {
                     failure = Some(error);
@@ -3248,6 +3271,11 @@ fn worker(
             continue;
         }
         if physics_enabled && world.engine.as_ref().is_some_and(|engine| engine.update_would_wait()) {
+            if let Err(error) = emit_property_acks(&mut world, &outgoing, &reply_budget) {
+                failure = Some(error);
+                let _ = outgoing.send(Effect::Failed(error));
+                break;
+            }
             held = Some(message);
             std::thread::sleep(Duration::from_millis(1));
             continue;
@@ -3292,18 +3320,7 @@ fn worker(
                     })
                     .map_err(|_| "session-stopped-before-send")?;
             }
-            if let Some(prepared) = world.ready_property_ack.take() {
-                let permit = reply_budget
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| "reply-queue-limit")?;
-                outgoing
-                    .send(Effect::PropertyAck {
-                        prepared,
-                        _budget: permit,
-                    })
-                    .map_err(|_| "session-stopped-before-send")?;
-            }
+            emit_property_acks(&mut world, &outgoing, &reply_budget)?;
             if let Some(payload) = world.ready_streaming_resume.take() {
                 let permit = reply_budget
                     .clone()
@@ -5014,7 +5031,7 @@ mod runtime_tests {
         assert!(world.ingest_at(&packet, 200).unwrap().is_empty());
         assert_eq!(world.core.world_sequence(), Some(before + 1));
         assert_eq!(world.core.instance_state_report()["records_applied"], 1);
-        assert!(world.ready_property_ack.is_none());
+        assert!(world.prepare_property_acks().unwrap().is_none());
         assert_eq!(world.core.world_view().unwrap().get_property("1:7", "ReplicationPV").unwrap()["position"], json!([0.,0.,0.]));
         packet.pop();
         assert!(world.ingest_at(&packet, 300).unwrap().is_empty());
@@ -5036,10 +5053,10 @@ mod runtime_tests {
         create.push(2);
         create.extend([255, 255, 0, 0]);
         world.ingest(&create).unwrap();
-        assert!(world.ready_property_ack.take().is_none());
+        assert!(world.prepare_property_acks().unwrap().is_none());
 
         world.ingest_at(&cframe_set(7, false), 100).unwrap();
-        let first = world.ready_property_ack.take().unwrap();
+        let first = world.prepare_property_acks().unwrap().unwrap();
         assert_eq!(
             first.payload(),
             rove_client_core::property_acknowledgments::encode_property_ack((1, 7), 0, 1, 24)
@@ -5049,7 +5066,7 @@ mod runtime_tests {
         world.property_acks.commit(first.id(), true).unwrap();
 
         world.ingest_at(&cframe_set(7, false), 200).unwrap();
-        let second = world.ready_property_ack.take().unwrap();
+        let second = world.prepare_property_acks().unwrap().unwrap();
         assert_eq!(
             second.payload(),
             rove_client_core::property_acknowledgments::encode_property_ack((1, 7), 0, 2, 48)
@@ -5068,11 +5085,125 @@ mod runtime_tests {
             let message=Incoming {application:4,channel:1,payload:cframe_set(7,false),
                 received_clock_word,_budget:Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap()};
             world.ingest_received(&message).unwrap();
-            let ack=world.ready_property_ack.take().unwrap();
+            let ack=world.prepare_property_acks().unwrap().unwrap();
             world.property_acks.commit(ack.id(),true).unwrap();
         }
         assert_eq!(world.property_acks.report()["replies_sent"],4);
         assert!(world.simulation_clock.step>=72 && world.simulation_clock.step<1000);
+    }
+
+    #[test]
+    fn worker_drains_queued_property_acks_after_commit_without_new_packets() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let trust = PublicTrust::from_files(
+            &root.join("inputs/bytecode-signature-v1-public.bin"),
+            &root.join("inputs/bytecode-signature-v1-public.json"),
+        )
+        .unwrap();
+        let mut issued = crate::allocation::test_issued_allocation();
+        issued.game_id = Some("00000000-0000-0000-0000-000000000001".into());
+        let auth = ProgramAuth::for_allocation(&issued, trust).unwrap();
+
+        let mut raw_schema = vec![3];
+        raw_schema.extend_from_slice(&0u64.to_le_bytes());
+        raw_schema.extend_from_slice(&[0, 1, 1, 0, 4]);
+        raw_schema.extend_from_slice(b"Part");
+        raw_schema.extend_from_slice(&[1, 6]);
+        raw_schema.extend_from_slice(b"CFrame");
+        raw_schema.extend_from_slice(&[27, 0, 0, 0]);
+        let compressed = zstd::bulk::compress(&raw_schema, 1).unwrap();
+        let mut schema_packet = vec![151];
+        schema_packet.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        schema_packet.extend_from_slice(&(raw_schema.len() as u32).to_le_bytes());
+        schema_packet.extend_from_slice(&compressed);
+
+        let mut create = vec![131, 2, 1];
+        create.extend(7u32.to_le_bytes());
+        create.extend(0u16.to_le_bytes());
+        create.push(0);
+        create.extend(1.0f32.to_le_bytes());
+        create.extend(2.0f32.to_le_bytes());
+        create.extend(3.0f32.to_le_bytes());
+        create.push(2);
+        create.extend([255, 255, 0, 0]);
+
+        let (tx, rx) = mpsc::channel(16);
+        let (effect_tx, mut effect_rx) = mpsc::unbounded_channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let property_acks = PropertyAcknowledgments::new();
+        let worker_acks = property_acks.clone();
+        let worker_stop = stop.clone();
+        let user_id = issued.user_id;
+        let handle = std::thread::spawn(move || {
+            worker(
+                auth,
+                user_id,
+                rx,
+                effect_tx,
+                worker_stop,
+                None,
+                worker_acks,
+                false,
+                Arc::new(Mutex::new(PhysicsOutput::default())),
+            )
+        });
+
+        let budget = Arc::new(Semaphore::new(16));
+        let push = |payload: Vec<u8>, clock: u32| {
+            let permit = budget.clone().try_acquire_owned().unwrap();
+            tx.blocking_send(Incoming {
+                application: 4,
+                channel: 1,
+                payload,
+                received_clock_word: clock,
+                _budget: permit,
+            })
+            .unwrap();
+        };
+
+        push(schema_packet, 10);
+        push(vec![129, 0, 0, 0, 0, 0, 0, 0, 1, 0], 20);
+        push(create, 30);
+        push(cframe_set(7, true), 100);
+        push(cframe_set(7, false), 200);
+
+        let wait_for_ack = |effect_rx: &mut mpsc::UnboundedReceiver<Effect>| {
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while Instant::now() < deadline {
+                match effect_rx.try_recv() {
+                    Ok(Effect::PropertyAck { prepared, .. }) => return Some(prepared),
+                    Ok(_) => continue,
+                    Err(mpsc::error::TryRecvError::Empty) => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(mpsc::error::TryRecvError::Disconnected) => return None,
+                }
+            }
+            None
+        };
+
+        let first = wait_for_ack(&mut effect_rx).expect("first property ack should be emitted");
+        let wait_queued = Instant::now() + Duration::from_millis(250);
+        while property_acks.report()["received_cframe_changes"] != 2 && Instant::now() < wait_queued {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(property_acks.report()["received_cframe_changes"], 2);
+        assert_eq!(property_acks.report()["pending"], 1);
+
+        property_acks.commit(first.id(), true).unwrap();
+
+        let second = wait_for_ack(&mut effect_rx);
+        stop.store(true, Ordering::Release);
+        drop(tx);
+        let report = handle.join().unwrap();
+        assert_eq!(report["ok"], true, "{report}");
+
+        let second = second.expect(
+            "queued property ack must drain on worker idle tick after commit(id, true) without new packets",
+        );
+        property_acks.commit(second.id(), true).unwrap();
+        assert_eq!(property_acks.report()["replies_sent"], 2);
+        assert_eq!(property_acks.report()["pending"], 0);
     }
 
     #[test]

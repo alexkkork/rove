@@ -57,7 +57,7 @@ const SETTLE_SPEED: f64 = 4.0;
 /// live ISR labels were off by whole simulation ticks (4 steps), up to 4.
 const MATCH_WINDOW: usize = 16;
 /// Farther from the prediction than this, a pose needs confirmation.
-const SUSPECT_DISTANCE: f64 = 6.0;
+pub(crate) const SUSPECT_DISTANCE: f64 = 6.0;
 /// Poses in a row, each consistent with the last, that confirm a jump.
 const CONFIRMATIONS: usize = 4;
 /// Speed (studs/s) that consecutive confirming poses may imply.
@@ -102,6 +102,16 @@ pub(super) struct ServerPose {
     pub rotation: Option<[f64; 9]>,
 }
 
+impl ServerPose {
+    pub(crate) fn is_valid(&self) -> bool {
+        self.center
+            .iter()
+            .chain(self.velocity.iter())
+            .all(|v| v.is_finite())
+            && self.velocity.iter().all(|v| v.abs() <= MAX_SERVER_SPEED)
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Rewind {
     step: Option<u32>,
@@ -138,10 +148,6 @@ pub(super) struct Rewind {
     trace: VecDeque<serde_json::Value>,
     /// Far-off poses waiting for confirmation (step, center).
     candidates: Vec<(u32, [f64; 3])>,
-    /// The character's first received pose.
-    spawn: Option<[f64; 3]>,
-    /// Accepted server positions of the last seconds (step, center).
-    seen: VecDeque<(u32, [f64; 3])>,
     rejected_poses: u64,
     /// Steps where a move input started, as stamped, and steps where the
     /// server's pose started moving: how late the server applies input.
@@ -159,8 +165,6 @@ pub(super) struct Rewind {
 }
 
 const TRACE_LEN: usize = 64;
-/// Distinct accepted server positions kept to recognise a stale one.
-const SEEN_POSES: usize = 600;
 
 impl Rewind {
     /// Forget all history (new character or binding).
@@ -179,6 +183,10 @@ impl Rewind {
         self.trace = trace;
         self.rejected_poses = rejected;
         self.ticks_since_isr = ISR_QUIET_TICKS;
+    }
+
+    pub(crate) fn reject_pose(&mut self) {
+        self.rejected_poses += 1;
     }
 
     /// The input of tick `tick`, provisionally for `step` (the send loop
@@ -383,11 +391,15 @@ impl Rewind {
     }
 
     /// Reconcile with one server pose.
-    fn reconcile(&mut self, simulator: &mut LivePhysicsSimulator, pose: ServerPose) -> Result<(), LivePhysicsError> {
+    fn reconcile(
+        &mut self,
+        simulator: &mut LivePhysicsSimulator,
+        pose: ServerPose,
+        mut on_teleport: impl FnMut([f64; 3], &mut LivePhysicsSimulator),
+    ) -> Result<(), LivePhysicsError> {
         self.server_poses += 1;
         let before = simulator.state.center;
-        let finite = pose.center.iter().chain(pose.velocity.iter()).all(|v| v.is_finite());
-        if !finite || pose.velocity.iter().any(|v| v.abs() > MAX_SERVER_SPEED) {
+        if !pose.is_valid() {
             // Not a character pose (a misdecoded record).
             self.rejected_poses += 1;
             return Ok(());
@@ -405,11 +417,14 @@ impl Rewind {
             // it holds from now on.
             let rotation = simulator.rotation;
             self.adopt(simulator, &pose, false, rotation);
+            on_teleport(pose.center, simulator);
             self.history.clear();
             self.floor = None;
+            self.block = None;
+            self.block_votes = 0;
             self.last_server = None;
+            self.server_moving = false;
             self.candidates.clear();
-            self.spawn = Some(pose.center);
             self.hard_resets += 1;
             if let Some(step) = self.step {
                 self.push_history(self.snapshot(step, simulator));
@@ -417,24 +432,46 @@ impl Rewind {
             self.correct_view(before, simulator.state.center);
             return Ok(());
         };
-        self.ticks_since_isr = 0;
-        if self.last_server.is_some_and(|(last, ..)| ahead(server_step, last) <= 0) {
-            // Older than a pose already used (reordered datagram).
+        if self.last_server.is_some_and(|(last, ..)| ahead(server_step, last) <= 0)
+            || self.candidates.last().is_some_and(|(step, _)| ahead(server_step, *step) <= 0)
+        {
+            // Older than a pose already used or a newer teleport candidate (reordered datagram).
             self.stale_poses += 1;
             return Ok(());
         }
         let Some(current) = self.step else {
             return Ok(());
         };
+        let distance = |a: [f64; 3], b: [f64; 3]| {
+            ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+        };
         let index = self.history.iter().rposition(|p| p.step == server_step);
         let Some(index) = index else {
             if ahead(server_step, current) > 0 || self.history.is_empty() {
+                self.ticks_since_isr = 0;
                 // The server is ahead of the prediction (a lead shorter than
                 // the round trip): take its state as the present.
+                let prev = self.last_server.map_or(before, |(_, prev, _)| prev);
+                let jumped = distance(prev, pose.center) > SUSPECT_DISTANCE;
+                self.candidates.clear();
+                if jumped {
+                    self.last_server = None;
+                    self.server_moving = false;
+                    self.floor = None;
+                    self.block = None;
+                    self.block_votes = 0;
+                }
                 let grounded = self.server_grounded(server_step, &pose);
+                if grounded {
+                    let foot = pose.center[1] - simulator.state.half_size[1];
+                    self.floor = Some((foot, [pose.center[0], pose.center[2]]));
+                }
                 self.last_server = Some((server_step, pose.center, pose.velocity[1]));
                 let rotation = simulator.rotation;
                 self.adopt(simulator, &pose, grounded, rotation);
+                if jumped {
+                    on_teleport(pose.center, simulator);
+                }
                 self.history.clear();
                 self.step = Some(server_step);
                 self.push_history(self.snapshot(server_step, simulator));
@@ -442,7 +479,13 @@ impl Rewind {
                 self.correct_view(before, simulator.state.center);
             } else {
                 // Older than the kept predictions (the first round trip of
-                // a character): still the server's ground.
+                // a character): still the server's ground, unless far from the
+                // current body (a stale pre-teleport pose after a reset).
+                if distance(before, pose.center) > SUSPECT_DISTANCE {
+                    self.stale_poses += 1;
+                    return Ok(());
+                }
+                self.ticks_since_isr = 0;
                 self.stale_poses += 1;
                 if self.server_grounded(server_step, &pose) {
                     let foot = pose.center[1] - simulator.state.half_size[1];
@@ -453,9 +496,6 @@ impl Rewind {
             return Ok(());
         };
         self.last_lag = ahead(current, server_step);
-        let distance = |a: [f64; 3], b: [f64; 3]| {
-            ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
-        };
         // The pose's step label is only accurate to a few simulation ticks:
         // the best match near it counts.
         let (mut best, mut error) = (index, distance(pose.center, self.history[index].body.center));
@@ -468,20 +508,11 @@ impl Rewind {
             }
         }
         let predicted = self.history[best];
-        // A pose far from the prediction is taken only once later poses
-        // confirm it (a teleport or a push), never a lone outlier or the
-        // spawn pose coming back (both seen live from ISR decoding).
+        // A pose far from the prediction is taken only once CONFIRMATIONS
+        // consistent server poses arrive (filtering lone misdecoded outliers
+        // while allowing real teleports back to spawn, seen areas, or origin).
+        let mut confirmed_teleport = false;
         if error > SUSPECT_DISTANCE {
-            // Misdecoded ISR records come out near the world origin.
-            let origin = pose.center.iter().all(|v| v.abs() < 2.0);
-            let is_spawn = origin
-                || self.spawn.is_some_and(|spawn| distance(spawn, pose.center) < 1e-3)
-                || self.seen.iter().any(|(step, center)| {
-                    ahead(server_step, *step) > 120 && distance(*center, pose.center) < 1e-3
-                });
-            if is_spawn {
-                self.trace_pose("old", server_step, current, &pose, error);
-            }
             let consistent = self.candidates.last().is_some_and(|(step, center)| {
                 let seconds = f64::from(ahead(server_step, *step).max(0) as u32) / 240.0;
                 distance(*center, pose.center) <= 2.0 + seconds * CONFIRM_SPEED
@@ -490,15 +521,22 @@ impl Rewind {
                 self.candidates.clear();
             }
             self.candidates.push((server_step, pose.center));
-            if is_spawn || self.candidates.len() < CONFIRMATIONS {
-                if !is_spawn {
-                    self.trace_pose("suspect", server_step, current, &pose, error);
-                }
+            if self.candidates.len() < CONFIRMATIONS {
+                self.trace_pose("suspect", server_step, current, &pose, error);
                 self.rejected_poses += 1;
                 return Ok(());
             }
+            confirmed_teleport = true;
         }
         self.candidates.clear();
+        self.ticks_since_isr = 0;
+        if confirmed_teleport {
+            self.floor = None;
+            self.block = None;
+            self.block_votes = 0;
+            self.last_server = None;
+            self.server_moving = false;
+        }
         if let Some((last_step, last_center, _)) = self.last_server {
             let steps = f64::from(ahead(server_step, last_step).max(1) as u32);
             let speed = (pose.center[0] - last_center[0]).hypot(pose.center[2] - last_center[2]) / steps * 240.0;
@@ -509,12 +547,6 @@ impl Rewind {
                 if self.server_starts.len() > 16 {
                     self.server_starts.pop_front();
                 }
-            }
-        }
-        if self.seen.back().is_none_or(|(_, center)| distance(*center, pose.center) > 0.01) {
-            self.seen.push_back((server_step, pose.center));
-            while self.seen.len() > SEEN_POSES {
-                self.seen.pop_front();
             }
         }
         let settled = !self.server_grounded(server_step, &pose) && self.on_floor(&pose, simulator.state.half_size[1]);
@@ -535,7 +567,7 @@ impl Rewind {
         let d = [0, 1, 2].map(|i| pose.center[i] - self.history[index].body.center[i]);
         let v = self.history[index].body.velocity;
         let speed2 = v[0] * v[0] + v[2] * v[2];
-        if speed2 > 16.0 && error < 8.0 {
+        if !confirmed_teleport && speed2 > 16.0 && error < 8.0 {
             let along = (d[0] * v[0] + d[2] * v[2]) / speed2 * 240.0;
             if along.is_finite() {
                 self.step_offset.0 += along;
@@ -567,7 +599,12 @@ impl Rewind {
         let step_at = server_step;
         let rotation = self.history[index].rotation;
         self.adopt(simulator, &pose, grounded, rotation);
-        self.history.truncate(index);
+        if confirmed_teleport {
+            on_teleport(pose.center, simulator);
+            self.history.clear();
+        } else {
+            self.history.truncate(index);
+        }
         self.push_history(self.snapshot(step_at, simulator));
         let mut step = step_at;
         while ahead(current, step) > 0 {
@@ -579,27 +616,73 @@ impl Rewind {
         Ok(())
     }
 
+    /// Whether the next `advance` tick will accept an ordinary-replication
+    /// (`step: None`) pose because ISR has been quiet long enough.
+    pub fn accepts_replication_pose(&self) -> bool {
+        self.ticks_since_isr.saturating_add(1) >= ISR_QUIET_TICKS
+    }
+
     /// Advance the prediction to `target` (the step the newest input frame is
     /// for), reconciling with `server` first. `tick_seconds` is the wall time
     /// since the last tick (visual smoothing only).
+    #[cfg(test)]
     pub fn advance(
         &mut self,
         simulator: &mut LivePhysicsSimulator,
         target: u32,
         server: Option<ServerPose>,
         tick_seconds: f64,
+        on_teleport: impl FnMut([f64; 3], &mut LivePhysicsSimulator),
+    ) -> Result<usize, LivePhysicsError> {
+        self.advance_with_context(
+            simulator,
+            target,
+            server,
+            tick_seconds,
+            false,
+            false,
+            on_teleport,
+        )
+    }
+
+    pub(crate) fn advance_with_context(
+        &mut self,
+        simulator: &mut LivePhysicsSimulator,
+        target: u32,
+        server: Option<ServerPose>,
+        tick_seconds: f64,
+        created_simulator: bool,
+        reliable_server_pose: bool,
+        mut on_teleport: impl FnMut([f64; 3], &mut LivePhysicsSimulator),
     ) -> Result<usize, LivePhysicsError> {
         if self.step.is_none() {
             // First tick for this character: start from its received pose.
             if let Some(pose) = server.as_ref() {
-                self.spawn = Some(pose.center);
-                if pose.velocity[1].abs() < GROUND_SPEED && simulator.state.grounded {
+                if !pose.is_valid() {
+                    self.rejected_poses += 1;
+                    self.step = Some(target);
+                    self.push_history(self.snapshot(target, simulator));
+                    return Ok(0);
+                }
+                let dx = simulator.state.center[0] - pose.center[0];
+                let dy = simulator.state.center[1] - pose.center[1];
+                let dz = simulator.state.center[2] - pose.center[2];
+                let jumped = (dx * dx + dy * dy + dz * dz).sqrt() > SUSPECT_DISTANCE;
+                let teleport = !created_simulator && (reliable_server_pose || jumped);
+                let grounded = if teleport { false } else { simulator.state.grounded };
+                if pose.velocity[1].abs() < GROUND_SPEED && grounded {
                     let foot = pose.center[1] - simulator.state.half_size[1];
                     self.floor = Some((foot, [pose.center[0], pose.center[2]]));
+                } else if teleport {
+                    self.floor = None;
                 }
                 let rotation = simulator.rotation;
-                self.adopt(simulator, pose, simulator.state.grounded, rotation);
+                self.adopt(simulator, pose, grounded, rotation);
+                if teleport {
+                    on_teleport(pose.center, simulator);
+                }
                 if let Some(step) = pose.step {
+                    self.ticks_since_isr = 0;
                     self.last_server = Some((step, pose.center, pose.velocity[1]));
                 }
             }
@@ -609,7 +692,7 @@ impl Rewind {
         }
         self.ticks_since_isr = self.ticks_since_isr.saturating_add(1);
         if let Some(pose) = server {
-            self.reconcile(simulator, pose)?;
+            self.reconcile(simulator, pose, on_teleport)?;
         }
         let mut current = self.step.unwrap();
         let gap = ahead(target, current);
@@ -701,5 +784,762 @@ mod tests {
         rewind.record_input(4, 116, walk);
         rewind.record_input(4, 116, stop);
         assert_eq!(rewind.input_at(200), stop);
+    }
+
+    fn test_simulator(center: [f64; 3]) -> LivePhysicsSimulator {
+        use crate::collision_world::CollisionWorld;
+        use rove_client_core::physics::BodyState;
+        use std::sync::Arc;
+        let evidence = super::super::OwnCharacterEvidence {
+            binding: super::super::OwnBinding {
+                world_generation: 7,
+                user_id: 42,
+                character_id: 3,
+                root_part_id: 6,
+            },
+            own_player_confirmed: true,
+            character_model_confirmed: true,
+            humanoid_confirmed: true,
+            root_part_confirmed: true,
+            root_in_workspace_confirmed: true,
+            assembly_root_confirmed: true,
+            streaming_region_confirmed: true,
+            anchored: Some(super::super::ReceivedFlag {
+                value: false,
+                source: super::super::EvidenceSource::ServerReplication,
+            }),
+            network_owner_scope: Some(7),
+            server_owner_id: Some(1),
+            client_scope: Some(7),
+            ownership_granted: Some(super::super::ReceivedFlag {
+                value: true,
+                source: super::super::EvidenceSource::ServerReplication,
+            }),
+            server_authority_mode: Some(super::super::ReceivedFlag {
+                value: true,
+                source: super::super::EvidenceSource::ServerReplication,
+            }),
+        };
+        LivePhysicsSimulator::from_received_arc(
+            evidence,
+            1,
+            0.0,
+            BodyState {
+                center,
+                velocity: [0.0; 3],
+                half_size: [1.0, 2.0, 1.0],
+                grounded: true,
+            },
+            196.2,
+            16.0,
+            Arc::new(CollisionWorld::default()),
+        )
+        .unwrap()
+    }
+
+    fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
+        ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+    }
+
+    #[test]
+    fn confirmed_teleports_work_across_five_round_trips_including_spawn_seen_and_origin() {
+        let lobby = [10.0, 5.0, 10.0];
+        let map1 = [100.0, 5.0, 0.0];
+        let origin_pad = [0.0, 1.0, 0.0];
+        let map2 = [-200.0, 20.0, 50.0];
+        let mut sim = test_simulator(lobby);
+        let mut rewind = Rewind::default();
+        let mut step = 100u32;
+
+        rewind
+            .advance(
+                &mut sim,
+                step,
+                Some(ServerPose { step: Some(step), center: lobby, velocity: [0.0; 3], rotation: None }),
+                1.0 / 60.0,
+                |_, _| {},
+            )
+            .unwrap();
+
+        let hold_at = |rewind: &mut Rewind, sim: &mut LivePhysicsSimulator, step: &mut u32, center: [f64; 3], ticks: u32| {
+            for _ in 0..ticks {
+                *step = step.wrapping_add(4);
+                let pose = ServerPose { step: Some(step.wrapping_sub(4)), center, velocity: [0.0; 3], rotation: None };
+                rewind.advance(sim, *step, Some(pose), 1.0 / 60.0, |_, _| {}).unwrap();
+            }
+        };
+
+        hold_at(&mut rewind, &mut sim, &mut step, lobby, 40);
+        let rejected_before = rewind.rejected_poses;
+        step = step.wrapping_add(4);
+        rewind
+            .advance(
+                &mut sim,
+                step,
+                Some(ServerPose { step: Some(step.wrapping_sub(4)), center: [500.0, 5.0, 0.0], velocity: [0.0; 3], rotation: None }),
+                1.0 / 60.0,
+                |_, _| {},
+            )
+            .unwrap();
+        assert_eq!(rewind.rejected_poses, rejected_before + 1);
+        assert!(dist(sim.state.center, lobby) < 1.0);
+
+        for (index, target) in [map1, lobby, origin_pad, map1, map2].into_iter().enumerate() {
+            for _ in 0..CONFIRMATIONS {
+                step = step.wrapping_add(4);
+                let pose = ServerPose {
+                    step: Some(step.wrapping_sub(4)),
+                    center: target,
+                    velocity: [0.0; 3],
+                    rotation: None,
+                };
+                rewind.advance(&mut sim, step, Some(pose), 1.0 / 60.0, |_, _| {}).unwrap();
+            }
+            assert!(
+                dist(sim.state.center, target) < 2.0,
+                "teleport #{} to {:?} was not adopted; sim at {:?} (rejected={}, candidates={})",
+                index + 1,
+                target,
+                sim.state.center,
+                rewind.rejected_poses,
+                rewind.candidates.len()
+            );
+            assert!(rewind.candidates.is_empty());
+            hold_at(&mut rewind, &mut sim, &mut step, target, 40);
+        }
+    }
+
+    #[test]
+    fn confirmed_teleport_and_hard_reset_clear_stale_floor_and_wall_block() {
+        let lobby = [0.0, 100.0, 0.0];
+        let mut sim = test_simulator(lobby);
+        let mut rewind = Rewind::default();
+        let mut step = 100u32;
+        let walk_x = StepInput { direction: [1.0, 0.0, 0.0], jump: None };
+
+        rewind.record_input(1, step, walk_x);
+        rewind.restamp(1, step);
+        rewind
+            .advance(
+                &mut sim,
+                step,
+                Some(ServerPose { step: Some(step), center: lobby, velocity: [0.0; 3], rotation: None }),
+                1.0 / 60.0,
+                |_, _| {},
+            )
+            .unwrap();
+
+        for _ in 0..12 {
+            step = step.wrapping_add(4);
+            let pose = ServerPose { step: Some(step.wrapping_sub(4)), center: lobby, velocity: [0.0; 3], rotation: None };
+            rewind.advance(&mut sim, step, Some(pose), 1.0 / 60.0, |_, _| {}).unwrap();
+        }
+        assert!(rewind.floor.is_some(), "expected Lobby floor to be established");
+        assert!(rewind.block.is_some(), "expected Lobby wall block to be established");
+
+        let map_pos = [200.0, 10.0, 0.0];
+        let mut adopted = Vec::new();
+        for _ in 0..CONFIRMATIONS {
+            step = step.wrapping_add(4);
+            let pose = ServerPose {
+                step: Some(step.wrapping_sub(4)),
+                center: map_pos,
+                velocity: [0.0, -5.0, 0.0],
+                rotation: None,
+            };
+            rewind.advance(&mut sim, step, Some(pose), 1.0 / 60.0, |c, _| adopted.push(c)).unwrap();
+        }
+        assert_eq!(adopted, vec![map_pos]);
+        assert!(rewind.floor.is_none(), "Lobby floor leaked across confirmed teleport: {:?}", rewind.floor);
+        assert!(rewind.block.is_none(), "Lobby wall block leaked across confirmed teleport: {:?}", rewind.block);
+        assert_eq!(rewind.block_votes, 0);
+
+        for _ in 0..12 {
+            step = step.wrapping_add(4);
+            let pose = ServerPose { step: Some(step.wrapping_sub(4)), center: map_pos, velocity: [0.0; 3], rotation: None };
+            rewind.advance(&mut sim, step, Some(pose), 1.0 / 60.0, |_, _| {}).unwrap();
+        }
+        assert!(rewind.floor.is_some());
+        assert!(rewind.block.is_some());
+
+        for _ in 0..ISR_QUIET_TICKS {
+            step = step.wrapping_add(4);
+            rewind.advance(&mut sim, step, None, 1.0 / 60.0, |_, _| {}).unwrap();
+        }
+        step = step.wrapping_add(4);
+        let mut step_none_adopted = None;
+        rewind
+            .advance(
+                &mut sim,
+                step,
+                Some(ServerPose { step: None, center: [300.0, 20.0, 0.0], velocity: [0.0; 3], rotation: None }),
+                1.0 / 60.0,
+                |c, _| step_none_adopted = Some(c),
+            )
+            .unwrap();
+        assert_eq!(step_none_adopted, Some([300.0, 20.0, 0.0]));
+        assert!(rewind.floor.is_none());
+        assert!(rewind.block.is_none(), "wall block survived step:None teleport");
+        assert_eq!(rewind.block_votes, 0);
+
+        let pos3 = [300.0, 20.0, 0.0];
+        for _ in 0..12 {
+            step = step.wrapping_add(4);
+            let pose = ServerPose { step: Some(step.wrapping_sub(4)), center: pos3, velocity: [0.0; 3], rotation: None };
+            rewind.advance(&mut sim, step, Some(pose), 1.0 / 60.0, |_, _| {}).unwrap();
+        }
+        assert!(rewind.floor.is_some());
+        assert!(rewind.block.is_some());
+
+        let ahead_step = step.wrapping_add(40);
+        let mut ahead_adopted = None;
+        rewind
+            .advance(
+                &mut sim,
+                ahead_step,
+                Some(ServerPose { step: Some(ahead_step), center: [400.0, 5.0, 0.0], velocity: [0.0, -5.0, 0.0], rotation: None }),
+                1.0 / 60.0,
+                |c, _| ahead_adopted = Some(c),
+            )
+            .unwrap();
+        assert_eq!(ahead_adopted, Some([400.0, 5.0, 0.0]));
+        assert!(rewind.floor.is_none(), "floor survived server-ahead jump");
+        assert!(rewind.block.is_none(), "wall block survived server-ahead jump");
+        assert_eq!(rewind.block_votes, 0);
+    }
+
+    #[test]
+    fn rejected_isr_outliers_do_not_suppress_ordinary_replication_teleports() {
+        let start = [10.0, 5.0, 10.0];
+        let mut sim = test_simulator(start);
+        let mut rewind = Rewind::default();
+        let mut step = 100u32;
+
+        rewind
+            .advance(
+                &mut sim,
+                step,
+                Some(ServerPose { step: Some(step), center: start, velocity: [0.0; 3], rotation: None }),
+                1.0 / 60.0,
+                |_, _| {},
+            )
+            .unwrap();
+
+        for i in 0..ISR_QUIET_TICKS {
+            step = step.wrapping_add(4);
+            let outlier = if i % 2 == 0 { [900.0, 5.0, 0.0] } else { [-900.0, 5.0, 0.0] };
+            rewind
+                .advance(
+                    &mut sim,
+                    step,
+                    Some(ServerPose { step: Some(step.wrapping_sub(4)), center: outlier, velocity: [0.0; 3], rotation: None }),
+                    1.0 / 60.0,
+                    |_, _| {},
+                )
+                .unwrap();
+        }
+
+        let target = [50.0, 10.0, 0.0];
+        step = step.wrapping_add(4);
+        rewind
+            .advance(
+                &mut sim,
+                step,
+                Some(ServerPose { step: None, center: target, velocity: [0.0; 3], rotation: None }),
+                1.0 / 60.0,
+                |_, _| {},
+            )
+            .unwrap();
+        assert!(
+            dist(sim.state.center, target) < 2.0,
+            "rejected ISR outliers suppressed step:None replication teleport; sim at {:?}",
+            sim.state.center
+        );
+    }
+
+    #[test]
+    fn residual_lobby_pose_within_match_window_after_confirmed_teleport_cannot_snap_back() {
+        let lobby = [0.0, 50.0, 0.0];
+        let map_pos = [200.0, 10.0, 0.0];
+        let mut sim = test_simulator(lobby);
+        let mut rewind = Rewind::default();
+        let mut step = 100u32;
+
+        rewind
+            .advance(
+                &mut sim,
+                step,
+                Some(ServerPose { step: Some(step), center: lobby, velocity: [0.0; 3], rotation: None }),
+                1.0 / 60.0,
+                |_, _| {},
+            )
+            .unwrap();
+        for _ in 0..20 {
+            step = step.wrapping_add(4);
+            let pose = ServerPose { step: Some(step.wrapping_sub(4)), center: lobby, velocity: [0.0; 3], rotation: None };
+            rewind.advance(&mut sim, step, Some(pose), 1.0 / 60.0, |_, _| {}).unwrap();
+        }
+
+        let mut adopted = None;
+        for _ in 0..CONFIRMATIONS {
+            step = step.wrapping_add(4);
+            let pose = ServerPose { step: Some(step.wrapping_sub(4)), center: map_pos, velocity: [0.0; 3], rotation: None };
+            rewind.advance(&mut sim, step, Some(pose), 1.0 / 60.0, |c, _| adopted = Some(c)).unwrap();
+        }
+        assert_eq!(adopted, Some(map_pos));
+        assert!(dist(sim.state.center, map_pos) < 2.0);
+        assert!(!rewind.server_moving);
+
+        // One residual Lobby ISR pose arriving right after the confirmed teleport
+        // must NOT match pre-teleport Lobby history via MATCH_WINDOW and snap back.
+        step = step.wrapping_add(4);
+        let rejected_before = rewind.rejected_poses;
+        rewind
+            .advance(
+                &mut sim,
+                step,
+                Some(ServerPose { step: Some(step.wrapping_sub(4)), center: lobby, velocity: [0.0; 3], rotation: None }),
+                1.0 / 60.0,
+                |_, _| {},
+            )
+            .unwrap();
+        assert_eq!(rewind.rejected_poses, rejected_before + 1);
+        assert!(
+            dist(sim.state.center, map_pos) < 2.0,
+            "residual Lobby pose snapped character back after confirmed teleport: {:?}",
+            sim.state.center
+        );
+    }
+
+    #[test]
+    fn duplicate_and_reordered_server_steps_cannot_confirm_teleport() {
+        let lobby = [0.0, 10.0, 0.0];
+        let outlier = [500.0, 10.0, 0.0];
+        let mut sim = test_simulator(lobby);
+        let mut rewind = Rewind::default();
+        let mut step = 100u32;
+
+        rewind
+            .advance(
+                &mut sim,
+                step,
+                Some(ServerPose { step: Some(step), center: lobby, velocity: [0.0; 3], rotation: None }),
+                1.0 / 60.0,
+                |_, _| {},
+            )
+            .unwrap();
+        for _ in 0..10 {
+            step = step.wrapping_add(4);
+            let pose = ServerPose { step: Some(step.wrapping_sub(4)), center: lobby, velocity: [0.0; 3], rotation: None };
+            rewind.advance(&mut sim, step, Some(pose), 1.0 / 60.0, |_, _| {}).unwrap();
+        }
+
+        let dup_step = step;
+        for _ in 0..(CONFIRMATIONS + 2) {
+            step = step.wrapping_add(4);
+            let pose = ServerPose { step: Some(dup_step), center: outlier, velocity: [0.0; 3], rotation: None };
+            rewind.advance(&mut sim, step, Some(pose), 1.0 / 60.0, |_, _| {}).unwrap();
+        }
+        assert!(
+            dist(sim.state.center, lobby) < 2.0,
+            "duplicate server_step packets must not confirm teleport; sim at {:?}",
+            sim.state.center
+        );
+        assert_eq!(rewind.candidates.len(), 1);
+        assert!(rewind.stale_poses >= (CONFIRMATIONS + 1) as u64);
+
+        // An out-of-order older packet during a valid streak must be ignored without clearing the streak.
+        let s1 = dup_step.wrapping_add(4);
+        let s2 = dup_step.wrapping_add(8);
+        let s3 = dup_step.wrapping_add(12);
+        step = step.wrapping_add(4);
+        rewind
+            .advance(&mut sim, step, Some(ServerPose { step: Some(s1), center: outlier, velocity: [0.0; 3], rotation: None }), 1.0 / 60.0, |_, _| {})
+            .unwrap();
+        assert_eq!(rewind.candidates.len(), 2);
+        step = step.wrapping_add(4);
+        rewind
+            .advance(&mut sim, step, Some(ServerPose { step: Some(dup_step), center: outlier, velocity: [0.0; 3], rotation: None }), 1.0 / 60.0, |_, _| {})
+            .unwrap();
+        assert_eq!(rewind.candidates.len(), 2);
+        step = step.wrapping_add(4);
+        rewind
+            .advance(&mut sim, step, Some(ServerPose { step: Some(s2), center: outlier, velocity: [0.0; 3], rotation: None }), 1.0 / 60.0, |_, _| {})
+            .unwrap();
+        assert_eq!(rewind.candidates.len(), 3);
+        step = step.wrapping_add(4);
+        rewind
+            .advance(&mut sim, step, Some(ServerPose { step: Some(s3), center: outlier, velocity: [0.0; 3], rotation: None }), 1.0 / 60.0, |_, _| {})
+            .unwrap();
+        assert!(dist(sim.state.center, outlier) < 2.0);
+        assert!(rewind.candidates.is_empty());
+    }
+
+    #[test]
+    fn out_of_order_lobby_isr_older_than_candidates_does_not_wipe_confirmation_streak() {
+        let lobby = [0.0, 10.0, 0.0];
+        let map_pos = [200.0, 10.0, 0.0];
+        let mut sim = test_simulator(lobby);
+        let mut rewind = Rewind::default();
+        let mut step = 100u32;
+
+        rewind
+            .advance(
+                &mut sim,
+                step,
+                Some(ServerPose { step: Some(step), center: lobby, velocity: [0.0; 3], rotation: None }),
+                1.0 / 60.0,
+                |_, _| {},
+            )
+            .unwrap();
+        for _ in 0..10 {
+            step = step.wrapping_add(4);
+            let pose = ServerPose { step: Some(step.wrapping_sub(4)), center: lobby, velocity: [0.0; 3], rotation: None };
+            rewind.advance(&mut sim, step, Some(pose), 1.0 / 60.0, |_, _| {}).unwrap();
+        }
+
+        // Advance history ahead so s_old_lobby < s_map1 < s_map2 are all in history.
+        let s_old_lobby = step;
+        let s_map1 = step.wrapping_add(4);
+        let s_map2 = step.wrapping_add(8);
+        let s_map3 = step.wrapping_add(12);
+        let s_map4 = step.wrapping_add(16);
+        for _ in 0..6 {
+            step = step.wrapping_add(4);
+            rewind.advance(&mut sim, step, None, 1.0 / 60.0, |_, _| {}).unwrap();
+        }
+
+        step = step.wrapping_add(4);
+        rewind
+            .advance(&mut sim, step, Some(ServerPose { step: Some(s_map1), center: map_pos, velocity: [0.0; 3], rotation: None }), 1.0 / 60.0, |_, _| {})
+            .unwrap();
+        step = step.wrapping_add(4);
+        rewind
+            .advance(&mut sim, step, Some(ServerPose { step: Some(s_map2), center: map_pos, velocity: [0.0; 3], rotation: None }), 1.0 / 60.0, |_, _| {})
+            .unwrap();
+        assert_eq!(rewind.candidates.len(), 2);
+
+        // Out-of-order pre-teleport Lobby packet matching Lobby prediction must be treated as stale
+        // instead of clearing the newer Map teleport candidates.
+        let stale_before = rewind.stale_poses;
+        step = step.wrapping_add(4);
+        rewind
+            .advance(&mut sim, step, Some(ServerPose { step: Some(s_old_lobby), center: lobby, velocity: [0.0; 3], rotation: None }), 1.0 / 60.0, |_, _| {})
+            .unwrap();
+        assert_eq!(rewind.stale_poses, stale_before + 1);
+        assert_eq!(rewind.candidates.len(), 2);
+
+        let mut adopted = None;
+        for s in [s_map3, s_map4] {
+            step = step.wrapping_add(4);
+            rewind
+                .advance(&mut sim, step, Some(ServerPose { step: Some(s), center: map_pos, velocity: [0.0; 3], rotation: None }), 1.0 / 60.0, |c, _| adopted = Some(c))
+                .unwrap();
+        }
+        assert_eq!(adopted, Some(map_pos));
+        assert!(dist(sim.state.center, map_pos) < 2.0);
+        assert!(rewind.candidates.is_empty());
+    }
+
+    #[test]
+    fn older_than_history_far_isr_after_step_none_teleport_cannot_resurrect_lobby_floor() {
+        let lobby = [0.0, 100.0, 0.0];
+        let map_pos = [300.0, 10.0, 0.0];
+        let mut sim = test_simulator(lobby);
+        let mut rewind = Rewind::default();
+        let mut step = 100u32;
+
+        rewind
+            .advance(
+                &mut sim,
+                step,
+                Some(ServerPose { step: Some(step), center: lobby, velocity: [0.0; 3], rotation: None }),
+                1.0 / 60.0,
+                |_, _| {},
+            )
+            .unwrap();
+        for _ in 0..ISR_QUIET_TICKS {
+            step = step.wrapping_add(4);
+            rewind.advance(&mut sim, step, None, 1.0 / 60.0, |_, _| {}).unwrap();
+        }
+
+        step = step.wrapping_add(4);
+        let teleport_step = step;
+        let mut adopted = None;
+        rewind
+            .advance(
+                &mut sim,
+                step,
+                Some(ServerPose { step: None, center: map_pos, velocity: [0.0; 3], rotation: None }),
+                1.0 / 60.0,
+                |c, _| adopted = Some(c),
+            )
+            .unwrap();
+        assert_eq!(adopted, Some(map_pos));
+        assert!(rewind.floor.is_none());
+        assert!(rewind.last_server.is_none());
+
+        // Two older-than-history Lobby ISR poses arriving right after the step:None teleport
+        // must NOT resurrect the Lobby floor or reset ticks_since_isr / last_server.
+        let quiet_before = rewind.ticks_since_isr;
+        for offset in [12u32, 8u32] {
+            step = step.wrapping_add(4);
+            let stale_lobby = ServerPose {
+                step: Some(teleport_step.wrapping_sub(offset)),
+                center: lobby,
+                velocity: [0.0; 3],
+                rotation: None,
+            };
+            rewind.advance(&mut sim, step, Some(stale_lobby), 1.0 / 60.0, |_, _| {}).unwrap();
+        }
+        assert!(rewind.floor.is_none(), "stale older-than-history Lobby poses resurrected floor: {:?}", rewind.floor);
+        assert!(rewind.last_server.is_none(), "stale older-than-history Lobby poses polluted last_server");
+        assert!(rewind.ticks_since_isr > quiet_before);
+        assert!(rewind.stale_poses >= 2);
+    }
+
+    #[test]
+    fn non_jumped_server_ahead_hard_reset_clears_candidates_and_initial_step_none_jump_fires_on_teleport() {
+        let lobby = [0.0, 100.0, 0.0];
+        let map_pos = [50.0, 10.0, 0.0];
+
+        // 1. Initial advance (step == None) transitioning across a >SUSPECT_DISTANCE jump must invoke
+        //    on_teleport and clear grounded rather than inheriting stale Lobby grounded state.
+        let mut sim = test_simulator(lobby);
+        sim.state.grounded = true;
+        let mut rewind = Rewind::default();
+        let mut teleported = None;
+        rewind
+            .advance(
+                &mut sim,
+                100,
+                Some(ServerPose {
+                    step: None,
+                    center: map_pos,
+                    velocity: [0.0; 3],
+                    rotation: None,
+                }),
+                1.0 / 60.0,
+                |c, _| teleported = Some(c),
+            )
+            .unwrap();
+        assert_eq!(teleported, Some(map_pos));
+        assert!(!sim.state.grounded);
+        assert!(rewind.floor.is_none());
+
+        // 2. Non-jumped server-ahead hard reset clears any earlier unconfirmed candidates.
+        // Push one outlier candidate at [500, 10, 0] for an existing step 100 in history.
+        rewind
+            .advance(
+                &mut sim,
+                102,
+                Some(ServerPose {
+                    step: Some(100),
+                    center: [500.0, 10.0, 0.0],
+                    velocity: [0.0; 3],
+                    rotation: None,
+                }),
+                1.0 / 60.0,
+                |_, _| {},
+            )
+            .unwrap();
+        assert_eq!(rewind.candidates.len(), 1);
+
+        // Now a valid server-ahead pose arrives near map_pos (jumped == false, step 110 > current 102).
+        rewind
+            .advance(
+                &mut sim,
+                102,
+                Some(ServerPose {
+                    step: Some(110),
+                    center: [map_pos[0] + 1.0, map_pos[1], map_pos[2]],
+                    velocity: [0.0; 3],
+                    rotation: None,
+                }),
+                1.0 / 60.0,
+                |_, _| {},
+            )
+            .unwrap();
+        assert!(
+            rewind.candidates.is_empty(),
+            "non-jumped server-ahead hard reset must clear stale outlier candidates"
+        );
+    }
+
+    #[test]
+    fn step_none_validates_pose_and_respects_created_simulator_and_resets_isr_quiet_ticks() {
+        let origin = [0.0, 10.0, 0.0];
+
+        // 1. Bogus excessive server velocity on initial step.is_none() is rejected.
+        let mut sim = test_simulator(origin);
+        let mut rewind = Rewind::default();
+        let mut teleported = false;
+        rewind
+            .advance_with_context(
+                &mut sim,
+                100,
+                Some(ServerPose {
+                    step: Some(100),
+                    center: [50.0, 100.0, 0.0],
+                    velocity: [0.0, -5000.0, 0.0],
+                    rotation: None,
+                }),
+                1.0 / 60.0,
+                false,
+                false,
+                |_, _| teleported = true,
+            )
+            .unwrap();
+        assert_eq!(rewind.rejected_poses, 1);
+        assert!(!teleported);
+        assert_eq!(sim.state.center, origin);
+
+        // 2. created_simulator == true does not treat an embedded lift (> SUSPECT_DISTANCE)
+        //    as a teleport or clear spawn groundedness.
+        let mut sim = test_simulator([0.0, 18.0, 0.0]);
+        sim.state.grounded = true;
+        let mut rewind = Rewind::default();
+        let mut teleported = false;
+        rewind
+            .advance_with_context(
+                &mut sim,
+                100,
+                Some(ServerPose {
+                    step: None,
+                    center: origin,
+                    velocity: [0.0; 3],
+                    rotation: None,
+                }),
+                1.0 / 60.0,
+                true,
+                true,
+                |_, _| teleported = true,
+            )
+            .unwrap();
+        assert!(!teleported);
+        assert!(sim.state.grounded);
+
+        // 3. !created_simulator with a short (<= 6.0 stud) reliable teleport triggers on_teleport
+        //    and clears grounded/floor even when jumped == false.
+        let mut sim = test_simulator(origin);
+        sim.state.grounded = true;
+        let mut rewind = Rewind::default();
+        rewind.floor = Some((6.5, [0.0, 0.0]));
+        let mut adopted = None;
+        let short_tp = [3.0, 10.0, 0.0];
+        rewind
+            .advance_with_context(
+                &mut sim,
+                100,
+                Some(ServerPose {
+                    step: None,
+                    center: short_tp,
+                    velocity: [0.0; 3],
+                    rotation: None,
+                }),
+                1.0 / 60.0,
+                false,
+                true,
+                |c, _| adopted = Some(c),
+            )
+            .unwrap();
+        assert_eq!(adopted, Some(short_tp));
+        assert!(!sim.state.grounded);
+        assert!(rewind.floor.is_none());
+
+        // 4. After Rewind::reset(), an initial step:Some pose resets ticks_since_isr = 0 so
+        //    an immediate step:None pose on tick 2 is ignored rather than slipping through.
+        let mut sim = test_simulator(origin);
+        let mut rewind = Rewind::default();
+        rewind.reset();
+        rewind
+            .advance_with_context(
+                &mut sim,
+                100,
+                Some(ServerPose {
+                    step: Some(100),
+                    center: origin,
+                    velocity: [0.0; 3],
+                    rotation: None,
+                }),
+                1.0 / 60.0,
+                true,
+                false,
+                |_, _| {},
+            )
+            .unwrap();
+        rewind
+            .advance_with_context(
+                &mut sim,
+                101,
+                Some(ServerPose {
+                    step: None,
+                    center: [0.0, 4.0, 0.0],
+                    velocity: [0.0; 3],
+                    rotation: None,
+                }),
+                1.0 / 60.0,
+                false,
+                true,
+                |_, _| {},
+            )
+            .unwrap();
+        assert_eq!(rewind.replication_poses_ignored, 1);
+    }
+
+    #[test]
+    fn confirmed_teleport_between_six_and_eight_studs_skips_walking_step_offset() {
+        let mut sim = test_simulator([0.0, 10.0, 0.0]);
+        let mut rewind = Rewind::default();
+        let mut step = 100u32;
+        rewind.record_input(1, step, StepInput { direction: [1.0, 0.0, 0.0], jump: None });
+        rewind
+            .advance(
+                &mut sim,
+                step,
+                Some(ServerPose { step: Some(step), center: [0.0, 10.0, 0.0], velocity: [0.0; 3], rotation: None }),
+                1.0 / 60.0,
+                |_, _| {},
+            )
+            .unwrap();
+        for tick in 2..=8 {
+            step = step.wrapping_add(4);
+            rewind.record_input(tick, step, StepInput { direction: [1.0, 0.0, 0.0], jump: None });
+            rewind.advance(&mut sim, step, None, 1.0 / 60.0, |_, _| {}).unwrap();
+        }
+        // Confirm a teleport 7.5 studs away (> SUSPECT_DISTANCE=6.0 even across MATCH_WINDOW, < 8.0) while walking fast.
+        let samples_before = rewind.step_offset.1;
+        let mut teleports = 0usize;
+        let base_step = step.wrapping_sub(12);
+        for i in 0..CONFIRMATIONS as u32 {
+            let s = base_step.wrapping_add(i);
+            let target_idx = rewind.history.iter().position(|p| p.step == s);
+            let base = if let Some(idx) = target_idx {
+                rewind.history[idx].body.center
+            } else {
+                sim.state.center
+            };
+            step = step.wrapping_add(4);
+            rewind.record_input(10 + u64::from(i), step, StepInput { direction: [1.0, 0.0, 0.0], jump: None });
+            rewind
+                .advance(
+                    &mut sim,
+                    step,
+                    Some(ServerPose {
+                        step: Some(s),
+                        center: [base[0] + 7.5, base[1], base[2]],
+                        velocity: [0.0; 3],
+                        rotation: None,
+                    }),
+                    1.0 / 60.0,
+                    |_, _| {
+                        teleports += 1;
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(teleports, 1, "teleport must confirm before checking step_offset");
+        assert_eq!(rewind.corrections, 1);
+        assert_eq!(rewind.step_offset.1, samples_before);
     }
 }
