@@ -1148,6 +1148,96 @@ fn operand_frame(lua: &Lua, value: &Value) -> mlua::Result<([f64; 3], [f64; 9])>
     frame_pose(value)
 }
 
+/// Native front ends (see `fast_paths`): `CFrame.new(x, y, z)`, `cf * cf`,
+/// `cf * v3` and the plain component reads, computed by the same functions
+/// as the ordinary paths they stand in front of.
+mod fast {
+    use super::super::fast_paths::{self, borrow, has_metatable, push_new, METATABLE};
+    use super::{compose_pose, rotate, CFrameValue, IDENTITY_ROT};
+    use mlua::ffi::{self, lua_State};
+    use std::os::raw::c_int;
+
+    pub(super) unsafe extern "C-unwind" fn new(state: *mut lua_State) -> c_int {
+        if ffi::lua_gettop(state) == 3 && fast_paths::all_numbers(state, 1, 3) && fast_paths::metatable_known(state) {
+            let p = |i: c_int| ffi::lua_tonumber(state, i) as f32 as f64;
+            let value = CFrameValue::new([p(1), p(2), p(3)], IDENTITY_ROT);
+            if push_new(state, METATABLE, value) {
+                return 1;
+            }
+        }
+        fast_paths::fallback(state)
+    }
+
+    #[inline]
+    unsafe fn pose(state: *mut lua_State, index: c_int) -> Option<([f64; 3], [f64; 9])> {
+        if !has_metatable(state, index, METATABLE) {
+            return None;
+        }
+        borrow::<CFrameValue, _>(state, index, |c| c.rotation_known.then_some((c.position, c.rotation))).flatten()
+    }
+
+    pub(super) unsafe extern "C-unwind" fn mul(state: *mut lua_State) -> c_int {
+        if ffi::lua_gettop(state) == 2 {
+            if let Some((ap, ar)) = pose(state, 1) {
+                if ffi::lua_type(state, 2) == ffi::LUA_TVECTOR {
+                    let v = ffi::lua_tovector(state, 2);
+                    let p = rotate(ar, [*v as f64, *v.add(1) as f64, *v.add(2) as f64]);
+                    ffi::lua_pushvector(state, (p[0] + ap[0]) as f32, (p[1] + ap[1]) as f32, (p[2] + ap[2]) as f32);
+                    return 1;
+                }
+                if let Some((bp, br)) = pose(state, 2) {
+                    if push_new(state, METATABLE, compose_pose(ap, ar, bp, br).to_f32()) {
+                        return 1;
+                    }
+                }
+            }
+        }
+        fast_paths::fallback(state)
+    }
+
+    enum Read {
+        Number(f64),
+        Vector([f64; 3]),
+        Other,
+    }
+
+    pub(super) unsafe extern "C-unwind" fn index(state: *mut lua_State) -> c_int {
+        if ffi::lua_gettop(state) == 2 && ffi::lua_type(state, 2) == ffi::LUA_TSTRING && has_metatable(state, 1, METATABLE) {
+            let mut len = 0usize;
+            let key = ffi::lua_tolstring(state, 2, &mut len);
+            let key = std::slice::from_raw_parts(key as *const u8, len);
+            let read = borrow::<CFrameValue, _>(state, 1, |c| {
+                let r = &c.rotation;
+                let column = |axis: usize| Read::Vector([r[axis], r[3 + axis], r[6 + axis]]);
+                match key {
+                    b"Position" | b"p" => Read::Vector(c.position),
+                    b"X" | b"x" => Read::Number(c.position[0]),
+                    b"Y" | b"y" => Read::Number(c.position[1]),
+                    b"Z" | b"z" => Read::Number(c.position[2]),
+                    _ if !c.rotation_known => Read::Other,
+                    b"LookVector" | b"lookVector" => Read::Vector([-r[2], -r[5], -r[8]]),
+                    b"XVector" | b"RightVector" | b"xVector" | b"rightVector" => column(0),
+                    b"YVector" | b"UpVector" | b"yVector" | b"upVector" => column(1),
+                    b"ZVector" | b"zVector" => column(2),
+                    _ => Read::Other,
+                }
+            });
+            match read {
+                Some(Read::Number(n)) => {
+                    ffi::lua_pushnumber(state, n);
+                    return 1;
+                }
+                Some(Read::Vector(v)) => {
+                    ffi::lua_pushvector(state, v[0] as f32, v[1] as f32, v[2] as f32);
+                    return 1;
+                }
+                _ => {}
+            }
+        }
+        fast_paths::fallback(state)
+    }
+}
+
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     use super::arg_cast::{check_number, check_vector3, component, opt_vector3, reflect_float, reflect_vector3};
     let t = lua.create_table()?;
@@ -1280,7 +1370,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             make_userdata(lua, CFrameValue::new([0.; 3], rotation_between(from, to)))
         })?,
     )?;
-    t.set("identity", lua.create_userdata(CFrameValue::identity())?)?;
+    let identity = lua.create_userdata(CFrameValue::identity())?;
+    // The native front ends (see `fast`), over the functions above.
+    if let Some(metatable) = super::fast_paths::metatable_of(lua, &identity)? {
+        let new: mlua::Function = t.raw_get("new")?;
+        t.set("new", super::fast_paths::wrap(lua, new, Some(&metatable), fast::new)?)?;
+        super::fast_paths::wrap_metamethod(lua, &metatable, "__mul", fast::mul)?;
+        super::fast_paths::wrap_metamethod(lua, &metatable, "__index", fast::index)?;
+    }
+    t.set("identity", identity)?;
     t.set_readonly(true);
     lua.globals().set("CFrame", t)?;
     super::values::register_codec(

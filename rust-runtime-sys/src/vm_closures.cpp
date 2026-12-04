@@ -1438,6 +1438,11 @@ static int vector_fallback(lua_State* L, int nargs, int nresults) {
     return nresults == LUA_MULTRET ? lua_gettop(L) : nresults;
 }
 
+// The same fallback for the host's own native front ends (fast_paths.rs).
+extern "C" int rove_vm_fast_fallback(lua_State* L, int nargs, int nresults) {
+    return vector_fallback(L, nargs, nresults);
+}
+
 static int vector3_new(lua_State* L) {
     const int n = lua_gettop(L);
     float c[3] = {0.0f, 0.0f, 0.0f};
