@@ -934,7 +934,15 @@ fn ease(style: i32, direction: i32, x: f64) -> f64 {
                 if x == 0. || x == 1. {
                     x
                 } else {
-                    2f64.powf(10. * x - 10.) * (x * 13. * pi).sin()
+                    // Roblox's elastic (checked on a server): period 4/13,
+                    // phase 1/13. sin(k*pi) is exactly zero, so the curve's
+                    // crossings return 0 rather than float noise.
+                    let phase = (x - 1. - 1. / 13.) * 6.5;
+                    if phase == phase.round() {
+                        0.
+                    } else {
+                        -(2f64.powf(10. * x - 10.)) * (phase * pi).sin()
+                    }
                 }
             }
             8 => {

@@ -1256,3 +1256,15 @@ fn tween_service_has_no_live_tween_cap() {
     .unwrap();
     assert_eq!(lua.app_data_ref::<Store>().unwrap().tweens.len(), 800);
 }
+
+#[test]
+fn elastic_easing_matches_roblox() {
+    // TweenService:GetValue on a Roblox server (Elastic).
+    let close = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    assert!(close(super::ease(7, 0, 0.01), 0.00021224813826847821));
+    assert!(close(super::ease(7, 0, 0.48), -0.010014715604484081));
+    assert!(close(super::ease(7, 0, 1.0 / 13.0), 0.0016644148854538798));
+    assert!(close(super::ease(7, 0, 11.0 / 13.0), -0.34425237774848938));
+    // A crossing is exactly zero, not float noise.
+    assert_eq!(super::ease(7, 0, 4.0 / 13.0), 0.0);
+}
