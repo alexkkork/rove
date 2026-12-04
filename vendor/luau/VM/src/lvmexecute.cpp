@@ -1088,7 +1088,15 @@ reentry:
                 Closure* ccl = clvalue(ra);
                 L->ci->savedpc = pc;
                 if (LUAU_UNLIKELY(ccl->inactive))
-                    luaG_runerror(L, "inactive prototype cannot be called");
+                {
+                    // An inactive prototype (debug.getproto/getprotos without "active") has none of
+                    // its upvalues bound, so none of its code may run: a call returns no values.
+                    StkId res = ra;
+                    for (int i = nresults; i > 0; i--)
+                        setnilvalue(res++);
+                    L->top = (nresults == LUA_MULTRET) ? res : L->ci->top;
+                    VM_NEXT();
+                }
 
                 CallInfo* ci = incr_ci(L);
                 ci->func = ra;
@@ -1196,7 +1204,17 @@ reentry:
                 Closure* ccl = clvalue(ra);
                 L->ci->savedpc = pc;
                 if (LUAU_UNLIKELY(ccl->inactive))
-                    luaG_runerror(L, "inactive prototype cannot be called");
+                {
+                    // see LOP_CALL: a call of an inactive prototype returns no values
+                    if (feedback_slot != LUAU_INSN_FBSLOT_SEALED)
+                        VM_PATCH_AUX(pc - 1, LUAU_INSN_FBSLOT_SEALED);
+
+                    StkId res = ra;
+                    for (int i = nresults; i > 0; i--)
+                        setnilvalue(res++);
+                    L->top = (nresults == LUA_MULTRET) ? res : L->ci->top;
+                    VM_NEXT();
+                }
 
                 CallInfo* ci = incr_ci(L);
                 ci->func = ra;
@@ -4060,7 +4078,15 @@ int luau_precall(lua_State* L, StkId func, int nresults)
 
     Closure* ccl = clvalue(func);
     if (LUAU_UNLIKELY(ccl->inactive))
-        luaG_runerror(L, "inactive prototype cannot be called");
+    {
+        // see LOP_CALL: a call of an inactive prototype runs nothing and returns no values,
+        // like a C function returning 0
+        StkId res = func;
+        for (int i = nresults; i > 0; i--)
+            setnilvalue(res++);
+        L->top = res;
+        return PCRC;
+    }
 
     CallInfo* ci = incr_ci(L);
     ci->func = func;
