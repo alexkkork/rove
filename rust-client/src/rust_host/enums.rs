@@ -1619,6 +1619,22 @@ pub(crate) fn roblox_int32(number: f64) -> i32 {
     }
 }
 
+/// The EnumItem already made for `Enum.<enum_name>.<name>`, when it is
+/// exactly that item with this value: what indexing `Enum` by those two
+/// names returns (the same userdata), found without the two member lookups.
+pub(crate) fn made_enum_item(lua: &Lua, enum_name: &str, name: &str, value: i64) -> Result<Option<AnyUserData>> {
+    let Value::Table(items) = items_cache(lua)?.raw_get_existing_str::<Value>(enum_name.as_bytes())? else {
+        return Ok(None);
+    };
+    let Value::UserData(item) = items.raw_get_existing_str::<Value>(name.as_bytes())? else {
+        return Ok(None);
+    };
+    let exact = item
+        .borrow::<EnumItem>()
+        .is_ok_and(|made| made.enum_name == enum_name && made.name == name && made.value as i64 == value);
+    Ok(exact.then_some(item))
+}
+
 pub fn enum_item_value(item: &AnyUserData) -> Result<i32> {
     Ok(item.borrow::<EnumItem>()?.value)
 }

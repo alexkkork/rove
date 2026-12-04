@@ -3793,6 +3793,13 @@ fn decode_enum_tag(lua: &Lua, tag: &Json) -> mlua::Result<Value> {
         .get("value")
         .and_then(Json::as_i64)
         .ok_or_else(|| mlua::Error::RuntimeError("$enum.value must be an integer".into()))?;
+    // The item, when it was made before (every read of an enum property
+    // after the first): the same userdata the lookups below would return.
+    if let Some(name) = tag.get("name").and_then(Json::as_str) {
+        if let Some(item) = super::enums::made_enum_item(lua, enum_name, name, expected)? {
+            return Ok(Value::UserData(item));
+        }
+    }
     let enum_root: mlua::Table = super::enums::enums_table(lua)?;
     let enum_type: AnyUserData = enum_root.get(enum_name)?;
     let item = if let Some(name) = tag.get("name").and_then(Json::as_str) {
