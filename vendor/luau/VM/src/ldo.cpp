@@ -29,8 +29,7 @@ LUAU_FASTFLAGVARIABLE(LuauIsYieldableSimplify)
 #define MAX_STACK_SIZE (int(1024 / sizeof(TValue)) * 1024 * 1024)
 
 /*
-** {===============================================}
-
+** {======================================================
 ** Error-recovery functions
 ** =======================================================
 */
@@ -371,7 +370,8 @@ extern "C" int rove_keep_host_thread(lua_State* L, lua_State* thread)
 extern "C" lua_State* rove_host_thread(lua_State* L)
 {
     return L->global->roveHostThread;
-=======
+}
+
 // Rove: Roblox's built-ins are leaf native functions: calling one costs a
 // script no C-call depth, so it works at the very edge of LUAI_MAXCCALLS
 // (checked on a server: 199 nested coroutine.wrap calls deep, GetService,
