@@ -15,7 +15,7 @@ pub(super) fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
         let world = world
             .upgrade()
             .ok_or_else(|| mlua::Error::RuntimeError("runtime world is unavailable".into()))?;
-        world::ensure_client_service(lua, &world, "CoreGui")
+        world::ensure_hidden_ui_container(lua, &world)
     })?;
     super::closures::mark_executor_closure(lua, &gethui)?;
     globals.set("gethui", gethui)?;
@@ -58,7 +58,7 @@ mod tests {
             .load(
                 r#"
             local root = gethui()
-            assert(root == gethui() and root:IsA("CoreGui"))
+            assert(root == gethui() and root:IsA("Folder"))
             local screen = Instance.new("ScreenGui")
             screen.Name = "CompatibilityPanel"
             screen.Parent = root

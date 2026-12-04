@@ -1235,9 +1235,11 @@ impl PacketParser<'_> {
                         2 => 2,
                         _ => 0,
                     };
-                    xyz[axis] = xyz[axis]
-                        .checked_add(1)
-                        .ok_or_else(|| WireError::new("Relative region coordinate overflow"))?;
+                    // After a "no region" entry the base is the i32::MAX
+                    // sentinel; the engine's 32-bit step wraps there instead of
+                    // failing (Dress to Impress sends this), so the rest of the
+                    // packet still applies.
+                    xyz[axis] = xyz[axis].wrapping_add(1);
                     Some(xyz)
                 }
                 4 => None,

@@ -104,7 +104,7 @@ impl<T: 'static> UserDataRef<T> {
         }
     }
 
-    pub(crate) unsafe fn borrow_from_stack(
+    pub unsafe fn borrow_from_stack(
         lua: &RawLua,
         state: *mut ffi::lua_State,
         idx: c_int,
@@ -319,7 +319,7 @@ impl<T: 'static> UserDataRefMut<T> {
         }
     }
 
-    pub(crate) unsafe fn borrow_from_stack(
+    pub unsafe fn borrow_from_stack(
         lua: &RawLua,
         state: *mut ffi::lua_State,
         idx: c_int,

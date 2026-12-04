@@ -738,14 +738,27 @@ int rove_auxwrap(lua_State* L) {
     run_co_hooks(L, kCoResumeHooks, -1);
     lua_pop(L, 1);
     const int narg = lua_gettop(L);
-    return co_wrap_finish(L, co_resume(L, co, narg));
+    // A wrapped resume gives co a fresh C-call budget like the scheduler's
+    // own resumes do (rove_resume_scheduled zeroes from->nCcalls): nested
+    // coroutine.wrap chains each start their child at zero depth instead of
+    // inheriting the whole chain, matching native wrap behavior where a
+    // 198-deep chain still calls through.
+    const unsigned short saved = L->nCcalls;
+    L->nCcalls = 0;
+    const int result = co_wrap_finish(L, co_resume(L, co, narg));
+    L->nCcalls = saved;
+    return result;
 }
 
 int rove_auxwrap_cont(lua_State* L, int) {
     lua_State* co = lua_tothread(L, lua_upvalueindex(1));
     if (co->status == LUA_BREAK) return lua_break(L);
     lua_settop(L, 0);
-    return co_wrap_finish(L, co_resume(L, co, 0));
+    const unsigned short saved = L->nCcalls;
+    L->nCcalls = 0;
+    const int result = co_wrap_finish(L, co_resume(L, co, 0));
+    L->nCcalls = saved;
+    return result;
 }
 
 int rove_cowrap(lua_State* L) {

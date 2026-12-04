@@ -53,10 +53,14 @@ fn non_finite_cframe(key: &str, value: &Json) -> bool {
         return false;
     }
     let Some(cf) = value.get("$cframe") else { return false };
-    ["position", "rotation"].iter().any(|name| {
-        cf.get(*name).and_then(Json::as_array).is_some_and(|v| {
-            v.iter().any(|n| n.as_f64().is_none_or(|f| !f.is_finite() || f.abs() > f32::MAX as f64))
-        })
+    [("position", 3), ("rotation", 9)].iter().any(|(name, count)| {
+        match cf.get(*name).and_then(Json::as_array) {
+            // A missing rotation is fine only for an Attachment's CFrame, which
+            // the batch checks itself; elsewhere it can't be applied either.
+            None => *name == "position" || key != "CFrame",
+            Some(v) => v.len() != *count
+                || v.iter().any(|n| n.as_f64().is_none_or(|f| !f.is_finite() || f.abs() > f32::MAX as f64)),
+        }
     })
 }
 
@@ -220,7 +224,7 @@ pub(crate) fn apply_pose_command(
                                         .is_none_or(|f| !f.is_finite() || f.abs() > f32::MAX as f64)
                                 })
                         }) {
-                            return Err(error("pose field requires a complete finite CFrame"));
+                            return Err(mlua::Error::RuntimeError(format!("pose field {key} requires a complete finite CFrame")));
                         }
                     }
                 } else if value

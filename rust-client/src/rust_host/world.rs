@@ -8,8 +8,8 @@ use crate::engine_world_projection::ProjectedNode;
 use crate::engine_world_view::SharedProjectedWorldView;
 use hashbrown::{Equivalent, HashMap as RawHashMap};
 use mlua::{
-    AnyUserData, Lua, MetaMethod, MultiValue, ObjectLike, Thread, UserData, UserDataFields,
-    UserDataMethods, Value,
+    AnyUserData, FromLua, IntoLua, Lua, MetaMethod, MultiValue, ObjectLike, Thread, UserData,
+    UserDataFields, UserDataMethods, Value,
 };
 use rove_client_core::world::ReadOnlyField;
 use serde_json::{json, Map as JsonMap, Value as Json};
@@ -3493,14 +3493,104 @@ pub fn instance(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Value> {
     Ok(Value::UserData(userdata))
 }
 
+/// Read an InstanceHandle payload out of userdata whose metatable a script
+/// replaced with `setrawmetatable`. mlua's borrow dispatches on the
+/// userdata's current metatable pointer, so this swaps the genuine one in
+/// (taken from a fresh wrapper of the same type, whose metatable lives in
+/// the registry), re-registers that pointer in mlua's type map, reads the
+/// payload, and puts the script's metatable object back. Nothing observable
+/// changes: the spoofed metatable object identity survives, and the payload
+/// is untouched.
+fn instance_handle_payload(lua: &Lua, userdata: &mlua::AnyUserData) -> mlua::Result<Option<InstanceHandle>> {
+    if let Ok(handle) = userdata.borrow::<InstanceHandle>() {
+        return Ok(Some(InstanceHandle {
+            id: handle.id.clone(),
+            world: handle.world.clone(),
+        }));
+    }
+    let genuine = lua.create_userdata(InstanceHandle {
+        id: "0".into(),
+        world: Weak::new(),
+    })?;
+    let value = userdata.clone();
+    let payload: Option<InstanceHandle> = unsafe {
+        lua.exec_raw_lua(|raw| {
+            let state = raw.state();
+            // Push: [spoofed_ud, genuine_ud]
+            if mlua::Value::UserData(value.clone()).push_into_stack(raw).is_err()
+                || mlua::Value::UserData(genuine.clone()).push_into_stack(raw).is_err()
+            {
+                RESULT.with(|cell| *cell.borrow_mut() = None);
+                return;
+            }
+            let top = mlua::ffi::lua_gettop(state);
+            let spoofed_slot = top - 1; // userdata with spoofed mt
+            let genuine_slot = top;     // userdata with genuine mt
+            let mut result: Option<InstanceHandle> = None;
+
+            // Fetch both metatables: [.., spoofed_mt, genuine_mt]
+            let have_spoofed = mlua::ffi::lua_getmetatable(state, spoofed_slot) != 0;
+            if !have_spoofed {
+                RESULT.with(|cell| *cell.borrow_mut() = None);
+                mlua::ffi::lua_pop(state, 2);
+                return;
+            }
+            let spoofed_mt = mlua::ffi::lua_gettop(state);
+            let have_genuine = mlua::ffi::lua_getmetatable(state, genuine_slot) != 0;
+            if !have_genuine {
+                RESULT.with(|cell| *cell.borrow_mut() = None);
+                mlua::ffi::lua_pop(state, 3);
+                return;
+            }
+            let genuine_mt = mlua::ffi::lua_gettop(state);
+            let same = mlua::ffi::lua_rawequal(state, spoofed_mt, genuine_mt) != 0;
+            if !same {
+                // Apply genuine mt: lua_setmetatable pops the top value.
+                mlua::ffi::lua_pushvalue(state, genuine_mt);
+                mlua::ffi::lua_setmetatable(state, spoofed_slot);
+                // Stack: [spoofed_ud, genuine_ud, spoofed_mt] (genuine_mt copy popped by setmetatable)
+
+                // Register the genuine table pointer in mlua's type map.
+                let genuine_mt_ptr = mlua::ffi::lua_topointer(state, genuine_mt);
+                raw.register_userdata_metatable(
+                    genuine_mt_ptr,
+                    Some(std::any::TypeId::of::<InstanceHandle>()),
+                );
+                raw.clear_cached_userdata_mt();
+
+                // Read the payload.
+                if let Ok(inner) = mlua::UserDataRef::<InstanceHandle>::borrow_from_stack(raw, state, spoofed_slot) {
+                    result = Some(InstanceHandle {
+                        id: inner.id.clone(),
+                        world: inner.world.clone(),
+                    });
+                }
+
+                // Restore the spoofed mt: push a copy, then setmetatable pops it.
+                mlua::ffi::lua_pushvalue(state, spoofed_mt);
+                mlua::ffi::lua_setmetatable(state, spoofed_slot);
+            }
+            // Stack cleanup: pop genuine_mt, spoofed_mt, genuine_ud, spoofed_ud.
+            mlua::ffi::lua_pop(state, 4);
+            RESULT.with(|cell| *cell.borrow_mut() = result);
+        });
+        RESULT.with(|cell| cell.borrow_mut().take())
+    };
+    Ok(payload)
+}
+
+thread_local! {
+    static RESULT: std::cell::RefCell<Option<InstanceHandle>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Make a second userdata wrapper for the same underlying Instance handle.
 pub fn clone_instance_reference(lua: &Lua, value: &Value) -> mlua::Result<Value> {
-    let Value::UserData(value) = value else {
+    let Value::UserData(userdata) = value else {
         return Err(mlua::Error::RuntimeError("expected Instance".into()));
     };
-    let handle = value
-        .borrow::<InstanceHandle>()
-        .map_err(|_| mlua::Error::RuntimeError("expected Instance".into()))?;
+    let Some(handle) = instance_handle_payload(lua, userdata)? else {
+        return Err(mlua::Error::RuntimeError("expected Instance".into()));
+    };
     Ok(Value::UserData(lua.create_userdata(InstanceHandle {
         id: handle.id.clone(),
         world: handle.world.clone(),
@@ -6610,8 +6700,6 @@ fn local_service_supported(class: &str) -> bool {
     )
 }
 
-/// Return the stable client-owned local service Instance, creating it only for
-/// the pinned list of services that the legacy runtime supplies locally.
 /// Services the server fills with content (StarterPlayer and friends, and
 /// Lighting's sky and post effects, SoundService's sound groups, Chat and
 /// LocalizationService tables): a real client only has the server's instance,
@@ -6639,6 +6727,81 @@ pub(crate) fn replicated_service_id(world: &World, class: &str) -> Option<String
         .map(str::to_owned)
 }
 
+/// The executor's hidden-UI container: a session-local Folder under CoreGui
+/// (which itself must exist for GUI parenting), as Myriad's gethui check
+/// requires a ScreenGui/BasePlayerGui/Folder that is not the uncloned
+/// CoreGui. Scripts parent their ScreenGuis here.
+pub fn ensure_hidden_ui_container(lua: &Lua, ctx: &WorldRef) -> mlua::Result<Value> {
+    let coregui = ensure_client_service(lua, ctx, "CoreGui")?;
+    let Some(coregui_id) = instance_id(&coregui) else {
+        return Ok(coregui);
+    };
+    let existing = {
+        let world = ctx.borrow();
+        let ids: Vec<String> = world
+            .nodes
+            .matching_class_ids(|node_class| node_class == "Folder")
+            .filter(|id| {
+                world.nodes.header_name(id).is_some_and(|name| name == "RoveHui")
+                    && world.nodes.parent(id).flatten().as_deref() == Some(coregui_id.as_str())
+                    && world.nodes.server_owned(id) == Some(false)
+            })
+            .map(str::to_owned)
+            .collect();
+        ids.into_iter().next()
+    };
+    if let Some(id) = existing {
+        return instance(lua, ctx, &id);
+    }
+    let (id, ) = {
+        let mut world = ctx.borrow_mut();
+        if world.nodes.len() >= 400_000 {
+            return Err(mlua::Error::RuntimeError(
+                "world node limit exceeded".into(),
+            ));
+        }
+        let id = allocate_local_instance_id(&mut world)?;
+        let node = Node {
+            id: id.clone(),
+            class_name: "Folder".to_owned(),
+            name: "RoveHui".to_owned(),
+            parent: Some(coregui_id.clone()),
+            destroyed: false,
+            server_owned: false,
+            received_creation_complete: false,
+            attributes_known: true,
+            collection_tags_known: true,
+            projected: None,
+            data: crate::rust_host::world::NodeData {
+                properties: JsonMap::from_iter([("Archivable".into(), json!(true))]).into(),
+                local_overrides: Default::default(),
+                attributes: JsonMap::new().into(),
+                revisions: Default::default(),
+                local_revision: 0,
+                collection_tags: Vec::new(),
+            }
+            .pack(),
+        };
+        world.record_order(&id);
+        world.nodes.insert(id.clone(), node);
+        (id, )
+    };
+    emit(
+        ctx,
+        "mutations",
+        json!({"kind":"create","node":{
+            "id":id,"class_name":"Folder","name":"RoveHui","parent":coregui_id,
+            "properties":{"Archivable":true},"attributes":{},"attributes_known":true,
+            "collection_tags":[],"collection_tags_known":true,"destroyed":false,
+            "server_owned":false,"property_revisions":{}
+        }}),
+    );
+    hierarchy_changed(lua, ctx, &id, None, Some(coregui_id))?;
+    instance(lua, ctx, &id)
+}
+
+/// Return the stable client-owned local service Instance, creating it only for
+/// the pinned list of services that the legacy runtime supplies locally.
 pub fn ensure_client_service(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Result<Value> {
     if !local_service_supported(class) {
         return Err(mlua::Error::RuntimeError(format!(
@@ -6680,11 +6843,8 @@ pub fn ensure_client_service(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Re
     }
     let (id, game_id) = {
         let mut world = ctx.borrow_mut();
-        if world.nodes.len() >= 400_000 {
-            return Err(mlua::Error::RuntimeError(
-                "world node limit exceeded".into(),
-            ));
-        }
+        // No node cap here: services are a small fixed set, and a huge world
+        // (Grow a Garden) still gets its GetService answer like on Roblox.
         let game_id = world
             .nodes
             .first_live_id_of_class("DataModel")

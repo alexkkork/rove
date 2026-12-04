@@ -568,7 +568,11 @@ fn source_item(lifecycle: &Lifecycle, ctx: &WorldRef, id: &str) -> Result<Json> 
             }
         }
     }
-    let mut origin = lifecycle.origins.get(id).cloned();
+    let mut origin = lifecycle
+        .origins
+        .get(id)
+        .cloned()
+        .or_else(|| origin_through_ancestor(ctx, lifecycle, id));
     for _ in 0..64 {
         let Some(current) = origin else {
             break;
@@ -586,6 +590,34 @@ fn source_item(lifecycle: &Lifecycle, ctx: &WorldRef, id: &str) -> Result<Json> 
         origin = lifecycle.origins.get(&current).cloned();
     }
     Err(err("code_unavailable"))
+}
+
+/// The origin of a script inside a copied tree whose own origin wasn't
+/// recorded (its children weren't in the world yet when the copy was mapped):
+/// the nearest ancestor with an origin, then the same child names down from
+/// that origin. Blox Fruits' PlayerScripts.LightingLayers.PropertyMap had no
+/// code this way while StarterPlayerScripts' copy had it.
+fn origin_through_ancestor(ctx: &WorldRef, lifecycle: &Lifecycle, id: &str) -> Option<String> {
+    let mut names = Vec::new();
+    let mut current = id.to_owned();
+    for _ in 0..32 {
+        let (name, parent) = {
+            let world = ctx.borrow();
+            let name = world.nodes.header_name(&current)?.into_owned();
+            let parent = world.nodes.parent(&current).flatten()?;
+            (name, parent.to_owned())
+        };
+        names.push(name);
+        if let Some(origin) = lifecycle.origins.get(&parent) {
+            let mut node = origin.clone();
+            for name in names.iter().rev() {
+                node = find_named_child(ctx, &node, name)?;
+            }
+            return Some(node);
+        }
+        current = parent;
+    }
+    None
 }
 
 fn hex_encode_bytes(bytes: &[u8]) -> String {

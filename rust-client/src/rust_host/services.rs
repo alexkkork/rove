@@ -2352,6 +2352,72 @@ fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: Mu
             }
             world::set_engine_property(ctx, id, "__LocalizationEntries", Json::Array(list), None)?;
         }
+        // Per-entry editing (Roblox, checked): an entry is identified by
+        // (Key, Source, Context); setters create a missing entry, removers of
+        // a missing entry or locale do nothing.
+        (
+            "LocalizationTable",
+            "SetEntryValue" | "RemoveEntryValue" | "SetEntryKey" | "SetEntrySource" | "SetEntryContext"
+            | "SetEntryExample" | "RemoveEntry" | "RemoveKey" | "RemoveTargetLocale",
+        ) => {
+            let arity = match kind {
+                "SetEntryValue" => 5,
+                "RemoveEntryValue" | "SetEntryKey" | "SetEntrySource" | "SetEntryContext" | "SetEntryExample" => 4,
+                "RemoveEntry" => 3,
+                _ => 1,
+            };
+            let mut text = Vec::with_capacity(arity);
+            for index in 0..arity {
+                match values.get(index) {
+                    None | Some(Value::Nil) => {
+                        return Err(mlua::Error::RuntimeError(format!("Argument {} missing or nil", index + 1)))
+                    }
+                    Some(v) => text.push(reflected_string_arg(lua, v, index + 1)?),
+                }
+            }
+            let mut entries = localization_entries(ctx, id);
+            let matches = |e: &Json, key: &str, source: &str, context: &str| {
+                e["Key"] == json!(key) && e["Source"] == json!(source) && e["Context"] == json!(context)
+            };
+            let find_or_create = |entries: &mut Vec<Json>, key: &str, source: &str, context: &str| -> usize {
+                if let Some(i) = entries.iter().position(|e| matches(e, key, source, context)) {
+                    return i;
+                }
+                entries.push(json!({"Key": key, "Source": source, "Context": context, "Example": "", "Values": {}}));
+                entries.len() - 1
+            };
+            match kind {
+                "SetEntryValue" => {
+                    let i = find_or_create(&mut entries, &text[0], &text[1], &text[2]);
+                    if !entries[i]["Values"].is_object() {
+                        entries[i]["Values"] = json!({});
+                    }
+                    entries[i]["Values"][text[3].as_str()] = json!(text[4]);
+                }
+                "RemoveEntryValue" => {
+                    if let Some(e) = entries.iter_mut().find(|e| matches(e, &text[0], &text[1], &text[2])) {
+                        if let Some(values) = e["Values"].as_object_mut() {
+                            values.remove(&text[3]);
+                        }
+                    }
+                }
+                "SetEntryKey" | "SetEntrySource" | "SetEntryContext" | "SetEntryExample" => {
+                    let field = &kind["SetEntry".len()..];
+                    let i = find_or_create(&mut entries, &text[0], &text[1], &text[2]);
+                    entries[i][field] = json!(text[3]);
+                }
+                "RemoveEntry" => entries.retain(|e| !matches(e, &text[0], &text[1], &text[2])),
+                "RemoveKey" => entries.retain(|e| e["Key"] != json!(text[0])),
+                _ => {
+                    for e in &mut entries {
+                        if let Some(values) = e["Values"].as_object_mut() {
+                            values.remove(&text[0]);
+                        }
+                    }
+                }
+            }
+            world::set_engine_property(ctx, id, "__LocalizationEntries", Json::Array(entries), None)?;
+        }
         ("LocalizationTable", "GetTranslator") => {
             let locale = values.first().map(|v| match v {
                 Value::String(s) => s.to_str().map(|s| s.to_string()).unwrap_or_default(),
@@ -2396,6 +2462,15 @@ localization_wrapper!(loc_translator_locale, "GetTranslatorForLocaleAsync");
 localization_wrapper!(loctable_get_entries, "GetEntries");
 localization_wrapper!(loctable_set_entries, "SetEntries");
 localization_wrapper!(loctable_get_translator, "GetTranslator");
+localization_wrapper!(loctable_setentryvalue, "SetEntryValue");
+localization_wrapper!(loctable_removeentryvalue, "RemoveEntryValue");
+localization_wrapper!(loctable_setentrykey, "SetEntryKey");
+localization_wrapper!(loctable_setentrysource, "SetEntrySource");
+localization_wrapper!(loctable_setentrycontext, "SetEntryContext");
+localization_wrapper!(loctable_setentryexample, "SetEntryExample");
+localization_wrapper!(loctable_removeentry, "RemoveEntry");
+localization_wrapper!(loctable_removekey, "RemoveKey");
+localization_wrapper!(loctable_removetargetlocale, "RemoveTargetLocale");
 
 fn http_method(
     lua: &Lua,
@@ -9515,6 +9590,19 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         ("GetEntries", loctable_get_entries as world::Method),
         ("SetEntries", loctable_set_entries),
         ("GetTranslator", loctable_get_translator),
+    ] {
+        world::register_method(ctx, "LocalizationTable", name, method);
+    }
+    for (name, method) in [
+        ("SetEntryValue", loctable_setentryvalue as world::Method),
+        ("RemoveEntryValue", loctable_removeentryvalue as world::Method),
+        ("SetEntryKey", loctable_setentrykey as world::Method),
+        ("SetEntrySource", loctable_setentrysource as world::Method),
+        ("SetEntryContext", loctable_setentrycontext as world::Method),
+        ("SetEntryExample", loctable_setentryexample as world::Method),
+        ("RemoveEntry", loctable_removeentry as world::Method),
+        ("RemoveKey", loctable_removekey as world::Method),
+        ("RemoveTargetLocale", loctable_removetargetlocale as world::Method),
     ] {
         world::register_method(ctx, "LocalizationTable", name, method);
     }

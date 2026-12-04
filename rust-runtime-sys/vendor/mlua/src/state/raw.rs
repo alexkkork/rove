@@ -1369,11 +1369,18 @@ impl RawLua {
     }
 
     #[inline(always)]
-    pub(crate) unsafe fn register_userdata_metatable(&self, mt_ptr: *const c_void, type_id: Option<TypeId>) {
+    pub unsafe fn register_userdata_metatable(&self, mt_ptr: *const c_void, type_id: Option<TypeId>) {
         (*self.extra.get()).registered_userdata_mt.insert(mt_ptr, type_id);
         if (*self.extra.get()).last_checked_userdata_mt.0 == mt_ptr {
             (*self.extra.get()).last_checked_userdata_mt = (ptr::null(), None);
         }
+    }
+
+    /// Drops the cached last-checked metatable pointer so the next userdata
+    /// type lookup consults the registry map fresh. Needed after a script
+    /// swaps metatables with `setrawmetatable` and the cache holds the spoof.
+    pub unsafe fn clear_cached_userdata_mt(&self) {
+        (*self.extra.get()).last_checked_userdata_mt = (ptr::null(), None);
     }
 
     #[inline(always)]
@@ -1393,7 +1400,7 @@ impl RawLua {
     }
 
     // Same as `get_userdata_ref_type_id` but assumes the userdata is already on the stack.
-    pub(crate) unsafe fn get_userdata_type_id<T>(
+    pub unsafe fn get_userdata_type_id<T>(
         &self,
         state: *mut ffi::lua_State,
         idx: c_int,
