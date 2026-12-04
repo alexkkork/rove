@@ -320,6 +320,19 @@ pub(super) fn wrap_builtin(lua: &Lua, function: mlua::Function, name: &str) -> m
     vm_closures::wrap_builtin(lua, function, name)
 }
 
+/// Mark a Luau closure and wrap it in a named, yield-capable C closure marked
+/// as an executor closure so `iscclosure` and `isexecutorclosure` both hold.
+pub(super) fn wrap_executor_builtin(
+    lua: &Lua,
+    function: mlua::Function,
+    name: &str,
+) -> mlua::Result<mlua::Function> {
+    mark_executor_closure(lua, &function)?;
+    let wrapped = wrap_builtin(lua, function, name)?;
+    mark_executor_closure(lua, &wrapped)?;
+    Ok(wrapped)
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum CoroutineHook {
     Create,
