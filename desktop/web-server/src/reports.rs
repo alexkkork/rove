@@ -64,6 +64,8 @@ pub struct Reports {
     reads: Recent,
     /// Discord sign-ins started or finished, per IP.
     logins: Recent,
+    /// Sandbox runs through the bot, per Discord account.
+    runs: Recent,
     /// Appends to a thread file and moves between queues, one at a time.
     files: Mutex<()>,
     /// Signs what Discord sign-in hands out. Random, kept in `discord.key`,
@@ -98,6 +100,11 @@ fn recent(map: &Recent, ip: IpAddr, window: Duration) -> usize {
     let list = map.entry(ip).or_default();
     list.retain(|t| t.elapsed() < window);
     list.len()
+}
+
+/// The same under another name, for code that has a `note` of its own.
+fn note_use(map: &Recent, ip: IpAddr) {
+    note(map, ip)
 }
 
 fn note(map: &Recent, ip: IpAddr) {
@@ -176,6 +183,7 @@ impl Reports {
             changes: Mutex::default(),
             reads: Mutex::default(),
             logins: Mutex::default(),
+            runs: Mutex::default(),
             files: Mutex::default(),
             discord_key: OnceLock::new(),
             pending: Mutex::default(),
@@ -560,6 +568,7 @@ mod tests {
             changes: Mutex::default(),
             reads: Mutex::default(),
             logins: Mutex::default(),
+            runs: Mutex::default(),
             files: Mutex::default(),
             discord_key: OnceLock::new(),
             pending: Mutex::default(),
@@ -880,6 +889,7 @@ mod tests {
         match r.interaction(&signature, "1700000000", body.as_bytes()) {
             Some(bot::Outcome::Reply(value)) => value,
             Some(bot::Outcome::Status) => json!("status"),
+            Some(bot::Outcome::Run(run)) => json!({"run": run.code, "share": run.share, "update": run.update, "ack": run.ack()}),
             None => json!("refused"),
         }
     }
@@ -1030,6 +1040,55 @@ mod tests {
         // Taken off the list: the buttons stop working at once.
         with_bot(&r, &key, &[]);
         assert!(call(&r, &key, press(&admin, &format!("ad:st:{id}:fixed"), json!([])))["data"]["content"].as_str().unwrap().contains("Only Rove's admins"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn runs_are_handed_over_with_where_to_answer_and_each_account_has_its_own_allowance() {
+        let (r, dir) = reports();
+        let key = bot_key();
+        with_bot(&r, &key, &[]);
+        let ana = from("323456789012345678", "Ana");
+        let run = |who: &Value, options: Value| {
+            let mut i = command(who, "run", options);
+            i["application_id"] = json!("223456789012345678");
+            i["token"] = json!("aW50ZXJhY3Rpb24.token-1_2");
+            i
+        };
+        // No code: a box to type in. With code: handed over, private unless shared.
+        let form = call(&r, &key, run(&ana, json!([])));
+        assert_eq!((form["type"].as_u64(), form["data"]["custom_id"].as_str()), (Some(9), Some("run:new:0")));
+        let private = call(&r, &key, run(&ana, json!([{"name": "code", "value": " print(1) "}])));
+        assert_eq!(private, json!({"run": "print(1)", "share": false, "update": false, "ack": {"type": 5, "data": {"flags": 64}}}));
+        let shared = call(&r, &key, run(&ana, json!([{"name": "code", "value": "print(2)"}, {"name": "share", "value": true}])));
+        assert_eq!(shared["ack"], json!({"type": 5, "data": {"flags": 0}}));
+        // A token that isn't one never becomes part of an address.
+        let mut odd = run(&ana, json!([{"name": "code", "value": "print(3)"}]));
+        odd["token"] = json!("../../users/@me");
+        assert!(call(&r, &key, odd)["data"]["content"].as_str().unwrap().contains("Try again"));
+        // The result message offers the code back for another go, and the form takes it.
+        let done = bot::run_card(
+            &bot::Run { code: "print(1)\nerror('x')".into(), share: false, update: false, app_id: "1".into(), token: "t".into() },
+            &[("print".into(), "1 ``` @everyone".into()), ("error".into(), "runtime error: persistent-source:2: x\nstack traceback:\n\t...".into())],
+            None,
+            Duration::from_millis(420),
+        );
+        assert_eq!(done["embeds"][0]["description"], "```\n1 ''' @everyone\nerror: line 2: x\n```");
+        assert_eq!(done["allowed_mentions"], json!({"parse": []}));
+        let mut again = press(&ana, "run:edit:0", json!([]));
+        again["message"] = json!({"id": "1", "embeds": done["embeds"]});
+        let form = call(&r, &key, again);
+        assert_eq!(form["data"]["components"][0]["components"][0]["value"], "print(1)\nerror('x')");
+        let mut submit = self::form(&ana, "run:new:0", &[("code", "print(4)")], true);
+        submit["application_id"] = json!("223456789012345678");
+        submit["token"] = json!("tok");
+        assert_eq!(call(&r, &key, submit)["ack"], json!({"type": 6}), "run again redraws the same message");
+        // Eight runs per account per ten minutes; somebody else is not affected.
+        for _ in 0..5 {
+            call(&r, &key, run(&ana, json!([{"name": "code", "value": "print(5)"}])));
+        }
+        assert!(call(&r, &key, run(&ana, json!([{"name": "code", "value": "print(6)"}])))["data"]["content"].as_str().unwrap().contains("a lot of runs"));
+        assert_eq!(call(&r, &key, run(&from("423456789012345678", "Ben"), json!([{"name": "code", "value": "print(7)"}])))["run"], "print(7)");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -865,7 +865,119 @@ async fn discord_interactions(AxState(app): AxState<Arc<App>>, headers: HeaderMa
             }
             Json(reports::bot::status_reply(clients, app.cfg.max_clients)).into_response()
         }
+        Some(reports::bot::Outcome::Run(run)) => {
+            // Like the examples on the site: sandboxes for show never take the
+            // last slots, which are kept for people running real clients.
+            if app.total_clients() + BOT_RESERVED_SLOTS >= app.cfg.max_clients || BOT_WAITING.load(Ordering::Relaxed) >= 4 {
+                return Json(reports::bot::busy_reply()).into_response();
+            }
+            let ack = run.ack();
+            BOT_WAITING.fetch_add(1, Ordering::Relaxed);
+            tokio::spawn(async move {
+                let started = Instant::now();
+                let result = bot_run(&app, &run.code).await;
+                BOT_WAITING.fetch_sub(1, Ordering::Relaxed);
+                let message = match &result {
+                    Ok(lines) => reports::bot::run_card(&run, lines, None, started.elapsed()),
+                    Err(why) => reports::bot::run_card(&run, &[], Some(why), started.elapsed()),
+                };
+                reports::bot::run_finish(&run, &message).await;
+            });
+            Json(ack).into_response()
+        }
     }
+}
+
+const BOT_RESERVED_SLOTS: usize = 6;
+/// Runs asked for through the bot that have not finished.
+static BOT_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// One run at a time.
+static BOT_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The session the bot's sandboxes run in (made when first needed, and again
+/// after it was idle long enough to be closed).
+static BOT_SESSION: Mutex<Option<String>> = Mutex::new(None);
+
+fn bot_session(app: &Arc<App>) -> Res<Arc<Session>> {
+    let mut id = BOT_SESSION.lock().unwrap();
+    if let Some(session) = id.as_ref().and_then(|id| app.sessions.lock().unwrap().get(id).cloned()) {
+        return Ok(session);
+    }
+    // An address of its own, so the bot never counts against a visitor's network.
+    let (session, _) = app.create_session("fd00::b07".parse().unwrap(), None, None)?;
+    *id = Some(session.id.clone());
+    Ok(session)
+}
+
+/// Runs `code` in a sandbox client started for it and stopped afterwards:
+/// nothing one person runs is left for the next. Returns what it printed,
+/// `(level, text)`, from the first few seconds.
+async fn bot_run(app: &Arc<App>, code: &str) -> Result<Vec<(String, String)>, String> {
+    let _turn = BOT_TURN.lock().await;
+    let session = bot_session(app)?;
+    session.touch();
+    let sandboxes = |s: &Session| s.manager.views().into_iter().filter(|v| v.sandbox).collect::<Vec<_>>();
+    let tidy = |s: &Session| {
+        let ids: Vec<u32> = sandboxes(s).iter().map(|v| v.id).collect();
+        s.manager.stop(&ids);
+        s.manager.clear(&ids);
+    };
+    tidy(&session);
+    // A sandbox still stopping from the run before is not this run's.
+    let before: Vec<u32> = sandboxes(&session).iter().map(|v| v.id).collect();
+    let request = json!({
+        "accounts": [], "sandbox": 1, "target": {}, "server_mode": "any", "stagger_seconds": 0,
+        "options": {"lightweight": true, "physics": false, "lua_memory_mib": 64, "minutes": 2, "auto_rejoin": false, "endless": false},
+    });
+    dispatch(app, &session, "launch", json!({"request": request})).await?;
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let id = loop {
+        let list: Vec<_> = sandboxes(&session).into_iter().filter(|v| !before.contains(&v.id)).collect();
+        match list.iter().find(|v| v.status != "ended" && v.status != "error") {
+            Some(view) if view.luau_ready => break view.id,
+            Some(_) => {}
+            None => {
+                if let Some(failed) = list.iter().find(|v| v.status == "error") {
+                    let why = failed.end_reason.clone().unwrap_or_else(|| "The sandbox couldn't start.".into());
+                    tidy(&session);
+                    return Err(why);
+                }
+            }
+        }
+        if Instant::now() > deadline {
+            tidy(&session);
+            return Err("The sandbox didn't start in time. Try again.".into());
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    };
+    let mut seen = session.manager.logs(Some(id), 5000).last().map(|l| l.seq).unwrap_or(0);
+    session.manager.execute(&[id], code);
+    // Output is taken until it has been quiet for a second, for at most
+    // eight seconds; a script that prints nothing gets four.
+    let started = Instant::now();
+    let mut last = Instant::now();
+    let mut lines: Vec<(String, String)> = Vec::new();
+    loop {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for line in session.manager.logs(Some(id), 5000).into_iter().filter(|l| l.seq > seen).collect::<Vec<_>>() {
+            seen = line.seq;
+            if matches!(line.level.as_str(), "input" | "debug") {
+                continue;
+            }
+            last = Instant::now();
+            let entry = (line.level, line.text);
+            // An error is logged by the script and again by the client.
+            if lines.last() != Some(&entry) && lines.len() < 400 {
+                lines.push(entry);
+            }
+        }
+        let waited = started.elapsed();
+        let over = if lines.is_empty() { waited > Duration::from_secs(4) } else { last.elapsed() > Duration::from_secs(1) || waited > Duration::from_secs(8) };
+        if over {
+            break;
+        }
+    }
+    tidy(&session);
+    Ok(lines)
 }
 
 /// POST /api/reports/reply {id, text} (signed in): the owner answers a ticket.
