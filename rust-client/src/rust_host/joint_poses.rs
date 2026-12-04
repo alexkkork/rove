@@ -65,7 +65,23 @@ fn ack_edges(state: &Rc<RefCell<state::State>>, graph: &Graph, ids: &HashSet<Str
         }
     }
 }
+/// Roblox (checked on a server): C0, C1 and Transform writes on a destroyed
+/// joint succeed and read back; nothing is attached any more, so the value is
+/// just kept (Blox Fruits animates joints it has already destroyed).
+fn store_detached_joint(ctx: &WorldRef, id: &str, key: &str, value: Frame) -> mlua::Result<bool> {
+    {
+        let world = ctx.borrow();
+        if world.nodes.is_live(id) || !world.nodes.contains_key(id) {
+            return Ok(false);
+        }
+    }
+    world::set_engine_property(ctx, id, key, value.json(), None)?;
+    Ok(true)
+}
 fn offset(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, target: Frame) -> mlua::Result<()> {
+    if store_detached_joint(ctx, id, key, target)? {
+        return Ok(());
+    }
     live(ctx, id)?;
     if frame(ctx, id, key).is_ok_and(|old| old == target) {
         return Ok(());
@@ -93,6 +109,9 @@ fn offset(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, target: Frame) -> mlua
     world::pose_events(lua, ctx, changes)
 }
 fn target(lua: &Lua, ctx: &WorldRef, id: &str, target: Frame) -> mlua::Result<()> {
+    if store_detached_joint(ctx, id, "Transform", target)? {
+        return Ok(());
+    }
     live(ctx, id)?;
     let state = state(lua, ctx)?;
     if state.borrow().pending.len() >= LIMIT && !state.borrow().pending.contains(id) {
