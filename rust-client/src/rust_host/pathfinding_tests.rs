@@ -366,6 +366,54 @@ fn climbs_stairs_and_wedges_and_drops_down_safe_ledges() -> mlua::Result<()> {
     .exec()
 }
 
+/// Dropped Paths go away whatever the collector's timing: fewer than the old
+/// 128-Path threshold used to stay for good (a collection finishing mid-loop
+/// left 107 of 220 behind in the test below).
+#[test]
+fn dropped_paths_are_pruned_below_the_old_threshold() -> mlua::Result<()> {
+    let (lua, world, _sched) = setup();
+    lua.load(
+        r#"
+        local pfs = game:GetService("PathfindingService")
+        for _ = 1, 100 do
+            local tmp = pfs:CreatePath()
+            assert(tmp.Status == Enum.PathStatus.NoPath)
+        end
+        "#,
+    )
+    .exec()?;
+    lua.gc_collect()?;
+    lua.gc_collect()?;
+    lua.load(
+        r#"
+        kept = game:GetService("PathfindingService"):CreatePath()
+        "#,
+    )
+    .exec()?;
+    let path_nodes = world
+        .borrow()
+        .nodes
+        .ids()
+        .filter(|id| id.starts_with("__path_"))
+        .count();
+    assert!(
+        path_nodes <= 32,
+        "expected the 100 dropped Path nodes to be pruned, found {path_nodes}"
+    );
+    // A Path a script still holds is never pruned.
+    lua.gc_collect()?;
+    lua.load(
+        r#"
+        local pfs = game:GetService("PathfindingService")
+        for _ = 1, 100 do pfs:CreatePath() end
+        assert(kept.Status == Enum.PathStatus.NoPath)
+        assert(#kept:GetWaypoints() == 0)
+        "#,
+    )
+    .exec()?;
+    Ok(())
+}
+
 #[test]
 fn material_costs_and_unreferenced_path_pruning_stay_bounded() -> mlua::Result<()> {
     let (lua, world, _sched) = setup();

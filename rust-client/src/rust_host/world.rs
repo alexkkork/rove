@@ -3682,6 +3682,15 @@ pub fn cached_instance_ids(lua: &Lua, ctx: &WorldRef) -> mlua::Result<Vec<String
     Ok(ids)
 }
 
+/// Whether a script still holds a handle to `id`: the handle cache is weak, so
+/// an entry is a live handle. One lookup, where `cached_instance_ids` walks
+/// every handle of the world.
+pub fn has_cached_instance(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<bool> {
+    let cache = instance_cache_table(lua, ctx)?;
+    let value = cache.raw_get_existing_str::<Value>(id.as_bytes())?;
+    Ok(instance_belongs_to(&value, ctx))
+}
+
 pub fn instance_id(value: &Value) -> Option<String> {
     let Value::UserData(data) = value else {
         return None;
