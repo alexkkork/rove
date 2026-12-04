@@ -453,3 +453,70 @@ int rove_vm_setstack(lua_State* L) {
 }
 
 } // extern "C"
+
+namespace {
+struct ThreadScan {
+    std::vector<lua_State*> threads;
+};
+bool collect_threads(void* context, lua_Page*, GCObject* object) {
+    auto& scan = *static_cast<ThreadScan*>(context);
+    if (object->gch.tt == LUA_TTHREAD)
+        scan.threads.push_back(gco2th(object));
+    return false;
+}
+} // namespace
+
+extern "C" {
+// The `script` globals of every thread in this VM that is not finished:
+// executors list running scripts this way (a script whose main body returned
+// but which keeps a suspended coroutine still runs; one whose threads all
+// finished does not; sUNC getrunningscripts).
+int rove_vm_live_thread_scripts(lua_State* L) {
+    if (!lua_checkstack(L, 4)) {
+        luaL_error(L, "stack space unavailable");
+        return 0;
+    }
+    PrototypeSnapshotGuard guard(L);
+    ThreadScan scan;
+    luaM_visitgco(L, &scan, collect_threads);
+    lua_createtable(L, 0, 0);
+    const int out = lua_gettop(L);
+    int n = 0;
+    for (lua_State* co : scan.threads) {
+        if (co == L) continue;
+        const int status = lua_costatus(L, co);
+        if (status == LUA_COFIN || status == LUA_COERR) continue;
+        // A script's environment is on its functions, not the thread: use
+        // the innermost Luau function on the thread's call stack.
+        LuaTable* env = nullptr;
+        for (CallInfo* ci = co->ci; ci >= co->base_ci; --ci) {
+            if (ci->func >= co->stack && ci->func < co->top && ttisfunction(ci->func) && !clvalue(ci->func)->isC) {
+                env = clvalue(ci->func)->env;
+                break;
+            }
+        }
+        // A coroutine that was created but never resumed keeps its body
+        // function in a stack slot, with no call frame yet.
+        if (!env) {
+            for (StkId slot = co->stack; slot < co->top; ++slot) {
+                if (ttisfunction(slot) && !clvalue(slot)->isC) {
+                    env = clvalue(slot)->env;
+                    break;
+                }
+            }
+        }
+        if (!env) env = co->gt;
+        if (!env) continue;
+        sethvalue(L, L->top, env);
+        L->top++;
+        lua_rawgetfield(L, -1, "script");
+        if (lua_type(L, -1) == LUA_TUSERDATA) {
+            lua_rawseti(L, out, ++n);
+            lua_pop(L, 1);
+        } else {
+            lua_pop(L, 2);
+        }
+    }
+    return 1;
+}
+}

@@ -670,6 +670,18 @@ fn origin_through_ancestor(ctx: &WorldRef, lifecycle: &Lifecycle, id: &str) -> O
     None
 }
 
+fn has_actor_ancestor(world: &world::World, id: &str) -> bool {
+    let mut cursor = world.nodes.parent(id).flatten();
+    for _ in 0..512 {
+        let Some(current) = cursor else { return false };
+        if world.nodes.class_name(&current) == Some("Actor") {
+            return true;
+        }
+        cursor = world.nodes.parent(&current).flatten();
+    }
+    false
+}
+
 fn hex_encode_bytes(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -1722,11 +1734,19 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
                 .borrow()
                 .scripts
                 .iter()
-                .filter(|(_, e)| {
+                .filter(|(id, e)| {
                     e.active
-                        && e.thread.as_ref().is_some_and(|t| {
-                            t.status() != ThreadStatus::Finished
-                                && t.status() != ThreadStatus::Error
+                        && e.thread.as_ref().is_some_and(|t| match t.status() {
+                            ThreadStatus::Error => false,
+                            // A script whose main body returned still runs
+                            // (its connections live on) unless it sits in an
+                            // Actor (sUNC: "Wow?" in ReplicatedFirst is listed,
+                            // bleepbloop.suncinit in an Actor is not).
+                            ThreadStatus::Finished => weak_world.upgrade().is_some_and(|ctx| {
+                                let world = ctx.borrow();
+                                world.nodes.is_live(id.as_str()) && !has_actor_ancestor(&world, id)
+                            }),
+                            _ => true,
                         })
                 })
                 .map(|(id, _)| id.clone()),
@@ -1738,6 +1758,30 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
         let ctx = weak_world
             .upgrade()
             .ok_or_else(|| err("world has been released"))?;
+        // Any unfinished thread whose environment belongs to a script means
+        // that script still runs (a suspended coroutine it made counts).
+        let live: Table = unsafe {
+            unsafe extern "C-unwind" {
+                fn rove_vm_live_thread_scripts(state: *mut mlua::ffi::lua_State) -> std::ffi::c_int;
+            }
+            lua.exec_raw::<Table>((), |state| {
+                rove_vm_live_thread_scripts(state);
+            })?
+        };
+        for value in live.sequence_values::<Value>() {
+            let value = value?;
+            if !world::instance_belongs_to(&value, &ctx) {
+                continue;
+            }
+            if let Some(id) = world::instance_id(&value) {
+                let world = ctx.borrow();
+                if world.nodes.is_live(&id)
+                    && matches!(world.nodes.class_name(&id), Some("Script" | "LocalScript" | "ModuleScript"))
+                {
+                    ids.insert(id);
+                }
+            }
+        }
         ids.retain(|id| ctx.borrow().nodes.contains_key(id));
         let out = lua.create_table_with_capacity(ids.len(), 0)?;
         for (i, id) in ids.into_iter().enumerate() {
