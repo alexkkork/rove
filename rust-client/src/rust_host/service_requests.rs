@@ -132,9 +132,13 @@ fn request_text(
         let size = json_payload(ctx, &params, "Size")?
             .as_f64()
             .ok_or_else(|| mlua::Error::RuntimeError("Size is unavailable".into()))?;
-        let width = json_payload(ctx, &params, "Width")?
-            .as_f64()
-            .ok_or_else(|| mlua::Error::RuntimeError("Width is unavailable".into()))?;
+        // Roblox (checked): an infinite, NaN, negative or huge Width means no
+        // wrapping (`Width = math.huge` is the usual way to ask for one line).
+        let width = json_payload(ctx, &params, "Width")
+            .ok()
+            .and_then(|v| v.as_f64())
+            .filter(|w| w.is_finite() && (0.0..=32768.0).contains(w))
+            .unwrap_or(0.0);
         let rich = json_payload(ctx, &params, "RichText")?
             .as_bool()
             .ok_or_else(|| mlua::Error::RuntimeError("RichText is unavailable".into()))?;
@@ -708,6 +712,22 @@ fn chat_property(
     super::values::from_json(lua, &value).map(Some)
 }
 
+/// `TextChatService:DisplayBubble(partOrCharacter, message)`: shows a chat
+/// bubble over a part. Nothing draws bubbles here, so it only checks its
+/// arguments the way Roblox does (checked on a server) and returns nothing.
+fn display_bubble(_lua: &Lua, _ctx: &WorldRef, _id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    let mut args = args.into_iter();
+    match args.next() {
+        None | Some(Value::Nil) => return Err(mlua::Error::RuntimeError("partOrCharacter must be non-nil".into())),
+        Some(_) => {}
+    }
+    match args.next() {
+        None | Some(Value::Nil) => return Err(mlua::Error::RuntimeError("Argument 2 missing or nil".into())),
+        Some(_) => {}
+    }
+    Ok(MultiValue::new())
+}
+
 fn chat_loaded(_lua: &Lua, ctx: &WorldRef, id: &str, _args: MultiValue) -> mlua::Result<MultiValue> {
     if ctx.borrow().nodes.get(id).map(|n| n.class_name.as_str()) != Some("TextChatService") {
         return Err(mlua::Error::RuntimeError(
@@ -732,6 +752,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         world::register_keyed_getter(ctx, key, chat_property);
     }
     world::register_method(ctx, "TextChatService", "ChatIsLoaded", chat_loaded);
+    world::register_method(ctx, "TextChatService", "DisplayBubble", display_bubble);
     let _ = state(lua)?;
     world::register_getter(ctx, "GetFamilyInfoAsync", text_family_getter);
     world::register_getter(ctx, "GetTextBoundsAsync", text_bounds_getter);

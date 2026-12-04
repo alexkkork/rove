@@ -7533,15 +7533,17 @@ fn nonnegative_i64_arg(value: Option<&Value>, method: &str, label: &str) -> mlua
 }
 
 fn live_player_arg(ctx: &WorldRef, value: Option<&Value>, method: &str) -> mlua::Result<String> {
+    // Roblox's messages (checked on a server with PromptPurchase,
+    // PromptProductPurchase and PromptGamePassPurchase).
+    let not_player = || mlua::Error::RuntimeError(format!("MarketplaceService:{method}(): player should be of type Player."));
     let Some(val) = value else {
-        return Err(mlua::Error::RuntimeError(format!(
-            "{method} expects a Player Instance"
-        )));
+        return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()));
     };
+    if matches!(val, Value::Nil) {
+        return Err(not_player());
+    }
     let Some(pid) = world::instance_id(val) else {
-        return Err(mlua::Error::RuntimeError(format!(
-            "{method} expects a Player Instance"
-        )));
+        return Err(mlua::Error::RuntimeError("Unable to cast value to Object".into()));
     };
     if !world::instance_belongs_to(val, ctx) || !ctx.borrow().nodes.contains_key(&pid) {
         return Err(mlua::Error::RuntimeError(
@@ -7549,9 +7551,7 @@ fn live_player_arg(ctx: &WorldRef, value: Option<&Value>, method: &str) -> mlua:
         ));
     }
     if !world::is_a(ctx, &pid, "Player") || !ctx.borrow().nodes.is_live(&pid) {
-        return Err(mlua::Error::RuntimeError(format!(
-            "{method} expects a live Player Instance"
-        )));
+        return Err(not_player());
     }
     Ok(pid)
 }
