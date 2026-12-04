@@ -72,6 +72,8 @@ export const useDiscord = create<{
   enabled: boolean;
   /** Reports are only taken from signed-in people. */
   required: boolean;
+  /** The link that adds Rove's Discord bot, when the owner set one up. */
+  bot: string;
   loaded: boolean;
   token: string;
   user: DiscordUser | null;
@@ -85,6 +87,7 @@ export const useDiscord = create<{
 }>((set, get) => ({
   enabled: false,
   required: false,
+  bot: "",
   loaded: false,
   token: saved()?.token ?? "",
   user: saved()?.user ?? null,
@@ -94,8 +97,8 @@ export const useDiscord = create<{
     if (!force && Date.now() - loadedAt < 5 * 60_000) return;
     loadedAt = Date.now();
     try {
-      const config = await post<{ enabled: boolean; required: boolean }>("/api/discord/config", {});
-      set({ enabled: config.enabled, required: config.required, loaded: true });
+      const config = await post<{ enabled: boolean; required: boolean; bot?: string | null }>("/api/discord/config", {});
+      set({ enabled: config.enabled, required: config.required, bot: typeof config.bot === "string" && config.bot.startsWith("https://discord.com/") ? config.bot : "", loaded: true });
       const { token } = get();
       if (token) {
         try {

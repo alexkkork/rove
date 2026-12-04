@@ -822,6 +822,52 @@ async fn reports_settings_post(AxState(app): AxState<Arc<App>>, headers: HeaderM
     }
 }
 
+/// POST /api/reports/bot (signed in with the password): saves the bot's token
+/// and channel and sets the bot up at Discord. `{bot_token?, feed_channel?,
+/// again?, bot_clear?}`; the reply is the settings plus `notes`, things left
+/// to do by hand.
+async fn reports_bot(AxState(app): AxState<Arc<App>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !app.reports.token_ok(reports_token(&headers)) {
+        return fail(StatusCode::UNAUTHORIZED, "signed-out");
+    }
+    if !app.reports.password_token_ok(reports_token(&headers)) {
+        return fail(StatusCode::OK, "Sign in with the password to change these settings");
+    }
+    match app.reports.bot_save(&body, &public_base(&headers)).await {
+        Ok(notes) => {
+            let mut view = app.reports.settings_view(&discord_callback(&headers));
+            view["can_edit"] = json!(true);
+            view["notes"] = json!(notes);
+            ok(view)
+        }
+        Err(e) => fail(StatusCode::OK, e),
+    }
+}
+
+/// POST /api/discord/interactions: Discord calls this for every slash
+/// command, button and form of the bot. The body is checked against the
+/// application's public key before it is read; anything else gets 401.
+async fn discord_interactions(AxState(app): AxState<Arc<App>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
+    match app.reports.interaction(header("x-signature-ed25519"), header("x-signature-timestamp"), &body) {
+        None => (StatusCode::UNAUTHORIZED, "invalid request signature").into_response(),
+        Some(reports::bot::Outcome::Reply(value)) => Json(value).into_response(),
+        Some(reports::bot::Outcome::Status) => {
+            // The same numbers as /api/status: this copy's clients and, during
+            // a rolling deploy, the older copies' too.
+            let mut clients = app.total_clients();
+            for peer in app.cfg.peers.iter() {
+                if let Ok(r) = reqwest::Client::new().get(format!("{peer}/api/status?own=1")).timeout(Duration::from_millis(900)).send().await {
+                    if let Ok(v) = r.json::<Value>().await {
+                        clients += v["data"]["clients"].as_u64().unwrap_or(0) as usize;
+                    }
+                }
+            }
+            Json(reports::bot::status_reply(clients, app.cfg.max_clients)).into_response()
+        }
+    }
+}
+
 /// POST /api/reports/reply {id, text} (signed in): the owner answers a ticket.
 async fn reports_reply(AxState(app): AxState<Arc<App>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if !app.reports.token_ok(reports_token(&headers)) {
@@ -2153,6 +2199,18 @@ async fn main() {
         public_limit: PublicLimit::new(env_num("ROVE_ROBLOX_PUBLIC_RPM", 100)),
     });
 
+    // The bot's own messages (new reports to the admins' channel, replies to
+    // their senders). Does nothing until the owner has set a bot up.
+    let bot = app.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(15));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            bot.reports.bot_tick().await;
+        }
+    });
+
     let reaper = app.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(30));
@@ -2196,6 +2254,8 @@ async fn main() {
         .route("/api/discord/confirm", post(discord_confirm))
         .route("/api/discord/poll", post(discord_poll))
         .route("/api/discord/me", post(discord_me))
+        .route("/api/discord/interactions", post(discord_interactions))
+        .route("/api/reports/bot", post(reports_bot))
         .route("/api/tickets", post(tickets_get))
         .route("/api/ticket/message", post(ticket_message))
         .route("/api/ticket/priority", post(ticket_priority))

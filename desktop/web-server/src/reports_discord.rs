@@ -25,7 +25,7 @@ use super::*;
 use base64::Engine;
 
 /// Discord itself; a test points this at a stand-in.
-fn discord_base() -> String {
+pub(super) fn discord_base() -> String {
     std::env::var("ROVE_DISCORD_BASE").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "https://discord.com".to_owned())
 }
 
@@ -39,9 +39,23 @@ pub struct Settings {
     pub client_secret: String,
     pub admin_ids: Vec<String>,
     pub require_login: bool,
+    /// The bot (see reports_bot.rs): its token, and what Discord said about
+    /// the application when the token was saved.
+    pub bot_token: String,
+    pub bot_app_id: String,
+    pub bot_public_key: String,
+    pub bot_name: String,
+    /// The channel new reports are posted to, if any.
+    pub feed_channel: String,
+    /// Discord accepted this server as the bot's interactions address.
+    pub bot_endpoint_set: bool,
 }
 
 impl Settings {
+    pub fn bot_enabled(&self) -> bool {
+        !self.bot_token.is_empty() && !self.bot_app_id.is_empty() && self.bot_public_key.len() == 64
+    }
+
     pub fn enabled(&self) -> bool {
         !self.client_id.is_empty() && !self.client_secret.is_empty()
     }
@@ -70,7 +84,7 @@ fn unb64(text: &str) -> Option<Vec<u8>> {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(text).ok()
 }
 
-fn snowflake(text: &str) -> bool {
+pub(super) fn snowflake(text: &str) -> bool {
     (15..=22).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit())
 }
 
@@ -163,18 +177,25 @@ impl Reports {
 
     pub fn settings(&self) -> Settings {
         let Some(v) = read_json(&self.settings_path()) else { return Settings::default() };
+        let text = |key: &str| v[key].as_str().unwrap_or("").to_owned();
         Settings {
-            client_id: v["discord_client_id"].as_str().unwrap_or("").to_owned(),
-            client_secret: v["discord_client_secret"].as_str().unwrap_or("").to_owned(),
+            client_id: text("discord_client_id"),
+            client_secret: text("discord_client_secret"),
             admin_ids: v["admin_ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default(),
             require_login: v["require_login"].as_bool().unwrap_or(false),
+            bot_token: text("bot_token"),
+            bot_app_id: text("bot_app_id"),
+            bot_public_key: text("bot_public_key"),
+            bot_name: text("bot_name"),
+            feed_channel: text("feed_channel"),
+            bot_endpoint_set: v["bot_endpoint_set"].as_bool().unwrap_or(false),
         }
     }
 
     /// What anyone may know: whether Discord sign-in exists and is required.
     pub fn discord_config(&self) -> Value {
         let s = self.settings();
-        json!({"enabled": s.enabled(), "required": s.enabled() && s.require_login})
+        json!({"enabled": s.enabled(), "required": s.enabled() && s.require_login, "bot": s.bot_enabled().then(|| bot::invite_url(&s.bot_app_id))})
     }
 
     /// The owner's view of the settings. The secret is never sent back.
@@ -187,6 +208,7 @@ impl Reports {
             "require_login": s.require_login,
             "enabled": s.enabled(),
             "redirect_uri": callback,
+            "bot": bot::view(&s),
         })
     }
 
@@ -223,11 +245,22 @@ impl Reports {
         if let Some(require) = body["require_login"].as_bool() {
             s.require_login = require;
         }
+        self.settings_write(&s)
+    }
+
+    /// Writes the settings file whole, readable only by this service's user.
+    pub(super) fn settings_write(&self, s: &Settings) -> Result<(), String> {
         let value = json!({
             "discord_client_id": s.client_id,
             "discord_client_secret": s.client_secret,
             "admin_ids": s.admin_ids,
             "require_login": s.require_login,
+            "bot_token": s.bot_token,
+            "bot_app_id": s.bot_app_id,
+            "bot_public_key": s.bot_public_key,
+            "bot_name": s.bot_name,
+            "feed_channel": s.feed_channel,
+            "bot_endpoint_set": s.bot_endpoint_set,
         });
         let _guard = self.files.lock().unwrap();
         let tmp = self.dir.join("settings.json.tmp");

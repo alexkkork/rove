@@ -238,6 +238,13 @@ export function Report() {
                 {listError && <span className="faint" style={{ fontSize: 12 }}>Couldn't refresh just now: {listError}</span>}
               </div>
             )}
+            {discord.bot && (
+              <a className="bug-bot" href={discord.bot} target="_blank" rel="noreferrer">
+                <span className="bug-avatar anon"><Icon name="discord" size={18} /></span>
+                <span><b>Also on Discord</b>Add Rove's bot and type <code className="mono">/report</code>. It messages you when there's an answer.</span>
+                <Icon name="arrowUpRight" size={14} />
+              </a>
+            )}
           </motion.aside>
         </div>
       </div>
