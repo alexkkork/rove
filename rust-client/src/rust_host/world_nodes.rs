@@ -588,6 +588,15 @@ impl NodeMap {
         self.records.is_empty()
     }
     #[inline]
+    /// Class, name, parent and destroyed flag, read from the record without
+    /// building a temporary node.
+    pub fn header_fields(
+        &self,
+        id: &str,
+    ) -> Option<(&str, std::borrow::Cow<'_, str>, Option<std::borrow::Cow<'_, str>>, bool)> {
+        let entry = self.entry(id)?;
+        Some((entry.class_name(), entry.header_name(), entry.parent_str(), entry.destroyed()))
+    }
     pub(super) fn entry(&self, id: &str) -> Option<&NodeEntry> {
         self.records
             .find(self.hashes.hash_one(id), |entry| entry.id() == id)

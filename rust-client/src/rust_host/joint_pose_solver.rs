@@ -214,15 +214,14 @@ pub(super) fn fingerprint(
         }
     }
     for id in members.iter().chain(joint_ids.iter()) {
-        // Read without expanding an untouched received record into a cached copy.
-        let header = ctx
-            .borrow()
-            .nodes
-            .with_node(id, |n| {
-                (n.class_name.clone(), n.name.clone(), n.parent.clone(), n.destroyed)
-            })
-            .ok_or_else(|| err("joint input is missing"))?;
-        put(&mut out, &("node", id, &header))?;
+        // The header straight from the record: building a temporary node for
+        // an untouched received part copied all its property maps, for every
+        // joint and part of every animated rig, twice a frame (Actor and root).
+        {
+            let world = ctx.borrow();
+            let header = world.nodes.header_fields(id).ok_or_else(|| err("joint input is missing"))?;
+            put(&mut out, &("node", id, &header))?;
+        }
         let keys: &[&str] = if joint_lookup.contains(id.as_str()) {
             &[
                 "C0",

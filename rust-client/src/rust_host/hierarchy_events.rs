@@ -58,6 +58,11 @@ fn fire(
     event: &str,
     ids: &[Option<&str>],
 ) -> mlua::Result<()> {
+    // Most of these events have no listener: don't make Instance handles for
+    // arguments nothing will receive (every descendant times every ancestor).
+    if !signals::has_receivers(lua, ctx, source, event)? {
+        return Ok(());
+    }
     let mut args = MultiValue::new();
     for id in ids {
         args.push_back(match id {
