@@ -1328,11 +1328,39 @@ fn resolve_snapshot_parts(
             && view.parent(id) == Some(character.as_str())
     };
     let primary = received_reference(view.get_property(&character, "PrimaryPart"));
+    // humanoid.rootpart isn't replicated, and on r6 the primarypart is the head,
+    // whose owner reads as the server's. take the humanoidrootpart child first.
     let mut root = received_reference(view.get_property(&humanoid, "RootPart"))
-        .filter(|id| valid_root(id))
-        .or_else(|| primary.clone().filter(|id| valid_root(id)));
+        .filter(|id| valid_root(id));
+    let find_child = |root: &mut Option<String>, candidate_name: &str| {
+        if root.is_some() {
+            return;
+        }
+        if let Some(children) = character_children {
+            for id in children {
+                if valid_root(id) && received::name_is(view, id, candidate_name) {
+                    *root = Some(id.clone());
+                    break;
+                }
+            }
+        } else {
+            view.for_each_node(|node| {
+                if root.is_none()
+                    && view.parent(node.id()) == Some(character.as_str())
+                    && is_character_root_class(Some(node.class_name()), class_parents)
+                    && received::name_is(view, node.id(), candidate_name)
+                {
+                    *root = Some(node.id().to_owned());
+                }
+            });
+        }
+    };
+    find_child(&mut root, "HumanoidRootPart");
     if root.is_none() {
-        for candidate_name in ["HumanoidRootPart", "Torso", "UpperTorso"] {
+        root = primary.clone().filter(|id| valid_root(id));
+    }
+    if root.is_none() {
+        for candidate_name in ["Torso", "UpperTorso"] {
             if root.is_some() {
                 break;
             }
