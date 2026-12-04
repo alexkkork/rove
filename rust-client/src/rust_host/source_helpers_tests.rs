@@ -399,7 +399,7 @@ fn executor_closures_are_marked_while_engine_globals_stay_unmarked_and_isolated(
 
         local renv = getrenv()
         for _, forbidden in ipairs({
-            "getgenv", "getrenv", "loadstring", "readfile", "writefile",
+            "getgenv", "getrenv", "readfile", "writefile",
             "setclipboard", "toclipboard", "setrbxclipboard", "getclipboard",
             "base64encode", "base64_encode", "base64", "crypt",
             "lz4compress", "lz4decompress", "zstdcompress", "zstddecompress",
@@ -410,6 +410,8 @@ fn executor_closures_are_marked_while_engine_globals_stay_unmarked_and_isolated(
             assert(renv[forbidden] == nil, "leaked into getrenv: " .. forbidden)
         end
         assert(renv.print == print and renv.warn == warn and renv.tick == tick and renv.time == time)
+        -- Roblox's disabled loadstring, not the executor's.
+        assert(renv.loadstring ~= loadstring and select(2, pcall(renv.loadstring, "return 1")):find("not available"))
         return true
     "#,
         )

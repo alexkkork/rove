@@ -491,6 +491,35 @@ fn engine_environment(lua: &Lua) -> Result<Table> {
             shared.raw_set(key.clone(), value.clone())?;
         }
     }
+    // Globals a game script sees on Roblox that Rove's VM doesn't define
+    // (checked on a server; sUNC's getrenv test lists them by type).
+    let engine_extras: Table = lua
+        .load(
+            r#"
+            local out = {}
+            out.PluginManager = function() error("The current thread cannot call 'PluginManager' (lacking capability Plugin)", 2) end
+            out.Stats = stats
+            out.loadstring = function() error("loadstring() is not available", 2) end
+            local function constructor(text)
+                return { new = function()
+                    local p = newproxy(true)
+                    getmetatable(p).__tostring = function() return text end
+                    return p
+                end }
+            end
+            out.PluginDrag = constructor("Sender: MimeType: Data: MouseIcon: DragIcon: HotSpot:0, 0")
+            out.CellId = constructor("{false}, {0, 0, 0}")
+            return out
+            "#,
+        )
+        .set_name("=[C]")
+        .eval()?;
+    for pair in engine_extras.pairs::<Value, Value>() {
+        let (key, value) = pair?;
+        if engine.raw_get::<Value>(key.clone())?.is_nil() {
+            engine.raw_set(key, value)?;
+        }
+    }
     lua.set_named_registry_value("rove.engine_globals", engine.clone())?;
     lua.set_named_registry_value("rove.engine_shared", shared)?;
     // Roblox gives game scripts a shared `_G` table separate from the engine
@@ -1131,7 +1160,15 @@ fn eligible_in(
     if disabled {
         return (false, "disabled");
     }
+    // A LocalScript under an Actor in ReplicatedFirst starts in the client's
+    // main state, not an Actor state (the sUNC game checks this three ways:
+    // its _G writes land in getrenv()._G, its require shows in the main
+    // getloadedmodules, and it is no running actor script).
+    let replicated_first_local = class_kind == 1 && in_replicated_first(world, id);
     if let Some(actor_id) = actor_id {
+        if replicated_first_local {
+            return (false, "replicated_first_local_script");
+        }
         if class_kind != 1 && !run_context_client {
             return (false, "actor_class_or_runcontext");
         }
@@ -1157,7 +1194,7 @@ fn eligible_in(
         }
         return (false, "no_actor_ancestor");
     }
-    if memo.has_ancestor_class(world, id, "Actor") {
+    if !replicated_first_local && memo.has_ancestor_class(world, id, "Actor") {
         return (false, "actor_owned");
     }
     if class_kind == 2 {
@@ -1685,18 +1722,11 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
                 .borrow()
                 .scripts
                 .iter()
-                // A script whose main body finished still runs (its
-                // connections live on), as on Roblox: the sUNC game's "Wow?"
-                // returns after connecting handlers and must be listed. One
-                // that errored out or never ran is not.
-                .filter(|(id, e)| {
+                .filter(|(_, e)| {
                     e.active
-                        && e.thread.as_ref().is_some_and(|t| match t.status() {
-                            ThreadStatus::Error => false,
-                            ThreadStatus::Finished => weak_world
-                                .upgrade()
-                                .is_some_and(|ctx| ctx.borrow().nodes.is_live(id.as_str())),
-                            _ => true,
+                        && e.thread.as_ref().is_some_and(|t| {
+                            t.status() != ThreadStatus::Finished
+                                && t.status() != ThreadStatus::Error
                         })
                 })
                 .map(|(id, _)| id.clone()),
@@ -2018,10 +2048,22 @@ fn install_builtins(
 }
 
 fn prepare_templates(lua: &Lua, ctx: &WorldRef, state: &Rc<RefCell<Lifecycle>>) -> Result<()> {
-    if state.borrow().templates_ready
-        || state.borrow().actor_id.is_some()
-        || !state.borrow().initial_ready
-    {
+    if state.borrow().templates_ready || state.borrow().actor_id.is_some() {
+        return Ok(());
+    }
+    // PlayerScripts exists as soon as the LocalPlayer does on a real client,
+    // before ReplicatedFirst scripts run (they move things into it: the sUNC
+    // game's poopydoopy/bleepbloop scripts); its StarterPlayerScripts copies
+    // still arrive once the game has loaded.
+    if !state.borrow().initial_ready {
+        if let (Some(player), _) = local_player_and_character(ctx) {
+            let has = world::children(ctx, &player)
+                .into_iter()
+                .any(|id| ctx.borrow().nodes.get(&id).is_some_and(|n| n.class_name == "PlayerScripts"));
+            if !has {
+                world::create_internal_node(lua, ctx, "PlayerScripts", Some(&player), Map::new())?;
+            }
+        }
         return Ok(());
     }
     let (player, character) = local_player_and_character(ctx);
@@ -2179,9 +2221,7 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
             guard.initial_ready = ready;
         }
     }
-    if state.borrow().initial_ready {
-        prepare_templates(lua, ctx, &state)?;
-    }
+    prepare_templates(lua, ctx, &state)?;
     {
         let world = ctx.borrow();
         let mut guard = state.borrow_mut();

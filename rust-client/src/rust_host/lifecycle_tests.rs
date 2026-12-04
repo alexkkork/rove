@@ -230,7 +230,7 @@ fn executor_and_engine_environments_are_distinct_and_script_scopes_are_clean() {
                 shared.from_first = 'engine shared table'
                 return {
                     script = script,
-                    has_executor = getgenv ~= nil or loadstring ~= nil or request ~= nil,
+                    has_executor = getgenv ~= nil or pcall(loadstring, 'return 1') or request ~= nil,
                     marker = __environmentProbeMarker,
                     engine_debug = debug.getinfo == nil and type(debug.info) == 'function',
                     shared = shared,
@@ -252,7 +252,10 @@ fn executor_and_engine_environments_are_distinct_and_script_scopes_are_clean() {
         assert(executor ~= engine and executor._G == executor)
         assert(engine._G == getrenv()._G and engine._G ~= engine and engine._G ~= executor._G)
         assert(_G == executor)
-        assert(engine.getgenv == nil and engine.getrenv == nil and engine.loadstring == nil)
+        assert(engine.getgenv == nil and engine.getrenv == nil)
+        -- Game scripts get Roblox's own loadstring, which is never enabled on a
+        -- client; it is not the executor's.
+        assert(engine.loadstring ~= loadstring and not pcall(engine.loadstring, 'return 1'))
         assert(engine.request == nil and engine.debug.getinfo == nil)
         assert(type(engine.debug.info) == 'function' and engine.debug.traceback == debug.traceback)
         assert(engine.shared == shared and engine.task == task and engine.require == require)
