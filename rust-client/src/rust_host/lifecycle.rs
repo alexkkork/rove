@@ -592,7 +592,13 @@ fn source_item(lifecycle: &Lifecycle, ctx: &WorldRef, id: &str) -> Result<Json> 
             .or_else(|| lifecycle.builtin_sources.get(&current).map(|a| a.as_ref()).filter(|item| has_script_code(item)).cloned())
             // An origin whose code came as its own received Source/bytecode
             // (Blox Fruits' StarterPlayerScripts modules): a clone runs it too.
-            .or_else(|| node_source(&current).filter(has_script_code))
+            // (Only when the catalog has no entry for it: an entry without
+            // code means the text must stay hidden.)
+            .or_else(|| {
+                let network = ctx.borrow().nodes.get(&current).and_then(|n| n.projected.as_ref().map(|p| p.id().to_owned()));
+                let catalogued = catalog.get(&current).is_some() || network.is_some_and(|key| catalog.get(&key).is_some());
+                if catalogued { None } else { node_source(&current).filter(has_script_code) }
+            })
         {
             return Ok(item);
         }

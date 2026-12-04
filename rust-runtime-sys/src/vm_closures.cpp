@@ -257,8 +257,14 @@ int hookfunction(lua_State* L) {
     }
     lua_pop(L, 1);
 
+    // A hook to a C function forwards to that function object itself, so a
+    // later hook of it carries through (sUNC: L -> C -> L chain through a
+    // hooked coroutine.wrap). Hooking a function to itself uses a copy.
+    // Only a C replacement is forwarded to live; a Lua replacement is copied
+    // (as executors do: sUNC's setup hangs if Lua hooks follow later hooks).
+    const bool self_hook = lua_rawequal(L, 1, 2) || !replacement->isC;
     if (target->isC) {
-        push_clone(L, 2);
+        if (self_hook) push_clone(L, 2); else lua_pushvalue(L, 2);
         const int route = lua_gettop(L);
         registry_table(L, kRoutes);
         lua_pushvalue(L, 1);
@@ -269,7 +275,7 @@ int hookfunction(lua_State* L) {
         target->c.cont = continuation;
         deoptimize_safe_environments(L);
     } else {
-        push_clone(L, 2);
+        if (self_hook) push_clone(L, 2); else lua_pushvalue(L, 2);
         target->l.p = forwarding_prototype(L, -1, target->l.p);
         lua_pop(L, 1);
         target->stacksize = target->l.p->maxstacksize;
