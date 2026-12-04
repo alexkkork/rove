@@ -10520,6 +10520,20 @@ fn fast_member(lua: &Lua, this: &InstanceHandle, raw_key: &mlua::LuaString) -> O
         if let Some(direct) = try_luau_property_from_stub(lua, &world, entry, key) {
             return Some(direct);
         }
+        // A part's Position from its CFrame, as get_property_from_node's
+        // alias step gives it when no Position value of its own comes first,
+        // without building the JSON in between.
+        if key == "Position" && !class_is_a(class, "Attachment") {
+            if let Some(node) = entry.full_node() {
+                if !node.local_overrides.contains_key("Position")
+                    && super::movement::received_joint_property(node, "Position").is_none()
+                {
+                    if let Some(Ok(p)) = super::movement::part_alias_position(node) {
+                        return Some(Ok(Value::Vector(mlua::Vector::new(p[0] as f32, p[1] as f32, p[2] as f32))));
+                    }
+                }
+            }
+        }
         // A part's CFrame set here is the first value get_property_from_node
         // answers for it (no session, Attachment or Character rule applies):
         // decode it in place instead of copying the JSON first.

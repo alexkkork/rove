@@ -54,6 +54,29 @@ pub(crate) fn alias(node: &world::Node, key: &str) -> Option<mlua::Result<Json>>
         Err(e) => Err(e),
     })
 }
+/// `alias(node, "Position")` as numbers, without building JSON: None where
+/// `alias` answers None, Some(Err) where it errs.
+pub(crate) fn position(node: &world::Node) -> Option<mlua::Result<[f64; 3]>> {
+    if !world::class_chain(&node.class_name).iter().any(|c| c == "BasePart") {
+        return None;
+    }
+    let cf = raw(node, "CFrame")?;
+    if raw(node, "Position").is_some() && revision(node, "Position") > revision(node, "CFrame") {
+        return None;
+    }
+    let p = cf.as_ref().get("$cframe").and_then(|c| c.get("position")).and_then(Json::as_array);
+    Some(Ok(match p {
+        Some(v) if v.len() == 3 => {
+            let n = |i: usize| v[i].as_f64().filter(|x| x.is_finite());
+            match (n(0), n(1), n(2)) {
+                (Some(x), Some(y), Some(z)) => [x, y, z],
+                _ => [0., 0., 0.],
+            }
+        }
+        // `alias` answers the origin when the frame has no usable position.
+        _ => [0., 0., 0.],
+    }))
+}
 /// Use the same projection for reads and per-action notifications.
 pub(crate) fn from_frame(cf: &Json, key: &str) -> mlua::Result<Json> {
     if key == "Position" {
