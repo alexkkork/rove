@@ -87,6 +87,69 @@ fn http_await_uses_local_worker_and_preserves_binary_body() {
     server.join().unwrap();
 }
 
+/// A request made inside a coroutine the script resumed itself: the resumer
+/// gets control back with no values (as when Roblox suspends a coroutine in
+/// a yielding call), and the coroutine continues with the response.
+#[test]
+fn http_await_inside_a_script_resumed_coroutine_suspends_it_and_continues() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/test", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for body in ["one", "two"] {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut input = Vec::new();
+            while !input.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                input.push(byte[0]);
+                assert!(input.len() < 16_384);
+            }
+            stream
+                .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n{body}").as_bytes())
+                .unwrap();
+        }
+    });
+    let (lua, _world, scheduler) = fixture();
+    let function = lua
+        .load(
+            r#"local url = ...
+            local seen = {}
+            local wrapped = table.pack(coroutine.wrap(function()
+                local ok, response = pcall(request, {Url = url})
+                seen.wrap = ok and response.Body or response
+            end)())
+            while seen.wrap == nil do task.wait() end
+            local thread = coroutine.create(function()
+                seen.resume = request({Url = url}).Body
+                return "finished"
+            end)
+            local resumed = table.pack(coroutine.resume(thread))
+            local status = coroutine.status(thread)
+            while seen.resume == nil do task.wait() end
+            return wrapped.n, seen.wrap, resumed.n, resumed[1], status, seen.resume, coroutine.status(thread)"#,
+        )
+        .into_function()
+        .unwrap();
+    let task = scheduler::enqueue_with_policy(
+        &lua,
+        function,
+        MultiValue::from_vec(vec![mlua::Value::String(lua.create_string(url).unwrap())]),
+        scheduler::TaskPolicy::default(),
+    )
+    .unwrap();
+    let result = drive(&lua, &scheduler, &task);
+    let text = |index: usize| result[index].as_string().map(|s| s.to_string_lossy()).unwrap_or_default();
+    assert_eq!(result[0].as_i64(), Some(0), "wrap returned values");
+    assert_eq!(text(1), "one");
+    assert_eq!((result[2].as_i64(), result[3].as_boolean()), (Some(1), Some(true)), "resume returned values");
+    assert_eq!(text(4), "suspended");
+    assert_eq!(text(5), "two");
+    assert_eq!(text(6), "dead");
+    host::close(&lua);
+    server.join().unwrap();
+}
+
 #[test]
 fn websocket_delivers_buffered_frames_and_binary_echo_then_closes() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
