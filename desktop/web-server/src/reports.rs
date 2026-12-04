@@ -242,8 +242,9 @@ impl Reports {
         if text.is_empty() && errors.as_array().is_none_or(|e| e.is_empty()) {
             return Err("Write what went wrong".into());
         }
-        // Reports are read by people: a sign-in cookie must never be stored in one.
-        if text.contains("_|WARNING:-DO-NOT-SHARE-THIS") {
+        // Reports are read by people: a sign-in cookie must never be stored in
+        // one, in its text or in anything attached (computer details, errors).
+        if text.contains("_|WARNING:-DO-NOT-SHARE-THIS") || body.to_string().contains("_|WARNING:-DO-NOT-SHARE-THIS") {
             return Err("That report has a Roblox sign-in cookie in it. Take it out and send again: anyone who has it can use your account.".into());
         }
         if !owner {
@@ -674,6 +675,22 @@ mod tests {
         assert_eq!(row(&r.list(), "100-aaaaaaaa")["trust"], "owner");
         // No key was ever given for it, so nobody can open it as a ticket.
         assert_eq!(r.tickets(ip(), &json!([{"id": "101-bbbbbbbb", "key": "0".repeat(32)}]), "").unwrap()[0]["gone"], true);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_cookie_is_refused_wherever_it_is_in_a_report() {
+        let (r, dir) = reports();
+        let cookie = "_|WARNING:-DO-NOT-SHARE-THIS.--Sharing-this-will-allow-someone-to-log-in-as-you|_ABC";
+        for body in [
+            json!({"text": format!("help {cookie}")}),
+            json!({"text": "it crashed", "context": {"diagnostics": {"crashes": [{"text": cookie}]}}}),
+            json!({"text": "it crashed", "errors": [cookie]}),
+        ] {
+            assert!(r.submit(ip(), false, &body).unwrap_err().contains("cookie"));
+        }
+        assert_eq!(r.list().as_array().unwrap().len(), 0);
+        assert!(r.submit(ip(), false, &json!({"text": "it crashed", "context": {"diagnostics": {"os": "macOS 15.1"}}})).is_ok());
         let _ = std::fs::remove_dir_all(dir);
     }
 

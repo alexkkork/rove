@@ -5,6 +5,7 @@ import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
 import { Segmented } from "../components/Controls";
 import { Cursor } from "../components/Cursor";
+import { DiagnosticsCard, draftFromDiagnostics, trimForReport, type Diagnostics } from "../components/Diagnostics";
 import { Icon } from "../components/Icon";
 import { TicketCard } from "../components/ReportDialog";
 import { Toasts } from "../components/Toasts";
@@ -86,6 +87,15 @@ export function Report() {
   const [sent, setSent] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [fresh, setFresh] = useState<string[]>([]);
+  const [diag, setDiag] = useState<Diagnostics | null>(null);
+  const loadDiag = (d: Diagnostics) => {
+    setDiag(d);
+    const draft = draftFromDiagnostics(d);
+    if (draft.kind) setKind(draft.kind);
+    if (draft.urgent && priority === "low") setPriority("medium");
+    if (!text.trim()) setText(draft.text);
+    setTimeout(() => { const el = box.current; if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } }, 50);
+  };
   const box = useRef<HTMLTextAreaElement>(null);
   const about = KINDS.find((k) => k.value === kind)!;
 
@@ -112,8 +122,8 @@ export function Report() {
     setSending(true); setError("");
     try {
       const head = `[${about.label}${about.game && game.trim() ? ` · ${game.trim()}` : ""}]`;
-      const id = await sendReport(`${head} ${text.trim()}`, [], { ...buildReportContext(), from: "report page", kind, game: about.game ? game.trim() : "" }, priority);
-      setSent(id); setExpanded(id); setText(""); setGame(""); setPriority("low");
+      const id = await sendReport(`${head} ${text.trim()}`, [], { ...buildReportContext(), from: "report page", kind, game: about.game ? game.trim() : "", ...(diag ? { diagnostics: trimForReport(diag) } : {}) }, priority);
+      setSent(id); setExpanded(id); setText(""); setGame(""); setPriority("low"); setDiag(null);
       void refresh();
     } catch (e) {
       setError(String((e as Error).message ?? e));
@@ -154,6 +164,7 @@ export function Report() {
                 </motion.div>
               ) : (
                 <motion.div key="form" className="bug-form" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
+                  <motion.div {...rise(2)}><DiagnosticsCard value={diag} onLoad={loadDiag} onClear={() => setDiag(null)} /></motion.div>
                   <motion.div className="bug-field" {...rise(2)}>
                     <span className="bug-step">1</span>
                     <div>
@@ -200,7 +211,7 @@ export function Report() {
                   <motion.div {...rise(5)}><DiscordChoice /></motion.div>
 
                   <motion.div className="bug-send" {...rise(6)}>
-                    <span className="faint">Sent with it: your browser and screen size{discord.user ? ", your Discord name" : ""}. Nothing else.</span>
+                    <span className="faint">Sent with it: your browser and screen size{diag ? ", your computer's details" : ""}{discord.user ? ", your Discord name" : ""}. Nothing else.</span>
                     <button className="btn primary lg" disabled={!ready || sending} onClick={() => void send()}
                       title={mustSignIn ? "Sign in with Discord first" : text.trim().length < 10 ? "Write a little more first" : undefined}>
                       <Icon name="upload" size={15} /> {sending ? "sending…" : "send report"}

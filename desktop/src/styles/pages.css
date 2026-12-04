@@ -564,3 +564,30 @@ button.px-friend:hover:not(:disabled) { background: var(--bg-3); }
 .bug-bot code { color: var(--text); }
 .rp-set-lead { margin: 0; font-size: 13px; line-height: 1.55; color: var(--muted); }
 .rp-set-lead b { color: var(--text); }
+
+/* ---------- report page: "let Rove fill this in" ---------- */
+.dg-card { display: grid; gap: 12px; padding: 14px; border: 1px dashed var(--line-strong); border-radius: 14px; background: color-mix(in srgb, var(--bg-2) 70%, transparent); transition: border-color .18s, background .18s; }
+.dg-card.drag { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--bg-2)); }
+.dg-card.dg-loaded { border-style: solid; border-color: color-mix(in srgb, var(--green) 45%, var(--line)); grid-template-columns: 36px minmax(0, 1fr) auto; align-items: center; }
+.dg-head { display: grid; grid-template-columns: 36px minmax(0, 1fr) auto; gap: 12px; align-items: center; }
+.dg-head > div, .dg-sum { display: grid; gap: 2px; min-width: 0; }
+.dg-head b, .dg-sum b { font-size: 13.5px; font-weight: 600; }
+.dg-head span { font-size: 12.5px; color: var(--muted); line-height: 1.45; }
+.dg-mark { width: 36px; height: 36px; border-radius: 11px; display: grid; place-items: center; background: var(--bg-3); color: var(--accent); border: 1px solid var(--line-2); }
+.dg-mark.ok { background: var(--green); color: var(--ink); border-color: transparent; }
+.dg-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.dg-chips span { font-size: 11.5px; padding: 2px 8px; border-radius: 6px; background: var(--bg-3); color: var(--muted); border: 1px solid var(--line-2); }
+.dg-chips span.warn { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 40%, var(--line)); }
+.dg-body { overflow: hidden; display: grid; gap: 12px; }
+.dg-os { display: inline-flex; gap: 4px; padding: 3px; border-radius: 10px; background: var(--bg-3); border: 1px solid var(--line-2); justify-self: start; }
+.dg-os button { height: 28px; padding: 0 12px; border-radius: 7px; font-size: 12.5px; color: var(--muted); }
+.dg-os button.on { background: var(--bg-2); color: var(--text); box-shadow: 0 0 0 1px var(--line-strong); }
+.dg-steps { margin: 0; padding-left: 20px; display: grid; gap: 10px; font-size: 13px; color: var(--muted); line-height: 1.5; }
+.dg-steps li::marker { color: var(--faint); font-family: var(--mono); font-size: 12px; }
+.dg-cmd { display: flex; align-items: center; gap: 8px; margin-top: 7px; padding: 6px 6px 6px 12px; border-radius: 10px; background: #08080e; border: 1px solid var(--line-2); }
+.dg-cmd code { flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; color: var(--text); font-size: 13px; user-select: all; scrollbar-width: none; }
+.dg-link { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; font-size: inherit; }
+.dg-fine { margin: 0; font-size: 12px; color: var(--faint); line-height: 1.5; }
+.dg-fine a { color: var(--muted); }
+.dg-drop { display: flex; align-items: center; justify-content: center; gap: 8px; height: 44px; border-radius: 10px; border: 1px solid var(--line-2); background: var(--bg-2); color: var(--muted); font-size: 13px; transition: color .18s, border-color .18s; }
+.dg-drop:hover { color: var(--text); border-color: var(--line-strong); }
