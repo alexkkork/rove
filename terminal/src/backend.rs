@@ -406,10 +406,22 @@ fn sandbox(options: &Options, control: &DashboardControl) -> Result<Value, Strin
     control.update(json!({"phase":"sandbox","network_used":false}));
     control.emit(json!({"kind":"notice","message":"Local sandbox ready. Official Luau VM; fixture world; no Roblox connection."}));
     let start = Instant::now();
+    // Frames at Roblox's 60 Hz on a deadline, like a joined game's loop: a
+    // fixed sleep after each frame's work made the sandbox run at 48 fps idle
+    // and slower the more its scripts did.
+    let interval = Duration::from_micros(16_667);
+    let mut next = Instant::now();
     while !control.leave_requested() && start.elapsed().as_secs() < options.seconds {
         pump.poll(&mut runtime, true)?;
         runtime.poll()?;
-        thread::sleep(Duration::from_millis(20));
+        next += interval;
+        let now = Instant::now();
+        if next > now {
+            thread::sleep(next - now);
+        } else {
+            // More than a frame behind: restart rather than burst.
+            next = now;
+        }
     }
     pump.poll(&mut runtime, false)?;
     Ok(

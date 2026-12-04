@@ -863,6 +863,17 @@ impl NodeMap {
             .find_mut(self.hashes.hash_one(id), |entry| entry.id() == id)
             .map(|entry| Rc::make_mut(entry).data_mut())
     }
+    /// `data_mut` for a pose write (CFrame, C0/C1, Transform and the like),
+    /// which changes neither the hierarchy, the class nor the lifecycle: only
+    /// the change logs move. The child index, children and class caches stay
+    /// valid; marking them for every animated joint every frame was a tenth of
+    /// an animated game's frame.
+    pub fn pose_data_mut(&mut self, id: &str) -> Option<&mut super::NodeData> {
+        self.bump_epoch_for(id);
+        self.records
+            .find_mut(self.hashes.hash_one(id), |entry| entry.id() == id)
+            .map(|entry| Rc::make_mut(entry).data_mut())
+    }
     /// True when the node has local state (a full wrapper or a write
     /// overlay). Unlike `peek`, this never expands an overlay.
     pub fn is_materialized(&self, id: &str) -> bool {

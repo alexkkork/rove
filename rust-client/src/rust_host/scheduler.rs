@@ -2451,6 +2451,21 @@ fn step_with_limits_for(
                     "local Luau task exceeded its execution budget"
                 }
                 .to_owned();
+                // Name the script whose thread it was: a bare timeout gives
+                // no way to tell which game script is too slow.
+                let message = match state
+                    .tasks
+                    .get(&key)
+                    .and_then(|task| task.owner.strip_prefix("script:").map(str::to_owned))
+                    .and_then(|id| {
+                        let weak = lua.app_data_ref::<std::rc::Weak<std::cell::RefCell<super::world::World>>>()?;
+                        let ctx = weak.upgrade()?;
+                        let world = ctx.try_borrow().ok()?;
+                        super::world::instance_full_name(&world, &id).ok()
+                    }) {
+                    Some(script) => format!("{message} ({script})"),
+                    None => message,
+                };
                 state.record_error(message.clone());
                 state.set_diagnostic_state(key, TaskStateKind::Error);
                 state.publish_outcome(key, TaskOutcome::TimedOut(message.clone()));

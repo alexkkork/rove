@@ -294,9 +294,19 @@ pub(crate) fn apply_pose_command(
     }
     // A cheap bound settles the batch's own size unless it is near the limit.
     let room = max_bytes.saturating_sub(size.bytes);
-    let bounded = rows.iter().try_fold(2usize, |used, row| {
-        crate::json_bounds::upper_bound(row, room.checked_sub(used + 1)?).map(|n| used + n + 1)
+    // Cheaper still for a plain pose batch: every value was validated above
+    // (a CFrame is 12 finite numbers, at most 24 characters each), so a row
+    // is at most its id and key plus 1 KiB. Only the Actor command row,
+    // whose size is not bounded this way, needs the walk below.
+    let quick = (!actor).then(|| {
+        writes
+            .iter()
+            .flat_map(|w| w.fields.keys().map(move |k| w.id.len() + k.len() + 1024))
+            .fold(2usize, usize::saturating_add)
     });
+    let bounded = if quick.is_some_and(|q| q <= room) { quick } else { rows.iter().try_fold(2usize, |used, row| {
+        crate::json_bounds::upper_bound(row, room.checked_sub(used + 1)?).map(|n| used + n + 1)
+    }) };
     if bounded.is_none_or(|used| used > room) {
         serde_json::to_writer(&mut size, &rows)
             .map_err(|_| error("pose mutation byte limit exceeded"))?;
@@ -308,7 +318,7 @@ pub(crate) fn apply_pose_command(
             let revision = world.local_revision;
             // Pose fields never change a header field, so an untouched
             // received part keeps its shared record plus this data.
-            let data = world.nodes.data_mut(&write.id).unwrap();
+            let data = world.nodes.pose_data_mut(&write.id).unwrap();
             data.local_overrides.insert(key.clone(), value.clone());
             data.local_revision = revision;
         }
