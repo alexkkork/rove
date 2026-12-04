@@ -246,7 +246,9 @@ fn quoted(text: &str, max: usize) -> String {
     if text.is_empty() {
         return "> (nothing written)".to_owned();
     }
-    text.lines().map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n")
+    // Many short lines grow with the marks added here: keep the whole under
+    // what Discord takes for one field (1024).
+    clip(&text.lines().map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n"), max.max(200) + 300)
 }
 
 fn state_of(state: &Value) -> (&'static str, u32) {

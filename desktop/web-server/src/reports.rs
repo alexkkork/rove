@@ -985,6 +985,14 @@ mod tests {
         let raised = call(&r, &key, press(&ana, &format!("tk:pri:{id}"), json!(["high"])));
         assert_eq!(raised["data"]["embeds"][0]["fields"][1]["value"], "high");
         assert_eq!(row(&r.list(), &id)["trust"], "public", "raising it yourself is not the owner vouching");
+        // A message of nothing but line breaks still fits in one field.
+        let lines = "a\n".repeat(900);
+        call(&r, &key, form(&ana, &format!("tk:msg:{id}"), &[("text", lines.as_str())], true));
+        let card = call(&r, &key, press(&ana, &format!("tk:ref:{id}"), json!([])));
+        for field in card["data"]["embeds"][0]["fields"].as_array().unwrap() {
+            assert!(field["value"].as_str().unwrap().chars().count() <= 1024, "{field}");
+        }
+        assert!(card["data"]["embeds"][0]["description"].as_str().unwrap().chars().count() <= 4096);
         // Somebody else sees none of it and can change none of it.
         assert!(call(&r, &key, command(&ben, "tickets", json!([])))["data"]["embeds"][0]["description"].as_str().unwrap().contains("Nothing here yet"));
         for attempt in [press(&ben, "tk:open", json!([id])), press(&ben, &format!("tk:ref:{id}"), json!([])), press(&ben, &format!("tk:reply:{id}"), json!([])),
@@ -992,7 +1000,7 @@ mod tests {
             let reply = call(&r, &key, attempt);
             assert!(reply["data"]["content"].as_str().unwrap().contains("isn't here any more"), "{reply}");
         }
-        assert_eq!(row(&r.list(), &id)["thread"].as_array().unwrap().len(), 1);
+        assert_eq!(row(&r.list(), &id)["thread"].as_array().unwrap().len(), 2);
         assert_eq!(row(&r.list(), &id)["priority"], "high");
         // Each account has its own allowance: Ana using hers up doesn't stop Ben.
         for _ in 0..4 {
