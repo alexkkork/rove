@@ -5,6 +5,11 @@ use std::collections::{HashMap, HashSet};
 
 type V3 = [f64; 3];
 const CONTACT_EPS: f64 = 1e-8;
+/// Roblox (measured on a server): a block-shaped cast (Blockcast, or Shapecast
+/// with a block part) treats a part it starts within ~0.000347 studs of as
+/// initially touching and ignores it; 0.000345 is ignored, 0.00035 is hit,
+/// whatever the sizes or the direction. A sphere cast has no such margin.
+const BOX_CAST_START_TOUCH: f64 = 3.475e-4;
 const WORK_LIMIT: usize = 1_000_000;
 const MAX_SIDE: f64 = 512.0;
 const MAX_SWEEP: f64 = 1024.0;
@@ -740,7 +745,9 @@ fn sweep(
     }
     // Ignore the whole initially intersecting part, including later faces of
     // a concave mesh. Otherwise casting out of a hollow part reports its exit.
-    if overlap(a, b, motion.margin, work)? {
+    let sphere = (0..a.piece_count()).all(|i| sphere_core(a.piece(i)).is_some());
+    let start_touch = if sphere { 0. } else { BOX_CAST_START_TOUCH };
+    if overlap(a, b, motion.margin + start_touch, work)? {
         return Ok(None);
     }
     let mut best: Option<ConvexHit> = None;

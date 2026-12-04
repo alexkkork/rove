@@ -406,6 +406,11 @@ fn mesh_world_points(ctx: &WorldRef, id: &str, vertices: &[Json]) -> mlua::Resul
     }
     Ok(points)
 }
+/// Rays from inside a closed collision mesh skip its exit faces, like the
+/// primitive `leaves_part` rule: Roblox reports only surfaces a ray enters.
+/// Entry/exit is decided by odd/even shell parity, so it does not depend on
+/// triangle winding. Open meshes are surfaces and stay double-sided. Terrain
+/// passes `front_faces_only = false` and keeps its previous behaviour.
 fn ray_mesh(
     ctx: &WorldRef,
     id: &str,
@@ -413,6 +418,7 @@ fn ray_mesh(
     o: [f64; 3],
     d: [f64; 3],
     limit: f64,
+    front_faces_only: bool,
     work: &mut usize,
 ) -> mlua::Result<Option<(f64, [f64; 3])>> {
     let vertices = data
@@ -430,7 +436,7 @@ fn ray_mesh(
         return Err(err("ray query geometry work limit exceeded"));
     }
     let points = mesh_world_points(ctx, id, vertices)?;
-    let mut best = None;
+    let mut tris = Vec::with_capacity(triangles.len());
     for triangle in triangles {
         let a = triangle
             .as_array()
@@ -463,18 +469,93 @@ fn ray_mesh(
         if !area.is_finite() || area <= 1e-12 {
             return Err(err("ray query decoded mesh has a degenerate triangle"));
         }
-        if let Some(hit) = ray_triangle(
-            o,
-            d,
-            points[idx[0]],
-            points[idx[1]],
-            points[idx[2]],
-            best.map(|h: (f64, [f64; 3])| h.0).unwrap_or(limit),
-        ) {
-            best = Some(hit)
+        tris.push([points[idx[0]], points[idx[1]], points[idx[2]]]);
+    }
+    let nearest = |tris: &[[[f64; 3]; 3]]| {
+        let mut best = None;
+        for t in tris {
+            if let Some(hit) = ray_triangle(
+                o,
+                d,
+                t[0],
+                t[1],
+                t[2],
+                best.map(|h: (f64, [f64; 3])| h.0).unwrap_or(limit),
+            ) {
+                best = Some(hit)
+            }
+        }
+        best
+    };
+    if !front_faces_only || !mesh_is_closed(&tris) {
+        return Ok(nearest(&tris));
+    }
+    // Every crossing along the whole ray, nearest first; an edge or vertex
+    // shared by several triangles counts once.
+    let mut hits: Vec<(f64, [f64; 3])> = tris
+        .iter()
+        .filter_map(|t| ray_triangle(o, d, t[0], t[1], t[2], f64::MAX))
+        .collect();
+    if !hits.iter().any(|h| h.0 <= limit) {
+        return Ok(None);
+    }
+    hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+    hits.dedup_by(|a, b| (a.0 - b.0).abs() <= 1e-9 * a.0.abs().max(b.0.abs()).max(1.));
+    let d_len = d[0].hypot(d[1]).hypot(d[2]);
+    let at = |t: f64| [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
+    // Is the stretch just after the first crossing inside the solid? Probe it
+    // directly rather than trusting the ray's own parity, which a grazed
+    // silhouette edge can miscount.
+    let inside_after_first = if hits.len() >= 2 {
+        mesh_contains(&tris, at((hits[0].0 + hits[1].0) * 0.5), work)?
+    } else if hits[0].0 * d_len > 1e-7 {
+        !mesh_contains(&tris, o, work)?
+    } else {
+        false // Starts on the surface and leaves through it.
+    };
+    for (k, hit) in hits.into_iter().enumerate() {
+        if hit.0 > limit {
+            break;
+        }
+        if inside_after_first == (k % 2 == 0) {
+            return Ok(Some(hit));
         }
     }
-    Ok(best)
+    Ok(None)
+}
+/// Every edge shared by exactly two triangles (by vertex position), the same
+/// closed-manifold rule the part queries use for containment.
+fn mesh_is_closed(tris: &[[[f64; 3]; 3]]) -> bool {
+    let key = |v: [f64; 3]| v.map(|x| if x == 0. { 0 } else { x.to_bits() });
+    let mut edges: std::collections::HashMap<([u64; 3], [u64; 3]), usize> =
+        std::collections::HashMap::with_capacity(tris.len() * 3 / 2);
+    for t in tris {
+        for i in 0..3 {
+            let a = key(t[i]);
+            let b = key(t[(i + 1) % 3]);
+            *edges.entry(if a < b { (a, b) } else { (b, a) }).or_default() += 1;
+        }
+    }
+    edges.values().all(|n| *n == 2)
+}
+/// Odd/even containment along three skewed axes, majority vote (as in
+/// geometry_part_queries), so an axis that grazes an edge is outvoted.
+fn mesh_contains(tris: &[[[f64; 3]; 3]], p: [f64; 3], work: &mut usize) -> mlua::Result<bool> {
+    *work = (*work).saturating_add(tris.len() * 3);
+    if *work > 1_000_000 {
+        return Err(err("ray query geometry work limit exceeded"));
+    }
+    let mut inside = 0;
+    for axis in [[1., 0.371, 0.529], [0.193, 1., 0.617], [0.419, 0.283, 1.]] {
+        let mut hits: Vec<f64> = tris
+            .iter()
+            .filter_map(|t| ray_triangle(p, axis, t[0], t[1], t[2], f64::MAX).map(|h| h.0))
+            .collect();
+        hits.sort_by(f64::total_cmp);
+        hits.dedup_by(|a, b| (*a - *b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.));
+        inside += usize::from(hits.len() % 2 == 1);
+    }
+    Ok(inside >= 2)
 }
 #[cfg(test)]
 fn cast_voxels<M>(
@@ -586,6 +667,25 @@ fn ray_voxel_grid(
     }
     let frame = CFrameValue::new([0.; 3], IDENTITY_ROT);
     let half = [cell[0] * 0.5, cell[1] * 0.5, cell[2] * 0.5];
+    // 0 empty, 1 water (unless IgnoreWater), 2 solid; see terrain_ray_class.
+    let class_at = |c: [i64; 3]| -> u8 {
+        if (0..3).any(|k| c[k] < 0 || c[k] >= shape[k] as i64) {
+            return 0;
+        }
+        let i = c[0] as usize * shape[1] * shape[2] + c[1] as usize * shape[2] + c[2] as usize;
+        if occupancy[i].as_bool() != Some(true) {
+            return 0;
+        }
+        let mat = materials
+            .and_then(|a| a.get(i))
+            .or(common)
+            .and_then(|v| material_value(v).ok());
+        match mat {
+            Some(2048) if ignore_water => 0,
+            Some(2048) => 1,
+            _ => 2,
+        }
+    };
     let mut cur_limit = limit;
     let mut ray_aabb = WorldAabb::from_ray(o, d, cur_limit);
     let mut best: Option<(f64, [f64; 3], Json)> = None;
@@ -619,7 +719,18 @@ fn ray_voxel_grid(
         }
         let pose = CFrameValue::new(center, frame.rotation);
         if let Some((t, n)) = ray_box(o, d, &pose, half, cur_limit) {
-            if best.as_ref().is_none_or(|h| t < h.0) {
+            // Same rule as the sparse Terrain grid: skip the exit face of the
+            // cell the ray starts in and faces shared with an equal or denser cell.
+            let here = class_at([xyz[0] as i64, xyz[1] as i64, xyz[2] as i64]);
+            let from = [
+                xyz[0] as i64 + n[0].round() as i64,
+                xyz[1] as i64 + n[1].round() as i64,
+                xyz[2] as i64 + n[2].round() as i64,
+            ];
+            if dot3(n, d) < 0.
+                && class_at(from) < here
+                && best.as_ref().is_none_or(|h| t < h.0)
+            {
                 let material = match raw {
                     Some(raw) if raw.get("$enum").is_some() => raw.clone(),
                     Some(_) => json!({"$enum":{"type":"Material","value":mat.unwrap()}}),
@@ -786,6 +897,15 @@ fn ray_box(
         frame.rotation[6] * n[0] + frame.rotation[7] * n[1] + frame.rotation[8] * n[2],
     ];
     Some((t, world_n))
+}
+/// A part hit whose normal points along the ray is the far face of a part the
+/// ray started inside. Roblox (checked) skips the part a ray starts in, so
+/// workspace:Raycast must not report that exit face.
+fn leaves_part(local_normal: [f64; 3], local_direction: [f64; 3]) -> bool {
+    local_normal[0] * local_direction[0]
+        + local_normal[1] * local_direction[1]
+        + local_normal[2] * local_direction[2]
+        > 0.
 }
 fn ray_primitive(
     o: [f64; 3],
@@ -2422,6 +2542,9 @@ fn cast_ray_in_world(
                 else {
                     continue;
                 };
+                if leaves_part(local_normal, local_d) {
+                    continue;
+                }
                 if better(distance, id, &best) {
                     let normal = if pose.is_identity {
                         local_normal
@@ -2475,7 +2598,7 @@ fn cast_ray_in_world(
                                 work,
                             )?,
                             Some("triangle_mesh") => {
-                                ray_mesh(ctx, id, &data, origin, direction, snap_limit, work)?.map(
+                                ray_mesh(ctx, id, &data, origin, direction, snap_limit, false, work)?.map(
                                     |(t, n)| {
                                         (t, n, data.get("material").cloned().unwrap_or(Json::Null))
                                     },
@@ -2528,6 +2651,9 @@ fn cast_ray_in_world(
                         else {
                             continue;
                         };
+                        if leaves_part(local_normal, local_d) {
+                            continue;
+                        }
                         if better(distance, id, &best) {
                             let normal = [
                                 frame.rotation[0] * local_normal[0]
@@ -2549,7 +2675,7 @@ fn cast_ray_in_world(
                         continue;
                     };
                     let Some((distance, normal)) =
-                        ray_mesh(ctx, id, &data, origin, direction, cur_limit, work)?
+                        ray_mesh(ctx, id, &data, origin, direction, cur_limit, true, work)?
                     else {
                         continue;
                     };
@@ -2585,6 +2711,9 @@ fn cast_ray_in_world(
                 else {
                     continue;
                 };
+                if leaves_part(local_normal, local_d) {
+                    continue;
+                }
                 if better(distance, id, &best) {
                     let normal = [
                         frame.rotation[0] * local_normal[0]
@@ -3148,6 +3277,7 @@ struct CastSimplex {
     vertices: [CastVertex; 4],
     count: usize,
 }
+#[derive(Clone, Copy)]
 struct CastWitness {
     delta: [f64; 3],
     target: [f64; 3],
@@ -3286,7 +3416,6 @@ fn cast_distance<S: Fn([f64; 3]) -> CastVertex>(
         if best.as_ref().is_none_or(|b| closest.distance < b.distance) {
             best = Some(CastWitness { ..closest });
         }
-
         let normal = scale3(closest.delta, 1. / closest.distance);
         let next = support(scale3(normal, -1.));
         let gap = dot3(next.delta, normal);
@@ -5571,6 +5700,26 @@ pub(crate) mod terrain_voxels {
         Ok(false)
     }
 
+    /// How a voxel takes part in a ray test: 0 empty (air, or water under
+    /// IgnoreWater), 1 water, 2 solid. Roblox tests rays against the terrain
+    /// surface one-sided, so a ray that starts inside water or solid terrain
+    /// does not hit the surface it leaves; a voxel face is a surface only where
+    /// the ray comes from a voxel of a lower class.
+    fn terrain_ray_class(voxel: Option<&Voxel>, ignore_water: bool) -> u8 {
+        match voxel {
+            Some(v) if v.occupancy > 0 && v.material != MATERIAL_AIR => {
+                if v.material != MATERIAL_WATER {
+                    2
+                } else if ignore_water {
+                    0
+                } else {
+                    1
+                }
+            }
+            _ => 0,
+        }
+    }
+
     /// 3D Amanatides-Woo DDA voxel raycast over the sparse `4x4x4`-stud `TerrainGrid`.
     pub(super) fn raycast_terrain_grid(
         ctx: &WorldRef,
@@ -5657,27 +5806,35 @@ pub(crate) mod terrain_voxels {
                 {
                     break;
                 }
-                if let Some(&voxel) = grid.cells.get(&cur) {
-                    if voxel.occupancy > 0
-                        && voxel.material != MATERIAL_AIR
-                        && !(ignore_water && voxel.material == MATERIAL_WATER)
-                    {
-                        let center = [
-                            cur[0] as f64 * CELL_SIZE + HALF_CELL,
-                            cur[1] as f64 * CELL_SIZE + HALF_CELL,
-                            cur[2] as f64 * CELL_SIZE + HALF_CELL,
+                let here = terrain_ray_class(grid.cells.get(&cur), ignore_water);
+                if here > 0 {
+                    let voxel = grid.cells[&cur];
+                    let center = [
+                        cur[0] as f64 * CELL_SIZE + HALF_CELL,
+                        cur[1] as f64 * CELL_SIZE + HALF_CELL,
+                        cur[2] as f64 * CELL_SIZE + HALF_CELL,
+                    ];
+                    let cur_lim = best.map_or(limit, |(bt, _, _)| bt);
+                    if let Some((t, n)) = ray_box(
+                        origin,
+                        direction,
+                        &CFrameValue::new(center, IDENTITY_ROT),
+                        [HALF_CELL; 3],
+                        cur_lim,
+                    ) {
+                        // Only a surface the ray enters from outside counts: not
+                        // the exit face of the voxel the origin is in, and not a
+                        // face shared with a voxel of the same or a denser kind.
+                        let from = [
+                            cur[0] + n[0].round() as i32,
+                            cur[1] + n[1].round() as i32,
+                            cur[2] + n[2].round() as i32,
                         ];
-                        let cur_lim = best.map_or(limit, |(bt, _, _)| bt);
-                        if let Some((t, n)) = ray_box(
-                            origin,
-                            direction,
-                            &CFrameValue::new(center, IDENTITY_ROT),
-                            [HALF_CELL; 3],
-                            cur_lim,
-                        ) {
-                            if best.is_none_or(|(bt, _, _)| t < bt) {
-                                best = Some((t, n, voxel.material));
-                            }
+                        if dot3(n, direction) < 0.
+                            && terrain_ray_class(grid.cells.get(&from), ignore_water) < here
+                            && best.is_none_or(|(bt, _, _)| t < bt)
+                        {
+                            best = Some((t, n, voxel.material));
                         }
                     }
                 }

@@ -792,6 +792,43 @@ fn spherecast_supports_zero_and_positive_radii_oblique_contacts_and_terrain() ->
 }
 
 #[test]
+fn raycast_skips_the_part_it_starts_inside() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![]);
+    let ok: bool = lua
+        .load(
+            r#"
+            local floor = Instance.new("Part", workspace)
+            floor.Anchored = true
+            floor.Size = Vector3.new(20, 1, 20)
+            floor.CFrame = CFrame.new(0, -10, 0)
+
+            local slab = Instance.new("Part", workspace)
+            slab.Anchored = true
+            slab.Size = Vector3.new(4, 4, 4)
+            slab.CFrame = CFrame.new(0, 0, 0)
+
+            -- From inside the slab, straight down: the floors top, not the slabs bottom.
+            local r = workspace:Raycast(Vector3.new(0, 1, 0), Vector3.new(0, -30, 0))
+            assert(r and r.Instance == floor, "hit " .. tostring(r and r.Instance))
+            assert(math.abs(r.Position.Y - (-9.5)) < 1e-6 and r.Normal.Y > 0.99)
+
+            -- From outside, the slab is still hit on its top face.
+            local top = workspace:Raycast(Vector3.new(0, 5, 0), Vector3.new(0, -30, 0))
+            assert(top and top.Instance == slab and math.abs(top.Position.Y - 2) < 1e-6)
+
+            -- Same for a ball the ray starts inside.
+            slab.Shape = Enum.PartType.Ball
+            local b = workspace:Raycast(Vector3.new(0, 0.5, 0), Vector3.new(0, -30, 0))
+            assert(b and b.Instance == floor)
+            return true
+            "#,
+        )
+        .eval()?;
+    assert!(ok);
+    Ok(())
+}
+
+#[test]
 fn raycast_params_filtering_applies_to_blockcast_spherecast_and_raycast() -> mlua::Result<()> {
     let (lua, _world) = spatial_test_world(vec![]);
     let ok: bool = lua
@@ -1335,3 +1372,341 @@ fn raycast_cache_follows_moved_destroyed_and_new_parts() -> mlua::Result<()> {
     assert!(ok);
     Ok(())
 }
+
+/// Rays whose origin is inside Terrain. Roblox ray-tests the terrain surface
+/// one-sided, like the part a ray starts in: from inside water or solid voxels
+/// the surface being left is not a hit, and faces between two filled voxels are
+/// not surfaces at all. Each line is `case: material distance normalY` or `nil`.
+#[test]
+fn raycast_starting_inside_terrain_skips_the_volume_it_starts_in() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![]);
+    let got: String = lua
+        .load(
+            r#"
+            local terrain = workspace.Terrain
+            -- Water y in [0, 4], Grass y in [-12, 0] over x, z in [-8, 8];
+            -- a separate Grass pillar at x in [12, 16], z in [0, 4], y in [-12, 0].
+            terrain:FillBlock(CFrame.new(0, 2, 0), Vector3.new(16, 4, 16), Enum.Material.Water)
+            terrain:FillBlock(CFrame.new(0, -6, 0), Vector3.new(16, 12, 16), Enum.Material.Grass)
+            terrain:FillBlock(CFrame.new(14, -6, 2), Vector3.new(4, 12, 4), Enum.Material.Grass)
+            local dry = RaycastParams.new()
+            dry.IgnoreWater = true
+            local out = {}
+            local function case(name, origin, dir, params)
+                local r = workspace:Raycast(origin, dir, params)
+                if r == nil then
+                    table.insert(out, name .. ": nil")
+                else
+                    assert(r.Instance == terrain)
+                    table.insert(out, string.format("%s: %s %.3f %.0f", name, r.Material.Name, r.Distance, r.Normal.Y))
+                end
+            end
+            -- control: from the air
+            case("air_down", Vector3.new(2, 10, 2), Vector3.new(0, -20, 0))
+            -- origin under water
+            case("water_down", Vector3.new(2, 2, 2), Vector3.new(0, -20, 0))
+            case("water_up", Vector3.new(2, 2, 2), Vector3.new(0, 20, 0))
+            case("water_down_ignore", Vector3.new(2, 2, 2), Vector3.new(0, -20, 0), dry)
+            case("water_up_ignore", Vector3.new(2, 2, 2), Vector3.new(0, 20, 0), dry)
+            -- origin inside solid Grass, several voxels deep
+            case("solid_down", Vector3.new(2, -6, 2), Vector3.new(0, -20, 0))
+            case("solid_up", Vector3.new(2, -6, 2), Vector3.new(0, 20, 0))
+            case("solid_up_ignore", Vector3.new(2, -6, 2), Vector3.new(0, 20, 0), dry)
+            -- leaves the Grass at x = 8, crosses air, enters the pillar at x = 12
+            case("solid_side", Vector3.new(2, -6, 2), Vector3.new(20, 0, 0))
+            return table.concat(out, "\n")
+        "#,
+        )
+        .eval()?;
+    let want = "air_down: Water 6.000 1\n\
+                water_down: Grass 2.000 1\n\
+                water_up: nil\n\
+                water_down_ignore: Grass 2.000 1\n\
+                water_up_ignore: nil\n\
+                solid_down: nil\n\
+                solid_up: nil\n\
+                solid_up_ignore: nil\n\
+                solid_side: Grass 10.000 0";
+    assert_eq!(got, want, "\n--- got ---\n{got}\n--- want ---\n{want}");
+    Ok(())
+}
+
+#[test]
+fn voxel_grid_ray_starting_inside_skips_the_volume_it_starts_in() {
+    // 1 x 3 x 1 column of 2-stud cells: Grass y in [0, 4], Water y in [4, 6].
+    let grass = json!({"$enum":{"type":"Material","value":256}});
+    let water = json!({"$enum":{"type":"Material","value":2048}});
+    let grid = json!({"origin":[0,0,0],"cell_size":[2,2,2],"dimensions":[1,3,1],
+        "occupancy":[true,true,true],"materials":[grass.clone(),grass,water]});
+    let mut work = 0;
+    let cast = |o: [f64; 3], d: [f64; 3], ignore: bool, work: &mut usize| {
+        super::ray_voxel_grid(&grid, o, d, 20.0, ignore, work).unwrap()
+    };
+    // From above: water surface at y = 6.
+    let hit = cast([1.0, 10.0, 1.0], [0.0, -1.0, 0.0], false, &mut work).unwrap();
+    assert!((hit.0 - 4.0).abs() < 1e-9 && hit.1 == [0.0, 1.0, 0.0]);
+    // Under water, down: Grass top at y = 4.
+    let hit = cast([1.0, 5.0, 1.0], [0.0, -1.0, 0.0], false, &mut work).unwrap();
+    assert!((hit.0 - 1.0).abs() < 1e-9 && hit.1 == [0.0, 1.0, 0.0]);
+    assert_eq!(hit.2["$enum"]["value"], 256);
+    // Under water, up: nothing.
+    assert!(cast([1.0, 5.0, 1.0], [0.0, 1.0, 0.0], false, &mut work).is_none());
+    // Inside Grass, either way: nothing.
+    assert!(cast([1.0, 1.0, 1.0], [0.0, -1.0, 0.0], false, &mut work).is_none());
+    assert!(cast([1.0, 1.0, 1.0], [0.0, 1.0, 0.0], false, &mut work).is_none());
+    assert!(cast([1.0, 1.0, 1.0], [0.0, 1.0, 0.0], true, &mut work).is_none());
+}
+
+/// Twelve triangles of an axis-aligned box. `flip` reverses the winding, so
+/// the test also covers meshes whose triangles face inward.
+fn mesh_box(center: [f64; 3], half: f64, base: usize, flip: bool) -> (Vec<[f64; 3]>, Vec<[usize; 3]>) {
+    let vertices = [
+        [-1.0, -1.0, -1.0],
+        [1.0, -1.0, -1.0],
+        [1.0, 1.0, -1.0],
+        [-1.0, 1.0, -1.0],
+        [-1.0, -1.0, 1.0],
+        [1.0, -1.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [-1.0, 1.0, 1.0],
+    ]
+    .map(|v| [center[0] + v[0] * half, center[1] + v[1] * half, center[2] + v[2] * half])
+    .to_vec();
+    let faces = [
+        [0, 2, 1],
+        [0, 3, 2],
+        [4, 5, 6],
+        [4, 6, 7],
+        [0, 1, 5],
+        [0, 5, 4],
+        [3, 7, 6],
+        [3, 6, 2],
+        [0, 4, 7],
+        [0, 7, 3],
+        [1, 2, 6],
+        [1, 6, 5],
+    ]
+    .map(|f| {
+        let f = if flip { [f[0], f[2], f[1]] } else { f };
+        f.map(|i| i + base)
+    })
+    .to_vec();
+    (vertices, faces)
+}
+
+fn mesh_part(id: &str, name: &str, vertices: &[[f64; 3]], faces: &[[usize; 3]]) -> serde_json::Value {
+    json!({
+        "id":id,
+        "class_name":"MeshPart",
+        "name":name,
+        "parent":"ws",
+        "server_owned":true,
+        "properties":{
+            "CFrame":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+            "Size":{"$vector3":[4,4,4]},
+            "Material":{"$enum":{"type":"Material","name":"Metal","value":1088}},
+            "CanCollide":true,
+            "CanQuery":true,
+            "Anchored":true,
+            "CollisionGeometry":{"kind":"triangle_mesh","vertices":vertices,"triangles":faces}
+        }
+    })
+}
+
+#[test]
+fn raycast_skips_the_mesh_it_starts_inside() -> mlua::Result<()> {
+    // A closed box mesh around the origin (half size 2).
+    let (solid_v, solid_f) = mesh_box([0., 0., 0.], 2., 0, false);
+    // Two separate shells in one mesh: an upper box and, below it, a lower box
+    // whose triangles are wound inward.
+    let (mut shells_v, mut shells_f) = mesh_box([40., 0., 0.], 2., 0, false);
+    let (lower_v, lower_f) = mesh_box([40., -6., 0.], 2., 8, true);
+    shells_v.extend(lower_v);
+    shells_f.extend(lower_f);
+    // A hollow box: an outer shell with an inner cavity shell (half size 1).
+    let (mut hollow_v, mut hollow_f) = mesh_box([80., 0., 0.], 3., 0, false);
+    let (cavity_v, cavity_f) = mesh_box([80., 0., 0.], 1., 8, true);
+    hollow_v.extend(cavity_v);
+    hollow_f.extend(cavity_f);
+    // An open surface: one horizontal square at y = 0.
+    let sheet_v = vec![[118., 0., -2.], [122., 0., -2.], [122., 0., 2.], [118., 0., 2.]];
+    let sheet_f = vec![[0, 1, 2], [0, 2, 3]];
+    let (lua, _world) = spatial_test_world(vec![
+        mesh_part("solid", "Solid", &solid_v, &solid_f),
+        mesh_part("shells", "Shells", &shells_v, &shells_f),
+        mesh_part("hollow", "Hollow", &hollow_v, &hollow_f),
+        mesh_part("sheet", "Sheet", &sheet_v, &sheet_f),
+    ]);
+    let ok: bool = lua
+        .load(
+            r#"
+            local function near(a, b)
+                assert(math.abs(a - b) < 1e-6, tostring(a) .. " ~= " .. tostring(b))
+            end
+            local floor = Instance.new("Part", workspace)
+            floor.Anchored = true
+            floor.Size = Vector3.new(400, 1, 20)
+            floor.CFrame = CFrame.new(60, -20, 0)
+            local down = Vector3.new(0, -40, 0)
+
+            -- From inside the solid mesh: the floor, not the mesh's bottom face.
+            local r = workspace:Raycast(Vector3.new(0, 1, 0), down)
+            assert(r and r.Instance == floor, "solid: hit " .. tostring(r and r.Instance))
+            near(r.Position.Y, -19.5)
+            -- Sideways and diagonally from inside: nothing at all.
+            assert(workspace:Raycast(Vector3.new(0.3, 0.2, 0.1), Vector3.new(10, 0, 0)) == nil)
+            assert(workspace:Raycast(Vector3.new(0.3, 0.2, 0.1), Vector3.new(7, 3, -5)) == nil)
+            -- From outside the solid mesh is still hit on its top, from above,
+            -- and on its side, from the side.
+            local top = workspace:Raycast(Vector3.new(0, 5, 0), down)
+            assert(top and top.Instance.Name == "Solid")
+            near(top.Position.Y, 2); assert(top.Normal.Y > 0.99)
+            local side = workspace:Raycast(Vector3.new(-10, 0.5, 0.5), Vector3.new(20, 0, 0))
+            assert(side and side.Instance.Name == "Solid"); near(side.Position.X, -2)
+            assert(side.Normal.X < -0.99)
+            -- Starting on the top face and leaving through it: no hit.
+            assert(workspace:Raycast(Vector3.new(0.5, 2, 0.5), Vector3.new(0, 10, 0)) == nil)
+
+            -- Inside the upper shell: the lower shell's top (wound inward), not
+            -- the upper shell's bottom.
+            local s = workspace:Raycast(Vector3.new(40, 1, 0), down)
+            assert(s and s.Instance.Name == "Shells"); near(s.Position.Y, -4)
+            assert(s.Normal.Y > 0.99)
+            -- From above, the upper shell's top.
+            local s2 = workspace:Raycast(Vector3.new(40, 5, 0), down)
+            assert(s2 and s2.Instance.Name == "Shells"); near(s2.Position.Y, 2)
+
+            -- Inside the hollow's wall: the cavity's far wall, where the ray
+            -- re-enters solid, not the cavity's near wall where it leaves.
+            local h = workspace:Raycast(Vector3.new(80, 2, 0), down)
+            assert(h and h.Instance.Name == "Hollow"); near(h.Position.Y, -1)
+            assert(h.Normal.Y > 0.99)
+            -- Inside the cavity (empty space): the cavity floor.
+            local c = workspace:Raycast(Vector3.new(80, 0, 0), down)
+            assert(c and c.Instance.Name == "Hollow"); near(c.Position.Y, -1)
+
+            -- The open sheet is double-sided from both sides.
+            local a = workspace:Raycast(Vector3.new(120, 3, 0), down)
+            assert(a and a.Instance.Name == "Sheet"); near(a.Position.Y, 0)
+            assert(a.Normal.Y > 0.99)
+            local b = workspace:Raycast(Vector3.new(120, -3, 0), Vector3.new(0, 10, 0))
+            assert(b and b.Instance.Name == "Sheet"); near(b.Position.Y, 0)
+            assert(b.Normal.Y < -0.99)
+            return true
+            "#,
+        )
+        .eval()?;
+    assert!(ok);
+    Ok(())
+}
+
+#[test]
+fn shape_casts_skip_parts_they_start_overlapping() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![]);
+    let ok: bool = lua
+        .load(
+            r#"
+            local function near(a, b, eps)
+                assert(math.abs(a - b) < (eps or 1e-4), tostring(a) .. " ~= " .. tostring(b))
+            end
+
+            -- near spans x in [4, 6]; far spans x in [9, 11].
+            local nearPart = Instance.new("Part", workspace)
+            nearPart.Anchored = true
+            nearPart.Size = Vector3.new(2, 4, 4)
+            nearPart.CFrame = CFrame.new(5, 0, 0)
+
+            local farPart = Instance.new("Part", workspace)
+            farPart.Anchored = true
+            farPart.Size = Vector3.new(2, 4, 4)
+            farPart.CFrame = CFrame.new(10, 0, 0)
+
+            local dir = Vector3.new(20, 0, 0)
+
+            -- Control: a block that starts clear of `near` hits its front face.
+            local clear = workspace:Blockcast(CFrame.new(2.5, 0, 0), Vector3.new(2, 2, 2), dir)
+            assert(clear and clear.Instance == nearPart)
+            near(clear.Distance, 0.5)
+
+            -- A start a hair clear of the face (1e-6 studs, typical of a character
+            -- resting on a floor) is no GJK convergence error. Roblox (measured on
+            -- a server): a block within ~0.000347 studs counts as touching, so the
+            -- part is skipped; a sphere hits it at once.
+            for _, gap in ipairs({1e-6, 2e-6, 5e-6, 3e-4}) do
+                local ok, hair = pcall(workspace.Blockcast, workspace, CFrame.new(3 - gap, 0, 0), Vector3.new(2, 2, 2), dir)
+                assert(ok, tostring(hair))
+                assert(not hair or hair.Instance ~= nearPart, tostring(gap))
+                local sok, shair = pcall(workspace.Spherecast, workspace, Vector3.new(3 - gap, 0, 0), 1, dir)
+                assert(sok, tostring(shair))
+                assert(shair and shair.Instance == nearPart and shair.Distance < 1e-3)
+            end
+            local gapHit = workspace:Blockcast(CFrame.new(3 - 4e-4, 0, 0), Vector3.new(2, 2, 2), dir)
+            assert(gapHit and gapHit.Instance == nearPart and math.abs(gapHit.Distance - 4e-4) < 1e-5)
+
+            -- Block straddling the near face of `near` (x in [3, 5]): not a hit at
+            -- distance 0 and not near's far face at x=6; it goes on to `far`.
+            local straddle = workspace:Blockcast(CFrame.new(4, 0, 0), Vector3.new(2, 2, 2), dir)
+            assert(straddle and straddle.Instance == farPart, "hit " .. tostring(straddle and straddle.Instance))
+            near(straddle.Distance, 4.0)
+            near(straddle.Position.X, 9.0)
+            near(straddle.Normal.X, -1.0)
+
+            -- Block wholly inside `near` (x in [4.5, 5.5]).
+            local inside = workspace:Blockcast(CFrame.new(5, 0, 0), Vector3.new(1, 1, 1), dir)
+            assert(inside and inside.Instance == farPart)
+            near(inside.Distance, 3.5)
+
+            -- Rotated block whose corner pokes into `near`.
+            local reach = math.sqrt(2)
+            local rotated = workspace:Blockcast(CFrame.new(3, 0, 0) * CFrame.Angles(0, 0, math.pi / 4), Vector3.new(2, 2, 2), dir)
+            assert(rotated and rotated.Instance == farPart)
+            near(rotated.Distance, 9 - (3 + reach))
+
+            -- Sphere partly inside `near` (x in [3.5, 5.5]).
+            local sphere = workspace:Spherecast(Vector3.new(4.5, 0, 0), 1, dir)
+            assert(sphere and sphere.Instance == farPart)
+            near(sphere.Distance, 3.5)
+            near(sphere.Position.X, 9.0)
+
+            -- Shapecast of a part that overlaps `near` (x in [4, 6] after the move).
+            local probe = Instance.new("Part", workspace)
+            probe.Anchored = true
+            probe.Size = Vector3.new(2, 2, 2)
+            probe.CFrame = CFrame.new(5, 0, 0)
+            local shaped = workspace:Shapecast(probe, dir)
+            assert(shaped and shaped.Instance == farPart, "hit " .. tostring(shaped and shaped.Instance))
+            near(shaped.Distance, 3.0)
+            -- Same with a CFrame override that only straddles near's face.
+            local overridden = workspace:Shapecast(probe, dir, nil, CFrame.new(3.5, 0, 0))
+            assert(overridden and overridden.Instance == farPart)
+            near(overridden.Distance, 4.5)
+            -- A ball probe overlapping `near`.
+            probe.Shape = Enum.PartType.Ball
+            local ballShaped = workspace:Shapecast(probe, dir)
+            assert(ballShaped and ballShaped.Instance == farPart)
+            near(ballShaped.Distance, 3.0)
+            probe:Destroy()
+
+            -- Overlapping a Ball target is skipped too.
+            local ball = Instance.new("Part", workspace)
+            ball.Anchored = true
+            ball.Shape = Enum.PartType.Ball
+            ball.Size = Vector3.new(4, 4, 4)
+            ball.CFrame = CFrame.new(-6, 0, 0)
+            local fromBall = workspace:Blockcast(CFrame.new(-5, 0, 0), Vector3.new(1, 1, 1), dir)
+            assert(fromBall and fromBall.Instance == nearPart)
+            near(fromBall.Distance, 8.5)
+
+            -- Overlapping the only part in the path, and every part it reaches, returns nil.
+            local alone = workspace:Spherecast(Vector3.new(10, 0, 0), 1, Vector3.new(0, 0, 0.5))
+            assert(alone == nil)
+            local backwards = workspace:Blockcast(CFrame.new(4, 0, 0), Vector3.new(2, 2, 2), Vector3.new(-1, 0, 0))
+            assert(backwards == nil)
+            return true
+            "#,
+        )
+        .eval()?;
+    assert!(ok);
+    Ok(())
+}
+
