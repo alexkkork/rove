@@ -134,12 +134,34 @@ fn store_detached_pivot(ctx: &WorldRef, id: &str, target: Frame) -> mlua::Result
         }
     }
     let key = if model(ctx, id) { "WorldPivot" } else { "CFrame" };
+    if key == "CFrame" {
+        // Position, Orientation and Rotation follow the new CFrame (Roblox: a
+        // destroyed part's Position reads the pivot it was moved to).
+        if let Some(node) = ctx.borrow_mut().nodes.get_mut(id) {
+            super::clear_received_part_overrides(node, "CFrame");
+        }
+    }
     world::set_engine_property(ctx, id, key, target.json(), None)?;
     Ok(true)
 }
 /// Reads (WorldPivot, GetPivot) work on an instance a script still holds after it was
 /// destroyed, as in Roblox, which answers with the last value; only writes need a live
 /// instance. A save script reading a model the game destroys mid-save otherwise fails.
+/// Roblox (checked on a server): a destroyed model's PrimaryPart reads nil. The
+/// stored reference stays for `destroyed_primary`.
+fn get_primary_part(_: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value>> {
+    let world = ctx.borrow();
+    let destroyed_model = !world.nodes.is_live(id)
+        && world.nodes.contains_key(id)
+        && world.nodes.class_name(id).is_some_and(|class| world::class_chain(class).iter().any(|c| c == "Model"));
+    Ok(destroyed_model.then_some(Value::Nil))
+}
+/// The part a destroyed model's PrimaryPart pointed at, if its record is still known.
+fn destroyed_primary(ctx: &WorldRef, id: &str) -> Option<String> {
+    let value = world::get_property(ctx, id, "PrimaryPart").ok()?;
+    let part = value.get("$ref")?.as_str()?.to_owned();
+    ctx.borrow().nodes.contains_key(&part).then_some(part)
+}
 fn readable(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
     if !ctx.borrow().nodes.contains_key(id) {
         return Err(err("pivot receiver is unavailable or destroyed"));
@@ -421,6 +443,22 @@ fn world_pivot(ctx: &WorldRef, id: &str, ids: Option<&[String]>) -> mlua::Result
     // are gone with it, so there are no bounds to measure: use the stored pivot, else the origin.
     if !ctx.borrow().nodes.is_live(id) {
         readable(ctx, id)?;
+        // Roblox (checked on a server): destroying a model clears its PrimaryPart
+        // and keeps that part's pivot as the WorldPivot; a pivot set after that wins.
+        let set_after = ctx
+            .borrow()
+            .nodes
+            .peek(id)
+            .is_some_and(|n| n.local_overrides.contains_key("WorldPivot"));
+        if !set_after {
+            if let Some(part) = destroyed_primary(ctx, id) {
+                if let (Ok(cf), Ok(offset)) = (frame(ctx, &part, "CFrame"), frame(ctx, &part, "PivotOffset")) {
+                    if let Ok(pivot) = cf.mul(offset) {
+                        return Ok(pivot);
+                    }
+                }
+            }
+        }
         return Ok(stored_pivot(ctx, id).unwrap_or_else(Frame::identity));
     }
     if !automatic(ctx, id) {
@@ -727,6 +765,18 @@ fn get_bounds(
     if !model(ctx, id) || !args.is_empty() {
         return Err(err("model bounds expect a Model and no arguments"));
     }
+    // Roblox (checked on a server): a destroyed model has nothing to measure;
+    // its bounding box is its pivot with a zero size.
+    if !ctx.borrow().nodes.is_live(id) {
+        readable(ctx, id)?;
+        let cf = settled_read(ctx, id, world_pivot(ctx, id, None))?;
+        let size = Value::Vector(Vector::new(0., 0., 0.));
+        return Ok(MultiValue::from_vec(if size_only {
+            vec![size]
+        } else {
+            vec![Value::UserData(lua.create_userdata(cf.value().to_f32())?), size]
+        }));
+    }
     let ids = descendants(ctx, id)?;
     let axes = pivot(ctx, id, Some(&ids))?;
     let (cf, size) = bounds(ctx, &ids, axes)?;
@@ -971,17 +1021,23 @@ pub(super) fn install(ctx: &WorldRef) {
         "Model",
         "GetPrimaryPartCFrame",
         |lua, ctx, id, args| {
-            live(ctx, id)?;
+            const NO_PRIMARY: &str = "Model:GetPrimaryPartCFrame() failed because no PrimaryPart has been set, or the PrimaryPart no longer exists. Please set Model.PrimaryPart before using this.";
+            // Roblox (checked): a destroyed model has no PrimaryPart any more.
+            if !ctx.borrow().nodes.is_live(id) {
+                readable(ctx, id)?;
+                return Err(err(NO_PRIMARY));
+            }
             if !args.is_empty() {
                 return Err(err("GetPrimaryPartCFrame expects no arguments"));
             }
-            let part = primary(ctx, id)?.ok_or_else(|| err("model has no PrimaryPart"))?;
+            let part = primary(ctx, id)?.ok_or_else(|| err(NO_PRIMARY))?;
             Ok(MultiValue::from_vec(vec![Value::UserData(
                 lua.create_userdata(frame(ctx, &part, "CFrame")?.value().to_f32())?,
             )]))
         },
     );
     world::register_getter(ctx, "WorldPivot", get_world_pivot);
+    world::register_getter(ctx, "PrimaryPart", get_primary_part);
     world::register_setter(ctx, "WorldPivot", set_world_pivot);
     world::register_setter(ctx, "PivotOffset", set_offset);
 }

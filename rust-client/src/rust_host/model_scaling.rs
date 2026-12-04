@@ -192,6 +192,15 @@ pub(crate) fn scale_or_one(ctx: &WorldRef, id: &str) -> f64 {
 }
 
 fn scale(ctx: &WorldRef, id: &str) -> mlua::Result<f64> {
+    // Roblox (checked on a server): a destroyed model still reports its scale
+    // (1 unless one was set).
+    if !ctx.borrow().nodes.is_live(id) && ctx.borrow().nodes.contains_key(id) && model(ctx, id) {
+        return Ok(world::get_property(ctx, id, "Scale")
+            .ok()
+            .and_then(|value| value.as_f64())
+            .filter(|v| v.is_finite() && *v > 0.)
+            .unwrap_or(1.));
+    }
     live(ctx, id)?;
     if !model(ctx, id) {
         return Err(err("model scaling requires a Model"));
@@ -639,6 +648,11 @@ fn apply(
     }
     let current = scale(ctx, root)?;
     if target == current {
+        return Ok(());
+    }
+    // A destroyed model has no parts left to resize; it keeps the new scale.
+    if !ctx.borrow().nodes.is_live(root) {
+        world::set_engine_property(ctx, root, "Scale", json!(target), None)?;
         return Ok(());
     }
     let ids = descendants(ctx, root)?;
