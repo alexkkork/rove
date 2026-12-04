@@ -638,7 +638,7 @@ async fn file_upload(AxState(app): AxState<Arc<App>>, headers: HeaderMap, Query(
 
 /// POST /api/tickets {tickets: [{id, key}]}: the sender's view of their own reports.
 async fn tickets_get(AxState(app): AxState<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
-    match app.reports.tickets(client_ip(&headers, peer), &body["tickets"]) {
+    match app.reports.tickets(client_ip(&headers, peer), &body["tickets"], body["discord"].as_str().unwrap_or("")) {
         Ok(v) => ok(v),
         Err(e) => fail(StatusCode::TOO_MANY_REQUESTS, e),
     }
@@ -646,7 +646,7 @@ async fn tickets_get(AxState(app): AxState<Arc<App>>, ConnectInfo(peer): Connect
 
 /// POST /api/ticket/message {id, key, text}: the sender adds a message.
 async fn ticket_message(AxState(app): AxState<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
-    match app.reports.ticket_message(client_ip(&headers, peer), body["id"].as_str().unwrap_or(""), body["key"].as_str().unwrap_or(""), body["text"].as_str().unwrap_or("")) {
+    match app.reports.ticket_message(client_ip(&headers, peer), body["id"].as_str().unwrap_or(""), body["key"].as_str().unwrap_or(""), body["discord"].as_str().unwrap_or(""), body["text"].as_str().unwrap_or("")) {
         Ok(v) => ok(v),
         Err(e) => fail(StatusCode::OK, e),
     }
@@ -654,8 +654,170 @@ async fn ticket_message(AxState(app): AxState<Arc<App>>, ConnectInfo(peer): Conn
 
 /// POST /api/ticket/priority {id, key, priority}: the sender says how urgent it is.
 async fn ticket_priority(AxState(app): AxState<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
-    match app.reports.ticket_priority(client_ip(&headers, peer), body["id"].as_str().unwrap_or(""), body["key"].as_str().unwrap_or(""), &body["priority"]) {
+    match app.reports.ticket_priority(client_ip(&headers, peer), body["id"].as_str().unwrap_or(""), body["key"].as_str().unwrap_or(""), body["discord"].as_str().unwrap_or(""), &body["priority"]) {
         Ok(v) => ok(v),
+        Err(e) => fail(StatusCode::OK, e),
+    }
+}
+
+// ---------- Discord sign-in for reports ----------
+
+/// This server's address as browsers reach it: ROVE_PUBLIC_URL, or the host
+/// the request came to. Discord only accepts the callback address registered
+/// on the application, so a made-up host gets nowhere.
+fn public_base(headers: &HeaderMap) -> String {
+    if let Some(url) = std::env::var("ROVE_PUBLIC_URL").ok().filter(|v| !v.is_empty()) {
+        return url.trim_end_matches('/').to_owned();
+    }
+    let host = ["x-forwarded-host", "host"]
+        .iter()
+        .find_map(|name| headers.get(*name).and_then(|v| v.to_str().ok()))
+        .filter(|host| !host.is_empty() && host.len() <= 255 && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')))
+        .unwrap_or("localhost");
+    let local = host.starts_with("127.0.0.1") || host.starts_with("localhost") || host.starts_with("[::1]");
+    format!("{}://{host}", if local { "http" } else { "https" })
+}
+
+fn discord_callback(headers: &HeaderMap) -> String {
+    format!("{}/api/discord/callback", public_base(headers))
+}
+
+/// A page for the browser tab that went to Discord. Never framed or cached.
+fn discord_page(status: StatusCode, title: &str, body: &str) -> Response {
+    (
+        status,
+        [
+            ("content-type", "text/html; charset=utf-8"),
+            ("cache-control", "no-store"),
+            ("x-frame-options", "DENY"),
+            ("referrer-policy", "no-referrer"),
+            ("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"),
+        ],
+        reports::discord::page(title, body),
+    )
+        .into_response()
+}
+
+fn discord_redirect(to: &str) -> Response {
+    match HeaderValue::from_str(to) {
+        Ok(location) => (StatusCode::FOUND, [(axum::http::header::LOCATION, location), (axum::http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"))]).into_response(),
+        Err(_) => discord_page(StatusCode::BAD_REQUEST, "That didn't work", "<p>Go back to Rove and try again.</p>"),
+    }
+}
+
+/// GET /api/discord/config: whether Discord sign-in exists and is required.
+async fn discord_config(AxState(app): AxState<Arc<App>>) -> Response {
+    ok(app.reports.discord_config())
+}
+
+/// GET /api/discord/start: sends the browser to Discord.
+/// `?return=<page of the web app>&n=<its random value>` (web) or
+/// `?poll=<id>&code=<what the app shows>` (desktop app).
+async fn discord_start(AxState(app): AxState<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    let sorry = |why: String| discord_page(StatusCode::BAD_REQUEST, "Discord sign-in", &format!("<p>{why}.</p><p>Go back to Rove and try again.</p>"));
+    let after = if let Some(page) = q.get("return") {
+        // Only pages of the web app itself, without query or fragment.
+        let Some(url) = url::Url::parse(page).ok().filter(|u| app.cfg.origins.iter().any(|o| *o == u.origin().ascii_serialization())) else {
+            return sorry("That page isn't part of Rove".into());
+        };
+        reports::discord::After::Return { url: format!("{}{}", url.origin().ascii_serialization(), url.path()), nonce: q.get("n").cloned().unwrap_or_default() }
+    } else {
+        reports::discord::After::Poll { id: q.get("poll").cloned().unwrap_or_default(), code: q.get("code").cloned().unwrap_or_default() }
+    };
+    match app.reports.discord_login_url(client_ip(&headers, peer), &discord_callback(&headers), after) {
+        Ok(url) => discord_redirect(&url),
+        Err(e) => sorry(e),
+    }
+}
+
+/// GET /api/discord/callback?code&state: Discord sends the browser back here.
+async fn discord_callback_get(AxState(app): AxState<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    let sorry = |why: &str| discord_page(StatusCode::BAD_REQUEST, "Discord sign-in didn't finish", &format!("<p>{why}</p><p>Go back to Rove and try again.</p>"));
+    let Some(state) = q.get("state").and_then(|s| app.reports.discord_state(s)) else {
+        return sorry("That sign-in expired.");
+    };
+    let back = state["r"].as_str().map(str::to_owned);
+    let Some(code) = q.get("code").filter(|c| !c.is_empty() && c.len() <= 512) else {
+        // The person pressed cancel at Discord: the web app just gets them back.
+        return match back {
+            Some(page) => discord_redirect(&page),
+            None => sorry("Discord didn't sign you in."),
+        };
+    };
+    if let Err(e) = app.reports.discord_attempt(client_ip(&headers, peer)) {
+        return sorry(&e);
+    }
+    let user = match reports::discord::fetch_user(&app.reports.settings(), code, state["cb"].as_str().unwrap_or("")).await {
+        Ok(user) => user,
+        Err(e) => return sorry(&e),
+    };
+    match back {
+        Some(page) => discord_redirect(&format!("{page}#discord={}&n={}", app.reports.discord_session(&user, "web"), state["n"].as_str().unwrap_or(""))),
+        None => discord_page(StatusCode::OK, "Sign in to the Rove app?", &app.reports.discord_confirm_body(&state, &user)),
+    }
+}
+
+/// POST /api/discord/confirm (the form on the page above): the person agreed
+/// that the app showing that code is theirs.
+async fn discord_confirm(AxState(app): AxState<Arc<App>>, axum::Form(form): axum::Form<HashMap<String, String>>) -> Response {
+    match app.reports.discord_confirm(form.get("ticket").map(String::as_str).unwrap_or("")) {
+        Ok(()) => discord_page(StatusCode::OK, "You're signed in", "<p>Go back to the Rove app. You can close this tab.</p>"),
+        Err(e) => discord_page(StatusCode::BAD_REQUEST, "Discord sign-in didn't finish", &format!("<p>{e}</p>")),
+    }
+}
+
+/// POST /api/discord/poll {poll}: the desktop app asks whether its sign-in finished.
+async fn discord_poll(AxState(app): AxState<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    match app.reports.discord_poll(client_ip(&headers, peer), body["poll"].as_str().unwrap_or("")) {
+        Ok(v) => ok(v),
+        Err(e) => fail(StatusCode::TOO_MANY_REQUESTS, e),
+    }
+}
+
+/// POST /api/discord/me {token}: who a sign-in belongs to, if it still stands.
+async fn discord_me(AxState(app): AxState<Arc<App>>, Json(body): Json<Value>) -> Response {
+    match app.reports.discord_me(body["token"].as_str().unwrap_or("")) {
+        Ok(v) => ok(v),
+        Err(e) => fail(StatusCode::OK, e),
+    }
+}
+
+/// POST /api/reports/login-discord {token}: the reports page, for Discord
+/// accounts listed as admins.
+async fn reports_login_discord(AxState(app): AxState<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if let Err(e) = app.reports.discord_attempt(client_ip(&headers, peer)) {
+        return fail(StatusCode::TOO_MANY_REQUESTS, e);
+    }
+    match app.reports.login_discord(body["token"].as_str().unwrap_or("")) {
+        Ok(v) => ok(v),
+        Err(e) => fail(StatusCode::UNAUTHORIZED, e),
+    }
+}
+
+/// GET /api/reports/settings (signed in): the Discord settings, without the secret.
+async fn reports_settings_get(AxState(app): AxState<Arc<App>>, headers: HeaderMap) -> Response {
+    if !app.reports.token_ok(reports_token(&headers)) {
+        return fail(StatusCode::UNAUTHORIZED, "signed-out");
+    }
+    let mut view = app.reports.settings_view(&discord_callback(&headers));
+    view["can_edit"] = json!(app.reports.password_token_ok(reports_token(&headers)));
+    ok(view)
+}
+
+/// POST /api/reports/settings (signed in with the password): saves them.
+async fn reports_settings_post(AxState(app): AxState<Arc<App>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !app.reports.token_ok(reports_token(&headers)) {
+        return fail(StatusCode::UNAUTHORIZED, "signed-out");
+    }
+    if !app.reports.password_token_ok(reports_token(&headers)) {
+        return fail(StatusCode::OK, "Sign in with the password to change these settings");
+    }
+    match app.reports.settings_save(&body) {
+        Ok(()) => {
+            let mut view = app.reports.settings_view(&discord_callback(&headers));
+            view["can_edit"] = json!(true);
+            ok(view)
+        }
         Err(e) => fail(StatusCode::OK, e),
     }
 }
@@ -2026,6 +2188,14 @@ async fn main() {
         .route("/api/reports/priority", post(reports_priority))
         .route("/api/reports/delete", post(reports_delete))
         .route("/api/reports/reply", post(reports_reply))
+        .route("/api/reports/login-discord", post(reports_login_discord))
+        .route("/api/reports/settings", get(reports_settings_get).post(reports_settings_post))
+        .route("/api/discord/config", get(discord_config).post(discord_config))
+        .route("/api/discord/start", get(discord_start))
+        .route("/api/discord/callback", get(discord_callback_get))
+        .route("/api/discord/confirm", post(discord_confirm))
+        .route("/api/discord/poll", post(discord_poll))
+        .route("/api/discord/me", post(discord_me))
         .route("/api/tickets", post(tickets_get))
         .route("/api/ticket/message", post(ticket_message))
         .route("/api/ticket/priority", post(ticket_priority))

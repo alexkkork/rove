@@ -23,8 +23,12 @@ if (inApp) {
   });
 }
 
-// play.rove.wtf/reports: the owner's reports page instead of the app.
-const reportsPage = inWeb && location.pathname.replace(/\/+$/, "") === "/reports";
+// Back from Discord: take the sign-in out of the address before anything renders.
+(await import("./lib/discord")).finishDiscord();
+
+// play.rove.wtf/reports (and /play/reports on the private site): the owner's
+// reports page instead of the app.
+const reportsPage = inWeb && /(^|\/)reports$/.test(location.pathname.replace(/\/+$/, ""));
 const Root = reportsPage ? (await import("./pages/Reports")).Reports : App;
 
 createRoot(document.getElementById("root")!).render(

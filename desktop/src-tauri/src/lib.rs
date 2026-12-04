@@ -135,24 +135,56 @@ async fn reports_post(path: &str, body: Value) -> Res<Value> {
 /// "Report a problem" from the desktop app. The reply is the report's
 /// ticket: its id and the key that lets this app follow it.
 #[tauri::command]
-async fn report_send(text: String, errors: Value, context: Value, priority: Option<String>) -> Res<Value> {
-    reports_post("/api/report", json!({ "text": text, "errors": errors, "context": context, "priority": priority })).await
+async fn report_send(text: String, errors: Value, context: Value, priority: Option<String>, discord: Option<String>) -> Res<Value> {
+    reports_post("/api/report", json!({ "text": text, "errors": errors, "context": context, "priority": priority, "discord": discord })).await
+}
+
+/// Discord sign-in for reports: whether it is set up, who is signed in, and
+/// whether the sign-in started in the browser has finished.
+#[tauri::command]
+async fn discord_call(path: String, body: Value) -> Res<Value> {
+    if !["/api/discord/config", "/api/discord/me", "/api/discord/poll"].contains(&path.as_str()) {
+        return Err("Unknown call".into());
+    }
+    reports_post(&path, body).await
+}
+
+/// Opens Rove's Discord sign-in in the system browser. `poll` is what this
+/// app will ask about; `code` is what it shows for the person to compare.
+#[tauri::command]
+fn discord_open(poll: String, code: String) -> Res<()> {
+    let plain = |text: &str, max: usize| !text.is_empty() && text.len() <= max && text.bytes().all(|b| b.is_ascii_alphanumeric());
+    if !plain(&poll, 64) || !plain(&code, 8) {
+        return Err("Bad sign-in request".into());
+    }
+    let url = format!("https://149-28-67-232.sslip.io/api/discord/start?poll={poll}&code={code}");
+    let mut command = if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+    } else if cfg!(windows) {
+        // rundll32 takes the address as one argument; nothing is run through a shell.
+        let mut command = std::process::Command::new("rundll32");
+        command.arg("url.dll,FileProtocolHandler");
+        command
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    command.arg(&url).spawn().map(|_| ()).map_err(|e| format!("Couldn't open the browser: {e}"))
 }
 
 /// This app's own reports: status, priority and replies.
 #[tauri::command]
-async fn tickets_get(tickets: Value) -> Res<Value> {
-    reports_post("/api/tickets", json!({ "tickets": tickets })).await
+async fn tickets_get(tickets: Value, discord: Option<String>) -> Res<Value> {
+    reports_post("/api/tickets", json!({ "tickets": tickets, "discord": discord })).await
 }
 
 #[tauri::command]
-async fn ticket_message(id: String, key: String, text: String) -> Res<Value> {
-    reports_post("/api/ticket/message", json!({ "id": id, "key": key, "text": text })).await
+async fn ticket_message(id: String, key: String, text: String, discord: Option<String>) -> Res<Value> {
+    reports_post("/api/ticket/message", json!({ "id": id, "key": key, "text": text, "discord": discord })).await
 }
 
 #[tauri::command]
-async fn ticket_priority(id: String, key: String, priority: String) -> Res<Value> {
-    reports_post("/api/ticket/priority", json!({ "id": id, "key": key, "priority": priority })).await
+async fn ticket_priority(id: String, key: String, priority: String, discord: Option<String>) -> Res<Value> {
+    reports_post("/api/ticket/priority", json!({ "id": id, "key": key, "priority": priority, "discord": discord })).await
 }
 
 #[tauri::command]
@@ -977,6 +1009,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             report_send,
+            discord_call,
+            discord_open,
             tickets_get,
             ticket_message,
             ticket_priority,

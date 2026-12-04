@@ -3,6 +3,7 @@ import {
   buildReportContext, recentErrors, sendReport, ticketMessage, ticketPriority, useReport, useTickets, watchTickets, TICKET_OPEN,
   type Priority, type Ticket,
 } from "../lib/report";
+import { useDiscord } from "../lib/discord";
 import { useStore } from "../lib/store";
 import { Modal, Segmented } from "./Controls";
 import { Icon } from "./Icon";
@@ -94,6 +95,42 @@ function TicketCard({ t, open, fresh, onToggle }: { t: Ticket; open: boolean; fr
   );
 }
 
+/** Discord sign-in, when the owner set it up: who is signed in, or the
+ *  button. Signed in, reports carry the person's Discord name and follow
+ *  them to their other devices. */
+function DiscordRow() {
+  const { enabled, required, user, code, error, signIn, signOut, cancel } = useDiscord();
+  if (!enabled && !user) return null;
+  if (user) {
+    return (
+      <div className="tk-discord in">
+        <Icon name="discord" size={15} />
+        <span>signed in as <b>{user.name}</b></span>
+        <span className="rp-spacer" />
+        <button className="btn sm ghost" onClick={signOut}>sign out</button>
+      </div>
+    );
+  }
+  if (code) {
+    return (
+      <div className="tk-discord wait">
+        <Icon name="discord" size={15} />
+        <span>Finish in your browser. It should show the code <b className="mono">{code}</b>.</span>
+        <span className="rp-spacer" />
+        <button className="btn sm ghost" onClick={cancel}>cancel</button>
+      </div>
+    );
+  }
+  return (
+    <div className={`tk-discord ${required ? "need" : ""}`}>
+      <Icon name="discord" size={15} />
+      <span>{error || (required ? "Sign in with Discord to send a report." : "Sign in to see your reports on any device. Optional.")}</span>
+      <span className="rp-spacer" />
+      <button className="btn sm discord" onClick={() => void signIn()}>sign in with Discord</button>
+    </div>
+  );
+}
+
 /** "Report a problem": send a report (with how urgent it is), then follow it
  *  like a ticket: its status, replies from Rove, your own follow-ups. */
 export function ReportDialog() {
@@ -102,6 +139,8 @@ export function ReportDialog() {
   const page = useStore((s) => s.page);
   const instances = useStore((s) => s.instances);
   const { tickets, unread, loaded, error, refresh, markSeen } = useTickets();
+  const discord = useDiscord();
+  const mustSignIn = discord.enabled && discord.required && !discord.user;
   const [text, setText] = useState("");
   const [priority, setPriority] = useState<Priority>("low");
   const [include, setInclude] = useState(true);
@@ -112,6 +151,7 @@ export function ReportDialog() {
   const errors = open ? recentErrors() : [];
 
   useEffect(() => { watchTickets(); }, []);
+  useEffect(() => { if (open) void discord.load(); }, [open]);
   useEffect(() => {
     if (open) { setText(prefill ? `It said: ${prefill}\n\n` : ""); setPriority("low"); }
   }, [open, prefill]);
@@ -152,11 +192,12 @@ export function ReportDialog() {
     <Modal open={open} onClose={hide} width={600} title="Report a problem"
       subtitle={tab === "new"
         ? "Say what you were doing and what went wrong. You can follow it, add to it and change how urgent it is afterwards."
-        : "Your reports from this device: where each one stands, and replies from Rove."}
+        : discord.user ? "Your reports: where each one stands, and replies from Rove." : "Your reports from this device: where each one stands, and replies from Rove."}
       footer={tab === "new" ? (
         <>
           <button className="btn" onClick={hide}>cancel</button>
-          <button className="btn primary" disabled={sending || (!text.trim() && !(include && errors.length))} onClick={send}>
+          <button className="btn primary" disabled={sending || mustSignIn || (!text.trim() && !(include && errors.length))} onClick={send}
+            title={mustSignIn ? "Sign in with Discord first" : undefined}>
             <Icon name="upload" size={14} /> {sending ? "sending…" : "send report"}
           </button>
         </>
@@ -173,6 +214,7 @@ export function ReportDialog() {
             { value: "mine", label: <>your reports{tickets.length ? ` · ${openCount || tickets.length}` : ""}{unread.length > 0 && <i className="tk-dot" />}</> },
           ]} />
       </div>
+      <DiscordRow />
       {tab === "new" ? (
         <>
           <textarea className="textarea" rows={6} value={text} onChange={(e) => setText(e.target.value)} autoFocus

@@ -319,6 +319,31 @@
 .tk-msg.rove .tk-who { color: var(--accent); }
 .tk-reply { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: end; }
 .tk-reply .textarea { font-family: inherit; font-size: 13.5px; min-height: 0; }
+.tk-discord { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; padding: 8px 10px 8px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg-3); font-size: 12.5px; color: var(--muted); }
+.tk-discord b { color: var(--text); font-weight: 600; }
+.tk-discord > svg { color: #8f9bff; flex: none; }
+.tk-discord.need { border-color: color-mix(in srgb, var(--amber) 55%, var(--line)); color: var(--text); }
+.tk-discord.wait b { letter-spacing: .1em; }
+.btn.discord { background: #5865f2; border-color: #5865f2; color: #fff; }
+.btn.discord:hover:not(:disabled) { background: #4752e0; border-color: #4752e0; }
+.rp-or { display: flex; align-items: center; gap: 10px; color: var(--faint); font-size: 12px; }
+.rp-or::before, .rp-or::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+.rp-from { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: color-mix(in srgb, #5865f2 18%, var(--well)); color: var(--text); display: inline-flex; align-items: center; gap: 5px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rp-settings { border: 1px solid var(--line); border-radius: 16px; background: var(--bg-2); }
+.rp-settings > summary { list-style: none; cursor: pointer; padding: 14px 16px; display: flex; align-items: center; gap: 9px; font-weight: 600; font-size: 14px; }
+.rp-settings > summary::-webkit-details-marker { display: none; }
+.rp-settings > summary .rp-set-state { margin-left: auto; font-weight: 400; font-size: 12.5px; color: var(--muted); }
+.rp-set-body { padding: 0 16px 16px; display: grid; gap: 14px; }
+.rp-set-steps { margin: 0; padding-left: 20px; display: grid; gap: 6px; font-size: 13px; color: var(--muted); line-height: 1.5; }
+.rp-set-steps b { color: var(--text); font-weight: 600; }
+.rp-set-copy { display: flex; gap: 8px; align-items: center; margin-top: 4px; }
+.rp-set-copy code { flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; padding: 7px 10px; border-radius: 8px; background: var(--well); font-size: 12px; color: var(--text); }
+.rp-set-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+@media (max-width: 640px) { .rp-set-grid { grid-template-columns: 1fr; } }
+.rp-set-field { display: grid; gap: 5px; font-size: 12.5px; color: var(--muted); }
+.rp-set-field .input { width: 100%; }
+.rp-set-foot { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 12.5px; }
+.rp-set-foot label { display: flex; align-items: center; gap: 8px; cursor: pointer; color: var(--text); }
 .tk-urgency { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12.5px; }
 .tk-urgency-hint { flex: 1; min-width: 160px; }
 .tk-id { margin-left: auto; font-size: 11px; }

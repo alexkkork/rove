@@ -21,6 +21,10 @@
 //! `<id>.thread.jsonl` (one message per line; the sender, the owner and
 //! Claude append to it). The password is never stored: only its SHA-256, in
 //! ROVE_REPORTS_PASSWORD_SHA256. A ticket key is stored only as a hash.
+//!
+//! People may also sign in with Discord (see `reports_discord.rs`): their
+//! tickets then carry their Discord id and name and follow them to other
+//! devices. That changes who may read a ticket, never whose words it is.
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -28,9 +32,12 @@ use std::{
     io::Write,
     net::IpAddr,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+#[path = "reports_discord.rs"]
+pub mod discord;
 
 pub const MAX_REPORT_BYTES: usize = 1024 * 1024;
 const TOKEN_HOURS: u64 = 12;
@@ -53,8 +60,18 @@ pub struct Reports {
     messages: Recent,
     changes: Recent,
     reads: Recent,
+    /// Discord sign-ins started or finished, per IP.
+    logins: Recent,
     /// Appends to a thread file and moves between queues, one at a time.
     files: Mutex<()>,
+    /// Signs what Discord sign-in hands out. Random, kept in `discord.key`,
+    /// and unrelated to the password, so nothing a visitor holds helps
+    /// anyone guess it.
+    discord_key: OnceLock<[u8; 32]>,
+    /// Desktop sign-ins a person confirmed, waiting for their app to ask.
+    pending: Mutex<HashMap<String, (Instant, String)>>,
+    /// Ticket ids by the Discord id that sent them, and when it was built.
+    by_discord: Mutex<Option<(Instant, HashMap<String, Vec<String>>)>>,
 }
 
 fn now_s() -> u64 {
@@ -156,7 +173,11 @@ impl Reports {
             messages: Mutex::default(),
             changes: Mutex::default(),
             reads: Mutex::default(),
+            logins: Mutex::default(),
             files: Mutex::default(),
+            discord_key: OnceLock::new(),
+            pending: Mutex::default(),
+            by_discord: Mutex::default(),
         }
     }
 
@@ -165,7 +186,14 @@ impl Reports {
         format!("{expires}.{}", hex(&mac))
     }
 
+    /// A reports-page token: from the password, or from Discord for an
+    /// account that is still listed as an admin.
     pub fn token_ok(&self, token: &str) -> bool {
+        self.password_token_ok(token) || self.admin_token_ok(token)
+    }
+
+    /// Only the password's token: what changing the settings asks for.
+    pub fn password_token_ok(&self, token: &str) -> bool {
         let Some((expires, _)) = token.split_once('.') else { return false };
         let Ok(expires) = expires.parse::<u64>() else { return false };
         self.password_sha256.is_some() && expires > now_s() && same(token, &self.token_for(expires))
@@ -189,8 +217,16 @@ impl Reports {
     /// Saves a report as a ticket. From anyone: 5 per IP per 10 minutes, at
     /// the priority they picked (low unless they say otherwise); the reply
     /// carries the ticket's key. From the signed-in owner: high priority,
-    /// trusted, no key.
+    /// trusted, no key. `body.discord` may carry the sender's Discord
+    /// sign-in: the ticket then records who sent it.
     pub fn submit(&self, ip: IpAddr, owner: bool, body: &Value) -> Result<Value, String> {
+        let sender = if owner { None } else { body["discord"].as_str().and_then(|token| self.discord_user(token)) };
+        if !owner && sender.is_none() {
+            let settings = self.settings();
+            if settings.enabled() && settings.require_login {
+                return Err("Sign in with Discord to send a report. In a desktop app without that button, update the app or report on play.rove.wtf.".into());
+            }
+        }
         let text = body["text"].as_str().unwrap_or("").trim();
         let errors = body.get("errors").cloned().unwrap_or(Value::Null);
         if text.is_empty() && errors.as_array().is_none_or(|e| e.is_empty()) {
@@ -218,12 +254,18 @@ impl Reports {
         if let Some(key) = &key {
             report["key_sha256"] = json!(key_hash(key));
         }
+        if let Some(sender) = &sender {
+            report["discord"] = json!({"id": sender["id"], "name": sender["name"]});
+        }
         let bytes = serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?;
         if bytes.len() > MAX_REPORT_BYTES {
             return Err("That report is too big; shorten it a little".into());
         }
         let path = self.dir.join(priority).join(format!("{id}.json"));
         std::fs::write(&path, bytes).map_err(|_| "Couldn't save the report".to_owned())?;
+        if let (Some(sender), Some((_, index))) = (&sender, self.by_discord.lock().unwrap().as_mut()) {
+            index.entry(sender["id"].as_str().unwrap_or("").to_owned()).or_default().push(id.clone());
+        }
         Ok(json!({"id": id, "key": key, "priority": priority, "at": at}))
     }
 
@@ -244,12 +286,47 @@ impl Reports {
         })
     }
 
-    /// A ticket, if `key` is the one its sender was given.
-    fn find_with_key(&self, id: &str, key: &str) -> Option<(&'static str, PathBuf, Value)> {
+    /// A ticket, if `key` is the one its sender was given, or `discord`
+    /// (a Discord sign-in) is the account that sent it.
+    fn find_with_key(&self, id: &str, key: &str, discord: &str) -> Option<(&'static str, PathBuf, Value)> {
         let (queue, path) = self.find(id)?;
         let report = read_json(&path)?;
-        let expected = report["key_sha256"].as_str()?;
-        (key.len() == 32 && same(&key_hash(key), expected)).then_some((queue, path, report))
+        let by_key = report["key_sha256"].as_str().is_some_and(|expected| key.len() == 32 && same(&key_hash(key), expected));
+        let by_account = || {
+            let sender = report["discord"]["id"].as_str()?;
+            let user = self.discord_user(discord)?;
+            (user["id"].as_str() == Some(sender)).then_some(())
+        };
+        (by_key || by_account().is_some()).then_some((queue, path, report))
+    }
+
+    /// The tickets a Discord account sent, newest first. The list is built
+    /// from the files at most every five minutes and kept up to date by
+    /// `submit` in between.
+    fn tickets_of(&self, discord_id: &str) -> Vec<String> {
+        let mut index = self.by_discord.lock().unwrap();
+        if index.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(300)) {
+            let mut map: HashMap<String, Vec<String>> = HashMap::new();
+            for queue in QUEUES {
+                let Ok(entries) = std::fs::read_dir(self.dir.join(queue)) else { continue };
+                for path in entries.flatten().map(|entry| entry.path()) {
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if !name.ends_with(".json") || name.ends_with(".status.json") {
+                        continue;
+                    }
+                    let Some(report) = read_json(&path) else { continue };
+                    if let (Some(sender), Some(id)) = (report["discord"]["id"].as_str(), report["id"].as_str()) {
+                        map.entry(sender.to_owned()).or_default().push(id.to_owned());
+                    }
+                }
+            }
+            *index = Some((Instant::now(), map));
+        }
+        let mut ids = index.as_ref().and_then(|(_, map)| map.get(discord_id).cloned()).unwrap_or_default();
+        ids.sort_by(|a, b| b.cmp(a));
+        ids.dedup();
+        ids.truncate(MAX_BATCH);
+        ids
     }
 
     /// Moves a ticket's files to another queue, with `edit` applied to the
@@ -313,35 +390,46 @@ impl Reports {
     }
 
     /// The tickets a browser holds keys for: `[{id, key}, ...]`. Unknown ids
-    /// and wrong keys come back as `{id, gone: true}`.
-    pub fn tickets(&self, ip: IpAddr, list: &Value) -> Result<Value, String> {
+    /// and wrong keys come back as `{id, gone: true}`. With a Discord sign-in
+    /// the tickets that account sent from anywhere are added.
+    pub fn tickets(&self, ip: IpAddr, list: &Value, discord: &str) -> Result<Value, String> {
         if recent(&self.reads, ip, Duration::from_secs(60)) >= 60 {
             return Err("Slow down a little".into());
         }
         note(&self.reads, ip);
-        let out: Vec<Value> = list
+        let mut out: Vec<Value> = list
             .as_array()
             .map(|items| &items[..items.len().min(MAX_BATCH)])
             .unwrap_or(&[])
             .iter()
             .map(|item| {
                 let id = item["id"].as_str().unwrap_or("");
-                match self.find_with_key(id, item["key"].as_str().unwrap_or("")) {
+                match self.find_with_key(id, item["key"].as_str().unwrap_or(""), discord) {
                     Some((queue, path, report)) => Self::ticket_view(queue, &path, &report),
                     None => json!({"id": id, "gone": true}),
                 }
             })
             .collect();
+        if let Some(user) = self.discord_user(discord) {
+            for id in self.tickets_of(user["id"].as_str().unwrap_or("")) {
+                if out.iter().any(|t| t["id"] == id.as_str()) {
+                    continue;
+                }
+                if let Some((queue, path, report)) = self.find_with_key(&id, "", discord) {
+                    out.push(Self::ticket_view(queue, &path, &report));
+                }
+            }
+        }
         Ok(json!(out))
     }
 
     /// A message from the ticket's sender: 10 per IP per 10 minutes.
-    pub fn ticket_message(&self, ip: IpAddr, id: &str, key: &str, text: &str) -> Result<Value, String> {
+    pub fn ticket_message(&self, ip: IpAddr, id: &str, key: &str, discord: &str, text: &str) -> Result<Value, String> {
         let text = text.trim();
         if text.is_empty() {
             return Err("Write a message first".into());
         }
-        let (queue, path, report) = self.find_with_key(id, key).ok_or("That report isn't here any more")?;
+        let (queue, path, report) = self.find_with_key(id, key, discord).ok_or("That report isn't here any more")?;
         if recent(&self.messages, ip, Duration::from_secs(600)) >= 10 {
             return Err("That's a lot of messages; try again in a few minutes.".into());
         }
@@ -356,9 +444,9 @@ impl Reports {
     /// The sender says how urgent their ticket is: 10 changes per IP per 10
     /// minutes. It moves the ticket up or down the queues; it never changes
     /// whose words the text is.
-    pub fn ticket_priority(&self, ip: IpAddr, id: &str, key: &str, priority: &Value) -> Result<Value, String> {
+    pub fn ticket_priority(&self, ip: IpAddr, id: &str, key: &str, discord: &str, priority: &Value) -> Result<Value, String> {
         let to = priority_of(priority).ok_or("Pick low, medium or high")?;
-        let (queue, ..) = self.find_with_key(id, key).ok_or("That report isn't here any more")?;
+        let (queue, ..) = self.find_with_key(id, key, discord).ok_or("That report isn't here any more")?;
         if queue != to {
             if recent(&self.changes, ip, Duration::from_secs(600)) >= 10 {
                 return Err("You've changed that a few times; try again in a few minutes.".into());
@@ -366,7 +454,7 @@ impl Reports {
             note(&self.changes, ip);
             self.move_to(id, to, |report| report["sender_priority_at"] = json!(now_ms()))?;
         }
-        let (queue, path, report) = self.find_with_key(id, key).ok_or("That report isn't here any more")?;
+        let (queue, path, report) = self.find_with_key(id, key, discord).ok_or("That report isn't here any more")?;
         Ok(Self::ticket_view(queue, &path, &report))
     }
 
@@ -462,7 +550,11 @@ mod tests {
             messages: Mutex::default(),
             changes: Mutex::default(),
             reads: Mutex::default(),
+            logins: Mutex::default(),
             files: Mutex::default(),
+            discord_key: OnceLock::new(),
+            pending: Mutex::default(),
+            by_discord: Mutex::default(),
         };
         for queue in QUEUES {
             std::fs::create_dir_all(dir.join(queue)).unwrap();
@@ -487,7 +579,7 @@ mod tests {
         assert!(dir.join("medium").join(format!("{id}.json")).exists());
 
         // The key opens the ticket; a wrong key or id shows nothing.
-        let mine = r.tickets(ip(), &json!([{"id": id, "key": key}, {"id": id, "key": "0".repeat(32)}, {"id": "nope", "key": key}])).unwrap();
+        let mine = r.tickets(ip(), &json!([{"id": id, "key": key}, {"id": id, "key": "0".repeat(32)}, {"id": "nope", "key": key}]), "").unwrap();
         assert_eq!(mine[0]["text"], "it broke");
         assert_eq!(mine[0]["state"], "new");
         assert!(mine[0].get("context").is_none() && mine[0].get("key_sha256").is_none());
@@ -495,28 +587,28 @@ mod tests {
         assert_eq!(mine[2]["gone"], true);
 
         // Raising it to high moves the files and keeps it public.
-        let view = r.ticket_priority(ip(), &id, &key, &json!("high")).unwrap();
+        let view = r.ticket_priority(ip(), &id, &key, "", &json!("high")).unwrap();
         assert_eq!(view["priority"], "high");
         assert!(dir.join("high").join(format!("{id}.json")).exists() && !dir.join("medium").join(format!("{id}.json")).exists());
-        assert!(r.ticket_priority(ip(), &id, &"0".repeat(32), &json!("low")).is_err());
-        assert!(r.ticket_priority(ip(), &id, &key, &json!("urgent")).is_err());
+        assert!(r.ticket_priority(ip(), &id, &"0".repeat(32), "", &json!("low")).is_err());
+        assert!(r.ticket_priority(ip(), &id, &key, "", &json!("urgent")).is_err());
         let listed = row(&r.list(), &id);
         assert_eq!(listed["trust"], "public");
         assert_eq!(listed["priority"], "high");
         assert!(listed.get("key_sha256").is_none());
 
         // Messages go both ways; an unanswered one is flagged.
-        r.ticket_message(ip(), &id, &key, " still broken ").unwrap();
+        r.ticket_message(ip(), &id, &key, "", " still broken ").unwrap();
         assert_eq!(row(&r.list(), &id)["needs_reply"], true);
         r.reply(&id, "on it").unwrap();
         let listed = row(&r.list(), &id);
         assert_eq!(listed["needs_reply"], false);
         assert_eq!(listed["thread"][1]["by"], "owner");
-        let view = &r.tickets(ip(), &json!([{"id": id, "key": key}])).unwrap()[0];
+        let view = &r.tickets(ip(), &json!([{"id": id, "key": key}]), "").unwrap()[0];
         assert_eq!(view["thread"][0], json!({"at": view["thread"][0]["at"], "from": "you", "text": "still broken"}));
         assert_eq!(view["thread"][1]["from"], "rove");
         assert!(view["thread"][1].get("by").is_none());
-        assert!(r.ticket_message(ip(), &id, &"0".repeat(32), "x").is_err());
+        assert!(r.ticket_message(ip(), &id, &"0".repeat(32), "", "x").is_err());
 
         // The owner vouching for it is what makes its text trusted, and
         // moving it back down takes that away. The thread moves with it.
@@ -531,7 +623,7 @@ mod tests {
 
         r.delete(&id).unwrap();
         assert!(dir.join("deleted").join(format!("{id}.thread.jsonl")).exists());
-        assert_eq!(r.tickets(ip(), &json!([{"id": id, "key": key}])).unwrap()[0]["gone"], true);
+        assert_eq!(r.tickets(ip(), &json!([{"id": id, "key": key}]), "").unwrap()[0]["gone"], true);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -563,7 +655,7 @@ mod tests {
         r.set_priority("100-aaaaaaaa", &json!("low")).unwrap();
         assert_eq!(row(&r.list(), "100-aaaaaaaa")["trust"], "owner");
         // No key was ever given for it, so nobody can open it as a ticket.
-        assert_eq!(r.tickets(ip(), &json!([{"id": "101-bbbbbbbb", "key": "0".repeat(32)}])).unwrap()[0]["gone"], true);
+        assert_eq!(r.tickets(ip(), &json!([{"id": "101-bbbbbbbb", "key": "0".repeat(32)}]), "").unwrap()[0]["gone"], true);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -573,13 +665,182 @@ mod tests {
         let sent = r.submit(ip(), false, &json!({"text": "a"})).unwrap();
         let (id, key) = (sent["id"].as_str().unwrap(), sent["key"].as_str().unwrap());
         for _ in 0..10 {
-            r.ticket_message(ip(), id, key, "more").unwrap();
+            r.ticket_message(ip(), id, key, "", "more").unwrap();
         }
-        assert!(r.ticket_message(ip(), id, key, "more").is_err());
+        assert!(r.ticket_message(ip(), id, key, "", "more").is_err());
         for _ in 0..4 {
             r.submit(ip(), false, &json!({"text": "a"})).unwrap();
         }
         assert!(r.submit(ip(), false, &json!({"text": "a"})).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn user(id: &str, name: &str) -> discord::DiscordUser {
+        discord::DiscordUser { id: id.into(), name: name.into(), avatar: String::new() }
+    }
+
+    fn with_discord(r: &Reports, admins: &[&str], require: bool) {
+        r.settings_save(&json!({"discord_client_id": "123456789012345678", "discord_client_secret": "s3cret-s3cret-s3cret-s3cret", "admin_ids": admins, "require_login": require})).unwrap();
+    }
+
+    #[test]
+    fn discord_sign_ins_are_signed_by_this_server_and_never_leak_the_secret() {
+        let (r, dir) = reports();
+        assert_eq!(r.discord_config(), json!({"enabled": false, "required": false}));
+        // Required means nothing until Discord is set up.
+        r.settings_save(&json!({"require_login": true})).unwrap();
+        assert_eq!(r.discord_config()["required"], false);
+        assert!(r.submit(ip(), false, &json!({"text": "works without Discord"})).is_ok());
+        assert!(r.settings_save(&json!({"discord_client_id": "not a number"})).is_err());
+        assert!(r.settings_save(&json!({"admin_ids": ["me"]})).is_err());
+        with_discord(&r, &[], false);
+        assert_eq!(r.discord_config(), json!({"enabled": true, "required": false}));
+        let view = r.settings_view("https://api.example/api/discord/callback");
+        assert_eq!(view["discord_secret_set"], true);
+        assert!(!view.to_string().contains("s3cret"), "the secret never leaves the server");
+        // An empty secret keeps the stored one.
+        r.settings_save(&json!({"discord_client_secret": ""})).unwrap();
+        assert!(r.settings().enabled());
+
+        let token = r.discord_session(&user("111111111111111111", "ana"), "web");
+        assert_eq!(r.discord_me(&token).unwrap(), json!({"id": "111111111111111111", "name": "ana", "avatar": ""}));
+        // Changed, cut short, or signed with another purpose: refused.
+        let (body, mac) = token.split_once('.').unwrap();
+        assert!(r.discord_user(&format!("{body}x.{mac}")).is_none());
+        assert!(r.discord_user(body).is_none());
+        assert!(r.discord_state(&token).is_none());
+        assert!(r.discord_user("").is_none());
+        // A server with another key refuses it too.
+        let (other, other_dir) = reports();
+        assert!(other.discord_user(&token).is_none());
+        // The key is a file only this user can read, and a second copy of the server reads the same one.
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(dir.join("discord.key")).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(dir.join("settings.json")).unwrap().permissions().mode() & 0o777, 0o600);
+        let twin = Reports { dir: dir.clone(), ..reports().0 };
+        assert!(twin.discord_user(&token).is_some());
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(other_dir);
+    }
+
+    #[test]
+    fn the_sign_in_link_carries_only_what_this_server_signed() {
+        let (r, dir) = reports();
+        let callback = "https://api.example/api/discord/callback";
+        let web = || discord::After::Return { url: "https://play.rove.wtf/".into(), nonce: "n".repeat(24) };
+        assert!(r.discord_login_url(ip(), callback, web()).is_err(), "not set up yet");
+        with_discord(&r, &[], false);
+        let link = url::Url::parse(&r.discord_login_url(ip(), callback, web()).unwrap()).unwrap();
+        let query: HashMap<String, String> = link.query_pairs().into_owned().collect();
+        assert_eq!(link.origin().ascii_serialization(), "https://discord.com");
+        assert_eq!(query["scope"], "identify");
+        assert_eq!(query["client_id"], "123456789012345678");
+        assert_eq!(query["redirect_uri"], callback);
+        assert!(!link.as_str().contains("s3cret"));
+        let state = r.discord_state(&query["state"]).unwrap();
+        assert_eq!(state["r"], "https://play.rove.wtf/");
+        assert_eq!(state["n"], "n".repeat(24));
+        assert_eq!(state["cb"], callback);
+        assert!(r.discord_state("made-up.state").is_none());
+        assert!(r.discord_login_url(ip(), callback, discord::After::Return { url: "https://play.rove.wtf/".into(), nonce: "bad nonce!".into() }).is_err());
+        assert!(r.discord_login_url(ip(), callback, discord::After::Poll { id: "short".into(), code: "ABCD".into() }).is_err());
+        // 30 steps per IP per 10 minutes.
+        let mut refused = false;
+        for _ in 0..40 {
+            refused |= r.discord_login_url(ip(), callback, web()).is_err();
+        }
+        assert!(refused);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_listed_discord_admins_open_the_reports_page_and_only_the_password_changes_settings() {
+        let (r, dir) = reports();
+        with_discord(&r, &["222222222222222222"], false);
+        let admin = r.discord_session(&user("222222222222222222", "owner"), "web");
+        let stranger = r.discord_session(&user("333333333333333333", "owner"), "web");
+        let admin_in_app = r.discord_session(&user("222222222222222222", "owner"), "app");
+        assert!(r.login_discord(&stranger).is_err(), "a name proves nothing");
+        assert!(r.login_discord(&admin_in_app).is_err(), "a sign-in confirmed for an app never opens the reports page");
+        assert!(r.login_discord("").is_err());
+        let token = r.login_discord(&admin).unwrap()["token"].as_str().unwrap().to_owned();
+        assert!(r.token_ok(&token));
+        assert!(!r.password_token_ok(&token), "settings need the password");
+        assert!(!r.token_ok(&admin), "a Discord sign-in is not a reports-page token");
+        assert!(!r.token_ok(&format!("d.{admin}")));
+        let password = r.login(ip(), "pw").unwrap()["token"].as_str().unwrap().to_owned();
+        assert!(r.token_ok(&password) && r.password_token_ok(&password));
+        // Taken off the list: access ends at once.
+        r.settings_save(&json!({"admin_ids": []})).unwrap();
+        assert!(!r.token_ok(&token));
+        assert!(r.token_ok(&password));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_ticket_follows_its_discord_account_and_stays_public() {
+        let (r, dir) = reports();
+        with_discord(&r, &["222222222222222222"], true);
+        assert!(r.submit(ip(), false, &json!({"text": "no sign-in"})).unwrap_err().contains("Discord"));
+        assert!(r.submit(ip(), false, &json!({"text": "forged", "discord": "x.y"})).is_err());
+        assert!(r.submit(ip(), true, &json!({"text": "the owner needs no Discord"})).is_ok());
+        let ana = r.discord_session(&user("111111111111111111", "ana <b>"), "web");
+        let ben = r.discord_session(&user("444444444444444444", "ben"), "app");
+        // Even the admin's own account reports as public from the report button.
+        let admin = r.discord_session(&user("222222222222222222", "owner"), "web");
+        let sent = r.submit(ip(), false, &json!({"text": "it broke", "priority": "medium", "discord": ana})).unwrap();
+        let id = sent["id"].as_str().unwrap().to_owned();
+        let by_admin = r.submit(ip(), false, &json!({"text": "mine", "discord": admin})).unwrap()["id"].as_str().unwrap().to_owned();
+        let list = r.list();
+        let row = row(&list, &id);
+        assert_eq!(row["discord"], json!({"id": "111111111111111111", "name": "ana <b>"}));
+        assert_eq!(row["trust"], "public");
+        assert_eq!(self::row(&list, &by_admin)["trust"], "public");
+        assert!(!std::fs::read_to_string(dir.join("medium").join(format!("{id}.json"))).unwrap().contains(&ana), "the sign-in itself is not stored");
+
+        // Another device: no key, same account.
+        let mine = r.tickets(ip(), &json!([]), &ana).unwrap();
+        assert_eq!(mine.as_array().unwrap().len(), 1);
+        assert_eq!(mine[0]["text"], "it broke");
+        assert_eq!(r.tickets(ip(), &json!([]), &ben).unwrap(), json!([]));
+        assert_eq!(r.tickets(ip(), &json!([]), "").unwrap(), json!([]));
+        assert_eq!(r.tickets(ip(), &json!([{"id": id, "key": ""}]), &ben).unwrap()[0]["gone"], true);
+        assert!(r.ticket_message(ip(), &id, "", &ben, "let me in").is_err());
+        assert!(r.ticket_message(ip(), &id, "", "", "let me in").is_err());
+        r.ticket_message(ip(), &id, "", &ana, "from my phone").unwrap();
+        assert_eq!(r.ticket_priority(ip(), &id, "", &ana, &json!("high")).unwrap()["priority"], "high");
+        assert_eq!(self::row(&r.list(), &id)["trust"], "public", "signing in and raising it never makes it the owner's");
+        // A later report shows up without waiting for the list to be rebuilt.
+        r.submit(ip(), false, &json!({"text": "second", "discord": ana})).unwrap();
+        assert_eq!(r.tickets(ip(), &json!([]), &ana).unwrap().as_array().unwrap().len(), 2);
+        // The key still works on its own, signed out.
+        assert_eq!(r.tickets(ip(), &json!([{"id": id, "key": sent["key"]}]), "").unwrap()[0]["text"], "it broke");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_desktop_sign_in_waits_for_the_person_to_confirm_the_code() {
+        let (r, dir) = reports();
+        with_discord(&r, &[], false);
+        let poll = "p".repeat(32);
+        let callback = "http://127.0.0.1:1/api/discord/callback";
+        let link = url::Url::parse(&r.discord_login_url(ip(), callback, discord::After::Poll { id: poll.clone(), code: "K7QD".into() }).unwrap()).unwrap();
+        let state = r.discord_state(&link.query_pairs().find(|(k, _)| k == "state").unwrap().1).unwrap();
+        assert_eq!(r.discord_poll(ip(), &poll).unwrap(), json!({"pending": true}));
+        let page = r.discord_confirm_body(&state, &user("111111111111111111", "<script>alert(1)</script>"));
+        assert!(page.contains("K7QD") && page.contains("&lt;script&gt;") && !page.contains("<script>"));
+        // Nothing reaches the app until the form on that page is sent.
+        assert_eq!(r.discord_poll(ip(), &poll).unwrap(), json!({"pending": true}));
+        assert!(r.discord_confirm("made.up").is_err());
+        let ticket = page.split("name=ticket value=\"").nth(1).unwrap().split('"').next().unwrap();
+        r.discord_confirm(ticket).unwrap();
+        let done = r.discord_poll(ip(), &poll).unwrap();
+        assert_eq!(done["user"]["id"], "111111111111111111");
+        let token = done["token"].as_str().unwrap();
+        assert_eq!(r.discord_user(token).unwrap()["via"], "app");
+        // Handed over once.
+        assert_eq!(r.discord_poll(ip(), &poll).unwrap(), json!({"pending": true}));
+        assert!(r.discord_poll(ip(), "bad id").is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

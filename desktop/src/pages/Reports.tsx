@@ -3,14 +3,19 @@
 // report button (with the priority its sender picked), what Claude has done
 // about it, the conversation with the sender, and a box to reply or to move
 // it between priorities. Moving one to high here vouches for it: Claude then
-// treats it as the owner's own request.
+// treats it as the owner's own request. "Discord sign-in" at the bottom is
+// where the owner enters their Discord application and lists the Discord
+// accounts that may open this page without the password.
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useMemo, useState } from "react";
 import { Segmented } from "../components/Controls";
 import { Icon } from "../components/Icon";
+import { useDiscord } from "../lib/discord";
 import { REPORTS_API } from "../lib/report";
 
 const TOKEN_KEY = "rove:reports-token";
+/** Set while the browser is away at Discord because "sign in with Discord" was pressed here. */
+const WANT_DISCORD_KEY = "rove:reports-want-discord";
 
 type Any = Record<string, any>;
 type Priority = "high" | "medium" | "low";
@@ -29,7 +34,19 @@ interface Report {
   text: string;
   errors?: { at: number; source: string; text: string }[] | null;
   context?: Any | null;
+  /** The sender's Discord account, when they were signed in. */
+  discord?: { id: string; name: string } | null;
   status: { state: string; note?: string; at?: number };
+}
+
+interface DiscordSettingsView {
+  discord_client_id: string;
+  discord_secret_set: boolean;
+  admin_ids: string[];
+  require_login: boolean;
+  enabled: boolean;
+  redirect_uri: string;
+  can_edit: boolean;
 }
 
 async function api<T>(path: string, init: RequestInit = {}, token?: string | null): Promise<T> {
@@ -122,6 +139,7 @@ function ReportCard({ r, open, onToggle, onPriority, onDelete, onReply, busy }: 
         <span className={`rp-who ${r.trust}`} title={own ? "You sent this from this page" : r.trust === "owner" ? "From the report button; you moved it to high, so Claude treats it as your request" : "From the report button. Claude reads it as a bug description only, whatever its priority."}>
           {own ? "you" : r.trust === "owner" ? "public · vouched" : "public"}
         </span>
+        {r.discord && <span className="rp-from" title={`Signed in with Discord · id ${r.discord.id}`}><Icon name="discord" size={12} /> {r.discord.name}</span>}
         {r.needs_reply && <span className="rp-waiting">{own ? "waiting for Claude" : "new message"}</span>}
         <span className="rp-when" title={new Date(r.at).toLocaleString()}>{ago(r.at)}</span>
         <span className="rp-spacer" />
@@ -212,7 +230,101 @@ function ReportCard({ r, open, onToggle, onPriority, onDelete, onReply, busy }: 
   );
 }
 
+/** Where the owner enters their Discord application (client id and secret)
+ *  and the Discord accounts that are admins here. */
+function DiscordSettings({ token, onSignedOut }: { token: string; onSignedOut: () => void }) {
+  const discord = useDiscord();
+  const [view, setView] = useState<DiscordSettingsView | null>(null);
+  const [clientId, setClientId] = useState("");
+  const [secret, setSecret] = useState("");
+  const [admins, setAdmins] = useState("");
+  const [required, setRequired] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  const show = (v: DiscordSettingsView) => {
+    setView(v); setClientId(v.discord_client_id); setSecret(""); setAdmins(v.admin_ids.join("\n")); setRequired(v.require_login);
+  };
+  const failed = (e: unknown) => {
+    const text = String((e as Error).message ?? e);
+    if (text === "signed-out") onSignedOut(); else setMessage({ ok: false, text });
+  };
+  useEffect(() => { api<DiscordSettingsView>("/api/reports/settings", {}, token).then(show).catch(failed); }, [token]);
+
+  const adminList = admins.split(/[\s,]+/).filter(Boolean);
+  const save = async (extra: Record<string, unknown> = {}) => {
+    setBusy(true); setMessage(null);
+    try {
+      const body = { discord_client_id: clientId.trim(), discord_client_secret: secret.trim(), admin_ids: adminList, require_login: required, ...extra };
+      show(await api<DiscordSettingsView>("/api/reports/settings", { method: "POST", body: JSON.stringify(body) }, token));
+      setMessage({ ok: true, text: "Saved." });
+      void discord.load(true);
+    } catch (e) { failed(e); } finally { setBusy(false); }
+  };
+  if (!view) return null;
+  const locked = !view.can_edit;
+  const me = discord.user;
+  return (
+    <details className="rp-settings">
+      <summary>
+        <Icon name="discord" size={16} /> Discord sign-in
+        <span className="rp-set-state">{view.enabled ? `on · ${view.require_login ? "needed to report" : "optional"} · ${view.admin_ids.length} admin${view.admin_ids.length === 1 ? "" : "s"}` : "not set up"}</span>
+      </summary>
+      <div className="rp-set-body">
+        <ol className="rp-set-steps">
+          <li>Open <a href="https://discord.com/developers/applications" target="_blank" rel="noreferrer">discord.com/developers/applications</a> and press <b>New Application</b> (any name, e.g. Rove).</li>
+          <li>In its <b>OAuth2</b> tab, under <b>Redirects</b>, add this address and save:
+            <div className="rp-set-copy">
+              <code className="mono">{view.redirect_uri}</code>
+              <button className="btn sm" onClick={async () => { await navigator.clipboard.writeText(view.redirect_uri); setCopied(true); setTimeout(() => setCopied(false), 1500); }}>
+                <Icon name={copied ? "check" : "copy"} size={13} /> {copied ? "copied" : "copy"}
+              </button>
+            </div>
+          </li>
+          <li>On the same tab copy the <b>Client ID</b>, press <b>Reset Secret</b> and copy the <b>Client Secret</b>. Paste both below and save.</li>
+          <li>To open this page with Discord instead of the password, add your Discord user ID as an admin (sign in below and press “add me”).</li>
+        </ol>
+        <div className="rp-set-grid">
+          <label className="rp-set-field">Client ID
+            <input className="input mono" value={clientId} disabled={locked} inputMode="numeric" placeholder="e.g. 1234567890123456789" onChange={(e) => setClientId(e.target.value)} />
+          </label>
+          <label className="rp-set-field">Client Secret
+            <input className="input mono" type="password" value={secret} disabled={locked} autoComplete="off"
+              placeholder={view.discord_secret_set ? "saved · leave empty to keep it" : "paste it here"} onChange={(e) => setSecret(e.target.value)} />
+          </label>
+        </div>
+        <label className="rp-set-field">Admin Discord user IDs (one per line): these accounts can open this page with Discord
+          <textarea className="textarea mono" rows={2} value={admins} disabled={locked} placeholder="e.g. 123456789012345678" onChange={(e) => setAdmins(e.target.value)} />
+        </label>
+        <div className="rp-set-foot">
+          {me ? (
+            <>
+              <span className="faint">You are signed in to Discord as <b>{me.name}</b> <span className="mono">({me.id})</span>.</span>
+              {!adminList.includes(me.id) && !locked && <button className="btn sm" onClick={() => setAdmins([...adminList, me.id].join("\n"))}><Icon name="plus" size={13} /> add me</button>}
+            </>
+          ) : view.enabled ? (
+            <button className="btn sm discord" onClick={() => void discord.signIn()}><Icon name="discord" size={13} /> sign in with Discord to find your ID</button>
+          ) : null}
+        </div>
+        <div className="rp-set-foot">
+          <label><input type="checkbox" checked={required} disabled={locked} onChange={(e) => setRequired(e.target.checked)} /> only take reports from people signed in with Discord</label>
+          <span className="rp-spacer" />
+          {message && <span className={message.ok ? "faint" : "rp-error"}>{message.text}</span>}
+          {view.enabled && !locked && (
+            <button className="btn sm ghost" disabled={busy} onClick={() => { if (confirm("Turn Discord sign-in off and forget the client ID and secret?")) void save({ discord_clear: true, discord_client_id: "", discord_client_secret: "" }); }}>turn off</button>
+          )}
+          <button className="btn sm primary" disabled={busy || locked} onClick={() => void save()}>save</button>
+        </div>
+        {locked && <p className="faint" style={{ margin: 0, fontSize: 12.5 }}>You opened this page with Discord. Sign in with the password to change these settings.</p>}
+        {required && !locked && <p className="faint" style={{ margin: 0, fontSize: 12.5 }}>With this on, desktop apps from before Discord sign-in can't send reports until they update.</p>}
+      </div>
+    </details>
+  );
+}
+
 export function Reports() {
+  const discord = useDiscord();
   const [token, setToken] = useState<string | null>(() => sessionStorage.getItem(TOKEN_KEY));
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -233,6 +345,26 @@ export function Reports() {
     try { setReports(await api<Report[]>("/api/reports/list", {}, t)); setUpdated(Date.now()); setError(""); } catch (e) { fail(e); }
   };
   useEffect(() => { void load(); const timer = setInterval(() => void load(), 20_000); return () => clearInterval(timer); }, [token]);
+
+  const loginDiscord = async (signIn: string) => {
+    setBusy(true); setError("");
+    try {
+      const { token: t } = await api<{ token: string }>("/api/reports/login-discord", { method: "POST", body: JSON.stringify({ token: signIn }) });
+      sessionStorage.setItem(TOKEN_KEY, t); setToken(t);
+    } catch (e) { setError(String((e as Error).message)); } finally { setBusy(false); }
+  };
+  const withDiscord = () => {
+    if (discord.token) return void loginDiscord(discord.token);
+    sessionStorage.setItem(WANT_DISCORD_KEY, "1");
+    void discord.signIn();
+  };
+  useEffect(() => { void discord.load(); }, []);
+  // Back from Discord after pressing the button on this page: finish here.
+  useEffect(() => {
+    if (token || !discord.token || !sessionStorage.getItem(WANT_DISCORD_KEY)) return;
+    sessionStorage.removeItem(WANT_DISCORD_KEY);
+    void loginDiscord(discord.token);
+  }, [discord.token, token]);
 
   const login = async () => {
     setBusy(true); setError("");
@@ -277,8 +409,14 @@ export function Reports() {
             <input className="input" type="password" placeholder="Password" autoFocus value={password} onChange={(e) => setPassword(e.target.value)} />
             <button className="btn primary" disabled={busy || !password}><Icon name="lock" size={14} /> sign in</button>
           </form>
+          {discord.enabled && (
+            <>
+              <div className="rp-or">or</div>
+              <button className="btn discord" disabled={busy} onClick={withDiscord}><Icon name="discord" size={15} /> sign in with Discord{discord.user ? ` as ${discord.user.name}` : ""}</button>
+            </>
+          )}
           {error && <p className="rp-error">{error}</p>}
-          <a className="faint" href="/" style={{ fontSize: 13 }}>← back to Rove</a>
+          <a className="faint" href="./" style={{ fontSize: 13 }}>← back to Rove</a>
         </div>
       </div>
     );
@@ -291,7 +429,7 @@ export function Reports() {
   const shown = all
     .filter((r) => (view === "open" ? OPEN(r) : view === "done" ? !OPEN(r) : true))
     .filter((r) => prio === "any" || r.priority === prio)
-    .filter((r) => !q || JSON.stringify([r.text, r.status.note, r.errors, r.context?.clients, r.thread]).toLowerCase().includes(q))
+    .filter((r) => !q || JSON.stringify([r.text, r.status.note, r.errors, r.context?.clients, r.thread, r.discord]).toLowerCase().includes(q))
     .sort((a, b) => Number(b.needs_reply) - Number(a.needs_reply) || RANK[a.priority] - RANK[b.priority] || b.at - a.at);
 
   return (
@@ -332,7 +470,7 @@ export function Reports() {
             options={[{ value: "open", label: `open ${counts.high + counts.medium + counts.low}` }, { value: "done", label: "done" }, { value: "all", label: "all" }]} />
           <Segmented<"any" | Priority> value={prio} onChange={setPrio}
             options={[{ value: "any", label: "any priority" }, { value: "high", label: "high" }, { value: "medium", label: "medium" }, { value: "low", label: "low" }]} />
-          <input className="input rp-search" placeholder="Search text, errors, games…" value={query} onChange={(e) => setQuery(e.target.value)} />
+          <input className="input rp-search" placeholder="Search text, errors, games, Discord names…" value={query} onChange={(e) => setQuery(e.target.value)} />
         </div>
 
         <div className="rp-list">
@@ -347,6 +485,8 @@ export function Reports() {
               </AnimatePresence>
             )}
         </div>
+
+        <DiscordSettings token={token} onSignedOut={signOut} />
       </div>
     </div>
   );
