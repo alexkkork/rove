@@ -223,6 +223,12 @@ unsafe fn push_protected_cfunctions(state: *mut ffi::lua_State, f: ffi::lua_CFun
         ffi::lua_pop(state, 1);
         MemoryState::relax_limit_with(state, || {
             ffi::lua_pushcfunction(state, f);
+            // Kept for the VM's lifetime, these would otherwise be listed by
+            // getgc/filtergc as game functions (they were short-lived garbage
+            // before). They are the host's: marked like its other closures.
+            if ffi::lua_checkstack(state, 8) != 0 {
+                rove_vm_closures_mark(state, -1);
+            }
             ffi::lua_pushvalue(state, -1);
             ffi::lua_rawsetp(state, ffi::LUA_REGISTRYINDEX, key);
         });
@@ -243,6 +249,9 @@ unsafe fn push_protected_cfunctions(state: *mut ffi::lua_State, f: ffi::lua_CFun
 unsafe extern "C-unwind" {
     fn rove_host_call_enter(state: *mut ffi::lua_State);
     fn rove_host_call_leave(state: *mut ffi::lua_State);
+    // Rove (rust-runtime-sys vm_closures.cpp): marks a host closure so
+    // `isexecutorclosure` holds and filtergc leaves it out by default.
+    fn rove_vm_closures_mark(state: *mut ffi::lua_State, index: c_int);
 }
 
 pub(crate) unsafe fn protect_lua_call(
