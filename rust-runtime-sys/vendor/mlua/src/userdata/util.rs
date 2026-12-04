@@ -275,6 +275,29 @@ pub(crate) unsafe fn init_userdata_metatable(
                     rawget_field(state, metatable, "__index")?;
                     protect_lua!(state, 4, 1, fn(state) rove_vm_wrap_instance_index(state))?;
                 }
+                // Rove: obj:Method(...) goes through a native __namecall,
+                // like Roblox's (the type's methods, its field getters and
+                // the __index just made). A type without an `__index` of
+                // its own keeps its methods in the `__index` table.
+                if methods.is_some() || index_type == ffi::LUA_TTABLE {
+                    unsafe extern "C-unwind" {
+                        fn rove_vm_make_userdata_namecall(state: *mut ffi::lua_State);
+                    }
+                    check_stack(state, 5)?;
+                    match methods {
+                        Some(idx) => ffi::lua_pushvalue(state, idx),
+                        None => {
+                            rawget_field(state, metatable, "__index")?;
+                        }
+                    }
+                    match field_getters {
+                        Some(idx) => ffi::lua_pushvalue(state, idx),
+                        None => ffi::lua_pushnil(state),
+                    }
+                    ffi::lua_pushvalue(state, -3);
+                    protect_lua!(state, 3, 1, fn(state) rove_vm_make_userdata_namecall(state))?;
+                    rawset_field(state, metatable, "__namecall")?;
+                }
             }
             _ => mlua_panic!("improper `__index` type: {}", index_type),
         }
