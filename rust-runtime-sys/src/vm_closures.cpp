@@ -1226,3 +1226,34 @@ extern "C" void rove_vm_wrap_instance_index(lua_State* L) {
 extern "C" void rove_vm_make_executor_env_index(lua_State* L) {
     lua_pushcclosurek(L, executor_env_index, nullptr, 3, nullptr);
 }
+
+namespace {
+// The closures luau_load prebuilds for DUPCLOSURE constants carry the load
+// environment. Rebind them to the script's environment (the function on the
+// stack) so the running chunk reuses them, as when Roblox loads a script
+// straight into its own environment: otherwise each such function exists
+// twice (the stale prebuilt one plus the one the chunk makes), which
+// filtergc/getgc observe (sUNC filtergc expects exactly one).
+void rebind_constant_closures(lua_State* L, Proto* p, LuaTable* env, int depth) {
+    if (depth > 200) return;
+    for (int i = 0; i < p->sizek; ++i) {
+        if (!ttisfunction(&p->k[i])) continue;
+        Closure* c = clvalue(&p->k[i]);
+        if (c->isC) continue;
+        bool child = false;
+        for (int j = 0; j < p->sizep; ++j)
+            if (p->p[j] == c->l.p) { child = true; break; }
+        if (!child) continue;
+        c->env = env;
+        luaC_objbarrier(L, c, env);
+    }
+    for (int j = 0; j < p->sizep; ++j)
+        rebind_constant_closures(L, p->p[j], env, depth + 1);
+}
+}
+
+extern "C" void rove_vm_rebind_constant_closures(lua_State* L) {
+    if (!lua_isLfunction(L, -1)) return;
+    Closure* f = clvalue(luaA_toobject(L, -1));
+    rebind_constant_closures(L, f->l.p, f->env, 0);
+}

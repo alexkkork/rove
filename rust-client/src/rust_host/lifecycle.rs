@@ -910,6 +910,16 @@ fn compile_for_instance(
     if !function.set_environment(env.clone())? {
         return Err(err("could not set script environment"));
     }
+    // Prebuilt DUPCLOSURE constants still hold the load environment.
+    unsafe {
+        unsafe extern "C-unwind" {
+            fn rove_vm_rebind_constant_closures(state: *mut mlua::ffi::lua_State);
+        }
+        lua.exec_raw::<()>((function.clone(),), |state| {
+            rove_vm_rebind_constant_closures(state);
+            mlua::ffi::lua_pop(state, 1);
+        })?;
+    }
     let function_key = lua.create_registry_value(function.clone())?;
     let environment_key = lua.create_registry_value(env.clone())?;
     state.borrow_mut().compiled_script_closures.insert(
@@ -2180,8 +2190,23 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
             guard.reconcile_scan_count = guard.reconcile_scan_count.saturating_add(1);
         }
         if !guard.compiled_script_closures.is_empty() {
+            // A script whose main body has finished no longer holds its main
+            // function on Roblox, so the collector frees it; keeping it cached
+            // left it visible to getgc/filtergc (sUNC's NaN-constant filtergc
+            // found a finished ReplicatedStorage script's chunk).
+            let finished: HashSet<String> = guard
+                .scripts
+                .iter()
+                .filter(|(_, e)| {
+                    e.thread.as_ref().is_some_and(|t| {
+                        matches!(t.status(), ThreadStatus::Finished | ThreadStatus::Error)
+                    })
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
             guard.compiled_script_closures.retain(|id, _| {
                 world.nodes.is_live(id)
+                    && !finished.contains(id)
                     && matches!(
                         world.nodes.class_name(id),
                         Some("Script" | "LocalScript" | "ModuleScript")
