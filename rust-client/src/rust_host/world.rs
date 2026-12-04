@@ -3249,8 +3249,8 @@ fn compute_class_chain(class: &str, parents: &HashMap<String, Vec<String>>) -> B
     result.into_boxed_slice()
 }
 
-fn cached_class_chains() -> &'static RawHashMap<Box<str>, Box<[String]>, RandomState> {
-    static CHAINS: OnceLock<RawHashMap<Box<str>, Box<[String]>, RandomState>> = OnceLock::new();
+fn cached_class_chains() -> &'static RawHashMap<Box<str>, Box<[String]>, foldhash::fast::FixedState> {
+    static CHAINS: OnceLock<RawHashMap<Box<str>, Box<[String]>, foldhash::fast::FixedState>> = OnceLock::new();
     CHAINS.get_or_init(|| {
         let parents = class_parents();
         let mut all_classes = std::collections::HashSet::<&str>::with_capacity(parents.len() + 16);
@@ -3273,7 +3273,7 @@ fn cached_class_chains() -> &'static RawHashMap<Box<str>, Box<[String]>, RandomS
             }
         }
         let mut chains =
-            RawHashMap::with_capacity_and_hasher(all_classes.len(), RandomState::new());
+            RawHashMap::with_capacity_and_hasher(all_classes.len(), foldhash::fast::FixedState::default());
         for class in all_classes {
             chains.insert(Box::<str>::from(class), compute_class_chain(class, parents));
         }
@@ -8251,14 +8251,21 @@ impl UserData for InstanceHandle {
                         // Like Roblox, the method runs on whatever instance
                         // is passed as self; anything else is a '.' call.
                         let receiver = args.pop_front().unwrap_or(Value::Nil);
-                        let id = match instance_id(&receiver) {
+                        // One borrow of the handle: its shared id (no copy) when it
+                        // belongs to this world.
+                        let handle_id = match &receiver {
+                            Value::UserData(data) => data.borrow::<InstanceHandle>().ok().and_then(|handle| {
+                                std::ptr::eq(handle.world.as_ptr(), Rc::as_ptr(&ctx2)).then(|| handle.id.clone())
+                            }),
+                            _ => None,
+                        };
+                        let id = match handle_id {
                             Some(id)
-                                if instance_belongs_to(&receiver, &ctx2)
-                                    && ctx2
-                                        .borrow()
-                                        .nodes
-                                        .class_name(&id)
-                                        .is_some_and(|class| class_is_a(class, &owner)) =>
+                                if ctx2
+                                    .borrow()
+                                    .nodes
+                                    .class_name(&id)
+                                    .is_some_and(|class| class_is_a(class, &owner)) =>
                             {
                                 id
                             }
