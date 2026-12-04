@@ -78,6 +78,7 @@ int wrapped_continuation(lua_State* L, int status) { return continuation(L, stat
 
 int call_wrapped(lua_State* L) {
     const int argc = lua_gettop(L);
+    rove_mark_host_frame(L);  // the trampoline costs the caller no C-call depth
     registry_table(L, kWrapped);
     luaA_pushvalue(L, L->ci->func);
     lua_rawget(L, -2);
@@ -152,6 +153,7 @@ int clonefunction(lua_State* L) {
 
 int hook_target(lua_State* L) {
     const int argc = lua_gettop(L);
+    rove_mark_host_frame(L);
     registry_table(L, kRoutes);
     luaA_pushvalue(L, L->ci->func);
     lua_rawget(L, -2);
@@ -396,6 +398,9 @@ int instance_namecall(lua_State* L) {
     lua_pushlstring(L, getstr(method), method->len);
     const int method_slot = lua_gettop(L);
     lua_pushvalue(L, method_slot);
+    // Roblox's __namecall is one native frame: finding and calling the method
+    // costs the script no C-call depth (see luaD_checkCstack in ldo.cpp).
+    rove_mark_host_frame(L);
     begin_nonyieldable(L);
     lua_gettable(L, 1);
     end_nonyieldable(L);
@@ -665,6 +670,7 @@ int co_resume(lua_State* L, lua_State* co, int narg) {
                     lua_pushthread(co);
                     lua_xmove(co, L, 1);                    // L: marker, seconds, adopt, co
                     lua_pushvalue(L, -3);                   // seconds
+                    rove_mark_host_frame(L);
                     lua_call(L, 2, 0);
                     lua_pop(L, 2);
                     return 0;
@@ -747,27 +753,17 @@ int rove_auxwrap(lua_State* L) {
     run_co_hooks(L, kCoResumeHooks, -1);
     lua_pop(L, 1);
     const int narg = lua_gettop(L);
-    // A wrapped resume gives co a fresh C-call budget like the scheduler's
-    // own resumes do (rove_resume_scheduled zeroes from->nCcalls): nested
-    // coroutine.wrap chains each start their child at zero depth instead of
-    // inheriting the whole chain, matching native wrap behavior where a
-    // 198-deep chain still calls through.
-    const unsigned short saved = L->nCcalls;
-    L->nCcalls = 0;
-    const int result = co_wrap_finish(L, co_resume(L, co, narg));
-    L->nCcalls = saved;
-    return result;
+    // The coroutine inherits this thread's C-call depth plus one, as in
+    // Luau's own auxwrap (checked on a Roblox server: 199 nested wraps call
+    // through, the 200th fails with "C stack overflow"; Luraph counts them).
+    return co_wrap_finish(L, co_resume(L, co, narg));
 }
 
 int rove_auxwrap_cont(lua_State* L, int) {
     lua_State* co = lua_tothread(L, lua_upvalueindex(1));
     if (co->status == LUA_BREAK) return lua_break(L);
     lua_settop(L, 0);
-    const unsigned short saved = L->nCcalls;
-    L->nCcalls = 0;
-    const int result = co_wrap_finish(L, co_resume(L, co, 0));
-    L->nCcalls = saved;
-    return result;
+    return co_wrap_finish(L, co_resume(L, co, 0));
 }
 
 int rove_cowrap(lua_State* L) {
@@ -933,6 +929,7 @@ namespace {
 // Forward to the Luau function in upvalue 1, keeping yields (task.wait).
 int call_builtin(lua_State* L) {
     const int argc = lua_gettop(L);
+    rove_mark_host_frame(L);
     lua_pushvalue(L, lua_upvalueindex(1));
     lua_insert(L, 1);
     return lua_callyieldable(L, argc, LUA_MULTRET);
@@ -957,6 +954,7 @@ namespace {
 // Roblox's own member functions.
 int call_builtin_checked(lua_State* L) {
     const int argc = lua_gettop(L);
+    rove_mark_host_frame(L);
     lua_pushvalue(L, lua_upvalueindex(2));
     for (int i = 1; i <= argc; i++) lua_pushvalue(L, i);
     begin_nonyieldable(L);
@@ -990,6 +988,7 @@ namespace {
 // traceback or debug.info.
 int register_then_yield(lua_State* L) {
     const int argc = lua_gettop(L);
+    rove_mark_host_frame(L);
     lua_pushvalue(L, lua_upvalueindex(1));
     lua_insert(L, 1);
     begin_nonyieldable(L);

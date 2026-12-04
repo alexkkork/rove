@@ -87,6 +87,8 @@ private:
     size_t originalThreshold = 0;
 };
 
+extern thread_local const Instruction* rove_global_lookup_pc; // ldo.cpp
+
 void luaV_getimport(lua_State* L, LuaTable* env, TValue* k, StkId res, uint32_t id, bool propagatenil)
 {
     int count = id >> 30;
@@ -103,7 +105,12 @@ void luaV_getimport(lua_State* L, LuaTable* env, TValue* k, StkId res, uint32_t 
     // global lookup for id0
     TValue g;
     sethvalue(L, &g, env);
+    const bool rove_edge = L->nCcalls >= LUAI_MAXCCALLS - 1; // Rove: see luaD_checkCstack (ldo.cpp)
+    if (rove_edge)
+        rove_global_lookup_pc = L->ci->savedpc;
     luaV_gettable(L, &g, &k[id0], res);
+    if (rove_edge)
+        rove_global_lookup_pc = nullptr;
 
     // table lookup for id1
     if (count < 2)

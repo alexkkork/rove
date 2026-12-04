@@ -414,6 +414,19 @@ fn script_environment(lua: &Lua, instance: Value) -> Result<Table> {
     env.set("script", instance)?;
     let metatable = lua.create_table()?;
     let engine: Table = lua.globals().get::<Function>("getrenv")?.call(())?;
+    // `game` and `workspace` are plain entries of Roblox's globals table.
+    // They can arrive after the engine table was made (its __index finds them
+    // until then); once there, a script reads them without a metamethod call,
+    // which matters at the C-call limit (Luraph calls game:GetService there).
+    for name in ["game", "workspace"] {
+        let live = lua.globals().raw_get::<Value>(name)?;
+        if !live.is_nil() && engine.raw_get::<Value>(name)?.to_pointer() != live.to_pointer() {
+            let readonly = engine.is_readonly();
+            engine.set_readonly(false);
+            engine.raw_set(name, live)?;
+            engine.set_readonly(readonly);
+        }
+    }
     metatable.set("__index", engine)?;
     // Roblox: getmetatable(getfenv()) is "The metatable is locked" and
     // setmetatable on it fails ("cannot change a protected metatable").
@@ -497,9 +510,7 @@ fn engine_environment(lua: &Lua) -> Result<Table> {
         .load(
             r#"
             local out = {}
-            out.PluginManager = function() error("The current thread cannot call 'PluginManager' (lacking capability Plugin)", 2) end
             out.Stats = stats
-            out.loadstring = function() error("loadstring() is not available", 2) end
             local function constructor(text)
                 return { new = function()
                     local p = newproxy(true)
@@ -514,12 +525,36 @@ fn engine_environment(lua: &Lua) -> Result<Table> {
         )
         .set_name("=[C]")
         .eval()?;
+    // Their constructors are C functions in read-only tables, like every
+    // other datatype's (checked on a server).
+    for name in ["PluginDrag", "CellId"] {
+        if let Value::Table(datatype) = engine_extras.raw_get::<Value>(name)? {
+            if let Value::Function(new) = datatype.raw_get::<Value>("new")? {
+                datatype.raw_set("new", super::closures::wrap_builtin(lua, new, "new")?)?;
+            }
+            datatype.set_readonly(true);
+        }
+    }
     for pair in engine_extras.pairs::<Value, Value>() {
         let (key, value) = pair?;
         if engine.raw_get::<Value>(key.clone())?.is_nil() {
             engine.raw_set(key, value)?;
         }
     }
+    // PluginManager and loadstring are C functions on Roblox like every other
+    // global (checked on a server: debug.info gives "[C]", -1 and the name,
+    // and setfenv on them fails). Luraph's built-in check walks the globals
+    // it knows, and a Luau-written stand-in made the protected script spin
+    // until its time limit. PluginManager is the host function (a game script
+    // lacks the Plugin capability, so it raises Roblox's message).
+    if let Value::Function(plugin_manager) = globals.raw_get::<Value>("PluginManager")? {
+        engine.raw_set("PluginManager", plugin_manager)?;
+    }
+    let loadstring = lua.create_function(|_, _: mlua::MultiValue| -> Result<()> {
+        Err(mlua::Error::RuntimeError("loadstring() is not available".into()))
+    })?;
+    super::closures::set_cname(lua, &loadstring, "loadstring")?;
+    engine.raw_set("loadstring", loadstring)?;
     lua.set_named_registry_value("rove.engine_globals", engine.clone())?;
     lua.set_named_registry_value("rove.engine_shared", shared)?;
     // Roblox gives game scripts a shared `_G` table separate from the engine
