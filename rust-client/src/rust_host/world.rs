@@ -10520,6 +10520,16 @@ fn fast_member(lua: &Lua, this: &InstanceHandle, raw_key: &mlua::LuaString) -> O
         if let Some(direct) = try_luau_property_from_stub(lua, &world, entry, key) {
             return Some(direct);
         }
+        // A part's CFrame set here is the first value get_property_from_node
+        // answers for it (no session, Attachment or Character rule applies):
+        // decode it in place instead of copying the JSON first.
+        if key == "CFrame" && !class_is_a(class, "Attachment") {
+            if let Some(value) = entry.full_node().and_then(|node| node.local_overrides.get("CFrame")) {
+                if value.get("$cframe").is_some() {
+                    return Some(value_from_json(lua, &ctx, value));
+                }
+            }
+        }
         let json = get_property_from_entry(&world, &this.id, key, entry).ok()?;
         super::reflection::declared(&world, &this.id, class, key, json)
     };
