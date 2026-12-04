@@ -1427,6 +1427,32 @@ extern "C" void rove_vm_wrap_instance_index(lua_State* L) {
     lua_pushcclosurek(L, instance_index, nullptr, 1, nullptr);
 }
 
+namespace {
+// Engine globals __index (upvalue: the VM's globals table). The DataModel and
+// Workspace can arrive after the engine table is built, so `game` and
+// `workspace` are read from the live globals; every other missing name is
+// nil. Every `game` or `workspace` a game script mentions comes through here
+// (as a host callback it cost about forty times a table read).
+int engine_env_index(lua_State* L) {
+    if (lua_type(L, 2) == LUA_TSTRING) {
+        size_t len = 0;
+        const char* name = lua_tolstring(L, 2, &len);
+        if ((len == 4 && std::memcmp(name, "game", 4) == 0) || (len == 9 && std::memcmp(name, "workspace", 9) == 0)) {
+            lua_pushvalue(L, 2);
+            lua_rawget(L, lua_upvalueindex(1));
+            return 1;
+        }
+    }
+    lua_pushnil(L);
+    return 1;
+}
+} // namespace
+
+// Replaces the globals table on top with the engine globals' __index.
+extern "C" void rove_vm_make_engine_env_index(lua_State* L) {
+    lua_pushcclosurek(L, engine_env_index, nullptr, 1, nullptr);
+}
+
 // Pops executor globals, engine globals and the shared-value table; pushes the
 // executor job environment's __index (executor_env_index).
 extern "C" void rove_vm_make_executor_env_index(lua_State* L) {

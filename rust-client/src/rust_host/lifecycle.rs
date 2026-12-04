@@ -527,22 +527,16 @@ fn engine_environment(lua: &Lua) -> Result<Table> {
     engine.raw_set("_G", lua.create_table()?)?;
     // DataModel and Workspace can arrive after the Lua host is initialized.
     // Keep these service globals live without falling through to executor APIs.
-    let live_globals = globals;
     let metatable = lua.create_table()?;
-    metatable.set(
-        "__index",
-        lua.create_function(move |_, (_table, key): (Table, Value)| {
-            let Some(name) = key.as_string() else {
-                return Ok(Value::Nil);
-            };
-            let name = name.to_str()?;
-            if matches!(name.as_ref(), "game" | "workspace") {
-                live_globals.raw_get(name.as_ref())
-            } else {
-                Ok(Value::Nil)
-            }
-        })?,
-    )?;
+    // A native function: every `game` and `workspace` a game script reads
+    // that was not resolved when it loaded comes through here.
+    let index: Function = unsafe {
+        unsafe extern "C-unwind" {
+            fn rove_vm_make_engine_env_index(state: *mut mlua::ffi::lua_State);
+        }
+        lua.exec_raw((globals,), |state| rove_vm_make_engine_env_index(state))?
+    };
+    metatable.set("__index", index)?;
     engine.set_metatable(Some(metatable))?;
     Ok(engine)
 }
