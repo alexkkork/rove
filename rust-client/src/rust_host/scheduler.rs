@@ -1372,6 +1372,14 @@ pub fn diagnostics(scheduler: &SchedulerRef, thread: &Thread) -> Option<TaskDiag
         .cloned()
 }
 
+/// Whether the scheduler itself is resuming this thread right now, so that
+/// the thread's next yield returns to the scheduler. False for a coroutine
+/// that script code resumed, also one the scheduler ran before or one at the
+/// address of a finished task (whose diagnostics row is kept for a while).
+pub fn is_running(scheduler: &SchedulerRef, thread: &Thread) -> bool {
+    scheduler.borrow().running.contains(&thread_key(thread))
+}
+
 pub fn snapshot(scheduler: &SchedulerRef) -> SchedulerSnapshot {
     scheduler.borrow().snapshot()
 }

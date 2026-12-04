@@ -189,18 +189,21 @@ fn json_to_lua(lua: &Lua, value: &Json, depth: usize) -> mlua::Result<Value> {
 }
 
 /// Starts a network job for the calling thread. Returns its id and whether
-/// the scheduler already runs this thread. A coroutine the script resumes
-/// itself (`coroutine.wrap`, `coroutine.resume`) is unknown to the scheduler:
-/// it is parked here like a thread in `Signal:Wait()`, so its yield hands its
-/// resumer nothing and `pump` continues it with the result, as Roblox
-/// suspends a coroutine inside a yielding call (sUNC calls `decompile` so).
+/// the scheduler is resuming this thread itself (its yield then goes to the
+/// scheduler). A coroutine the script resumed (`coroutine.wrap`,
+/// `coroutine.resume`) yields to that script instead: it is parked here like
+/// a thread in `Signal:Wait()`, so its yield hands its resumer nothing and
+/// `pump` continues it with the result, as Roblox suspends a coroutine inside
+/// a yielding call (sUNC calls `decompile` so). The scheduler's diagnostics
+/// rows cannot answer this: a finished task's row is kept for a while under
+/// its thread address, which a new coroutine can get.
 fn network_start(lua: &Lua, request: Value) -> mlua::Result<(u64, bool)> {
     let thread = lua.current_thread();
     let scheduler_ref = lua
         .app_data_ref::<scheduler::SchedulerRef>()
         .ok_or_else(|| err("network await requires the local task scheduler"))?
         .clone();
-    let managed = scheduler::diagnostics(&scheduler_ref, &thread).is_some();
+    let managed = scheduler::is_running(&scheduler_ref, &thread);
     let mut budget = 0;
     let request = value_to_json(&request, 0, &mut budget)?;
     let operation = request
