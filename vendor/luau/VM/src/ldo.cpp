@@ -406,7 +406,20 @@ static bool rove_host_chunk(TString* source)
 // __index (a C function or one of its Luau helpers) stands in for the native
 // __namecall Roblox gives Instances and the math datatypes. Signals,
 // connections and enums have none there either (checked on a server:
-// signal:Connect(f) and Enum.KeyCode:GetEnumItems() cost a C-call level).
+// signal:Connect(f) and Enum.KeyCode:GetEnumItems() cost a C-call level):
+// rove_counted_namecall is true for those.
+bool rove_counted_namecall(lua_State* L, const TValue* obj)
+{
+    if (!ttisuserdata(obj))
+        return false;
+    const char* type = luaT_objtypename(L, obj);
+    static const char* const counted[] = {"RBXScriptSignal", "RBXScriptConnection", "EnumItem", "Enum", "Enums"};
+    for (const char* name : counted)
+        if (strcmp(type, name) == 0)
+            return true;
+    return false;
+}
+
 bool rove_host_namecall(lua_State* L, const TValue* obj)
 {
     const TValue* tm = luaT_gettmbyobj(L, obj, TM_INDEX);
@@ -415,14 +428,7 @@ bool rove_host_namecall(lua_State* L, const TValue* obj)
     Closure* cl = clvalue(tm);
     if (!cl->isC && !rove_host_chunk(cl->l.p->source))
         return false;
-    if (!ttisuserdata(obj))
-        return true;
-    const char* type = luaT_objtypename(L, obj);
-    static const char* const counted[] = {"RBXScriptSignal", "RBXScriptConnection", "EnumItem", "Enum", "Enums"};
-    for (const char* name : counted)
-        if (strcmp(type, name) == 0)
-            return false;
-    return true;
+    return !rove_counted_namecall(L, obj);
 }
 
 static bool rove_cstack_host(lua_State* L)

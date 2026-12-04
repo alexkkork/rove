@@ -29,6 +29,7 @@ extern "C" void rove_vm_wrap_builtin_checked(lua_State* L, int index, int check,
 extern "C" void rove_vm_make_register_then_yield(lua_State* L, int index, const char* name);
 
 extern "C" void rove_mark_host_frame(lua_State* L); // vendor/luau ldo.cpp
+bool rove_counted_namecall(lua_State* L, const TValue* obj); // vendor/luau ldo.cpp
 
 namespace {
 char executor_prototype;
@@ -697,6 +698,17 @@ int userdata_namecall(lua_State* L) {
         lua_error(L);
     }
     const TValue* self = luaA_toobject(L, 1);
+    // At the C-call limit (see luaD_checkCstack in ldo.cpp): Roblox finds a
+    // method of an Instance or a math datatype natively, at no C-call depth,
+    // and so does this function, whichever way it finds it below. Signals,
+    // connections and enums have no __namecall on Roblox: there obj:Method()
+    // looks the method up through a metamethod call the script pays one
+    // level for, and fails with the script's position when that level is
+    // the limit.
+    if (LUAU_UNLIKELY(L->nCcalls >= LUAI_MAXCCALLS - 16)) {
+        if (L->nCcalls + 1 == LUAI_MAXCCALLS && rove_counted_namecall(L, self)) luaL_error(L, "C stack overflow");
+        rove_mark_host_frame(L);
+    }
     const TValue* methods = luaA_toobject(L, lua_upvalueindex(1));
     const TValue* getters = luaA_toobject(L, lua_upvalueindex(2));
     const TValue* found = nullptr;
