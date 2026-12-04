@@ -551,21 +551,22 @@ fn source_item(lifecycle: &Lifecycle, ctx: &WorldRef, id: &str) -> Result<Json> 
     // Fall back to a received/local `Source` property when the catalog has no
     // admitted code entry (for example snapshot/delta fixtures or live scripts
     // whose container signature uses a newer format than the V1 catalog key).
+    let node_source = |node_id: &str| -> Option<Json> {
+        let world = ctx.borrow();
+        let node = world.nodes.get(node_id)?;
+        let received_source = node
+            .projected
+            .as_ref()
+            .and_then(|p| p.property("Source").ok().flatten())
+            .and_then(|v| received_source_item(&v));
+        node.properties
+            .get("Source")
+            .and_then(received_source_item)
+            .or(received_source)
+    };
     if !lifecycle.origins.contains_key(id) {
-        if let Some(node) = ctx.borrow().nodes.get(id) {
-            let received_source = node
-                .projected
-                .as_ref()
-                .and_then(|p| p.property("Source").ok().flatten())
-                .and_then(|v| received_source_item(&v));
-            let source = node
-                .properties
-                .get("Source")
-                .and_then(received_source_item)
-                .or(received_source);
-            if let Some(item) = source {
-                return Ok(item);
-            }
+        if let Some(item) = node_source(id) {
+            return Ok(item);
         }
     }
     let mut origin = lifecycle
@@ -583,7 +584,15 @@ fn source_item(lifecycle: &Lifecycle, ctx: &WorldRef, id: &str) -> Result<Json> 
             .filter(|item| has_script_code(item))
             .cloned()
             .or_else(|| catalog.get(&current).filter(|item| item.has_code()).map(|item| item.to_json()))
+            // A received origin is catalogued under its network id.
+            .or_else(|| {
+                let key = ctx.borrow().nodes.get(&current).and_then(|n| n.projected.as_ref().map(|p| p.id().to_owned()))?;
+                catalog.get(&key).filter(|item| item.has_code()).map(|item| item.to_json())
+            })
             .or_else(|| lifecycle.builtin_sources.get(&current).map(|a| a.as_ref()).filter(|item| has_script_code(item)).cloned())
+            // An origin whose code came as its own received Source/bytecode
+            // (Blox Fruits' StarterPlayerScripts modules): a clone runs it too.
+            .or_else(|| node_source(&current).filter(has_script_code))
         {
             return Ok(item);
         }

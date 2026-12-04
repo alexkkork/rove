@@ -130,16 +130,32 @@ impl ActorIoRouter {
             "actions": events
         });
         let bytes = row_size(&queued);
-        if self.pending_deltas.len() >= MAX_PENDING_DELTAS
-            || self.pending_delta_bytes.saturating_add(bytes) > MAX_PENDING_DELTA_BYTES
-        {
-            return Err(mlua::Error::RuntimeError(
-                "Actor event queue limit exceeded".into(),
-            ));
+        // A join burst can deliver more deltas between two Actor steps than the
+        // queue holds (Steal An Egg); merge into the newest queued delta, whose
+        // range then runs to this sequence, instead of ending the session.
+        if self.pending_deltas.len() >= MAX_PENDING_DELTAS {
+            if let Some((last, _, last_bytes)) = self.pending_deltas.back_mut() {
+                if let (Some(actions), Some(new)) =
+                    (last.get_mut("actions").and_then(Json::as_array_mut), queued.get("actions").and_then(Json::as_array))
+                {
+                    actions.extend(new.iter().cloned());
+                    last["sequence"] = queued.get("sequence").cloned().unwrap_or(Json::Null);
+                    *last_bytes += bytes;
+                    self.pending_delta_bytes += bytes;
+                }
+            }
+        } else {
+            self.pending_delta_bytes += bytes;
+            self.pending_deltas
+                .push_back((queued, previous_sequence, bytes));
         }
-        self.pending_delta_bytes += bytes;
-        self.pending_deltas
-            .push_back((queued, previous_sequence, bytes));
+        // Past the byte budget the oldest events go first; Actors miss them
+        // rather than the whole client stopping.
+        while self.pending_delta_bytes > MAX_PENDING_DELTA_BYTES && self.pending_deltas.len() > 1 {
+            if let Some((_, _, dropped)) = self.pending_deltas.pop_front() {
+                self.pending_delta_bytes = self.pending_delta_bytes.saturating_sub(dropped);
+            }
+        }
         Ok(())
     }
 
