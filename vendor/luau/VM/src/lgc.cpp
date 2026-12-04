@@ -959,6 +959,8 @@ static void markroot(lua_State* L)
     // make global table be traversed before main stack
     markobject(g, g->mainthread->gt);
     markvalue(g, registry(L));
+    if (g->roveHostThread)
+        markobject(g, g->roveHostThread);
     if (FFlag::LuauGcTraceUdata)
     {
         markvalue(g, &g->weakregistry);
@@ -1059,6 +1061,8 @@ static size_t atomic(lua_State* L)
     LUAU_ASSERT(!iswhite(obj2gco(g->mainthread)));
 
     markobject(g, L); // mark running thread
+    if (g->roveHostThread)
+        markobject(g, g->roveHostThread); // Rove: it may have been set during this cycle
     markmt(g);        // mark basic metatables (again)
 
     marktaggetmt(g); // mark tagged userdata metatables (again)

@@ -97,3 +97,10 @@ extern "C" void rove_hide_cfunction(lua_CFunction f);
 extern "C" int rove_cfunction_hidden(lua_CFunction f);
 // The stand-in for a hidden closure `cl` (returned as is when not hidden).
 LUAI_FUNC Closure* rove_scriptvisible_closure(lua_State* L, Closure* cl);
+
+// Rove: keeps `thread` alive for the VM's lifetime as the host's own thread,
+// with no reference in the registry (where getreg() and getallthreads() would
+// hand it to scripts). Returns 0 when the VM already has one; the caller then
+// has to anchor the thread itself.
+extern "C" int rove_keep_host_thread(lua_State* L, lua_State* thread);
+extern "C" lua_State* rove_host_thread(lua_State* L);

@@ -30,6 +30,9 @@ use super::{Lua, WeakLua};
 #[cfg(feature = "luau")]
 unsafe extern "C-unwind" {
     pub(crate) fn rove_hide_cfunction(f: ffi::lua_CFunction);
+    // Keeps `thread` alive as the VM's host thread (not in the registry);
+    // 0 when the VM already has one.
+    fn rove_keep_host_thread(state: *mut ffi::lua_State, thread: *mut ffi::lua_State) -> c_int;
 }
 
 // Unique key to store `ExtraData` in the registry
@@ -144,11 +147,18 @@ impl ExtraData {
     pub(super) const ERROR_TRACEBACK_IDX: c_int = 1;
 
     pub(super) unsafe fn init(state: *mut ffi::lua_State, owned: bool) -> XRc<UnsafeCell<Self>> {
-        // Create ref stack thread and place it in the registry to prevent it
-        // from being garbage collected.
+        // Create ref stack thread and keep it from being garbage collected.
+        // Rove: the VM holds it as a root of its own instead of the registry,
+        // where scripts would find it (getreg, getallthreads) and could
+        // resume or close it, calling or wiping the host's references.
         let ref_thread = mlua_expect!(
             protect_lua!(state, 0, 0, |state| {
                 let thread = ffi::lua_newthread(state);
+                #[cfg(feature = "luau")]
+                if rove_keep_host_thread(state, thread) != 0 {
+                    ffi::lua_pop(state, 1);
+                    return thread;
+                }
                 ffi::luaL_ref(state, ffi::LUA_REGISTRYINDEX);
                 thread
             }),

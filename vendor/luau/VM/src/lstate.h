@@ -260,6 +260,11 @@ typedef struct global_State
     // indirect call out of every loop iteration.
     int roveInterruptCountdown;
 
+    // Rove: a thread the host keeps alive without a reference a script could
+    // find (mlua's reference stack: the host's own values live on it, so a
+    // script that resumed or closed it would wreck them). Marked as a root.
+    lua_State* roveHostThread;
+
     lua_ExecutionCallbacks ecb;
 
     alignas(16) uint8_t ecbdata[LUA_EXECUTION_CALLBACK_STORAGE];

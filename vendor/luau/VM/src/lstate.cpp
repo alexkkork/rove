@@ -224,6 +224,7 @@ lua_State* lua_newstate(lua_Alloc allocator, void* ud)
 
     g->cb = lua_Callbacks();
     g->roveInterruptCountdown = 0;
+    g->roveHostThread = NULL;
     g->ecb = lua_ExecutionCallbacks();
     g->gcstats = GCStats();
 

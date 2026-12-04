@@ -2,12 +2,14 @@
 //! host call runs through) read their argument as a raw pointer, so a script
 //! that got hold of one and called it would crash the VM. They are kept for
 //! the VM's lifetime, where no script can reach them: these tests enumerate
-//! everything a script can enumerate and inspect and find none.
+//! everything a script can enumerate and inspect and find none. The same goes
+//! for the thread whose stack holds the host's references (mlua's reference
+//! thread): a script that resumed or closed it would wreck them.
 use super::{
     scheduler::{self, Scheduler},
     world::{World, WorldRef},
 };
-use mlua::{Function, Lua, MultiValue, Table, Value};
+use mlua::{Function, Lua, MultiValue, Table, Thread, Value};
 use serde_json::json;
 use std::{
     cell::RefCell,
@@ -21,6 +23,8 @@ unsafe extern "C-unwind" {
     fn rove_cfunction_hidden(f: Option<mlua::ffi::lua_CFunction>) -> c_int;
     /// Hidden closures alive in the VM's heap (rust-runtime-sys vm_inspection.cpp).
     fn rove_vm_count_hidden_closures(state: *mut mlua::ffi::lua_State) -> c_int;
+    /// The thread the VM keeps for the host, or null (vendor/luau ldo.cpp).
+    fn rove_host_thread(state: *mut mlua::ffi::lua_State) -> *mut mlua::ffi::lua_State;
 }
 
 fn setup() -> (Lua, WorldRef, scheduler::SchedulerRef) {
@@ -79,17 +83,37 @@ fn is_hidden(lua: &Lua, function: &Function) -> bool {
     .unwrap()
 }
 
+/// Whether `thread` is the host's own thread; panics if the VM has none.
+fn is_host_thread(lua: &Lua, thread: &Thread) -> bool {
+    unsafe {
+        lua.exec_raw::<bool>((thread.clone(),), |state| {
+            let host = rove_host_thread(state);
+            assert!(!host.is_null(), "the VM keeps no host thread");
+            let same = mlua::ffi::lua_tothread(state, -1) == host;
+            mlua::ffi::lua_pop(state, 1);
+            mlua::ffi::lua_pushboolean(state, c_int::from(same));
+        })
+    }
+    .unwrap()
+}
+
 /// Everything a script can enumerate: both heap snapshots, every filtergc
 /// kind, the registry and all tables reachable from any of them (keys and
 /// values), then the frames and registers of a stack with a helper on it.
 const ENUMERATE: &str = r##"
-    local found, seen = {}, {}
+    local found, seen, threads = {}, {}, {}
     local function add(value)
         if type(value) == "function" and not seen[value] then
             seen[value] = true
             found[#found + 1] = value
+        elseif type(value) == "thread" and not seen[value] then
+            seen[value] = true
+            threads[#threads + 1] = value
         end
     end
+    -- A thread of the script's own, kept where the walk below finds it.
+    local own = coroutine.create(function() end)
+    getgenv().__own_thread = own
     -- Host calls of many kinds, so that their helpers exist.
     local part = Instance.new("Part")
     part.Name = "Probe"
@@ -103,6 +127,7 @@ const ENUMERATE: &str = r##"
 
     local visited, queue = {}, {}
     visited[visited], visited[queue], visited[found], visited[seen] = true, true, true, true
+    visited[threads] = true
     local function walk(root)
         if type(root) ~= "table" or visited[root] then return end
         visited[root] = true
@@ -133,6 +158,9 @@ const ENUMERATE: &str = r##"
     walk(getreg())
     walk(getrenv())
     walk(getgenv())
+    take(getallthreads())
+    take(getthreads())
+    assert(seen[own], "the walk did not find the script's own thread")
 
     -- A metamethod the host runs from inside a protected call has the helper
     -- as the frame above it: __index <- helper <- __probe.
@@ -160,6 +188,7 @@ const ENUMERATE: &str = r##"
     assert(select("#", standin(1, {}, "x")) == 0)
     add(standin)
     __reachable = found
+    __threads = threads
 "##;
 
 #[test]
@@ -191,6 +220,59 @@ fn no_enumeration_or_stack_inspection_gives_a_script_a_protected_call_helper() {
         checked += 1;
     }
     assert!(checked > 300, "expected to check the VM's functions, saw only {checked}");
+
+    // Nor is any thread it found the one holding the host's references.
+    let threads: Table = lua.globals().get("__threads").unwrap();
+    let mut threads_checked = 0;
+    for thread in threads.sequence_values::<Thread>() {
+        assert!(
+            !is_host_thread(&lua, &thread.unwrap()),
+            "a script reached the host's reference thread"
+        );
+        threads_checked += 1;
+    }
+    assert!(threads_checked >= 1);
+}
+
+#[test]
+fn closing_every_thread_a_script_can_find_leaves_the_host_working() {
+    let (lua, _ctx, sched) = setup();
+    // Scripts that clean up after themselves do this (sUNC's getreg test
+    // closes a thread it finds there).
+    run(
+        &lua,
+        &sched,
+        r#"
+        local me = coroutine.running()
+        local part = Instance.new("Part")
+        part.Name = "Before"
+        part.Parent = workspace
+        local parked = coroutine.create(function() coroutine.yield() end)
+        coroutine.resume(parked)
+        getgenv().__parked = parked
+        local closed = 0
+        local function close(value)
+            if type(value) == "thread" and value ~= me and pcall(coroutine.close, value) then
+                closed += 1
+            end
+        end
+        for _, thread in getallthreads() do close(thread) end
+        for _, value in next, getreg() do close(value) end
+        close(getgenv().__parked)
+        assert(closed >= 1 and coroutine.status(parked) == "dead")
+        -- Values the host held across that are intact and it can take more.
+        assert(part.Name == "Before" and workspace:FindFirstChild("Before") == part)
+        local after = Instance.new("Part")
+        after.Name = "After"
+        after.Parent = workspace
+        assert(workspace:FindFirstChild("After") == after and #workspace:GetChildren() >= 3)
+        __closed = closed
+    "#,
+    );
+    assert!(lua.globals().get::<i64>("__closed").unwrap() >= 1);
+    // The host's own references made before the script ran still resolve.
+    let workspace: Value = lua.load("return workspace").eval().unwrap();
+    assert!(matches!(workspace, Value::UserData(_)));
 }
 
 #[test]

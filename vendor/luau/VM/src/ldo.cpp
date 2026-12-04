@@ -342,6 +342,22 @@ Closure* rove_scriptvisible_closure(lua_State* L, Closure* cl)
     return standin;
 }
 
+extern "C" int rove_keep_host_thread(lua_State* L, lua_State* thread)
+{
+    global_State* g = L->global;
+    if (g->roveHostThread || thread->global != g)
+        return 0;
+    // The collector marks it with the roots and again in its atomic step, so
+    // setting it in the middle of a cycle needs no barrier.
+    g->roveHostThread = thread;
+    return 1;
+}
+
+extern "C" lua_State* rove_host_thread(lua_State* L)
+{
+    return L->global->roveHostThread;
+}
+
 CallInfo* luaD_growCI(lua_State* L)
 {
     // allow extra stack space to handle stack overflow in xpcall
