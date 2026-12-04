@@ -486,6 +486,19 @@ int hookmetamethod(lua_State* L) {
     return 1;
 }
 
+extern "C" int rove_vm_index_by_namecall(lua_State* L, const char* key, size_t key_len);
+
+// A nested call made on the script's behalf from a native member function:
+// it costs the script no extra C-call level, and may use the call-stack
+// slack near the limit like any host frame (obfuscators probe both edges).
+static void host_call(lua_State* L, int nargs, int nresults) {
+    rove_mark_host_frame(L);
+    const bool neutral = L->nCcalls > 0;
+    if (neutral) L->nCcalls--;
+    lua_call(L, nargs, nresults);
+    if (neutral) L->nCcalls++;
+}
+
 // Instance __index: one native function, as on Roblox, around mlua's member
 // lookup helper (upvalue 1). A key that is not a string fails here, from
 // this frame: scripts find Roblox's __index as the C function at level 2 of
@@ -499,16 +512,61 @@ int instance_index(lua_State* L) {
         const char* name = type == LUA_TVECTOR ? "Vector3" : luaT_objtypename(L, luaA_toobject(L, 2));
         luaL_error(L, "invalid argument #2 (string expected, got %s)", name);
     }
+    // Upvalues: 1 the generated member-lookup helper (mlua's =__mlua_index),
+    // 2 the type's field getters, 3 its methods, 4 the host's own __index.
+    // The helper's steps for a string key are done here, in its order: a
+    // field getter's value, else a method, else the host's __index. (As a
+    // Luau function it was a fifth of every property read and method call.)
+    const TValue* getters = luaA_toobject(L, lua_upvalueindex(2));
+    const TValue* methods = luaA_toobject(L, lua_upvalueindex(3));
+    if (ttistable(getters) && ttistable(methods) && lua_isfunction(L, lua_upvalueindex(4))) {
+        const TString* key = tsvalue(luaA_toobject(L, 2));
+        const TValue* getter = luaH_getstr(hvalue(getters), const_cast<TString*>(key));
+        if (ttisnil(getter)) {
+            const TValue* method = luaH_getstr(hvalue(methods), const_cast<TString*>(key));
+            if (!ttisnil(method)) {
+                luaA_pushvalue(L, method);
+                return 1;
+            }
+            lua_pushvalue(L, lua_upvalueindex(4));
+            lua_insert(L, 1);
+            host_call(L, 2, 1);
+            return 1;
+        }
+        if (ttisfunction(getter)) {
+            luaA_pushvalue(L, getter);
+            lua_pushvalue(L, 1);
+            host_call(L, 1, 1);
+            if (lua_isfunction(L, -1) || !rove_vm_index_by_namecall(L, getstr(key), key->len)) return 1;
+            // obj:Name(): a property called as a method is no member. The
+            // class and full name come straight from their own getter and
+            // method (looked up as members they would be taken for part of
+            // the same obj:Name() call).
+            lua_pop(L, 1);
+            lua_rawgetfield(L, lua_upvalueindex(2), "ClassName");
+            lua_rawgetfield(L, lua_upvalueindex(3), "GetFullName");
+            if (lua_isfunction(L, -1) && lua_isfunction(L, -2)) {
+                lua_pushvalue(L, 1);
+                host_call(L, 1, 1);  // full name
+                lua_insert(L, -2);
+                lua_pushvalue(L, 1);
+                host_call(L, 1, 1);  // class name
+                const int cls = lua_gettop(L);
+                lua_pushvalue(L, 2);
+                lua_pushliteral(L, " is not a valid member of ");
+                lua_pushvalue(L, cls);
+                lua_pushliteral(L, " \"");
+                lua_pushvalue(L, cls - 1);
+                lua_pushliteral(L, "\"");
+                lua_concat(L, 6);
+                lua_error(L);
+            }
+            lua_settop(L, 2);
+        }
+    }
     lua_pushvalue(L, lua_upvalueindex(1));
     lua_insert(L, 1);
-    // Roblox's lookup is this one frame: the helper costs the script no
-    // extra C-call level, and may use the call-stack slack near the limit
-    // like any host frame (obfuscators probe both edges).
-    rove_mark_host_frame(L);
-    const bool neutral = L->nCcalls > 0;
-    if (neutral) L->nCcalls--;
-    lua_call(L, 2, 1);
-    if (neutral) L->nCcalls++;
+    host_call(L, 2, 1);
     return 1;
 }
 
@@ -1421,11 +1479,13 @@ extern "C" int rove_vm_rawset_array_slot(lua_State* L) {
     return 1;
 }
 
-// Replaces the function on top (an Instance metatable's generated __index)
-// with the native instance_index around it.
+// Replaces the four values on top (an Instance metatable's generated __index,
+// its field getters, its methods and the host's own __index) with the native
+// instance_index over them.
 extern "C" void rove_vm_wrap_instance_index(lua_State* L) {
-    lua_pushcclosurek(L, instance_index, nullptr, 1, nullptr);
+    lua_pushcclosurek(L, instance_index, nullptr, 4, nullptr);
 }
+
 
 namespace {
 // Engine globals __index (upvalue: the VM's globals table). The DataModel and

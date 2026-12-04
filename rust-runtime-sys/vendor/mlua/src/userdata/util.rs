@@ -261,7 +261,19 @@ pub(crate) unsafe fn init_userdata_metatable(
                     unsafe extern "C-unwind" {
                         fn rove_vm_wrap_instance_index(state: *mut ffi::lua_State);
                     }
-                    protect_lua!(state, 1, 1, fn(state) rove_vm_wrap_instance_index(state))?;
+                    // The native __index does the generated helper's steps
+                    // itself: it gets the getters, the methods and the
+                    // type's own __index besides the helper.
+                    check_stack(state, 6)?;
+                    for &idx in &[field_getters, methods] {
+                        if let Some(idx) = idx {
+                            ffi::lua_pushvalue(state, idx);
+                        } else {
+                            ffi::lua_pushnil(state);
+                        }
+                    }
+                    rawget_field(state, metatable, "__index")?;
+                    protect_lua!(state, 4, 1, fn(state) rove_vm_wrap_instance_index(state))?;
                 }
             }
             _ => mlua_panic!("improper `__index` type: {}", index_type),
