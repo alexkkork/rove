@@ -19,7 +19,7 @@ const WANT_DISCORD_KEY = "rove:reports-want-discord";
 
 type Any = Record<string, any>;
 type Priority = "high" | "medium" | "low";
-interface Message { at: number; from: "reporter" | "rove"; by?: "owner" | "claude"; text: string }
+interface Message { at: number; from: "reporter" | "rove"; by?: "owner" | "claude" | "admin"; admin?: { id: string; name: string }; text: string }
 interface Report {
   id: string;
   priority: Priority;
@@ -47,6 +47,9 @@ interface DiscordSettingsView {
   enabled: boolean;
   redirect_uri: string;
   can_edit: boolean;
+  bot: { set: boolean; name: string; app_id: string; invite: string; endpoint_set: boolean; feed_channel: string };
+  /** After saving the bot: things left to do by hand. */
+  notes?: string[];
 }
 
 async function api<T>(path: string, init: RequestInit = {}, token?: string | null): Promise<T> {
@@ -178,7 +181,7 @@ function ReportCard({ r, open, onToggle, onPriority, onDelete, onReply, busy }: 
           {!open && r.thread.length > thread.length && <span className="faint" style={{ fontSize: 12 }}>{r.thread.length - thread.length} earlier message{r.thread.length - thread.length === 1 ? "" : "s"}</span>}
           {thread.map((m, i) => (
             <div key={i} className={`tk-msg ${m.from === "rove" ? "rove" : "sender"}`}>
-              <span className="tk-who">{m.from === "rove" ? (m.by === "owner" ? "you, as Rove" : "Claude, as Rove") : m.by === "owner" ? "you" : "sender"} · {ago(m.at)}</span>
+              <span className="tk-who">{m.from === "rove" ? (m.by === "owner" ? "you, as Rove" : m.by === "admin" ? `${m.admin?.name ?? "an admin"} on Discord, as Rove` : "Claude, as Rove") : m.by === "owner" ? "you" : "sender"} · {ago(m.at)}</span>
               {m.text}
             </div>
           ))}
@@ -318,6 +321,82 @@ function DiscordSettings({ token, onSignedOut }: { token: string; onSignedOut: (
         </div>
         {locked && <p className="faint" style={{ margin: 0, fontSize: 12.5 }}>You opened this page with Discord. Sign in with the password to change these settings.</p>}
         {required && !locked && <p className="faint" style={{ margin: 0, fontSize: 12.5 }}>With this on, desktop apps from before Discord sign-in can't send reports until they update.</p>}
+      </div>
+    </details>
+  );
+}
+
+/** The Discord bot: one token to paste. The server reads the application,
+ *  registers the commands and connects the bot to itself. */
+function BotSettings({ token, onSignedOut }: { token: string; onSignedOut: () => void }) {
+  const [view, setView] = useState<DiscordSettingsView | null>(null);
+  const [botToken, setBotToken] = useState("");
+  const [channel, setChannel] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  const show = (v: DiscordSettingsView) => { setView(v); setBotToken(""); setChannel(v.bot.feed_channel); };
+  const failed = (e: unknown) => {
+    const text = String((e as Error).message ?? e);
+    if (text === "signed-out") onSignedOut(); else setMessage({ ok: false, text });
+  };
+  useEffect(() => { api<DiscordSettingsView>("/api/reports/settings", {}, token).then(show).catch(failed); }, [token]);
+  const save = async (body: Record<string, unknown>) => {
+    setBusy(true); setMessage(null);
+    try {
+      const v = await api<DiscordSettingsView>("/api/reports/bot", { method: "POST", body: JSON.stringify(body) }, token);
+      show(v);
+      setMessage(v.notes?.length ? { ok: false, text: v.notes.join(" ") } : { ok: true, text: body.bot_clear ? "The bot is off." : "Saved. The bot is ready." });
+    } catch (e) { failed(e); } finally { setBusy(false); }
+  };
+  if (!view) return null;
+  const { bot } = view;
+  const locked = !view.can_edit;
+  return (
+    <details className="rp-settings">
+      <summary>
+        <Icon name="discord" size={16} /> Discord bot
+        <span className="rp-set-state">{bot.set ? `${bot.name || "on"} · ${bot.endpoint_set ? "connected" : "not connected yet"}${bot.feed_channel ? " · posts new reports" : ""}` : "not set up"}</span>
+      </summary>
+      <div className="rp-set-body">
+        <p className="rp-set-lead">
+          People type <b>/report</b> in Discord and get a ticket, <b>/tickets</b> shows theirs, and the bot messages them when Rove answers.
+          New reports can be posted to a channel of yours, with buttons (seen, being fixed, fixed, reply) that only the admins listed under Discord sign-in can use.
+        </p>
+        <ol className="rp-set-steps">
+          <li>On your Discord application (<a href="https://discord.com/developers/applications" target="_blank" rel="noreferrer">discord.com/developers/applications</a>) open the <b>Bot</b> tab, press <b>Reset Token</b> and copy the token.</li>
+          <li>Paste it below and save. Rove registers the commands and connects the bot by itself.</li>
+          <li>Add the bot to your server with the invite link that appears here.</li>
+          <li>For the channel: in Discord turn on Developer Mode (Settings, Advanced), right-click the channel, <b>Copy Channel ID</b>, paste it below.</li>
+        </ol>
+        <div className="rp-set-grid">
+          <label className="rp-set-field">Bot token
+            <input className="input mono" type="password" value={botToken} disabled={locked} autoComplete="off"
+              placeholder={bot.set ? "saved · leave empty to keep it" : "paste it here"} onChange={(e) => setBotToken(e.target.value)} />
+          </label>
+          <label className="rp-set-field">Channel for new reports (optional)
+            <input className="input mono" value={channel} disabled={locked} inputMode="numeric" placeholder="channel ID, e.g. 1234567890123456789" onChange={(e) => setChannel(e.target.value)} />
+          </label>
+        </div>
+        {bot.set && (
+          <div className="rp-set-copy">
+            <code className="mono">{bot.invite}</code>
+            <a className="btn sm discord" href={bot.invite} target="_blank" rel="noreferrer"><Icon name="plus" size={13} /> add to a server</a>
+            <button className="btn sm" onClick={async () => { await navigator.clipboard.writeText(bot.invite); setCopied(true); setTimeout(() => setCopied(false), 1500); }}>
+              <Icon name={copied ? "check" : "copy"} size={13} /> {copied ? "copied" : "copy"}
+            </button>
+          </div>
+        )}
+        <div className="rp-set-foot">
+          {bot.set && <span className="faint">{view.admin_ids.length ? `${view.admin_ids.length} admin${view.admin_ids.length === 1 ? "" : "s"} can use the channel buttons.` : "No admins listed yet: nobody can use the channel buttons. Add your Discord user ID under Discord sign-in."}</span>}
+          <span className="rp-spacer" />
+          {bot.set && !locked && <button className="btn sm ghost" disabled={busy} onClick={() => { if (confirm("Turn the bot off and forget its token?")) void save({ bot_clear: true }); }}>turn off</button>}
+          {bot.set && !locked && <button className="btn sm" disabled={busy} title="Registers the commands and connects the bot again" onClick={() => void save({ feed_channel: channel.trim(), again: true })}>set up again</button>}
+          <button className="btn sm primary" disabled={busy || locked || (!bot.set && !botToken.trim())} onClick={() => void save({ bot_token: botToken.trim(), feed_channel: channel.trim() })}>{busy ? "saving…" : "save"}</button>
+        </div>
+        {message && <p className={message.ok ? "faint" : "rp-error"} style={{ margin: 0, fontSize: 12.5 }}>{message.text}</p>}
+        {locked && <p className="faint" style={{ margin: 0, fontSize: 12.5 }}>You opened this page with Discord. Sign in with the password to change these settings.</p>}
       </div>
     </details>
   );
@@ -487,6 +566,7 @@ export function Reports() {
         </div>
 
         <DiscordSettings token={token} onSignedOut={signOut} />
+        <BotSettings token={token} onSignedOut={signOut} />
       </div>
     </div>
   );

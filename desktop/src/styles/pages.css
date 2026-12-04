@@ -486,3 +486,81 @@ button.px-friend:hover:not(:disabled) { background: var(--bg-3); }
 .owner-check { padding: 12px 16px; margin-bottom: 14px; display: grid; gap: 8px; }
 .owner-bar { height: 6px; border-radius: 3px; background: var(--bg-3); overflow: hidden; }
 .owner-bar > i { display: block; height: 100%; background: var(--accent); transition: width .4s; }
+
+/* ---------- /report: the public bug report page ---------- */
+.bug-page { position: relative; }
+.bug-page::before { content: ""; position: fixed; inset: 0; pointer-events: none; background:
+  radial-gradient(900px 480px at 12% -8%, color-mix(in srgb, var(--accent) 9%, transparent), transparent 70%),
+  radial-gradient(700px 420px at 100% 0%, color-mix(in srgb, var(--teal) 5%, transparent), transparent 70%); }
+.bug-wrap { position: relative; max-width: 1080px; margin: 0 auto; display: grid; gap: 34px; }
+.bug-top { display: flex; align-items: center; justify-content: space-between; }
+.bug-top .rp-brand { text-decoration: none; }
+.bug-grid { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 44px; align-items: start; }
+@media (max-width: 900px) { .bug-grid { grid-template-columns: 1fr; gap: 32px; } }
+.bug-main { display: grid; gap: 26px; min-width: 0; }
+.bug-main h1 { margin: 0; font-size: clamp(40px, 6vw, 64px); line-height: 1; letter-spacing: -.04em; font-weight: 600; }
+.bug-lead { margin: 14px 0 0; max-width: 520px; color: var(--muted); font-size: 15.5px; line-height: 1.55; }
+.bug-form { display: grid; gap: 24px; }
+.bug-field { display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 14px; align-items: start; }
+.bug-field > div { display: grid; gap: 10px; min-width: 0; }
+.bug-field label { font-size: 14.5px; font-weight: 600; letter-spacing: -.01em; line-height: 26px; }
+.bug-step { width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; font: 600 11.5px var(--mono); color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--line-strong)); }
+.bug-kinds { display: flex; flex-wrap: wrap; gap: 7px; }
+.bug-kinds button { display: inline-flex; align-items: center; gap: 7px; height: 36px; padding: 0 13px; border-radius: 10px; border: 1px solid var(--line-2); background: var(--bg-2); color: var(--muted); font-size: 13px; transition: color .18s, border-color .18s, background .18s, transform .18s var(--ease-out); }
+.bug-kinds button:hover { color: var(--text); border-color: var(--line-strong); transform: translateY(-1px); }
+.bug-kinds button.on { color: var(--ink); background: var(--accent); border-color: var(--accent); }
+.bug-field .input { width: 100%; }
+.bug-field .textarea { width: 100%; min-height: 150px; font-size: 14px; line-height: 1.55; resize: vertical; }
+.bug-tip { margin: 0; font-size: 12.5px; color: var(--faint); }
+.bug-warn { margin: 0; display: flex; gap: 8px; align-items: flex-start; padding: 9px 11px; border-radius: 10px; font-size: 12.5px; line-height: 1.45; color: var(--text); background: color-mix(in srgb, var(--red) 12%, var(--bg-2)); border: 1px solid color-mix(in srgb, var(--red) 45%, var(--line)); }
+.bug-warn svg { flex: none; margin-top: 2px; color: var(--red); }
+.bug-urgency { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 12.5px; }
+.bug-discord { display: grid; grid-template-columns: 40px minmax(0, 1fr) auto; gap: 13px; align-items: center; padding: 13px 14px; border: 1px solid var(--line-2); border-radius: 14px; background: var(--bg-2); }
+.bug-discord > div { display: grid; gap: 2px; min-width: 0; }
+.bug-discord b { font-size: 13.5px; font-weight: 600; }
+.bug-discord span { font-size: 12.5px; color: var(--muted); line-height: 1.45; }
+.bug-discord.need { border-color: color-mix(in srgb, var(--amber) 55%, var(--line)); }
+.bug-discord.in { border-color: color-mix(in srgb, #5865f2 45%, var(--line)); }
+.bug-avatar { width: 40px; height: 40px; border-radius: 50%; overflow: hidden; display: grid; place-items: center; background: #5865f2; color: #fff; font-weight: 600; font-size: 15px; }
+.bug-avatar img { width: 100%; height: 100%; object-fit: cover; }
+.bug-avatar.anon { background: color-mix(in srgb, #5865f2 22%, var(--bg-3)); color: #aab2ff; }
+.bug-send { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; font-size: 12.5px; padding-top: 4px; }
+.bug-sent { display: grid; justify-items: start; gap: 10px; padding: 30px; border: 1px solid color-mix(in srgb, var(--green) 35%, var(--line)); border-radius: 18px; background: linear-gradient(180deg, color-mix(in srgb, var(--green) 7%, var(--bg-2)), var(--bg-2)); }
+.bug-sent h2 { margin: 6px 0 0; font-size: 26px; letter-spacing: -.02em; font-weight: 600; }
+.bug-sent p { margin: 0; color: var(--muted); font-size: 14.5px; line-height: 1.55; max-width: 460px; }
+.bug-sent p b { color: var(--text); }
+.bug-tick { width: 52px; height: 52px; border-radius: 50%; display: grid; place-items: center; background: var(--green); color: var(--ink); }
+.bug-sent-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+.bug-side { position: sticky; top: 0; display: grid; gap: 12px; padding: 18px; border: 1px solid var(--line-2); border-radius: 18px; background: color-mix(in srgb, var(--bg-2) 80%, transparent); backdrop-filter: blur(6px); min-width: 0; }
+@media (max-width: 900px) { .bug-side { position: static; } }
+.bug-side-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; font: 500 11px var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
+.bug-side-head .faint { letter-spacing: 0; text-transform: none; font-family: var(--font); font-size: 12px; }
+.bug-list { display: grid; gap: 8px; max-height: min(70vh, 720px); overflow-y: auto; padding-right: 2px; scrollbar-width: thin; scrollbar-color: var(--raised) transparent; }
+.bug-how { font-size: 13.5px; color: var(--muted); line-height: 1.55; }
+.bug-how p { margin: 0 0 10px; }
+.bug-how ol { margin: 0; padding: 0; list-style: none; counter-reset: how; display: grid; gap: 12px; }
+.bug-how li { counter-increment: how; position: relative; padding-left: 30px; }
+.bug-how li::before { content: counter(how); position: absolute; left: 0; top: 1px; width: 20px; height: 20px; border-radius: 6px; display: grid; place-items: center; font: 600 11px var(--mono); color: var(--muted); background: var(--bg-3); border: 1px solid var(--line-2); }
+.bug-how b { color: var(--text); font-weight: 600; }
+.tk-page-link { margin-right: auto; text-decoration: none; }
+
+/* ---------- the Discord choice when the app opens ---------- */
+.dw-card { position: fixed; right: 20px; bottom: 20px; z-index: 60; width: min(370px, calc(100vw - 40px)); display: grid; gap: 13px; padding: 18px; border-radius: 18px; border: 1px solid var(--line-strong); background: var(--bg-2); box-shadow: 0 24px 60px -18px #000c, 0 0 0 1px #5865f21f; }
+.dw-x { position: absolute; top: 10px; right: 10px; }
+.dw-top { display: grid; grid-template-columns: 42px minmax(0, 1fr); gap: 12px; align-items: center; padding-right: 22px; }
+.dw-top > div { display: grid; gap: 1px; }
+.dw-top b { font-size: 14.5px; font-weight: 600; letter-spacing: -.01em; }
+.dw-top span { font-size: 12.5px; color: var(--muted); }
+.dw-mark { width: 42px; height: 42px; border-radius: 13px; display: grid; place-items: center; background: #5865f2; color: #fff; }
+.dw-list { margin: 0; padding: 0; list-style: none; display: grid; gap: 7px; font-size: 13px; color: var(--muted); line-height: 1.4; }
+.dw-list li { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 8px; align-items: start; }
+.dw-list svg { margin-top: 3px; color: var(--green); }
+.dw-body { margin: 0; font-size: 13.5px; color: var(--muted); line-height: 1.5; }
+.dw-code { color: var(--text); letter-spacing: .12em; font-size: 15px; }
+.dw-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.bug-bot { display: grid; grid-template-columns: 40px minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 12px; margin-top: 2px; border: 1px solid var(--line-2); border-radius: 14px; background: var(--bg-2); color: var(--muted); font-size: 12.5px; line-height: 1.45; text-decoration: none; transition: border-color .18s, transform .18s var(--ease-out); }
+.bug-bot:hover { border-color: color-mix(in srgb, #5865f2 55%, var(--line)); transform: translateY(-1px); }
+.bug-bot b { display: block; color: var(--text); font-size: 13.5px; font-weight: 600; }
+.bug-bot code { color: var(--text); }
+.rp-set-lead { margin: 0; font-size: 13px; line-height: 1.55; color: var(--muted); }
+.rp-set-lead b { color: var(--text); }

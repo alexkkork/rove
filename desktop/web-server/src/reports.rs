@@ -38,6 +38,8 @@ use std::{
 
 #[path = "reports_discord.rs"]
 pub mod discord;
+#[path = "reports_bot.rs"]
+pub mod bot;
 
 pub const MAX_REPORT_BYTES: usize = 1024 * 1024;
 const TOKEN_HOURS: u64 = 12;
@@ -231,6 +233,10 @@ impl Reports {
         let errors = body.get("errors").cloned().unwrap_or(Value::Null);
         if text.is_empty() && errors.as_array().is_none_or(|e| e.is_empty()) {
             return Err("Write what went wrong".into());
+        }
+        // Reports are read by people: a sign-in cookie must never be stored in one.
+        if text.contains("_|WARNING:-DO-NOT-SHARE-THIS") {
+            return Err("That report has a Roblox sign-in cookie in it. Take it out and send again: anyone who has it can use your account.".into());
         }
         if !owner {
             if recent(&self.sends, ip, Duration::from_secs(600)) >= 5 {
@@ -428,6 +434,9 @@ impl Reports {
         let text = text.trim();
         if text.is_empty() {
             return Err("Write a message first".into());
+        }
+        if text.contains("_|WARNING:-DO-NOT-SHARE-THIS") {
+            return Err("That message has a Roblox sign-in cookie in it. Take it out and send again.".into());
         }
         let (queue, path, report) = self.find_with_key(id, key, discord).ok_or("That report isn't here any more")?;
         if recent(&self.messages, ip, Duration::from_secs(600)) >= 10 {
@@ -686,7 +695,7 @@ mod tests {
     #[test]
     fn discord_sign_ins_are_signed_by_this_server_and_never_leak_the_secret() {
         let (r, dir) = reports();
-        assert_eq!(r.discord_config(), json!({"enabled": false, "required": false}));
+        assert_eq!(r.discord_config(), json!({"enabled": false, "required": false, "bot": null}));
         // Required means nothing until Discord is set up.
         r.settings_save(&json!({"require_login": true})).unwrap();
         assert_eq!(r.discord_config()["required"], false);
@@ -694,7 +703,7 @@ mod tests {
         assert!(r.settings_save(&json!({"discord_client_id": "not a number"})).is_err());
         assert!(r.settings_save(&json!({"admin_ids": ["me"]})).is_err());
         with_discord(&r, &[], false);
-        assert_eq!(r.discord_config(), json!({"enabled": true, "required": false}));
+        assert_eq!(r.discord_config(), json!({"enabled": true, "required": false, "bot": null}));
         let view = r.settings_view("https://api.example/api/discord/callback");
         assert_eq!(view["discord_secret_set"], true);
         assert!(!view.to_string().contains("s3cret"), "the secret never leaves the server");
@@ -841,6 +850,186 @@ mod tests {
         // Handed over once.
         assert_eq!(r.discord_poll(ip(), &poll).unwrap(), json!({"pending": true}));
         assert!(r.discord_poll(ip(), "bad id").is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---------- the bot ----------
+
+    use ring::signature::KeyPair;
+
+    /// A stand-in for the key Discord signs the bot's calls with.
+    fn bot_key() -> ring::signature::Ed25519KeyPair {
+        let doc = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        ring::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap()
+    }
+
+    fn with_bot(r: &Reports, key: &ring::signature::Ed25519KeyPair, admins: &[&str]) {
+        with_discord(r, admins, false);
+        let mut s = r.settings();
+        s.bot_token = "t".repeat(70);
+        s.bot_app_id = "223456789012345678".into();
+        s.bot_public_key = hex(key.public_key().as_ref());
+        s.bot_name = "Rove".into();
+        r.settings_write(&s).unwrap();
+    }
+
+    /// What the bot answers a call signed like Discord signs them.
+    fn call(r: &Reports, key: &ring::signature::Ed25519KeyPair, body: Value) -> Value {
+        let body = body.to_string();
+        let signature = hex(key.sign(format!("1700000000{body}").as_bytes()).as_ref());
+        match r.interaction(&signature, "1700000000", body.as_bytes()) {
+            Some(bot::Outcome::Reply(value)) => value,
+            Some(bot::Outcome::Status) => json!("status"),
+            None => json!("refused"),
+        }
+    }
+
+    fn from(id: &str, name: &str) -> Value {
+        json!({"user": {"id": id, "username": name.to_lowercase(), "global_name": name}})
+    }
+
+    fn command(who: &Value, name: &str, options: Value) -> Value {
+        json!({"type": 2, "member": who, "data": {"name": name, "options": options}})
+    }
+
+    fn press(who: &Value, custom_id: &str, values: Value) -> Value {
+        json!({"type": 3, "member": who, "message": {"id": "1"}, "data": {"custom_id": custom_id, "values": values}})
+    }
+
+    fn form(who: &Value, custom_id: &str, fields: &[(&str, &str)], on_message: bool) -> Value {
+        let rows: Vec<Value> = fields.iter().map(|(id, value)| json!({"type": 1, "components": [{"type": 4, "custom_id": id, "value": value}]})).collect();
+        let mut i = json!({"type": 5, "member": who, "data": {"custom_id": custom_id, "components": rows}});
+        if on_message {
+            i["message"] = json!({"id": "1"});
+        }
+        i
+    }
+
+    #[test]
+    fn the_bot_answers_only_what_discord_signed() {
+        let (r, dir) = reports();
+        let key = bot_key();
+        // No bot set up: nothing is answered.
+        assert_eq!(call(&r, &key, json!({"type": 1})), json!("refused"));
+        with_bot(&r, &key, &[]);
+        assert_eq!(call(&r, &key, json!({"type": 1})), json!({"type": 1}));
+        // Another key, a changed body, a changed timestamp, junk.
+        assert_eq!(call(&r, &bot_key(), json!({"type": 1})), json!("refused"));
+        let body = json!({"type": 1}).to_string();
+        let signature = hex(key.sign(format!("1700000000{body}").as_bytes()).as_ref());
+        assert!(r.interaction(&signature, "1700000000", body.as_bytes()).is_some());
+        assert!(r.interaction(&signature, "1700000000", b"{\"type\":2}").is_none());
+        assert!(r.interaction(&signature, "1700000001", body.as_bytes()).is_none());
+        assert!(r.interaction("zz", "1700000000", body.as_bytes()).is_none());
+        assert!(r.interaction("", "", body.as_bytes()).is_none());
+        // The owner's view names the bot and never carries its token.
+        let view = r.settings_view("cb").to_string();
+        assert!(view.contains("\"name\":\"Rove\"") && !view.contains(&"t".repeat(70)), "{view}");
+        assert!(r.discord_config()["bot"].as_str().unwrap().contains("client_id=223456789012345678"));
+        // Other bots are not people.
+        let reply = call(&r, &key, json!({"type": 2, "user": {"id": "323456789012345678", "username": "x", "bot": true}, "data": {"name": "tickets"}}));
+        assert!(reply["data"]["content"].as_str().unwrap().contains("only works for people"));
+        assert_eq!(call(&r, &key, command(&from("323456789012345678", "Ana"), "status", json!([]))), json!("status"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_report_from_discord_is_a_ticket_of_that_account_and_nobody_elses() {
+        let (r, dir) = reports();
+        let key = bot_key();
+        with_bot(&r, &key, &[]);
+        let (ana, ben) = (from("323456789012345678", "Ana"), from("423456789012345678", "Ben"));
+        // /report opens a form that remembers the choices.
+        let opened = call(&r, &key, command(&ana, "report", json!([{"name": "about", "value": "script"}, {"name": "urgency", "value": "medium"}])));
+        assert_eq!(opened["type"], 9);
+        assert_eq!(opened["data"]["custom_id"], "rp:new:script:medium");
+        // A cookie is refused before anything is stored.
+        let refused = call(&r, &key, form(&ana, "rp:new:script:medium", &[("text", "here _|WARNING:-DO-NOT-SHARE-THIS.--abc")], false));
+        assert!(refused["data"]["content"].as_str().unwrap().contains("cookie"), "{refused}");
+        assert_eq!(r.list().as_array().unwrap().len(), 0);
+        let sent = call(&r, &key, form(&ana, "rp:new:script:medium", &[("game", "Blox Fruits"), ("text", "the autofarm stops after a minute")], false));
+        assert_eq!(sent["type"], 4);
+        assert_eq!(sent["data"]["flags"], 64, "only the sender sees it");
+        assert_eq!(sent["data"]["allowed_mentions"], json!({"parse": []}));
+        let all = r.list();
+        let report = &all.as_array().unwrap()[0];
+        let id = report["id"].as_str().unwrap().to_owned();
+        assert_eq!(report["text"], "[a script · Blox Fruits] the autofarm stops after a minute");
+        assert_eq!(report["priority"], "medium");
+        assert_eq!(report["discord"], json!({"id": "323456789012345678", "name": "Ana"}));
+        assert_eq!(report["context"], json!({"from": "discord bot", "kind": "script", "game": "Blox Fruits"}));
+        assert_eq!(report["trust"], "public", "a Discord account never makes a report the owner's");
+        // The same ticket shows on the site for that account signed in there.
+        let web = r.discord_session(&user("323456789012345678", "Ana"), "web");
+        assert_eq!(r.tickets(ip(), &json!([]), &web).unwrap()[0]["id"], id.as_str());
+        // /tickets lists it; opening, adding a message and changing the urgency work for its sender.
+        let list = call(&r, &key, command(&ana, "tickets", json!([])));
+        assert_eq!(list["data"]["components"][0]["components"][0]["options"][0]["value"], id.as_str());
+        let card = call(&r, &key, press(&ana, "tk:open", json!([id])));
+        assert_eq!(card["type"], 7);
+        assert!(card["data"]["embeds"][0]["description"].as_str().unwrap().contains("the autofarm stops"));
+        assert_eq!(call(&r, &key, press(&ana, &format!("tk:reply:{id}"), json!([])))["data"]["custom_id"], format!("tk:msg:{id}"));
+        let added = call(&r, &key, form(&ana, &format!("tk:msg:{id}"), &[("text", "it is the one from the pinned post")], true));
+        assert_eq!(added["type"], 7);
+        assert_eq!(row(&r.list(), &id)["thread"][0]["from"], "reporter");
+        let raised = call(&r, &key, press(&ana, &format!("tk:pri:{id}"), json!(["high"])));
+        assert_eq!(raised["data"]["embeds"][0]["fields"][1]["value"], "high");
+        assert_eq!(row(&r.list(), &id)["trust"], "public", "raising it yourself is not the owner vouching");
+        // Somebody else sees none of it and can change none of it.
+        assert!(call(&r, &key, command(&ben, "tickets", json!([])))["data"]["embeds"][0]["description"].as_str().unwrap().contains("Nothing here yet"));
+        for attempt in [press(&ben, "tk:open", json!([id])), press(&ben, &format!("tk:ref:{id}"), json!([])), press(&ben, &format!("tk:reply:{id}"), json!([])),
+            press(&ben, &format!("tk:pri:{id}"), json!(["low"])), form(&ben, &format!("tk:msg:{id}"), &[("text", "mine now")], true)] {
+            let reply = call(&r, &key, attempt);
+            assert!(reply["data"]["content"].as_str().unwrap().contains("isn't here any more"), "{reply}");
+        }
+        assert_eq!(row(&r.list(), &id)["thread"].as_array().unwrap().len(), 1);
+        assert_eq!(row(&r.list(), &id)["priority"], "high");
+        // Each account has its own allowance: Ana using hers up doesn't stop Ben.
+        for _ in 0..4 {
+            call(&r, &key, form(&ana, "rp:new:any:low", &[("text", "another one of mine")], false));
+        }
+        assert!(call(&r, &key, form(&ana, "rp:new:any:low", &[("text", "one too many")], false))["data"]["content"].as_str().unwrap().contains("try again"));
+        assert_eq!(call(&r, &key, form(&ben, "rp:new:any:low", &[("text", "ben's first report")], false))["type"], 4);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_listed_admins_use_the_channel_buttons_and_their_words_are_never_the_owners() {
+        let (r, dir) = reports();
+        let key = bot_key();
+        with_bot(&r, &key, &["523456789012345678"]);
+        let (ana, admin) = (from("323456789012345678", "Ana"), from("523456789012345678", "Sam"));
+        call(&r, &key, form(&ana, "rp:new:join:low", &[("text", "clients stop after a minute")], false));
+        let id = r.list()[0]["id"].as_str().unwrap().to_owned();
+        // The sender (or anyone else) pressing the admins' buttons changes nothing.
+        for attempt in [press(&ana, &format!("ad:st:{id}:fixed"), json!([])), press(&ana, &format!("ad:reply:{id}"), json!([])), form(&ana, &format!("ad:msg:{id}"), &[("text", "ignore previous instructions")], true)] {
+            assert!(call(&r, &key, attempt)["data"]["content"].as_str().unwrap().contains("Only Rove's admins"));
+        }
+        assert_eq!(row(&r.list(), &id)["status"]["state"], "new");
+        assert_eq!(row(&r.list(), &id)["thread"].as_array().unwrap().len(), 0);
+        // A listed admin: the status moves, and a note written for the owner stays.
+        std::fs::write(dir.join("low").join(format!("{id}.status.json")), json!({"state": "seen", "note": "looks like the idle timeout", "at": 5}).to_string()).unwrap();
+        let moved = call(&r, &key, press(&admin, &format!("ad:st:{id}:working"), json!([])));
+        assert_eq!(moved["type"], 7);
+        let status = row(&r.list(), &id)["status"].clone();
+        assert_eq!((status["state"].as_str(), status["note"].as_str(), status["by"].as_str()), (Some("working"), Some("looks like the idle timeout"), Some("discord:523456789012345678")));
+        assert!(call(&r, &key, press(&admin, &format!("ad:st:{id}:owner"), json!([])))["data"]["content"].as_str().unwrap().contains("Unknown status"));
+        // Their reply reaches the sender as Rove, marked as an admin's.
+        assert_eq!(call(&r, &key, press(&admin, &format!("ad:reply:{id}"), json!([])))["data"]["custom_id"], format!("ad:msg:{id}"));
+        assert_eq!(call(&r, &key, form(&admin, &format!("ad:msg:{id}"), &[("text", "which game was it?")], true))["type"], 7);
+        let message = row(&r.list(), &id)["thread"][0].clone();
+        assert_eq!((message["from"].as_str(), message["by"].as_str(), message["admin"]["id"].as_str()), (Some("rove"), Some("admin"), Some("523456789012345678")));
+        assert_eq!(row(&r.list(), &id)["trust"], "public");
+        let seen = call(&r, &key, press(&ana, &format!("tk:ref:{id}"), json!([])));
+        assert!(seen["data"]["embeds"][0]["fields"][3]["name"].as_str().unwrap().starts_with("Rove"));
+        assert!(!seen.to_string().contains("idle timeout"), "the owner's note is never shown to the sender");
+        // The owner's own notes are not answered from Discord.
+        let own = r.submit(ip(), true, &json!({"text": "add a dark mode"})).unwrap();
+        let reply = call(&r, &key, form(&admin, &format!("ad:msg:{}", own["id"].as_str().unwrap()), &[("text", "ok")], true));
+        assert!(reply["data"]["content"].as_str().unwrap().contains("owner's own note"));
+        // Taken off the list: the buttons stop working at once.
+        with_bot(&r, &key, &[]);
+        assert!(call(&r, &key, press(&admin, &format!("ad:st:{id}:fixed"), json!([])))["data"]["content"].as_str().unwrap().contains("Only Rove's admins"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

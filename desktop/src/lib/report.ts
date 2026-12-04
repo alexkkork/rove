@@ -32,6 +32,12 @@ if (typeof window !== "undefined") {
   window.addEventListener("unhandledrejection", (e) => noteError("page", `unhandled: ${String((e.reason as Error)?.message ?? e.reason)}`));
 }
 
+/** A Roblox sign-in cookie pasted into a report by mistake. Reports are read
+ *  by people: one of these must never be in them. */
+export function looksLikeCookie(text: string): boolean {
+  return /_\|WARNING:-DO-NOT-SHARE-THIS|\.ROBLOSECURITY\s*[=:]/i.test(text);
+}
+
 export type Priority = "low" | "medium" | "high";
 export interface TicketMessage { at: number; from: "you" | "rove"; text: string }
 /** One of this browser's own reports, as Rove's server shows it to its sender. */

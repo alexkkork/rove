@@ -8,6 +8,18 @@ const API = (import.meta.env.VITE_ROVE_API as string | undefined)?.replace(/\/$/
 const inDesktopApp = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 const SAVED_KEY = "rove:discord";
 const NONCE_KEY = "rove:discord-nonce";
+const JUST_KEY = "rove:discord-just";
+
+/** True once, right after this tab came back from Discord signed in. */
+export function justSignedIn(): boolean {
+  try {
+    const just = sessionStorage.getItem(JUST_KEY) === "1";
+    sessionStorage.removeItem(JUST_KEY);
+    return just;
+  } catch {
+    return false;
+  }
+}
 
 export interface DiscordUser { id: string; name: string; avatar: string }
 interface Saved { token: string; user: DiscordUser }
@@ -60,6 +72,8 @@ export const useDiscord = create<{
   enabled: boolean;
   /** Reports are only taken from signed-in people. */
   required: boolean;
+  /** The link that adds Rove's Discord bot, when the owner set one up. */
+  bot: string;
   loaded: boolean;
   token: string;
   user: DiscordUser | null;
@@ -73,6 +87,7 @@ export const useDiscord = create<{
 }>((set, get) => ({
   enabled: false,
   required: false,
+  bot: "",
   loaded: false,
   token: saved()?.token ?? "",
   user: saved()?.user ?? null,
@@ -82,8 +97,8 @@ export const useDiscord = create<{
     if (!force && Date.now() - loadedAt < 5 * 60_000) return;
     loadedAt = Date.now();
     try {
-      const config = await post<{ enabled: boolean; required: boolean }>("/api/discord/config", {});
-      set({ enabled: config.enabled, required: config.required, loaded: true });
+      const config = await post<{ enabled: boolean; required: boolean; bot?: string | null }>("/api/discord/config", {});
+      set({ enabled: config.enabled, required: config.required, bot: typeof config.bot === "string" && config.bot.startsWith("https://discord.com/") ? config.bot : "", loaded: true });
       const { token } = get();
       if (token) {
         try {
@@ -180,6 +195,7 @@ export function finishDiscord(): void {
   void post<DiscordUser>("/api/discord/me", { token })
     .then((user) => {
       save({ token, user });
+      try { sessionStorage.setItem(JUST_KEY, "1"); } catch { /* no welcome toast then */ }
       useDiscord.setState({ token, user });
       signedIn();
     })
