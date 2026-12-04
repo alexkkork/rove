@@ -227,6 +227,17 @@ In particular:
   Installed executor closures are tagged with `mark_executor_closure` so
   `isexecutorclosure` reports `true`, `filtergc(..., { IgnoreExecutor = true })`
   excludes them, and `getrenv()` exposes only engine globals.
+- `getscriptbytecode(script)` and `dumpstring` return a Luau module in the
+  classic layout (bytecode version 10, plain opcodes). Roblox servers send
+  version 13/14; `bytecode_format::to_classic` re-emits such a module in the
+  older layout only when that is exact: the same prototypes, constants, strings
+  and instructions, with `CALLFB` written as `CALL`, `FASTPCALL` as the ordinary
+  call that follows it, and the call-feedback slots, inlining costs,
+  per-prototype sizes and the signature trailer left out. A module it cannot
+  convert exactly (see the function's comment) is returned unchanged with its
+  own version. `getscriptbytecode(script, true)` returns the bytes unconverted;
+  `getscripthash` still covers the bytes as received, and `decompile` reads the
+  unconverted module.
 - Stack inspection uses the official local-variable API. Authored source is
   compiled with local debug metadata; stripped bytecode cannot supply
   missing local names or arbitrary private VM register state.
