@@ -68,6 +68,7 @@ pub mod ping_responder;
 pub mod program_check;
 pub mod render_assets;
 pub mod render_projection;
+mod roblox_content;
 pub mod runtime_owner;
 pub mod runtime_sources;
 #[cfg(feature = "rust-host")]

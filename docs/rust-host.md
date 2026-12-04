@@ -194,6 +194,17 @@ accept `--content-root PATH`, which takes precedence. The portable integration
 tests and `examples/text-service-smoke.luau` use the OFL-licensed Noto fixtures
 under `tests/fixtures/fonts` and need no Roblox installation.
 
+Roblox's own scripts are not in this repository or in the binary. The ones a
+client world uses are read from the content directory at run time, and only
+when every file of a set matches the size and SHA-256 that
+`rust-client/src/roblox_content_manifest.json` pins:
+`core-scripts/<client version>/Modules/Common/*.lua` become the ModuleScripts
+of `CoreGui.RobloxGui.Modules.Common`. Without them `CoreGui.RobloxGui` has an
+empty `Modules` folder and nothing fails. `tools/fetch-roblox-content.py`
+downloads the pinned files into a content directory and verifies them. These
+sets follow `ROBLOX_CONTENT_DIR` (or the installed client's content directory),
+not `--content-root`.
+
 ## remaining parity work
 
 The Rust host is now the default. Legacy API parity is still incomplete;

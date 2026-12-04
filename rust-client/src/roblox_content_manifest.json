@@ -1,0 +1,171 @@
+{
+  "about": "Files of Roblox's that Rove reads from its content folder (ROBLOX_CONTENT_DIR) at run time. This manifest lists paths, sizes and hashes only: the files are not in this repository and not in the binary. tools/fetch-roblox-content.py downloads and verifies them.",
+  "repository": "MaximumADHD/Roblox-Client-Tracker",
+  "sets": {
+    "core-scripts": {
+      "folder": "core-scripts/0.745.0.7451137",
+      "client_version": "0.745.0.7451137",
+      "commit": "de521910e9616a0a3add5fad22bef66a9e406e41",
+      "repository_root": "scripts/CoreScripts",
+      "scope": "scripts/CoreScripts/Modules/Common, the modules a client has at CoreGui.RobloxGui.Modules.Common; the *.test.lua specs are left out.",
+      "files": [
+        {
+          "path": "Modules/Common/AvatarChatConstants.lua",
+          "bytes": 170,
+          "sha256": "1bd15317ce83e48d413bcef45c34e7662cb1494c2f9840ddd8a232039d97cea6",
+          "git_blob_sha1": "7c4e92bc94ad290e11c4e8eaf769e9989d4108ec"
+        },
+        {
+          "path": "Modules/Common/CommonUtil.lua",
+          "bytes": 550,
+          "sha256": "a600c2addbd98f8fb8fd570d4c69e111aa4fdc1c5e6dc61500029d3001535c00",
+          "git_blob_sha1": "2a451e0b14bcdd5fd15f0b8fc21ba45cf7dc3223"
+        },
+        {
+          "path": "Modules/Common/EventConnection.lua",
+          "bytes": 1302,
+          "sha256": "164fc3c94d889a143f19fd081db211c1fb86fd73124bde41bca0ad1c402ea19d",
+          "git_blob_sha1": "8a4d8cccf28d757590ebf54b805a960b40771c94"
+        },
+        {
+          "path": "Modules/Common/Flags/FFlagInExperienceRequestProfileSettings.lua",
+          "bytes": 71,
+          "sha256": "25e93fc848b558f45be4f96d435cc3e80efce943fdb5a7b49eafca64b2e398d6",
+          "git_blob_sha1": "26e5684c9b230e27c4240562e6de9ce2c64df93d"
+        },
+        {
+          "path": "Modules/Common/Flags/FFlagInExperienceUserProfileSettingsEnabled.lua",
+          "bytes": 79,
+          "sha256": "be38b61d6ccbc671def48dd311b1ea051691a1bc78fc605a037478f7801aa249",
+          "git_blob_sha1": "0cdf4121b9f46833476cb99669965a47638bece0"
+        },
+        {
+          "path": "Modules/Common/Flags/FFlagWhisperEmoteOnAvatarContextMenuWithExpChat.lua",
+          "bytes": 80,
+          "sha256": "e5ebb4cf2ae0d3c43f744d0ad869f0bc4de96ece2b0a5e6f60144ef51d9f5450",
+          "git_blob_sha1": "2d47d4ad597f9fc0593d8bc67b051e58f2d58917"
+        },
+        {
+          "path": "Modules/Common/Flags/FStringRccInExperienceNameEnabledAllowList.lua",
+          "bytes": 643,
+          "sha256": "b84c6af8b9ae6ff3384bbffac3932c58cc7f193638be3378252242637814b32b",
+          "git_blob_sha1": "8350775d9165879c07daaefdbb66f1956916288c"
+        },
+        {
+          "path": "Modules/Common/Flags/FStringRoCaptchaUniverseIds.lua",
+          "bytes": 137,
+          "sha256": "ce533f07a9738e2619559f82a051b97d29b194203893e6cf98b06c3610aae6af",
+          "git_blob_sha1": "8467993655a2dda20aea5e82224d817e9d174dde"
+        },
+        {
+          "path": "Modules/Common/Flags/GetFFlagEnableInGameMenuDurationLogger.lua",
+          "bytes": 146,
+          "sha256": "2e62ce639c2ab0bb26a296b2c3ca3606d4e7da112ab913c2d720e0155171c7e1",
+          "git_blob_sha1": "050ecc481b6a78351e030c28f24d8bfcef964e1d"
+        },
+        {
+          "path": "Modules/Common/Flags/GetFFlagEnableVoiceDefaultServerScript.lua",
+          "bytes": 144,
+          "sha256": "596541c0c9e2140b03f215636e9bdda1e7fa0c13dfcb7ca0677a1c93da21a1ee",
+          "git_blob_sha1": "d881603c840fb3d1aa1c02b5d769bb4f12cb04b1"
+        },
+        {
+          "path": "Modules/Common/Flags/GetFFlagPlayerViewRemoteEnabled.lua",
+          "bytes": 129,
+          "sha256": "c4d3e80eb1efe01f71c4be4e44e04155dc277e80c0de55bbf0dec94bd8e1f527",
+          "git_blob_sha1": "6bd4daf91106b1df846e6304fc1490296db96f15"
+        },
+        {
+          "path": "Modules/Common/Flags/GetIXPServiceWrapperWaitRefactor.lua",
+          "bytes": 141,
+          "sha256": "270d2846aa4b7bbc777264bdd28edd3279cb30df249ed180c12dc05f8dcdd7d4",
+          "git_blob_sha1": "b9f3784a7f914a5436cbf6b8ff6e0cd4bc8d75af"
+        },
+        {
+          "path": "Modules/Common/GetHasGuiHidingPermission.lua",
+          "bytes": 924,
+          "sha256": "4c45049ebb1c103cea4e81e28780929cd51b71fcb7fdd7ff0a670d2d0a121c81",
+          "git_blob_sha1": "fc0c8bdc29685e658f6121b919e8c683e9565934"
+        },
+        {
+          "path": "Modules/Common/Hooks/useLocalPlayer.lua",
+          "bytes": 297,
+          "sha256": "dacd7a23916307eb219fdcd68be7a9790427c5b4d9a1f08bcf3a6a323ed34ae9",
+          "git_blob_sha1": "83a9c9057c5e9bb2daef2fb249681cd76e4871c0"
+        },
+        {
+          "path": "Modules/Common/Hooks/usePlayerCurrentScreenOrientation.lua",
+          "bytes": 953,
+          "sha256": "0cd5dedb95d65f62b060558aec37ee6c8ce16372c078d88d6c98f86554fe878c",
+          "git_blob_sha1": "3a21eb46e32db9a10d2442e550967cd8c0a89127"
+        },
+        {
+          "path": "Modules/Common/Hooks/usePlayerGui.lua",
+          "bytes": 780,
+          "sha256": "49b8aec88de14307a5ea8b10d07a23cd2696c994e237c759c1f111d0f7534d65",
+          "git_blob_sha1": "9d886d92daf9e915454eeac4875c82fed2b42f52"
+        },
+        {
+          "path": "Modules/Common/Hooks/useScreenSize.lua",
+          "bytes": 1259,
+          "sha256": "65a264571d1a4311be9f012d2aeeffe7930ba0f431d858c6f4821e3828b2131a",
+          "git_blob_sha1": "9fa86811bfcfeee83fd9e4889ac7b6e05cba339d"
+        },
+        {
+          "path": "Modules/Common/HumanoidReadyUtil.lua",
+          "bytes": 3875,
+          "sha256": "08740bf9b92f92bb8fe58dde5694a74f48bca411f5b577b32c8cc809fb3a81f2",
+          "git_blob_sha1": "edf511e5a1124e219024e7ed1b3400fa05437fc1"
+        },
+        {
+          "path": "Modules/Common/LegacyThumbnailUrls.lua",
+          "bytes": 484,
+          "sha256": "5ac1ea55326875c8d9510382a1a424c84a909a240625cb0b5013dfc1463a5d07",
+          "git_blob_sha1": "93581288899030b02db06208105ad95255c94f5d"
+        },
+        {
+          "path": "Modules/Common/ObjectPool.lua",
+          "bytes": 1475,
+          "sha256": "e1cc523503d98850b67656fe63802f010348e36a2e1a1c74fb0f772847794a7d",
+          "git_blob_sha1": "54d6a2df7621527b0c5bb148450d36ef0683c509"
+        },
+        {
+          "path": "Modules/Common/PerfUtils.lua",
+          "bytes": 5365,
+          "sha256": "26c459385d76b0a90a483b424b5faa7724472f56c0dd9bcc6dbd9a05cbcce22e",
+          "git_blob_sha1": "eb6e48d136412d76a55cc21c99ef652d71e6e9d4"
+        },
+        {
+          "path": "Modules/Common/RagdollRigging.lua",
+          "bytes": 20077,
+          "sha256": "5c051fce41094b19819dff375413f7994efa1651c12a49bbe4dbe32c9e27c71e",
+          "git_blob_sha1": "449c5598879164396b5b93df85e4acb9108bfbdb"
+        },
+        {
+          "path": "Modules/Common/ReactPerfTracker.lua",
+          "bytes": 6776,
+          "sha256": "594409450389a2db4f63afbc69074df918aa45bdbf1b1f39db4a0c1d8d5d79b4",
+          "git_blob_sha1": "52280f1f3ea3efa7edde3614b1d9fa77b8c955b5"
+        },
+        {
+          "path": "Modules/Common/ReactSchedulingTracker.lua",
+          "bytes": 42592,
+          "sha256": "f5ca54a798848183b6897511f487a4797e6d4884c1e9107320074351fc233ac4",
+          "git_blob_sha1": "da99d7e075670697ade10bf99d6d12778d30b544"
+        },
+        {
+          "path": "Modules/Common/httpRequest.lua",
+          "bytes": 2794,
+          "sha256": "3ac963ef57e628e4f6eceaf36689eaef0926ac0580e4472cc9fad192c49072dd",
+          "git_blob_sha1": "d92ff376418f34f8651a42f0eb52604f0c46bbda"
+        },
+        {
+          "path": "Modules/Common/renderWithCoreScriptsStyleProvider.lua",
+          "bytes": 610,
+          "sha256": "ae38718d79f59a5d605b40dbb6a0871c65ca01159fca3299785f09d93303418b",
+          "git_blob_sha1": "58758839601fbaddad2d76df05a3b4105d7723ea"
+        }
+      ]
+    }
+  }
+}
