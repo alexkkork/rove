@@ -88,3 +88,19 @@ LUAI_FUNC int luaD_runfinalizers(lua_State* L, bool returnstatus);
 
 LUAI_FUNC l_noret luaD_throw(lua_State* L, int errcode);
 LUAI_FUNC int luaD_rawrunprotected(lua_State* L, Pfunc f, void* ud);
+
+// Rove: C functions that belong to the host alone (mlua's protected-call
+// helpers: they read their argument as a raw pointer, so a script calling one
+// would crash the VM). A closure of one is never handed to a script: heap
+// snapshots skip it and stack inspection gives an inert stand-in.
+extern "C" void rove_hide_cfunction(lua_CFunction f);
+extern "C" int rove_cfunction_hidden(lua_CFunction f);
+// The stand-in for a hidden closure `cl` (returned as is when not hidden).
+LUAI_FUNC Closure* rove_scriptvisible_closure(lua_State* L, Closure* cl);
+
+// Rove: keeps `thread` alive for the VM's lifetime as the host's own thread,
+// with no reference in the registry (where getreg() and getallthreads() would
+// hand it to scripts). Returns 0 when the VM already has one; the caller then
+// has to anchor the thread itself.
+extern "C" int rove_keep_host_thread(lua_State* L, lua_State* thread);
+extern "C" lua_State* rove_host_thread(lua_State* L);

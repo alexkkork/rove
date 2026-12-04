@@ -10,6 +10,7 @@
 #include "lmem.h"
 #include "lfunc.h"
 #include "ltable.h"
+#include "ldo.h"
 #include <Luau/Bytecode.h>
 #include <cstring>
 #include <Luau/BytecodeUtils.h>
@@ -75,6 +76,9 @@ bool visit_gc(void* context, lua_Page*, GCObject* object) {
         : object->gch.tt == LUA_TFUNCTION || object->gch.tt == LUA_TUSERDATA ||
               (snapshot.include_tables && object->gch.tt == LUA_TTABLE);
     if (!include || object == snapshot.excluded)
+        return false;
+    // The host's own helper closures are not script values (ldo.h).
+    if (object->gch.tt == LUA_TFUNCTION && object->cl.isC && rove_cfunction_hidden(object->cl.c.f))
         return false;
 
     if (snapshot.write_results) {
@@ -211,6 +215,23 @@ void canonical_proto(lua_State* L, std::string& output, const Proto* proto, int 
 } // namespace
 
 extern "C" {
+
+// How many hidden host helper closures (ldo.h) are alive: diagnostics and
+// tests, which prove that the snapshots below leave exactly these out.
+int rove_vm_count_hidden_closures(lua_State* L) {
+    struct Count {
+        global_State* global;
+        int found;
+    } count{L->global, 0};
+    luaM_visitgco(L, &count, [](void* context, lua_Page*, GCObject* object) -> bool {
+        Count& count = *static_cast<Count*>(context);
+        if (!isdead(count.global, object) && object->gch.tt == LUA_TFUNCTION && object->cl.isC &&
+            rove_cfunction_hidden(object->cl.c.f))
+            ++count.found;
+        return false;
+    });
+    return count.found;
+}
 
 int rove_vm_getgc(lua_State* L) {
     const bool include_tables = lua_toboolean(L, 1) != 0;
@@ -397,6 +418,17 @@ void reserve_debug_stack_output(lua_State* L) {
     L->top = L->stack + protected_offset;
 }
 
+// A frame's registers above its live values overlap the stack of the host
+// function it is calling, where a helper closure of the host can sit: that
+// one is read as nil (ldo.h).
+static void push_register(lua_State* L, const TValue* value) {
+    luaC_threadbarrier(L);
+    if (ttisfunction(value) && clvalue(value)->isC && rove_cfunction_hidden(clvalue(value)->c.f))
+        lua_pushnil(L);
+    else
+        luaA_pushvalue(L, value);
+}
+
 int rove_vm_getstack(lua_State* L) {
     CallInfo* frame = checked_stack_frame(L, 1);
     const int level = effective_level(L, checked_index(L, 1, 1));
@@ -414,8 +446,7 @@ int rove_vm_getstack(lua_State* L) {
         }
         reserve_debug_stack_output(L);
         frame = L->ci - level;
-        luaC_threadbarrier(L);
-        luaA_pushvalue(L, frame->base + (index - 1));
+        push_register(L, frame->base + (index - 1));
         return 1;
     }
 
@@ -429,8 +460,7 @@ int rove_vm_getstack(lua_State* L) {
     // Access frame->base afresh: table allocation or GC may relocate the VM
     // value stack and update the CallInfo pointers.
     for (int index = 1; index <= register_count; ++index) {
-        luaC_threadbarrier(L);
-        luaA_pushvalue(L, frame->base + (index - 1));
+        push_register(L, frame->base + (index - 1));
         lua_rawseti(L, result, index);
     }
     return 1;

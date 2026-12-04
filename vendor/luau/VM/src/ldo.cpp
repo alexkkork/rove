@@ -14,6 +14,9 @@
 #include <stdlib.h>
 #else
 #include <stdexcept>
+#include <mutex>
+#include <shared_mutex>
+#include <unordered_set>
 #endif
 
 #include <string.h>
@@ -289,6 +292,70 @@ extern "C" void rove_host_call_leave(lua_State* L)
     rove_host_call_depth--;
     if (rove_ci_slack_used)
         rove_ci_slack_restore(L);
+}
+
+// Rove: see ldo.h. The set is per process (C function addresses are): it is
+// written a few hundred times in a process's life and read only by heap
+// snapshots and by stack inspection that asks for a frame's function.
+static std::shared_mutex& rove_hidden_lock()
+{
+    static std::shared_mutex lock;
+    return lock;
+}
+
+static std::unordered_set<lua_CFunction>& rove_hidden_functions()
+{
+    static std::unordered_set<lua_CFunction> functions;
+    return functions;
+}
+
+extern "C" int rove_cfunction_hidden(lua_CFunction f)
+{
+    std::shared_lock<std::shared_mutex> guard(rove_hidden_lock());
+    return rove_hidden_functions().count(f) != 0;
+}
+
+extern "C" void rove_hide_cfunction(lua_CFunction f)
+{
+    if (rove_cfunction_hidden(f))
+        return;
+    std::unique_lock<std::shared_mutex> guard(rove_hidden_lock());
+    rove_hidden_functions().insert(f);
+}
+
+static int rove_hidden_standin(lua_State* L)
+{
+    (void)L;
+    return 0;
+}
+
+Closure* rove_scriptvisible_closure(lua_State* L, Closure* cl)
+{
+    if (!cl->isC || !rove_cfunction_hidden(cl->c.f))
+        return cl;
+    // Like the closure it stands for it is an unnamed C function, so a script
+    // walking the stack sees what it saw before; calling it does nothing.
+    Closure* standin = luaF_newCclosure(L, 0, L->gt);
+    standin->c.f = rove_hidden_standin;
+    standin->c.cont = NULL;
+    standin->c.debugname = NULL;
+    return standin;
+}
+
+extern "C" int rove_keep_host_thread(lua_State* L, lua_State* thread)
+{
+    global_State* g = L->global;
+    if (g->roveHostThread || thread->global != g)
+        return 0;
+    // The collector marks it with the roots and again in its atomic step, so
+    // setting it in the middle of a cycle needs no barrier.
+    g->roveHostThread = thread;
+    return 1;
+}
+
+extern "C" lua_State* rove_host_thread(lua_State* L)
+{
+    return L->global->roveHostThread;
 }
 
 CallInfo* luaD_growCI(lua_State* L)
