@@ -28,6 +28,49 @@ fn parse_hex(text: &[u8]) -> Option<[u8; 3]> {
     }
 }
 
+/// Native front ends (see `fast_paths`) for `Color3.new` and
+/// `Color3.fromRGB` given numbers (or nothing): the same conversions as the
+/// functions below, which take every other call.
+mod fast {
+    use super::super::fast_paths::{self, push_new, METATABLE};
+    use super::Color3;
+    use mlua::ffi::lua_State;
+    use std::os::raw::c_int;
+
+    #[inline]
+    unsafe fn three(state: *mut lua_State) -> Option<[f64; 3]> {
+        Some([
+            fast_paths::number_or_absent(state, 1)?,
+            fast_paths::number_or_absent(state, 2)?,
+            fast_paths::number_or_absent(state, 3)?,
+        ])
+    }
+
+    pub(super) unsafe extern "C-unwind" fn new(state: *mut lua_State) -> c_int {
+        if fast_paths::metatable_known(state) {
+            if let Some([r, g, b]) = three(state) {
+                if push_new(state, METATABLE, Color3 { r, g, b }.to_f32()) {
+                    return 1;
+                }
+            }
+        }
+        fast_paths::fallback_learning(state)
+    }
+
+    pub(super) unsafe extern "C-unwind" fn from_rgb(state: *mut lua_State) -> c_int {
+        if fast_paths::metatable_known(state) {
+            if let Some(rgb) = three(state) {
+                // float(v) / 255.0f, as the engine computes it.
+                let [r, g, b] = rgb.map(|v| (v as f32 / 255.0) as f64);
+                if push_new(state, METATABLE, Color3 { r, g, b }.to_f32()) {
+                    return 1;
+                }
+            }
+        }
+        fast_paths::fallback_learning(state)
+    }
+}
+
 /// Replaces the Color3 constructors on the global Color3 table.
 pub(crate) fn install(lua: &Lua) -> Result<()> {
     let Value::Table(col) = lua.globals().get::<Value>("Color3")? else {
@@ -97,6 +140,13 @@ pub(crate) fn install(lua: &Lua) -> Result<()> {
             Ok((hsv.h, hsv.s, hsv.v))
         })?,
     )?;
+    for (name, front) in [
+        ("new", fast::new as mlua::ffi::lua_CFunction),
+        ("fromRGB", fast::from_rgb as mlua::ffi::lua_CFunction),
+    ] {
+        let original: mlua::Function = col.raw_get(name)?;
+        col.set(name, super::fast_paths::wrap(lua, original, None, front)?)?;
+    }
     col.set_readonly(true);
     Ok(())
 }

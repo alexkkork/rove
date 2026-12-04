@@ -598,6 +598,60 @@ fn make_ctor(
     Ok(())
 }
 
+/// Native front ends (see `fast_paths`) for the UDim2 constructors, with the
+/// conversions of the functions they stand in front of.
+mod fast {
+    use super::super::fast_paths::{self, push_new, METATABLE};
+    use super::{udim_from, UDim2};
+    use mlua::ffi::lua_State;
+    use std::os::raw::c_int;
+
+    #[inline]
+    unsafe fn four(state: *mut lua_State, count: c_int) -> Option<[f64; 4]> {
+        let mut out = [0.0; 4];
+        for (i, slot) in out.iter_mut().enumerate().take(count as usize) {
+            *slot = fast_paths::number_or_absent(state, i as c_int + 1)?;
+        }
+        Some(out)
+    }
+
+    pub(super) unsafe extern "C-unwind" fn new(state: *mut lua_State) -> c_int {
+        if fast_paths::metatable_known(state) {
+            if let Some([a, b, c, d]) = four(state, 4) {
+                let value = UDim2 { x: udim_from(a, b), y: udim_from(c, d) };
+                if push_new(state, METATABLE, value) {
+                    return 1;
+                }
+            }
+        }
+        fast_paths::fallback_learning(state)
+    }
+
+    pub(super) unsafe extern "C-unwind" fn from_scale(state: *mut lua_State) -> c_int {
+        if fast_paths::metatable_known(state) {
+            if let Some([a, b, ..]) = four(state, 2) {
+                let value = UDim2 { x: udim_from(a, 0.0), y: udim_from(b, 0.0) };
+                if push_new(state, METATABLE, value) {
+                    return 1;
+                }
+            }
+        }
+        fast_paths::fallback_learning(state)
+    }
+
+    pub(super) unsafe extern "C-unwind" fn from_offset(state: *mut lua_State) -> c_int {
+        if fast_paths::metatable_known(state) {
+            if let Some([a, b, ..]) = four(state, 2) {
+                let value = UDim2 { x: udim_from(0.0, a), y: udim_from(0.0, b) };
+                if push_new(state, METATABLE, value) {
+                    return 1;
+                }
+            }
+        }
+        fast_paths::fallback_learning(state)
+    }
+}
+
 pub fn install(lua: &Lua) -> Result<()> {
     values::register_codec(
         lua,
@@ -695,6 +749,14 @@ pub fn install(lua: &Lua) -> Result<()> {
             })?)
         })?,
     )?;
+    for (name, front) in [
+        ("new", fast::new as mlua::ffi::lua_CFunction),
+        ("fromScale", fast::from_scale as mlua::ffi::lua_CFunction),
+        ("fromOffset", fast::from_offset as mlua::ffi::lua_CFunction),
+    ] {
+        let original: mlua::Function = udim2.raw_get(name)?;
+        udim2.set(name, super::fast_paths::wrap(lua, original, None, front)?)?;
+    }
     udim2.set_readonly(true);
     lua.globals().set("UDim2", udim2)?;
     // Path2DControlPoint.new([position [, leftTangent [, rightTangent]]]):
