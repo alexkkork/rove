@@ -1040,6 +1040,42 @@ pub fn without_load_time_imports<R>(
     result
 }
 
+/// Run a chunk load with `environment` as the running thread's globals, so
+/// Luau resolves the chunk's imports against the environment the chunk will
+/// run in, once, as Roblox does when it loads a script on that script's own
+/// thread: `CFrame.new`, `Enum.Material.Plastic` or `task.wait` are then
+/// constants of the chunk instead of two or three table reads each time they
+/// are used. Only a safe environment gets them (see `mark_environment_safe`),
+/// and only until getfenv/setfenv or an executor hook makes it unsafe again.
+pub fn with_load_time_imports_from<R>(
+    lua: &Lua,
+    environment: &Table,
+    load: impl FnOnce() -> mlua::Result<R>,
+) -> mlua::Result<R> {
+    struct Restore<'a>(&'a Lua, Option<Table>);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            if let Some(previous) = self.1.take() {
+                let _ = unsafe {
+                    self.0.exec_raw::<()>((previous,), |state| {
+                        mlua::ffi::lua_replace(state, mlua::ffi::LUA_GLOBALSINDEX);
+                    })
+                };
+            }
+        }
+    }
+    // The thread's own globals are returned (and so kept alive) meanwhile.
+    let previous: Table = unsafe {
+        lua.exec_raw((environment.clone(),), |state| {
+            mlua::ffi::lua_pushvalue(state, mlua::ffi::LUA_GLOBALSINDEX);
+            mlua::ffi::lua_insert(state, -2);
+            mlua::ffi::lua_replace(state, mlua::ffi::LUA_GLOBALSINDEX);
+        })?
+    };
+    let _restore = Restore(lua, Some(previous));
+    load()
+}
+
 pub fn mark_environment_unsafe(lua: &Lua, environment: Table) -> mlua::Result<()> {
     unsafe {
         lua.exec_raw::<()>((environment,), |state| {

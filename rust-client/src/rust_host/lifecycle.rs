@@ -824,10 +824,10 @@ pub(super) fn looks_like_bytecode(bytes: &[u8]) -> bool {
         }
 }
 
-fn compile_item(lua: &Lua, name: &str, item: &Json) -> Result<Function> {
+fn compile_item(lua: &Lua, name: &str, item: &Json, env: &Table) -> Result<Function> {
     if let Some(source) = item.get("source").and_then(Json::as_str) {
         if item.get("bytecode_provenance").is_none() && looks_like_bytecode(source.as_bytes()) {
-            return super::integrity::load_bytecode(lua, name, &[], source.as_bytes());
+            return super::integrity::load_bytecode_in(lua, name, &[], source.as_bytes(), Some(env));
         }
         if item.get("bytecode_provenance").is_some() {
             validate_builtin_entry(item)?;
@@ -836,9 +836,9 @@ fn compile_item(lua: &Lua, name: &str, item: &Json) -> Result<Function> {
                     .and_then(Json::as_str)
                     .ok_or_else(|| err("pinned builtin bytecode missing"))?,
             )?;
-            return super::integrity::load_bytecode(lua, name, source.as_bytes(), &bytes);
+            return super::integrity::load_bytecode_in(lua, name, source.as_bytes(), &bytes, Some(env));
         }
-        return super::integrity::load_source(lua, name, source);
+        return super::integrity::load_source_in(lua, name, source, env);
     }
     let encoded = item
         .get("bytecode_hex")
@@ -850,7 +850,7 @@ fn compile_item(lua: &Lua, name: &str, item: &Json) -> Result<Function> {
                 .unwrap_or("code_unavailable"))
         })?;
     let bytecode = hex_decode(encoded)?;
-    super::integrity::load_bytecode(lua, name, &[], &bytecode)
+    super::integrity::load_bytecode_in(lua, name, &[], &bytecode, Some(env))
 }
 
 fn compile_for_instance(
@@ -941,7 +941,8 @@ fn compile_for_instance(
     }
 
     let env = script_environment(lua, instance)?;
-    let function = compile_item(lua, &chunk_name, &item)?;
+    // Loaded into its environment, so its imports resolve against it.
+    let function = compile_item(lua, &chunk_name, &item, &env)?;
     if !function.set_environment(env.clone())? {
         return Err(err("could not set script environment"));
     }
@@ -1802,13 +1803,23 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
             return Err(err("script Instance required"));
         }
         let state = state_for_env.borrow();
-        if let Some(entry) = state.modules.get(&id).and_then(|e| e.environment.as_ref()) {
-            return lua.registry_value::<Value>(entry);
-        }
-        if let Some(entry) = state.scripts.get(&id) {
-            return lua.registry_value(&entry.environment);
-        }
+        let found = if let Some(entry) = state.modules.get(&id).and_then(|e| e.environment.as_ref()) {
+            Some(lua.registry_value::<Value>(entry)?)
+        } else if let Some(entry) = state.scripts.get(&id) {
+            Some(lua.registry_value::<Value>(&entry.environment)?)
+        } else {
+            None
+        };
         drop(state);
+        if let Some(environment) = found {
+            // The executor may now put anything in the script's environment
+            // (getsenv(s).print = f): the script reads its globals from the
+            // table again instead of using the ones resolved when it loaded.
+            if let Value::Table(table) = &environment {
+                super::closures::raw_vm_debug::mark_environment_unsafe(lua, table.clone())?;
+            }
+            return Ok(environment);
+        }
         if is_running_in_actor_vm(lua, &id)? {
             return Ok(Value::Nil);
         }

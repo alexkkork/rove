@@ -12,7 +12,7 @@ use std::{
 
 use mlua::{
     chunk::{ChunkMode, Compiler},
-    Function, Lua,
+    Function, Lua, Table,
 };
 use serde_json::{json, Value as Json};
 
@@ -165,9 +165,24 @@ pub fn load_source(lua: &Lua, name: &str, source: &str) -> mlua::Result<Function
     load_source_bytes(lua, name, source.as_bytes())
 }
 
+/// `load_source` for a game script: the chunk gets `environment` and its
+/// imports are resolved against it (see `with_load_time_imports_from`).
+pub fn load_source_in(lua: &Lua, name: &str, source: &str, environment: &Table) -> mlua::Result<Function> {
+    load_source_bytes_in(lua, name, source.as_bytes(), Some(environment))
+}
+
 /// Luau source strings are byte strings. Always compile as source; a binary
 /// chunk passed to loadstring must produce a compiler error, not be loaded.
 pub fn load_source_bytes(lua: &Lua, name: &str, source: &[u8]) -> mlua::Result<Function> {
+    load_source_bytes_in(lua, name, source, None)
+}
+
+fn load_source_bytes_in(
+    lua: &Lua,
+    name: &str,
+    source: &[u8],
+    environment: Option<&Table>,
+) -> mlua::Result<Function> {
     let state = observer(lua)?;
     state.borrow_mut().check_thread(thread::current().id())?;
     if source.len() > MAX_SOURCE {
@@ -180,21 +195,39 @@ pub fn load_source_bytes(lua: &Lua, name: &str, source: &[u8]) -> mlua::Result<F
     // interface, which requires compiler-emitted LocVar metadata. Keep this
     // enabled for authored source so stack inspection works in actual loaded
     // scripts. Verified bytecode follows load_bytecode unchanged below.
-    let bytecode = Compiler::new()
-        .set_debug_level(2)
-        .compile(source)?;
+    let mut compiler = Compiler::new().set_debug_level(2);
+    if environment.is_some() {
+        // A game script's imports are resolved when it loads: compile it
+        // with Roblox's mutable globals, so `workspace.CurrentCamera` reads
+        // the resolved `workspace` and then the property, as in a script
+        // Roblox compiled (instead of a three-step lookup every time).
+        compiler = compiler.set_mutable_globals(["Game", "Workspace", "game", "plugin", "script", "shared", "workspace"]);
+    }
+    let bytecode = compiler.compile(source)?;
     let payload = ProtectedSource::new(state, source, &bytecode)?;
     let load_payload = payload.checked_clone()?;
-    load_binary(lua, name, &load_payload.bytecode)
+    load_binary(lua, name, &load_payload.bytecode, environment)
 }
 
-fn load_binary(lua: &Lua, name: &str, bytecode: &[u8]) -> mlua::Result<Function> {
-    super::closures::raw_vm_debug::without_load_time_imports(lua, || {
-        lua.load(bytecode)
-            .set_name(name)
-            .set_mode(ChunkMode::Binary)
-            .into_function()
-    })
+fn load_binary(lua: &Lua, name: &str, bytecode: &[u8], environment: Option<&Table>) -> mlua::Result<Function> {
+    use super::closures::raw_vm_debug;
+    match environment {
+        // A game script: loaded into its own environment, imports resolved
+        // against it once, like a script Roblox loads.
+        Some(environment) => raw_vm_debug::with_load_time_imports_from(lua, environment, || {
+            lua.load(bytecode)
+                .set_name(name)
+                .set_mode(ChunkMode::Binary)
+                .set_environment(environment.clone())
+                .into_function()
+        }),
+        None => raw_vm_debug::without_load_time_imports(lua, || {
+            lua.load(bytecode)
+                .set_name(name)
+                .set_mode(ChunkMode::Binary)
+                .into_function()
+        }),
+    }
 }
 
 /// Load verified, host-provided bytecode through the same local owner-thread
@@ -205,11 +238,23 @@ pub fn load_bytecode(
     source: &[u8],
     bytecode: &[u8],
 ) -> mlua::Result<Function> {
+    load_bytecode_in(lua, name, source, bytecode, None)
+}
+
+/// `load_bytecode`; with an environment the chunk gets it and its imports
+/// are resolved against it (see `with_load_time_imports_from`).
+pub fn load_bytecode_in(
+    lua: &Lua,
+    name: &str,
+    source: &[u8],
+    bytecode: &[u8],
+    environment: Option<&Table>,
+) -> mlua::Result<Function> {
     let state = observer(lua)?;
     state.borrow_mut().check_thread(thread::current().id())?;
     let payload = ProtectedSource::new(state, source, bytecode)?;
     let load_payload = payload.checked_clone()?;
-    load_binary(lua, name, &load_payload.bytecode)
+    load_binary(lua, name, &load_payload.bytecode, environment)
 }
 
 /// Snapshot actual local checks and storage operations. No synthetic values

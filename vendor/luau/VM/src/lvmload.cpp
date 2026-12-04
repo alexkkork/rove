@@ -173,6 +173,26 @@ static TString* readString(TempBuffer<TString*>& strings, const char* data, size
     return id == 0 ? NULL : strings[id - 1];
 }
 
+// Rove: Roblox compiles scripts with game, workspace, script, shared and
+// plugin as mutable globals, so a chain such as workspace.CurrentCamera is
+// never an import there (and _G never is). Bytecode from Rove's own compiler
+// has no such list: chains from those roots are left to be read when the code
+// runs, as they would be in a Roblox-compiled script.
+static bool roveMutableImportChain(const TValue* k, uint32_t id)
+{
+    if ((id >> 30) < 2)
+        return false;
+    const TValue* root = &k[(id >> 20) & 1023];
+    if (!ttisstring(root))
+        return false;
+    const char* name = svalue(root);
+    static const char* const kMutable[] = {"game", "workspace", "script", "shared", "plugin", "Game", "Workspace", "_G"};
+    for (const char* m : kMutable)
+        if (strcmp(name, m) == 0)
+            return true;
+    return false;
+}
+
 static void resolveImportSafe(lua_State* L, LuaTable* env, TValue* k, uint32_t id)
 {
     struct ResolveImport
@@ -197,7 +217,7 @@ static void resolveImportSafe(lua_State* L, LuaTable* env, TValue* k, uint32_t i
     };
 
     ResolveImport ri = {k, id};
-    if (L->gt->safeenv)
+    if (L->gt->safeenv && !roveMutableImportChain(k, id))
     {
         // luaD_pcall will make sure that if any C/Lua calls during import resolution fail, the thread state is restored back
         int oldTop = lua_gettop(L);
