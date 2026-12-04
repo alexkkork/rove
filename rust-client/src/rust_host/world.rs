@@ -9221,12 +9221,53 @@ fn materialize_snapshot_attributes(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()
     Ok(())
 }
 
+/// Answers that depend only on a class name and a member name, remembered
+/// per thread (the tables they come from never change).
+type ClassKeyMemo = RefCell<FastMap<Box<str>, FastMap<Box<str>, bool>>>;
+
+fn remembered(
+    memo: &'static std::thread::LocalKey<ClassKeyMemo>,
+    class: &str,
+    key: &str,
+    compute: impl FnOnce() -> bool,
+) -> bool {
+    if let Some(known) = memo.with(|known| known.borrow().get(class).and_then(|keys| keys.get(key).copied())) {
+        return known;
+    }
+    let found = compute();
+    memo.with(|known| {
+        let mut known = known.borrow_mut();
+        // Scripts read members by any name: keep the table bounded.
+        if known.len() < 4096 || known.contains_key(class) {
+            let keys = known.entry(class.into()).or_default();
+            if keys.len() < 4096 {
+                keys.insert(key.into(), found);
+            }
+        }
+    });
+    found
+}
+
+/// Whether Roblox's API (the dump or the reflection tables) declares `key`
+/// an Enum property of `class` or of a class it inherits from. The answer is
+/// asked for on every read of a number-valued property (a dozen string-keyed
+/// tree lookups up the class chain: a third of `part.Transparency`).
+fn api_enum_property(class: &str, key: &str) -> bool {
+    thread_local! {
+        static KNOWN: ClassKeyMemo = RefCell::new(FastMap::default());
+    }
+    remembered(&KNOWN, class, key, || {
+        class_chain(class).iter().any(|current| super::enums::property_is_enum(current, key))
+            || super::reflection::is_enum_property(class, key)
+    })
+}
+
 /// True when the class declares this property as an Enum in the schema.
 #[inline]
 fn enum_property(world: &World, class: &str, key: &str) -> bool {
     // The server's schema can omit properties (Humanoid.RigType,
     // UIListLayout.SortOrder ...); the API dump still knows their enum type.
-    if class_chain(class).iter().any(|current| super::enums::property_is_enum(current, key)) {
+    if api_enum_property(class, key) {
         return true;
     }
     let Some(types) = world
@@ -9234,9 +9275,9 @@ fn enum_property(world: &World, class: &str, key: &str) -> bool {
         .get("class_property_types")
         .and_then(Json::as_object)
     else {
-        return super::reflection::is_enum_property(class, key);
+        return false;
     };
-    super::reflection::is_enum_property(class, key) || class_chain(class).iter().any(|current| {
+    class_chain(class).iter().any(|current| {
         types
             .get(current)
             .and_then(|fields| fields.get(key))
