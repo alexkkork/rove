@@ -946,6 +946,28 @@ impl Vm {
             "running_tasks":queues.running,"done_tasks":queues.done,"cancelled_tasks":queues.cancelled,
             "ready_queue_entries":queues.ready_queue_entries,"sleeping_queue_entries":queues.sleeping_queue_entries,
             "callback_task_limit":queues.active_task_limit,"callback_ready_queue_limit":queues.queue_limit});
+        // The scripts that have used the most of this client's time so far.
+        response["script_cpu_ms"] = {
+            let world = self.world.borrow();
+            Json::Array(
+                scheduler::top_owner_cpu(&self.scheduler, 8)
+                    .into_iter()
+                    .map(|(owner, ms)| {
+                        let name = owner
+                            .strip_prefix("script:")
+                            .and_then(|id| super::world::instance_full_name(&world, id).ok())
+                            .unwrap_or_else(|| owner.to_string());
+                        json!({"script": name, "ms": (ms * 10.0).round() / 10.0})
+                    })
+                    .collect(),
+            )
+        };
+        response["lua_hot_lines"] = Json::Array(
+            scheduler::hot_lines(16)
+                .into_iter()
+                .map(|(line, samples)| json!({"line": line, "samples": samples}))
+                .collect(),
+        );
         response["host_stage_timings"] = json!(self.stage_timings);
         response["frame_stage_timings"] = super::frame_phases::timings(&self.lua);
         response["actor_stage_timings"] = super::actors::diagnostics(&self.lua).map_err(|e|e.to_string())?;
