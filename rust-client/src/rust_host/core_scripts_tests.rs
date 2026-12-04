@@ -157,3 +157,61 @@ fn core_gui_holds_the_pinned_common_modules() {
         "#,
     );
 }
+
+/// Roblox's own flag modules (`Modules/Common/Flags`) declare their flags with
+/// `game:DefineFastFlag` and read them with `game:GetFastFlag`.
+#[test]
+fn fast_flags_are_defined_read_and_shared_with_setfflag() {
+    let (lua, scheduler) = vm(Vec::new());
+    run(
+        &lua,
+        &scheduler,
+        r#"
+        assert(game:DefineFastFlag("RoveTestFlag", true) == true)
+        assert(game:GetFastFlag("RoveTestFlag") == true)
+        -- a later definition does not change a flag that exists
+        assert(game:DefineFastFlag("RoveTestFlag", false) == true)
+        assert(game:DefineFastInt("RoveTestInt", 7) == 7 and game:GetFastInt("RoveTestInt") == 7)
+        assert(game:DefineFastString("RoveTestString", "abc") == "abc")
+        assert(game:GetFastString("RoveTestString") == "abc")
+        local ok, message = pcall(game.GetFastFlag, game, "RoveNeverDefined")
+        assert(not ok and string.find(message, "RoveNeverDefined", 1, true))
+        assert(not pcall(game.DefineFastFlag, game, "RoveBadDefault", 5))
+        assert(not pcall(game.DefineFastInt, game, "RoveBadDefault", "x"))
+        assert(not pcall(game.DefineFastFlag, game))
+        -- one store with getfflag/setfflag: a value set before the definition stays
+        setfflag("FFlagRovePreset", "true")
+        assert(game:DefineFastFlag("RovePreset", false) == true)
+        setfflag("RoveTestInt", "12")
+        assert(game:GetFastInt("RoveTestInt") == 12)
+        assert(getfflag("FFlagRoveTestFlag") == true)
+        -- a game script's thread may not call them (checked on a Roblox server)
+        local identity = getthreadidentity()
+        setthreadidentity(2)
+        local defined, why = pcall(function() return game:DefineFastFlag("RoveGameFlag", true) end)
+        local read, why_read = pcall(function() return game:GetFastFlag("RoveTestFlag") end)
+        setthreadidentity(identity)
+        assert(not defined and string.find(why, "lacking capability RobloxScript", 1, true), why)
+        assert(not read and string.find(why_read, "lacking capability LocalUser", 1, true), why_read)
+        "#,
+    );
+}
+
+/// The flag modules themselves, where this machine has Roblox's files.
+#[test]
+fn roblox_flag_modules_can_be_required() {
+    let Some(root) = roblox_content::tests::installed("core-scripts", "roblox_flag_modules_can_be_required") else {
+        return;
+    };
+    let (lua, scheduler) = vm(modules_in(Some(&root)));
+    run(
+        &lua,
+        &scheduler,
+        r#"
+        local flags = game:GetService("CoreGui").RobloxGui.Modules.Common.Flags
+        assert(getrenv().require(flags.GetFFlagEnableInGameMenuDurationLogger)() == false)
+        assert(getrenv().require(flags.FFlagInExperienceRequestProfileSettings) == false)
+        assert(type(getrenv().require(flags.FStringRoCaptchaUniverseIds)) == "string")
+        "#,
+    );
+}

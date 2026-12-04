@@ -917,6 +917,116 @@ fn normalize_fflag_key(raw: &str) -> mlua::Result<String> {
     Ok(trimmed.to_owned())
 }
 
+/// The engine's three kinds of fast flag, as `game:DefineFastFlag`/`Int`/`String`
+/// and `game:GetFastFlag`/`Int`/`String` name them.
+#[derive(Clone, Copy)]
+enum FastKind {
+    Flag,
+    Int,
+    Text,
+}
+
+fn fast_value(lua: &Lua, kind: FastKind, stored: &FFlagValue) -> mlua::Result<Option<Value>> {
+    Ok(match (kind, stored) {
+        (FastKind::Flag, FFlagValue::Bool(value)) => Some(Value::Boolean(*value)),
+        // `setfflag` values are usually text ("true"), as executors pass them.
+        (FastKind::Flag, FFlagValue::Str(text)) => match text.trim().to_ascii_lowercase().as_str() {
+            "true" => Some(Value::Boolean(true)),
+            "false" => Some(Value::Boolean(false)),
+            _ => None,
+        },
+        (FastKind::Int, FFlagValue::Int(value)) => Some(Value::Integer(*value)),
+        (FastKind::Int, FFlagValue::Str(text)) => text.trim().parse::<i64>().ok().map(Value::Integer),
+        (FastKind::Text, FFlagValue::Str(text)) => Some(Value::String(lua.create_string(text)?)),
+        (FastKind::Text, FFlagValue::Bool(value)) => Some(Value::String(lua.create_string(value.to_string())?)),
+        (FastKind::Text, FFlagValue::Int(value)) => Some(Value::String(lua.create_string(value.to_string())?)),
+        _ => None,
+    })
+}
+
+/// `game:DefineFastFlag(name, default)` registers a flag and returns its value;
+/// `game:GetFastFlag(name)` reads one. Roblox's CoreScripts declare their flags
+/// this way (`Modules/Common/Flags/*.lua`). Rove has no flag values of its own
+/// from Roblox, so a flag keeps the default its script defines unless
+/// `setfflag` set it; both families share one per-VM store. Reading a flag
+/// nothing defined is an error, as on a client.
+fn fast_flag(lua: &Lua, args: MultiValue, kind: FastKind, define: bool) -> mlua::Result<MultiValue> {
+    let method = match (kind, define) {
+        (FastKind::Flag, true) => "DefineFastFlag",
+        (FastKind::Int, true) => "DefineFastInt",
+        (FastKind::Text, true) => "DefineFastString",
+        (FastKind::Flag, false) => "GetFastFlag",
+        (FastKind::Int, false) => "GetFastInt",
+        (FastKind::Text, false) => "GetFastString",
+    };
+    let mut args = args.into_iter();
+    let Some(Value::String(name)) = args.next() else {
+        return Err(err(&format!("{method} expects a flag name")));
+    };
+    let name = name.to_str()?.to_owned();
+    let key = normalize_fflag_key(&name)?;
+    let default = if define {
+        Some(match (kind, args.next()) {
+            (FastKind::Flag, Some(Value::Boolean(value))) => FFlagValue::Bool(value),
+            (FastKind::Int, Some(Value::Integer(value))) => FFlagValue::Int(value),
+            (FastKind::Int, Some(Value::Number(value))) if value.is_finite() => FFlagValue::Int(value as i64),
+            (FastKind::Text, Some(Value::String(value))) => {
+                let text = value.to_str()?.to_owned();
+                if text.len() > MAX_FFLAG_VALUE {
+                    return Err(err("FFlag string value exceeds 4096 bytes"));
+                }
+                FFlagValue::Str(text)
+            }
+            _ => {
+                let wanted = match kind {
+                    FastKind::Flag => "boolean",
+                    FastKind::Int => "number",
+                    FastKind::Text => "string",
+                };
+                return Err(err(&format!("{method} expects a {wanted} default value")));
+            }
+        })
+    } else {
+        None
+    };
+    let Some(state) = lua.app_data_ref::<Rc<RefCell<LocalState>>>().map(|state| state.clone()) else {
+        return Err(err(&format!("{method} is unavailable in this VM")));
+    };
+    let stored = state.borrow().fflags.get(&key).cloned();
+    if let Some(value) = stored.as_ref().map(|stored| fast_value(lua, kind, stored)).transpose()?.flatten() {
+        return Ok(MultiValue::from_iter([value]));
+    }
+    let Some(default) = default else {
+        return Err(err(&format!("Fast flag {name} does not exist")));
+    };
+    let value = fast_value(lua, kind, &default)?.unwrap_or(Value::Nil);
+    let mut state = state.borrow_mut();
+    // A full store still answers with the default; it only stops remembering.
+    if stored.is_none() && state.fflags.len() < MAX_FFLAGS {
+        state.fflags.insert(key, default);
+    }
+    Ok(MultiValue::from_iter([value]))
+}
+
+fn define_fast_flag(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    fast_flag(lua, args, FastKind::Flag, true)
+}
+fn define_fast_int(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    fast_flag(lua, args, FastKind::Int, true)
+}
+fn define_fast_string(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    fast_flag(lua, args, FastKind::Text, true)
+}
+fn get_fast_flag(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    fast_flag(lua, args, FastKind::Flag, false)
+}
+fn get_fast_int(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    fast_flag(lua, args, FastKind::Int, false)
+}
+fn get_fast_string(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    fast_flag(lua, args, FastKind::Text, false)
+}
+
 fn read_workspace_model_bytes(lua: &Lua, state: &Rc<RefCell<LocalState>>, uri: &str) -> mlua::Result<Vec<u8>> {
     if let Some(bytes) = resolve_workspace_asset(lua, uri) {
         return Ok(bytes);
@@ -4188,6 +4298,16 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
     super::closures::mark_executor_closure(lua, &dm_get_objects)?;
     state.borrow_mut().game_get_objects = Some(lua.create_registry_value(dm_get_objects)?);
     super::world::register_keyed_getter(world, "GetObjects", game_get_objects_getter);
+    for (name, method) in [
+        ("DefineFastFlag", define_fast_flag as super::world::Method),
+        ("DefineFastInt", define_fast_int),
+        ("DefineFastString", define_fast_string),
+        ("GetFastFlag", get_fast_flag),
+        ("GetFastInt", get_fast_int),
+        ("GetFastString", get_fast_string),
+    ] {
+        super::world::register_method(world, "DataModel", name, method);
+    }
 
     Ok(())
 }
