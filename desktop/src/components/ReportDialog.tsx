@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  buildReportContext, recentErrors, sendReport, ticketMessage, ticketPriority, useReport, useTickets, watchTickets, TICKET_OPEN,
+  buildReportContext, looksLikeCookie, recentErrors, sendReport, ticketMessage, ticketPriority, useReport, useTickets, watchTickets, TICKET_OPEN,
   type Priority, type Ticket,
 } from "../lib/report";
 import { useDiscord } from "../lib/discord";
 import { useStore } from "../lib/store";
 import { Modal, Segmented } from "./Controls";
 import { Icon } from "./Icon";
+
+const inWebPage = typeof window !== "undefined" && !("__TAURI_INTERNALS__" in window);
 
 const PRIORITIES: { value: Priority; label: string; hint: string }[] = [
   { value: "low", label: "low", hint: "No rush. It gets fixed when there's time." },
@@ -32,7 +34,7 @@ function ago(at: number): string {
 }
 
 /** One of the sender's own reports: status, how urgent, the conversation. */
-function TicketCard({ t, open, fresh, onToggle }: { t: Ticket; open: boolean; fresh: boolean; onToggle: () => void }) {
+export function TicketCard({ t, open, fresh, onToggle }: { t: Ticket; open: boolean; fresh: boolean; onToggle: () => void }) {
   const toast = useStore((s) => s.toast);
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
@@ -142,6 +144,7 @@ export function ReportDialog() {
   const discord = useDiscord();
   const mustSignIn = discord.enabled && discord.required && !discord.user;
   const [text, setText] = useState("");
+  const cookie = looksLikeCookie(text);
   const [priority, setPriority] = useState<Priority>("low");
   const [include, setInclude] = useState(true);
   const [sending, setSending] = useState(false);
@@ -195,9 +198,10 @@ export function ReportDialog() {
         : discord.user ? "Your reports: where each one stands, and replies from Rove." : "Your reports from this device: where each one stands, and replies from Rove."}
       footer={tab === "new" ? (
         <>
+          {inWebPage && <a className="btn ghost tk-page-link" href="./report" target="_blank" rel="noreferrer">open the report page <Icon name="arrowUpRight" size={13} /></a>}
           <button className="btn" onClick={hide}>cancel</button>
-          <button className="btn primary" disabled={sending || mustSignIn || (!text.trim() && !(include && errors.length))} onClick={send}
-            title={mustSignIn ? "Sign in with Discord first" : undefined}>
+          <button className="btn primary" disabled={sending || mustSignIn || cookie || (!text.trim() && !(include && errors.length))} onClick={send}
+            title={mustSignIn ? "Sign in with Discord first" : cookie ? "Take the cookie out first" : undefined}>
             <Icon name="upload" size={14} /> {sending ? "sending…" : "send report"}
           </button>
         </>
@@ -219,6 +223,7 @@ export function ReportDialog() {
         <>
           <textarea className="textarea" rows={6} value={text} onChange={(e) => setText(e.target.value)} autoFocus
             placeholder="e.g. I pressed run in Execute and the client stopped with …" />
+          {cookie && <p className="bug-warn"><Icon name="shield" size={14} /> That looks like a Roblox sign-in cookie. Take it out before sending: anyone who has it can use your account.</p>}
           <div className="tk-urgency">
             <span className="faint">How urgent is it?</span>
             <Segmented<Priority> value={priority} onChange={setPriority} options={PRIORITIES.map((p) => ({ value: p.value, label: p.label }))} />

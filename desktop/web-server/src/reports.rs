@@ -232,6 +232,10 @@ impl Reports {
         if text.is_empty() && errors.as_array().is_none_or(|e| e.is_empty()) {
             return Err("Write what went wrong".into());
         }
+        // Reports are read by people: a sign-in cookie must never be stored in one.
+        if text.contains("_|WARNING:-DO-NOT-SHARE-THIS") {
+            return Err("That report has a Roblox sign-in cookie in it. Take it out and send again: anyone who has it can use your account.".into());
+        }
         if !owner {
             if recent(&self.sends, ip, Duration::from_secs(600)) >= 5 {
                 return Err("You've sent a few reports already; try again in a few minutes.".into());
@@ -428,6 +432,9 @@ impl Reports {
         let text = text.trim();
         if text.is_empty() {
             return Err("Write a message first".into());
+        }
+        if text.contains("_|WARNING:-DO-NOT-SHARE-THIS") {
+            return Err("That message has a Roblox sign-in cookie in it. Take it out and send again.".into());
         }
         let (queue, path, report) = self.find_with_key(id, key, discord).ok_or("That report isn't here any more")?;
         if recent(&self.messages, ip, Duration::from_secs(600)) >= 10 {

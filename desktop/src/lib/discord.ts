@@ -8,6 +8,18 @@ const API = (import.meta.env.VITE_ROVE_API as string | undefined)?.replace(/\/$/
 const inDesktopApp = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 const SAVED_KEY = "rove:discord";
 const NONCE_KEY = "rove:discord-nonce";
+const JUST_KEY = "rove:discord-just";
+
+/** True once, right after this tab came back from Discord signed in. */
+export function justSignedIn(): boolean {
+  try {
+    const just = sessionStorage.getItem(JUST_KEY) === "1";
+    sessionStorage.removeItem(JUST_KEY);
+    return just;
+  } catch {
+    return false;
+  }
+}
 
 export interface DiscordUser { id: string; name: string; avatar: string }
 interface Saved { token: string; user: DiscordUser }
@@ -180,6 +192,7 @@ export function finishDiscord(): void {
   void post<DiscordUser>("/api/discord/me", { token })
     .then((user) => {
       save({ token, user });
+      try { sessionStorage.setItem(JUST_KEY, "1"); } catch { /* no welcome toast then */ }
       useDiscord.setState({ token, user });
       signedIn();
     })

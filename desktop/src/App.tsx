@@ -3,6 +3,7 @@ import { useEffect } from "react";
 import { Cursor } from "./components/Cursor";
 import { Palette } from "./components/Palette";
 import { inApp, inWeb } from "./lib/ipc";
+import { DiscordWelcome } from "./components/DiscordWelcome";
 import { ReportDialog } from "./components/ReportDialog";
 import { Toasts } from "./components/Toasts";
 import { NAV, TopBar } from "./components/TopBar";
@@ -83,6 +84,7 @@ export function App() {
       <Palette />
       <Toasts />
       {(inWeb || inApp) && <ReportDialog />}
+      {(inWeb || inApp) && <DiscordWelcome />}
       <Tour />
       <WizardPanel />
       {settings?.appearance.cursor !== false && <Cursor />}
