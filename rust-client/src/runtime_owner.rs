@@ -813,6 +813,56 @@ impl EventHistory {
     }
 }
 
+/// The world a local sandbox client starts in: the small fixture world, with
+/// what a joined game has once it has loaded.
+///
+/// It is complete from the start (`game:IsLoaded()` is true, so
+/// `game.Loaded:Wait()` guards in scripts do not hang). A Roblox server gives
+/// every character it spawns the default `Animate` LocalScript with its
+/// `PlayEmote` BindableFunction, and scripts written for real games read
+/// `Character.Animate`. The sandbox has no server, so they are added here when
+/// the content folder has Roblox's R15 Animate at the pinned client version
+/// (`crate::roblox_content`, set `avatar-scripts`): that script is Roblox's,
+/// so it is not in this repository or the binary. Without it the character
+/// has no Animate, as before.
+pub fn sandbox_snapshot() -> Result<Value, String> {
+    static ANIMATE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let animate = ANIMATE.get_or_init(|| {
+        animate_script(crate::engine_services::local_text::default_content_root().as_deref())
+    });
+    sandbox_snapshot_with(animate.as_deref())
+}
+
+/// Roblox's R15 Animate script, if the content folder `root` has the pinned file.
+fn animate_script(root: Option<&std::path::Path>) -> Option<String> {
+    crate::roblox_content::load(root, "avatar-scripts")
+        .into_iter()
+        .find_map(|(path, text)| (path == "humanoidAnimateR15.lua").then_some(text))
+}
+
+fn sandbox_snapshot_with(animate_source: Option<&str>) -> Result<Value, String> {
+    let mut snapshot: Value =
+        serde_json::from_str(include_str!("../../tools/fixtures/rust-rewrite/compact/snapshot.json"))
+            .map_err(|_| "Local sandbox fixture is invalid")?;
+    snapshot["initial_replication_complete"] = json!(true);
+    let Some(source) = animate_source else {
+        return Ok(snapshot);
+    };
+    let character = snapshot["local_player"].as_str().and_then(|player| {
+        snapshot["nodes"].as_array()?.iter().find(|node| node["id"] == player)?["properties"]["Character"]["$ref"]
+            .as_str()
+            .map(str::to_owned)
+    });
+    if let (Some(character), Some(nodes)) = (character, snapshot["nodes"].as_array_mut()) {
+        let animate = format!("{character}:animate");
+        // A client holds a LocalScript's code, not its text: Source reads empty.
+        nodes.push(json!({"id":animate,"class_name":"LocalScript","name":"Animate","parent":character,"properties":{"Source":""}}));
+        nodes.push(json!({"id":format!("{animate}:play-emote"),"class_name":"BindableFunction","name":"PlayEmote","parent":animate,"properties":{}}));
+        snapshot["script_sources"][animate.as_str()] = json!({"source":source});
+    }
+    Ok(snapshot)
+}
+
 pub fn successful(response: &Value) -> Result<(), String> {
     if response.get("ok") == Some(&Value::Bool(true)) {
         Ok(())
@@ -833,6 +883,76 @@ mod tests {
             "../../tools/fixtures/rust-rewrite/compact/snapshot.json"
         ))
         .unwrap()
+    }
+
+    /// Polls the sandbox world until its character's Animate is a running script.
+    fn animate_starts(snapshot: Value) -> bool {
+        let mut runtime = Runtime::new(snapshot, 64).unwrap();
+        for _ in 0..400 {
+            runtime.poll().unwrap();
+            let probe = runtime
+                .call(json!({"op":"execute","timeout_ms":1000,"source":r#"
+                    local animate = game:GetService("Players").LocalPlayer.Character:FindFirstChild("Animate")
+                    if not animate or not animate:FindFirstChild("PlayEmote") then return false end
+                    if animate.ClassName ~= "LocalScript" or animate.Source ~= "" then return false end
+                    if not animate.PlayEmote:IsA("BindableFunction") then return false end
+                    for _, item in getrunningscripts() do
+                        if item == animate then return true end
+                    end
+                    return false
+                "#}))
+                .unwrap();
+            if probe["values"] == json!([true]) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    /// Without the content folder's Animate the sandbox world is the fixture,
+    /// loaded: no script of any kind is added.
+    #[test]
+    fn sandbox_world_without_the_content_folder_is_the_loaded_fixture() {
+        assert_eq!(animate_script(None), None);
+        let nowhere = std::env::temp_dir().join(format!("rove-no-avatar-content-{}", std::process::id()));
+        assert_eq!(animate_script(Some(&nowhere)), None);
+        let mut expected = fixture();
+        expected["initial_replication_complete"] = json!(true);
+        assert_eq!(sandbox_snapshot_with(None).unwrap(), expected);
+        let mut runtime = Runtime::new(sandbox_snapshot_with(None).unwrap(), 64).unwrap();
+        runtime.poll().unwrap();
+        let probe = runtime
+            .call(json!({"op":"execute","timeout_ms":1000,"source":r#"
+                local character = game:GetService("Players").LocalPlayer.Character
+                return game:IsLoaded(), character:FindFirstChild("Animate") == nil
+            "#}))
+            .unwrap();
+        assert_eq!(probe["values"], json!([true, true]));
+    }
+
+    /// The machinery, with a script this test writes: the character gets an
+    /// Animate LocalScript with PlayEmote, and the script runs.
+    #[test]
+    fn sandbox_character_runs_the_animate_script_it_is_given() {
+        let snapshot = sandbox_snapshot_with(Some("while true do task.wait(1) end")).unwrap();
+        assert_eq!(snapshot["script_sources"].as_object().unwrap().len(), 1);
+        assert!(animate_starts(snapshot), "the sandbox character's Animate script did not start");
+    }
+
+    /// Roblox's own Animate, where this machine has the file.
+    #[test]
+    fn sandbox_character_has_roblox_default_animate_script_running() {
+        let Some(root) = crate::roblox_content::tests::installed(
+            "avatar-scripts",
+            "sandbox_character_has_roblox_default_animate_script_running",
+        ) else {
+            return;
+        };
+        let source = animate_script(Some(&root)).expect("the pinned Animate script");
+        let snapshot = sandbox_snapshot_with(Some(&source)).unwrap();
+        assert_eq!(snapshot["initial_replication_complete"], true);
+        assert!(animate_starts(snapshot), "the sandbox character's Animate script did not start");
     }
 
     #[test]

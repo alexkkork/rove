@@ -184,6 +184,21 @@
           "git_blob_sha1": "62dc9d44b27bb94c599ccbe0ef949abc29b375a1"
         }
       ]
+    },
+    "avatar-scripts": {
+      "folder": "avatar-scripts/0.745.0.7451137",
+      "client_version": "0.745.0.7451137",
+      "commit": "de521910e9616a0a3add5fad22bef66a9e406e41",
+      "repository_root": "avatar/scripts",
+      "scope": "The Animate LocalScript a Roblox server gives an R15 character.",
+      "files": [
+        {
+          "path": "humanoidAnimateR15.lua",
+          "bytes": 32209,
+          "sha256": "1c925850c1726e89ef451305a4b8ce1e06acc9010a6598a4070dc0cd177d3242",
+          "git_blob_sha1": "0ee3d8ed6d030bb0bdfbcac857822a9ec43d49b1"
+        }
+      ]
     }
   }
 }

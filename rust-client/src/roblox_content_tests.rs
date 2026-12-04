@@ -63,6 +63,7 @@ fn the_manifest_pins_every_file_of_every_set() {
     let manifest: Manifest = serde_json::from_str(include_str!("roblox_content_manifest.json")).unwrap();
     assert!(manifest.sets.contains_key("core-scripts"));
     assert!(manifest.sets.contains_key("core-scripts-removed"));
+    assert!(manifest.sets.contains_key("avatar-scripts"));
     let mut folders = std::collections::HashSet::new();
     for (name, set) in &manifest.sets {
         assert!(plain_path(&set.folder), "{name}");

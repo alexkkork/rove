@@ -205,7 +205,10 @@ empty `Modules` folder and nothing fails. An optional set,
 (`Modules/Common/Constants.lua`, gone since client 0.657, which the UNC
 environment check still reads); it is used only when that folder is present
 beside the pinned set, so leaving it out gives exactly the pinned client's
-tree. `tools/fetch-roblox-content.py` downloads the pinned files into a
+tree. `avatar-scripts/<client version>/humanoidAnimateR15.lua` is the
+`Animate` LocalScript the local sandbox gives its character (a Roblox server
+gives every character one); without the file the sandbox character has none.
+`tools/fetch-roblox-content.py` downloads the pinned files into a
 content directory and verifies them (`--optional` adds the optional sets). These
 sets follow `ROBLOX_CONTENT_DIR` (or the installed client's content directory),
 not `--content-root`.
