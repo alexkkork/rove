@@ -839,6 +839,10 @@ extern "C" void rove_vm_closures_install(lua_State* L) {
         rove_vm_closures_mark(L, -1);
         lua_setglobal(L, item.first);
     }
+    // hookfunc is the same function object as hookfunction (alias checks
+    // compare them).
+    lua_getglobal(L, "hookfunction");
+    lua_setglobal(L, "hookfunc");
     install_coroutine_c_wrappers(L);
 }
 

@@ -18,6 +18,7 @@ pub(super) fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
         world::ensure_hidden_ui_container(lua, &world)
     })?;
     super::closures::mark_executor_closure(lua, &gethui)?;
+    globals.set("get_hidden_gui", gethui.clone())?;
     globals.set("gethui", gethui)?;
     Ok(())
 }
