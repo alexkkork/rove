@@ -597,7 +597,13 @@ fn source_item(lifecycle: &Lifecycle, ctx: &WorldRef, id: &str) -> Result<Json> 
             .or_else(|| {
                 let network = ctx.borrow().nodes.get(&current).and_then(|n| n.projected.as_ref().map(|p| p.id().to_owned()));
                 let catalogued = catalog.get(&current).is_some() || network.is_some_and(|key| catalog.get(&key).is_some());
-                if catalogued { None } else { node_source(&current).filter(has_script_code) }
+                // Bytecode isn't readable text, so it's fine either way.
+                let item = node_source(&current).filter(has_script_code)?;
+                if catalogued && item.get("bytecode_hex").and_then(Json::as_str).is_none_or(str::is_empty) {
+                    None
+                } else {
+                    Some(item)
+                }
             })
         {
             return Ok(item);
@@ -1669,11 +1675,18 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
                 .borrow()
                 .scripts
                 .iter()
-                .filter(|(_, e)| {
+                // A script whose main body finished still runs (its
+                // connections live on), as on Roblox: the sUNC game's "Wow?"
+                // returns after connecting handlers and must be listed. One
+                // that errored out or never ran is not.
+                .filter(|(id, e)| {
                     e.active
-                        && e.thread.as_ref().is_some_and(|t| {
-                            t.status() != ThreadStatus::Finished
-                                && t.status() != ThreadStatus::Error
+                        && e.thread.as_ref().is_some_and(|t| match t.status() {
+                            ThreadStatus::Error => false,
+                            ThreadStatus::Finished => weak_world
+                                .upgrade()
+                                .is_some_and(|ctx| ctx.borrow().nodes.is_live(id.as_str())),
+                            _ => true,
                         })
                 })
                 .map(|(id, _)| id.clone()),
@@ -2227,7 +2240,10 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
                     // nil keeps running too, as on Roblox (only Destroy or
                     // disabling stops it); the sUNC game's looping
                     // `script.Parent = nil` scripts rely on it.
-                    eligible_flag || reason == "outside_game",
+                    // Moving into an Actor or any other place doesn't stop it
+                    // either (the sUNC game's "Wow?" script hops through a new
+                    // Actor and back).
+                    eligible_flag || matches!(reason, "outside_game"),
                     if initial_ready {
                         reason
                     } else {

@@ -31,6 +31,8 @@ struct IdleRuntime {
     disconnect_requested: bool,
     notifications: u64,
     subscribed: bool,
+    /// The Backpack holding the CoreScript stand-in connections.
+    core_backpack: Option<String>,
 }
 
 impl Default for IdleRuntime {
@@ -48,6 +50,7 @@ impl Default for IdleRuntime {
             disconnect_requested: false,
             notifications: 0,
             subscribed: false,
+            core_backpack: None,
         }
     }
 }
@@ -176,6 +179,27 @@ pub fn refresh(lua: &Lua, ctx: &WorldRef, now: Instant) -> mlua::Result<()> {
                 && ctx.borrow().nodes.get(id).is_some_and(|n| !n.destroyed)
         });
     let state = idle_state(lua)?;
+    // The backpack CoreScript listens to the local Backpack on a real client.
+    let backpack = local_player.as_deref().and_then(|player| {
+        world::children(ctx, player)
+            .into_iter()
+            .find(|id| ctx.borrow().nodes.class_name(id) == Some("Backpack") && ctx.borrow().nodes.is_live(id))
+    });
+    let old_backpack = state.borrow().core_backpack.clone();
+    if backpack != old_backpack {
+        let owner = super::signals::CORESCRIPT_OWNER;
+        if let Some(old) = &old_backpack {
+            for key in ["ChildAdded", "ChildRemoved"] {
+                let _ = super::signals::disconnect_owned(lua, ctx, old, key, owner);
+            }
+        }
+        if let Some(new) = &backpack {
+            for key in ["ChildAdded", "ChildRemoved"] {
+                let _ = super::signals::connect_native(lua, ctx, new, key, owner);
+            }
+        }
+        state.borrow_mut().core_backpack = backpack;
+    }
     let current = state.borrow().player_id.clone();
     if current == local_player {
         return Ok(());

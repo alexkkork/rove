@@ -577,6 +577,17 @@ pub fn connect_owned(
 /// Add an engine-owned record without a Luau callback. It appears in
 /// GetConnections and respects Enabled/Disconnect, while ordinary fires do
 /// not invoke it as a fake engine event.
+/// Owner of the stand-in connections Roblox's own CoreScripts hold on a real
+/// client (the backpack UI listens to the local Backpack). They come from
+/// another Luau state, so getconnections reports them as foreign Luau
+/// connections with no Function or Thread (sUNC getconnections checks
+/// LocalPlayer.Backpack.ChildAdded).
+pub const CORESCRIPT_OWNER: &str = "engine:corescript";
+
+fn is_corescript_record(record: &ConnectionRecord) -> bool {
+    record.native && record.owner.as_deref() == Some(CORESCRIPT_OWNER)
+}
+
 pub fn connect_native(
     lua: &Lua,
     ctx: &WorldRef,
@@ -1311,9 +1322,9 @@ impl UserData for ConnectionHandle {
                 "Enabled" => Ok(Value::Boolean(if let Some(foreign) = &this.foreign {
                     foreign_status(lua, foreign).is_some_and(|(connected, enabled)| connected && enabled)
                 } else { record.is_some_and(|r| r.connected && r.enabled) })),
-                "ForeignState" => Ok(Value::Boolean(this.foreign.is_some())),
+                "ForeignState" => Ok(Value::Boolean(this.foreign.is_some() || record.is_some_and(is_corescript_record))),
                 "LuaConnection" => Ok(Value::Boolean(this.foreign.as_ref().map_or_else(
-                    || record.is_some_and(|r| !r.native), |foreign| foreign.lua_connection))),
+                    || record.is_some_and(|r| !r.native || is_corescript_record(r)), |foreign| foreign.lua_connection))),
                 "Function" => Ok(if this.foreign.is_some() { Value::Nil } else { record
                     .and_then(|r| r.callback.clone()).map(Value::Function).unwrap_or(Value::Nil) }),
                 "Thread" => Ok(if this.foreign.is_some() { Value::Nil } else { record
@@ -1436,10 +1447,10 @@ fn fire_connection(lua: &Lua, this: &ConnectionHandle, args: MultiValue, defer: 
         return Ok(());
     };
     let callback = {
-        let state = hub.borrow();
+        let mut state = hub.borrow_mut();
         let record = state
             .signals
-            .get(&this.key)
+            .get_mut(&this.key)
             .into_iter()
             .flatten()
             .find(|r| r.id == this.id);
@@ -1453,6 +1464,11 @@ fn fire_connection(lua: &Lua, this: &ConnectionHandle, args: MultiValue, defer: 
             return Err(mlua::Error::RuntimeError(
                 "a signal Wait connection cannot be fired directly".into(),
             ));
+        }
+        // Firing a :Once connection uses it up, as a real fire does (sUNC:
+        // "Connection shouldn't exist after firing once").
+        if record.once {
+            record.connected = false;
         }
         record
             .callback
