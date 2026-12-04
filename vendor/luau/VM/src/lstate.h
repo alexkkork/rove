@@ -254,6 +254,12 @@ typedef struct global_State
 
     lua_Callbacks cb;
 
+    // Rove: loop iterations and calls left before the VM calls cb.interrupt
+    // again (0: call it every time). The host's deadline hook only needs the
+    // clock every so often; counting here instead of in the hook keeps an
+    // indirect call out of every loop iteration.
+    int roveInterruptCountdown;
+
     lua_ExecutionCallbacks ecb;
 
     alignas(16) uint8_t ecbdata[LUA_EXECUTION_CALLBACK_STORAGE];

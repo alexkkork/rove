@@ -60,7 +60,7 @@ fn actor_joint_commands_publish_resulting_part_events_to_other_running_vms() {
                 "{row}"
             );
             assert!(
-                row.pointer("/world_effects/joint_pose_errors")
+                row.get("world_effects").and_then(|v| v.get("joint_pose_errors"))
                     .and_then(Json::as_array)
                     .is_none_or(Vec::is_empty),
                 "{row}"

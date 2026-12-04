@@ -478,6 +478,18 @@ impl Table {
             #[cfg(feature = "luau")]
             self.check_readonly_write(&lua)?;
 
+            // Rove: a slot of the array part is stored directly (see
+            // rove_vm_rawset_array_slot); the stack guard drops the operands.
+            #[cfg(feature = "luau")]
+            {
+                unsafe extern "C-unwind" {
+                    fn rove_vm_rawset_array_slot(state: *mut ffi::lua_State) -> c_int;
+                }
+                if rove_vm_rawset_array_slot(state) != 0 {
+                    return Ok(());
+                }
+            }
+
             protect_lua_mem!(lua, or !Self::is_valid_key(state, -2), 3, 1, fn(state) {
                 ffi::lua_rawset(state, -3)
             })?;
@@ -497,6 +509,32 @@ impl Table {
             lua.push_ref(&self.0);
             key.push_into_stack(&lua)?;
             ffi::lua_rawget(state, -2);
+
+            V::from_stack(-1, &lua)
+        }
+    }
+
+    /// Rove: `raw_get` for a string key without creating the Lua string. A
+    /// string that is not interned yet is the key of no table, so the lookup
+    /// allocates nothing and needs no protected call (a third of the cost of
+    /// `raw_get::<_>(&str)` under a memory limit).
+    pub fn raw_get_existing_str<V: FromLua>(&self, key: &[u8]) -> Result<V> {
+        unsafe extern "C-unwind" {
+            fn rove_vm_rawget_existing_str(
+                state: *mut ffi::lua_State,
+                idx: std::os::raw::c_int,
+                s: *const std::os::raw::c_char,
+                len: usize,
+            );
+        }
+        let lua = self.0.lua.lock();
+        let state = lua.state();
+        unsafe {
+            let _sg = StackGuard::new(state);
+            check_stack(state, 3)?;
+
+            lua.push_ref(&self.0);
+            rove_vm_rawget_existing_str(state, -1, key.as_ptr().cast(), key.len());
 
             V::from_stack(-1, &lua)
         }

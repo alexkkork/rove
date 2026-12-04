@@ -802,6 +802,21 @@ fn v3_cross(a: [f32; 3], b: [f32; 3]) -> Vector {
     Vector::new(a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
 }
 
+unsafe extern "C-unwind" {
+    fn rove_vm_wrap_vector3_new(state: *mut mlua::ffi::lua_State);
+    fn rove_vm_wrap_vector_index(state: *mut mlua::ffi::lua_State);
+}
+
+/// Put one of the native Vector3 fast paths in front of `function`, which it
+/// calls for every case it does not answer itself.
+fn native_vector_wrap(
+    lua: &Lua,
+    function: mlua::Function,
+    wrap: unsafe extern "C-unwind" fn(*mut mlua::ffi::lua_State),
+) -> Result<mlua::Function> {
+    unsafe { lua.exec_raw::<mlua::Function>(function, |state| wrap(state)) }
+}
+
 fn install_vector3(lua: &Lua) -> Result<()> {
     // Roblox's Vector3 methods are its own native functions, not the vector
     // library: their argument errors name "Vector3" ("invalid argument #2 to
@@ -823,8 +838,9 @@ fn install_vector3(lua: &Lua) -> Result<()> {
         lua.create_function(move |lua, args: mlua::MultiValue| {
             let (a, b) = (v3_arg(lua, &args, 0, name)?, v3_arg(lua, &args, 1, name)?);
             let t = super::arg_cast::check_number(lua, &args, 2, name)? as f32;
-            // Luau's lerp: exact at t == 1.
-            let l = |p: f32, q: f32| if t == 1.0 { q } else { p + (q - p) * t };
+            // Roblox (checked on a server): plain a + (b - a) * t, so t = 1
+            // is not exactly b (only the vector library's lerp is).
+            let l = |p: f32, q: f32| p + (q - p) * t;
             Ok(Vector::new(l(a[0], b[0]), l(a[1], b[1]), l(a[2], b[2])))
         })
     };
@@ -900,8 +916,7 @@ fn install_vector3(lua: &Lua) -> Result<()> {
     let mt = lua.create_table()?;
     mt.set("__type", "Vector3")?;
     mt.set("__metatable", "The metatable is locked")?;
-    mt.set(
-        "__index",
+    let index =
         lua.create_function(move |lua, (v, key): (Vector, Value)| {
             let Value::String(s) = key else {
                 return Err(mlua::Error::RuntimeError(format!(
@@ -943,8 +958,9 @@ fn install_vector3(lua: &Lua) -> Result<()> {
                     s.to_string_lossy()
                 ))),
             }
-        })?,
-    )?;
+        })?;
+    // Native fast paths around the function above (see vm_closures.cpp).
+    mt.set("__index", native_vector_wrap(lua, index, rove_vm_wrap_vector_index)?)?;
     mt.set(
         "__newindex",
         lua.create_function(|lua, (_a, key, _c): (Value, Value, Value)| {
@@ -964,18 +980,16 @@ fn install_vector3(lua: &Lua) -> Result<()> {
     mt.set_readonly(true);
     lua.set_type_metatable::<Vector>(Some(mt));
     let t = lua.create_table()?;
-    t.set(
-        "new",
-        // Roblox: Vector3.new("x", {}, true) is 0, 0, 0; numeric strings convert.
-        lua.create_function(|lua, args: mlua::MultiValue| {
-            use super::arg_cast::component;
-            Ok(Vector::new(
-                component(lua, &args, 0) as f32,
-                component(lua, &args, 1) as f32,
-                component(lua, &args, 2) as f32,
-            ))
-        })?,
-    )?;
+    // Roblox: Vector3.new("x", {}, true) is 0, 0, 0; numeric strings convert.
+    let new = lua.create_function(|lua, args: mlua::MultiValue| {
+        use super::arg_cast::component;
+        Ok(Vector::new(
+            component(lua, &args, 0) as f32,
+            component(lua, &args, 1) as f32,
+            component(lua, &args, 2) as f32,
+        ))
+    })?;
+    t.set("new", native_vector_wrap(lua, new, rove_vm_wrap_vector3_new)?)?;
     let from_normal_id = lua.create_function(|lua, args: mlua::MultiValue| {
         let face = super::enums::cast_enum_arg(lua, "NormalId", args.front(), 1)?;
         if !(0..6).contains(&face) {

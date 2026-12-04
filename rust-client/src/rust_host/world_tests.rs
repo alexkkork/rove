@@ -1435,8 +1435,8 @@ fn wire_enum_integers_decode_to_enum_items() {
     ],"class_property_types":{"InputBinding":{"KeyCode":18}}});
     let world: WorldRef = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
     let value = get_property(&world, "b", "KeyCode").unwrap();
-    assert_eq!(value.pointer("/$enum/type").and_then(Json::as_str), Some("KeyCode"));
-    assert_eq!(value.pointer("/$enum/name").and_then(Json::as_str), Some("ButtonL1"));
+    assert_eq!(value.get("$enum").and_then(|v| v.get("type")).and_then(Json::as_str), Some("KeyCode"));
+    assert_eq!(value.get("$enum").and_then(|v| v.get("name")).and_then(Json::as_str), Some("ButtonL1"));
 }
 
 #[test]

@@ -17,6 +17,38 @@ use super::small_map::SmallMap;
 
 type JsonMap = Map<String, Value>;
 
+type DefaultIndex = std::collections::HashMap<&'static str, &'static Value, foldhash::fast::FixedState>;
+
+/// The `value` of each record of one catalog map, by name. Nearly every
+/// property read ends in a default lookup; walking the B-tree and then the
+/// record (string comparisons at each step) was a fifth of a read. Built once
+/// per catalog map and shared by all threads.
+fn default_index(defaults: &'static JsonMap) -> &'static DefaultIndex {
+    use std::cell::RefCell;
+    use std::sync::{Mutex, OnceLock};
+    type ByMap = std::collections::HashMap<usize, &'static DefaultIndex, foldhash::fast::FixedState>;
+    thread_local! {
+        static SEEN: RefCell<ByMap> = RefCell::new(ByMap::default());
+    }
+    static ALL: OnceLock<Mutex<ByMap>> = OnceLock::new();
+    let address = defaults as *const JsonMap as usize;
+    SEEN.with(|seen| {
+        if let Some(index) = seen.borrow().get(&address) {
+            return *index;
+        }
+        let mut all = ALL.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        let index = *all.entry(address).or_insert_with(|| {
+            let index: DefaultIndex = defaults
+                .iter()
+                .filter_map(|(key, record)| Some((key.as_str(), record.get("value")?)))
+                .collect();
+            Box::leak(Box::new(index))
+        });
+        seen.borrow_mut().insert(address, index);
+        index
+    })
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct PropertyMap {
     /// Own values, exactly sized: most nodes own one or two values, and a
@@ -112,7 +144,7 @@ impl PropertyMap {
         if let Some(value) = self.shared.as_ref().and_then(|shared| shared.get(key)) {
             return Some(value);
         }
-        self.defaults?.get(key)?.get("value")
+        default_index(self.defaults?).get(key).copied()
     }
 
     fn default_entries(&self) -> impl Iterator<Item = (&String, &Value)> + '_ {

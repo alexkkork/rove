@@ -11,6 +11,8 @@ type Interrupt = Option<unsafe extern "C-unwind" fn(*mut ffi::lua_State, i32)>;
 unsafe extern "C" {
     /// Nonzero while a coroutine runs under a thread that cannot yield.
     fn rove_vm_preempt_held() -> std::os::raw::c_int;
+    /// Interrupt points the VM itself skips before calling the hook again.
+    fn rove_vm_set_interrupt_countdown(state: *mut ffi::lua_State, count: std::os::raw::c_int);
 }
 
 pub(super) const MARKER_KEY: &str = "__rove_host_deadline_interrupt";
@@ -22,8 +24,6 @@ struct Budget {
     hard_deadline: Instant,
     preempted: Cell<bool>,
     aborted: Cell<bool>,
-    /// Interrupts left before the clock is read again.
-    countdown: Cell<u32>,
     /// Current interval between clock reads, and when the clock was last read.
     stride: Cell<u32>,
     last_read: Cell<Instant>,
@@ -57,11 +57,8 @@ unsafe extern "C-unwind" fn interrupt(state: *mut ffi::lua_State, gc: i32) {
     if unsafe { ffi::lua_callbacks(state) } != budget.callbacks {
         return;
     }
-    let left = budget.countdown.get();
-    if left > 1 {
-        budget.countdown.set(left - 1);
-        return;
-    }
+    // The VM counts the interval itself (it calls here only when the count
+    // set below runs out), so a loop iteration costs no call in between.
     let now = Instant::now();
     let stride = budget.stride.get();
     let stride = if now.duration_since(budget.last_read.get()) < FAST_GAP {
@@ -70,7 +67,7 @@ unsafe extern "C-unwind" fn interrupt(state: *mut ffi::lua_State, gc: i32) {
         (stride / 2).max(1)
     };
     budget.stride.set(stride);
-    budget.countdown.set(stride);
+    unsafe { rove_vm_set_interrupt_countdown(state, stride as _) };
     budget.last_read.set(now);
     if now >= budget.deadline {
         if unsafe { ffi::lua_isyieldable(state) } != 0
@@ -94,7 +91,7 @@ unsafe extern "C-unwind" fn interrupt(state: *mut ffi::lua_State, gc: i32) {
             // can yield. A whole stride later (up to 256 interrupts) the hard
             // deadline, a few milliseconds on, may have passed and the thread
             // would be ended instead.
-            budget.countdown.set(1);
+            unsafe { rove_vm_set_interrupt_countdown(state, 1) };
         } else {
             // A Lua callback inside a non-yieldable native operation (such as
             // table.sort) cannot be resumed later. End it through Luau's
@@ -115,6 +112,8 @@ pub(super) struct DeadlineInterrupt {
     budget: Box<Budget>,
     previous: Interrupt,
     previous_active: *const Budget,
+    /// The VM's main thread, which lives as long as the VM.
+    main_state: *mut ffi::lua_State,
 }
 
 pub(super) fn marker(lua: &Lua) -> Result<Table> {
@@ -130,9 +129,15 @@ impl DeadlineInterrupt {
     pub(super) fn new(lua: &Lua, deadline: Instant, hard_deadline: Instant) -> Result<Self> {
         let _marker = marker(lua)?;
         let mut callbacks = ptr::null_mut();
+        let mut main_state = ptr::null_mut();
         // exec_raw enters mlua's protected boundary only once per resume.
         unsafe {
-            lua.exec_raw::<()>((), |state| callbacks = ffi::lua_callbacks(state))?;
+            lua.exec_raw::<()>((), |state| {
+                callbacks = ffi::lua_callbacks(state);
+                main_state = ffi::lua_mainthread(state);
+                // The first interrupt point reads the clock.
+                rove_vm_set_interrupt_countdown(state, 0);
+            })?;
         }
         let budget = Box::new(Budget {
             callbacks,
@@ -140,7 +145,6 @@ impl DeadlineInterrupt {
             hard_deadline: hard_deadline.max(deadline),
             preempted: Cell::new(false),
             aborted: Cell::new(false),
-            countdown: Cell::new(0),
             stride: Cell::new(1),
             last_read: Cell::new(Instant::now()),
         });
@@ -153,6 +157,7 @@ impl DeadlineInterrupt {
             budget,
             previous,
             previous_active,
+            main_state,
         })
     }
 
@@ -173,6 +178,9 @@ impl Drop for DeadlineInterrupt {
             (*self.budget.callbacks).interrupt = self.previous;
         }
         ACTIVE.with(|active| active.set(self.previous_active));
+        // Whatever hook runs next (an outer budget, another interrupt user)
+        // is called at the very next interrupt point.
+        unsafe { rove_vm_set_interrupt_countdown(self.main_state, 0) };
     }
 }
 

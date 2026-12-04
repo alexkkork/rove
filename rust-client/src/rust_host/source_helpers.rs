@@ -2712,7 +2712,7 @@ mod rbx_xml {
 
     fn resolve_enum_type_for_property(class_name: &str, prop: &str) -> Option<String> {
         if let Ok((def, _)) = world::constructor_default(class_name, prop) {
-            if let Some(enum_type) = def.pointer("/$enum/type").and_then(Json::as_str) {
+            if let Some(enum_type) = def.get("$enum").and_then(|v| v.get("type")).and_then(Json::as_str) {
                 return Some(enum_type.to_owned());
             }
         }

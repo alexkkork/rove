@@ -94,7 +94,7 @@ LUAU_FASTFLAG(LuauRuntimeFeedback)
 #define VM_INTERRUPT() \
     { \
         void (*interrupt)(lua_State*, int) = L->global->cb.interrupt; \
-        if (LUAU_UNLIKELY(!!interrupt)) \
+        if (LUAU_UNLIKELY(!!interrupt) && (L->global->roveInterruptCountdown <= 0 || --L->global->roveInterruptCountdown <= 0)) \
         { /* the interrupt hook is called right before we advance pc */ \
             VM_PROTECT(L->ci->savedpc++; interrupt(L, -1)); \
             if (L->status != 0) \

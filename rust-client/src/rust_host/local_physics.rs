@@ -617,10 +617,17 @@ fn harvest_activity(
                         .filter_map(|r| r.get("id").and_then(Json::as_str).map(str::to_owned))
                         .collect()
                 } else {
-                    w.nodes
-                        .materialized_values()
-                        .filter(|n| !n.destroyed && has_active_local_velocity_on_node(n))
-                        .map(|n| n.id.clone())
+                    // Only the mutated nodes, each once: scanning the whole
+                    // world whenever a frame had many mutations (every frame
+                    // of an animated game) was a sixth of a live client's CPU.
+                    let mut seen = std::collections::HashSet::<&str, foldhash::fast::RandomState>::default();
+                    rows.iter()
+                        .filter_map(|r| r.get("id").and_then(Json::as_str))
+                        .filter(|id| seen.insert(id))
+                        .filter(|id| {
+                            w.nodes.peek(id).is_some_and(|n| !n.destroyed && has_active_local_velocity_on_node(n))
+                        })
+                        .map(str::to_owned)
                         .collect()
                 }
             } else {
@@ -715,6 +722,16 @@ fn humanoid_has_local_intent(ctx: &world::WorldRef, hid: &str) -> bool {
 
 fn has_active_local_velocity_on_node(node: &world::Node) -> bool {
     if node.server_owned && node.local_revision == 0 {
+        return false;
+    }
+    // This runs over every node of the world on busy frames. A server's node
+    // only counts through local overrides, and most have none; a local node
+    // needs a velocity, which only parts have.
+    if node.server_owned {
+        if node.local_overrides.is_empty() {
+            return false;
+        }
+    } else if !world::class_chain(&node.class_name).iter().any(|class| class == "BasePart") {
         return false;
     }
     for key in ["AssemblyLinearVelocity", "AssemblyAngularVelocity"] {

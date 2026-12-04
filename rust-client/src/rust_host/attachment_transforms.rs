@@ -71,12 +71,12 @@ fn vector_json(value: &Json) -> mlua::Result<[f64; 3]> {
 }
 fn position(raw: &Json) -> mlua::Result<[f64; 3]> {
     vector_json(
-        &json!({"$vector3":raw.pointer("/$cframe/position").ok_or_else(||err("attachment position is unavailable"))?}),
+        &json!({"$vector3":raw.get("$cframe").and_then(|v| v.get("position")).ok_or_else(||err("attachment position is unavailable"))?}),
     )
 }
 fn validate_frame(raw: &Json) -> mlua::Result<()> {
     position(raw)?;
-    if raw.pointer("/$cframe/rotation").is_some() {
+    if raw.get("$cframe").and_then(|v| v.get("rotation")).is_some() {
         Frame::decode(raw)?;
     }
     Ok(())
@@ -228,7 +228,7 @@ fn received_frame(node: &world::Node) -> mlua::Result<Json> {
     }
     let original = received_property(node, "CFrame");
     let mut raw = original.clone().unwrap_or_else(|| json!({"$cframe":{}}));
-    if raw.pointer("/$cframe/position").is_none() {
+    if raw.get("$cframe").and_then(|v| v.get("position")).is_none() {
         if let Some(v) = received_property(node, "Position") {
             raw["$cframe"]["position"] = json!(vector_json(&v)?);
         } else if original.is_none() && node.received_creation_complete {

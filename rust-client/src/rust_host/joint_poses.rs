@@ -18,7 +18,7 @@ pub(crate) use received::{before_received, received};
 pub(crate) use replay::replay;
 use solver::{Edits, Prepared, Transforms};
 use state::{activations, finish, motor_field, motor_state, state, MOTOR};
-pub(crate) use state::{preserve_received, received_property, received_revision, remember_received_motor};
+pub(crate) use state::{preserve_received, received_property, received_property_ref, received_revision, remember_received_motor};
 
 /// Keep the cached connectivity graph aligned with script and received
 /// topology edits. Position/CFrame updates deliberately do not invalidate it.

@@ -321,6 +321,9 @@ pub struct World {
     pub(crate) method_names: hashbrown::HashSet<Box<str>, RandomState>,
     pub(crate) getters: RawHashMap<Box<str>, HookList<Getter>, RandomState>,
     pub(crate) keyed_getters: RawHashMap<Box<str>, HookList<KeyedGetterHook>, RandomState>,
+    /// Counts registrations of methods and getters: what a member name means
+    /// for a class is remembered until this changes.
+    pub(crate) member_generation: u64,
     pub(crate) setters: RawHashMap<Box<str>, HookList<Setter>, RandomState>,
     pub(crate) keyed_setters: RawHashMap<Box<str>, HookList<KeyedSetter>, RandomState>,
     local_namespace: String,
@@ -399,14 +402,14 @@ impl World {
         match action["kind"].as_str() {
             Some("create") => {
                 let leaf = action
-                    .pointer("/node/class_name")
+                    .get("node").and_then(|v| v.get("class_name"))
                     .and_then(Json::as_str)
                     .is_some_and(leaf_class);
                 // Orphans received earlier, or children created in this batch, may hang
                 // under it: the whole subtree must be leaves.
                 !(leaf
                     && action
-                        .pointer("/node/id")
+                        .get("node").and_then(|v| v.get("id"))
                         .and_then(Json::as_str)
                         .is_some_and(|id| leaf_instance(self, id)))
             }
@@ -479,14 +482,14 @@ impl World {
         }
         let Some(id) = action["id"]
             .as_str()
-            .or_else(|| action.pointer("/node/id").and_then(Json::as_str))
+            .or_else(|| action.get("node").and_then(|v| v.get("id")).and_then(Json::as_str))
         else {
             return true;
         };
         let Some(class) = self
             .nodes
             .class_name(id)
-            .or_else(|| action.pointer("/node/class_name").and_then(Json::as_str))
+            .or_else(|| action.get("node").and_then(|v| v.get("class_name")).and_then(Json::as_str))
         else {
             return true;
         };
@@ -566,6 +569,7 @@ impl World {
             method_names: hashbrown::HashSet::with_hasher(RandomState::new()),
             getters: RawHashMap::with_hasher(RandomState::new()),
             keyed_getters: RawHashMap::with_hasher(RandomState::new()),
+            member_generation: 0,
             setters: RawHashMap::with_hasher(RandomState::new()),
             keyed_setters: RawHashMap::with_hasher(RandomState::new()),
             local_namespace: self.local_namespace.clone(),
@@ -1049,6 +1053,7 @@ impl World {
             method_names: hashbrown::HashSet::with_hasher(RandomState::new()),
             getters: RawHashMap::with_hasher(RandomState::new()),
             keyed_getters: RawHashMap::with_hasher(RandomState::new()),
+            member_generation: 0,
             setters: RawHashMap::with_hasher(RandomState::new()),
             keyed_setters: RawHashMap::with_hasher(RandomState::new()),
             local_namespace: "local".into(),
@@ -1523,7 +1528,7 @@ impl World {
                 && self.action_changes_joint_topology(action)
             {
                 topology_changed = true;
-                match action["id"].as_str().or_else(|| action.pointer("/node/id").and_then(Json::as_str)) {
+                match action["id"].as_str().or_else(|| action.get("node").and_then(|v| v.get("id")).and_then(Json::as_str)) {
                     Some(id) => topology_ids.push(id.to_owned()),
                     None => topology_unattributed = true,
                 }
@@ -2527,9 +2532,9 @@ pub fn apply_delta_with_lua(
         }
         if action["kind"] == "create" {
             if let (Some(id), Some(attrs)) = (
-                action.pointer("/node/id").and_then(Json::as_str),
+                action.get("node").and_then(|v| v.get("id")).and_then(Json::as_str),
                 action
-                    .pointer("/node/attributes")
+                    .get("node").and_then(|v| v.get("attributes"))
                     .and_then(Json::as_object),
             ) {
                 for (name, value) in attrs {
@@ -3160,6 +3165,7 @@ pub fn register_method_closure<F>(
         return;
     }
     let mut world = ctx.borrow_mut();
+    world.member_generation += 1;
     if !world.method_names.contains(name) {
         world.method_names.insert(name.into());
     }
@@ -3349,9 +3355,11 @@ fn push_hook<T: Copy>(
 }
 
 pub fn register_getter(ctx: &WorldRef, key: &'static str, getter: Getter) {
+    ctx.borrow_mut().member_generation += 1;
     push_hook(&mut ctx.borrow_mut().getters, key, getter);
 }
 pub fn register_keyed_getter(ctx: &WorldRef, key: &'static str, getter: KeyedGetter) {
+    ctx.borrow_mut().member_generation += 1;
     push_hook(
         &mut ctx.borrow_mut().keyed_getters,
         key,
@@ -3367,6 +3375,7 @@ pub(super) fn register_class_keyed_getter(
     key: &'static str,
     getter: KeyedGetter,
 ) {
+    ctx.borrow_mut().member_generation += 1;
     push_hook(
         &mut ctx.borrow_mut().keyed_getters,
         key,
@@ -3436,7 +3445,7 @@ fn instance_from_parts(
     weak_world: &Weak<RefCell<World>>,
     id: &str,
 ) -> mlua::Result<Value> {
-    if let Value::UserData(value) = cache.raw_get::<Value>(id)? {
+    if let Value::UserData(value) = cache.raw_get_existing_str::<Value>(id.as_bytes())? {
         return Ok(Value::UserData(value));
     }
     let Some(shared_id) = world.nodes.shared_id(id) else {
@@ -3458,7 +3467,7 @@ fn instance_with_world(
     id: &str,
 ) -> mlua::Result<Value> {
     let cache = instance_cache_table(lua, ctx)?;
-    if let Value::UserData(value) = cache.raw_get::<Value>(id)? {
+    if let Value::UserData(value) = cache.raw_get_existing_str::<Value>(id.as_bytes())? {
         return Ok(Value::UserData(value));
     }
     let Some(shared_id) = world.nodes.shared_id(id) else {
@@ -3474,7 +3483,7 @@ fn instance_with_world(
 
 pub fn instance(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Value> {
     let cache = instance_cache_table(lua, ctx)?;
-    if let Value::UserData(value) = cache.raw_get::<Value>(id)? {
+    if let Value::UserData(value) = cache.raw_get_existing_str::<Value>(id.as_bytes())? {
         // The cache is private to this World bucket, and cache.replace only
         // accepts handles from this World. Avoid borrowing the userdata here:
         // property setters can re-enter instance() while that same userdata is
@@ -4444,7 +4453,7 @@ fn get_property_from_entry(
             match projected.property("Position") {
                 Ok(Some(pos)) if !pos.is_null() => {
                     if projected.raw().property("CFrame").is_some_and(|cf| {
-                        cf.pointer("/$cframe/position").is_none() && cf.get("position").is_none()
+                        cf.get("$cframe").and_then(|v| v.get("position")).is_none() && cf.get("position").is_none()
                     }) {
                         return entry.with_node(|node| get_property_from_node(world, id, key, node));
                     }
@@ -7545,6 +7554,12 @@ fn canonical_hidden_property_str<'a>(class: &str, key: &'a str) -> &'a str {
 
 #[inline]
 fn needs_scriptability_check(world: &World, class: &str, raw_key: &str, lua: &Lua) -> bool {
+    schema_hides_property(world, class, raw_key) || scriptability_overridden(lua)
+}
+
+/// `needs_scriptability_check` without the executor overrides: what the
+/// session's schema alone says about the name.
+fn schema_hides_property(world: &World, class: &str, raw_key: &str) -> bool {
     if matches!(
         raw_key,
         "Tags"
@@ -7574,9 +7589,7 @@ fn needs_scriptability_check(world: &World, class: &str, raw_key: &str, lua: &Lu
             }
         }
     }
-    type ScriptabilityMap = Rc<RefCell<HashMap<(usize, String, String), bool>>>;
-    lua.app_data_ref::<ScriptabilityMap>()
-        .is_some_and(|store| !store.borrow().is_empty())
+    false
 }
 
 fn stub_cannot_have_property_entry(
@@ -7592,12 +7605,23 @@ fn stub_cannot_have_property_entry(
     let Some(projected) = entry.projected() else {
         return false;
     };
+    if stub_property_always_answers(world, class, raw_key, property_key) {
+        return false;
+    }
+    matches!(projected.property(raw_key), Ok(None))
+        && (raw_key == property_key || matches!(projected.property(property_key), Ok(None)))
+}
+
+/// The part of `stub_cannot_have_property_entry` that depends only on the
+/// class and the name: true when a stub of the class always has an answer
+/// for the property, whatever the server sent.
+fn stub_property_always_answers(world: &World, class: &str, raw_key: &str, property_key: &str) -> bool {
     // Client-side defaults (RunContext, locale ids ...) answer properties
     // the server never sends.
     if super::compat_members::client_default(class, property_key).is_some()
         || (property_key == "Enabled" && matches!(class, "Script" | "LocalScript"))
     {
-        return false;
+        return true;
     }
     if matches!(
         raw_key,
@@ -7638,7 +7662,7 @@ fn stub_cannot_have_property_entry(
         // says nothing; the full read path answers the client's default.
         || is_not_replicated(class, property_key)
     {
-        return false;
+        return true;
     }
     if let Some(classes) = world
         .snapshot
@@ -7650,11 +7674,10 @@ fn stub_cannot_have_property_entry(
                 items.get(raw_key).is_some() || items.get(property_key).is_some()
             })
         }) {
-            return false;
+            return true;
         }
     }
-    matches!(projected.property(raw_key), Ok(None))
-        && (raw_key == property_key || matches!(projected.property(property_key), Ok(None)))
+    false
 }
 
 #[inline]
@@ -7952,7 +7975,13 @@ impl UserData for InstanceHandle {
     }
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_meta_method(MetaMethod::Index, |lua, this, raw_key: mlua::LuaString| {
-            let key_text = raw_key.to_string_lossy().to_string();
+            // Which function a method name gives depends only on the class:
+            // answer repeat lookups (every `obj:Method()` call) straight away.
+            if let Some(found) = fast_member(lua, this, &raw_key) {
+                return found;
+            }
+            // Only error paths need the key as text.
+            let key_text_of = || raw_key.to_string_lossy().to_string();
             let result = (|| -> mlua::Result<Value> {
             let raw_key = raw_key.to_str()?;
             let raw_key: &str = &raw_key;
@@ -8086,6 +8115,7 @@ impl UserData for InstanceHandle {
                         IndexStep::Signal(key)
                     } else {
                         let property_key = canonical_hidden_property_str(node_class, key);
+                        remember_child_member(lua, &world, node_class, raw_key, key, property_key);
                         if let Some(entry) = entry_opt {
                             if stub_cannot_have_property_entry(
                                 &world,
@@ -8104,6 +8134,13 @@ impl UserData for InstanceHandle {
                                 }
                             } else if needs_scriptability_check(&world, node_class, raw_key, lua) {
                                 IndexStep::CheckScriptable { key, property_key }
+                            } else if {
+                                // From here the read depends only on the class and the
+                                // name: repeat reads take `fast_member`'s short path.
+                                remember_plain_member(lua, &world, node_class, raw_key, key, property_key);
+                                false
+                            } {
+                                unreachable!()
                             } else if let Some(direct) =
                                 try_luau_property_from_stub(lua, &world, entry, property_key)
                             {
@@ -8155,6 +8192,7 @@ impl UserData for InstanceHandle {
                     };
                     let cache_key = format!("{owner}\0{raw_key}");
                     if let Some(f) = cache.raw_get::<Option<mlua::Function>>(cache_key.as_str())? {
+                        remember_instance_method(lua, this, raw_key, &f);
                         return Ok(Value::Function(f));
                     }
                     let ctx2 = ctx.clone();
@@ -8188,6 +8226,7 @@ impl UserData for InstanceHandle {
                     // Named like Roblox's own member functions.
                     super::closures::set_cname(lua, &f, raw_key)?;
                     cache.raw_set(cache_key.as_str(), &f)?;
+                    remember_instance_method(lua, this, raw_key, &f);
                     Ok(Value::Function(f))
                 }
                 IndexStep::Workspace(id) | IndexStep::Child(id) => instance(lua, &ctx, &id),
@@ -8361,10 +8400,11 @@ impl UserData for InstanceHandle {
                 }
             }
                     })();
-            let result = result.or_else(|error| lower_case_member_read(lua, this, &key_text, error));
+            let result = result.or_else(|error| lower_case_member_read(lua, this, &key_text_of(), error));
             // obj:Key() on a member that cannot be read (OnInvoke) is still
             // "not a valid member" on Roblox.
-            if result.is_err() && indexed_by_namecall(lua, &key_text) {
+            if result.is_err() && indexed_by_namecall_bytes(lua, &raw_key.as_bytes()) {
+                let key_text = key_text_of();
                 let ctx = this.ctx()?;
                 let world = ctx.borrow();
                 let class = world.nodes.class_name(&this.id).unwrap_or_default().to_owned();
@@ -8373,11 +8413,12 @@ impl UserData for InstanceHandle {
                     "{key_text} is not a valid member of {class} \"{name}\""
                 )));
             }
-            let value = result.map_err(|error| roblox_member_error(this, &key_text, error))?;
+            let value = result.map_err(|error| roblox_member_error(this, &key_text_of(), error))?;
             // Roblox (checked): obj:Key() only finds methods. A property,
             // child or event called that way is "Name is not a valid member
             // of DataModel \"Game\"", not "attempt to call a string value".
-            if !matches!(value, Value::Function(_)) && indexed_by_namecall(lua, &key_text) {
+            if !matches!(value, Value::Function(_)) && indexed_by_namecall_bytes(lua, &raw_key.as_bytes()) {
+                let key_text = key_text_of();
                 let ctx = this.ctx()?;
                 let world = ctx.borrow();
                 let class = world.nodes.class_name(&this.id).unwrap_or_default().to_owned();
@@ -8656,6 +8697,22 @@ impl UserData for InstanceHandle {
                         }
                     }
                     return Ok(Value::Nil);
+                }
+                // The first child of that name, without listing the children
+                // (the lookup is remembered until the hierarchy changes). An
+                // attribute holder is no child a script can find.
+                if !recursive {
+                    let found = {
+                        let world = ctx.borrow();
+                        world.nodes.child_named(&this.id, &name, &world.node_order)
+                    };
+                    match found {
+                        None => return Ok(Value::Nil),
+                        Some(found) if !is_synthetic_attribute_holder_id(&found) => {
+                            return instance(lua, &ctx, &found)
+                        }
+                        Some(_) => {}
+                    }
                 }
                 let candidates = if recursive {
                     descendants(&ctx, &this.id)
@@ -10354,6 +10411,178 @@ fn not_service_provider(lua: &Lua, ctx: &WorldRef, id: &str, method: &str) -> ml
 }
 
 /// Whether the running `__index` lookup was made by `obj:key(...)`.
+/// What a member name means for a class, when that does not depend on the
+/// instance: `__index` answers repeat lookups without redoing the member
+/// resolution (a dozen rule checks per read; scripts read the same few
+/// properties and call the same few methods all the time).
+#[derive(Clone)]
+enum MemberPlan {
+    /// The class's method function.
+    Method(mlua::Function),
+    /// An ordinary declared property: the stored value is the answer.
+    /// `stub_safe` is `stub_property_always_answers`.
+    Plain { stub_safe: bool },
+    /// No member of the class: the name can only be a child (or a value the
+    /// instance happens to store). `schema_hidden` is `schema_hides_property`.
+    Child { schema_hidden: bool },
+}
+
+type FastMap<K, V> = hashbrown::HashMap<K, V, foldhash::fast::RandomState>;
+
+#[derive(Default)]
+struct MemberPlans {
+    generation: std::cell::Cell<u64>,
+    by_class: RefCell<FastMap<Box<str>, FastMap<Box<[u8]>, MemberPlan>>>,
+}
+
+fn fast_member(lua: &Lua, this: &InstanceHandle, raw_key: &mlua::LuaString) -> Option<mlua::Result<Value>> {
+    let plans = lua.app_data_ref::<MemberPlans>()?;
+    let ctx = this.ctx().ok()?;
+    let bytes = raw_key.as_bytes();
+    let json = {
+        let world = ctx.try_borrow().ok()?;
+        if plans.generation.get() != world.member_generation {
+            plans.by_class.borrow_mut().clear();
+            plans.generation.set(world.member_generation);
+            return None;
+        }
+        let entry = world.nodes.entry(&this.id)?;
+        let class = entry.class_name();
+        let plan = plans.by_class.borrow().get(class)?.get(&*bytes)?.clone();
+        let stub_safe = match plan {
+            MemberPlan::Method(method) => return Some(Ok(Value::Function(method))),
+            MemberPlan::Plain { stub_safe } => stub_safe,
+            MemberPlan::Child { schema_hidden } => {
+                let key = std::str::from_utf8(&bytes).ok()?;
+                // No child of that name: the full lookup reports it.
+                let child = child_for_index(&world, &this.id, key)?;
+                if indexed_by_namecall_bytes(lua, &bytes) || scriptability_overridden(lua) {
+                    return None;
+                }
+                // A value this instance stores under the name comes first.
+                if !stub_cannot_have_property_entry(&world, entry, class, key, key)
+                    && (schema_hidden
+                        || try_luau_property_from_stub(lua, &world, entry, key).is_some()
+                        || get_property_from_entry(&world, &this.id, key, entry).is_ok())
+                {
+                    return None;
+                }
+                drop(world);
+                return Some(instance(lua, &ctx, &child));
+            }
+        };
+        // `obj:Property()` and setscriptable overrides keep their own rules.
+        if indexed_by_namecall_bytes(lua, &bytes) || scriptability_overridden(lua) {
+            return None;
+        }
+        let key = std::str::from_utf8(&bytes).ok()?;
+        if !stub_safe && stub_cannot_have_property_entry(&world, entry, class, key, key) {
+            return None;
+        }
+        if let Some(direct) = try_luau_property_from_stub(lua, &world, entry, key) {
+            return Some(direct);
+        }
+        let json = get_property_from_entry(&world, &this.id, key, entry).ok()?;
+        super::reflection::declared(&world, &this.id, class, key, json)
+    };
+    Some(value_from_json(lua, &ctx, &json))
+}
+
+fn member_plans(lua: &Lua) -> Option<mlua::AppDataRef<'_, MemberPlans>> {
+    if lua.app_data_ref::<MemberPlans>().is_none() {
+        lua.set_app_data(MemberPlans::default());
+    }
+    lua.app_data_ref::<MemberPlans>()
+}
+
+fn remember_instance_method(lua: &Lua, this: &InstanceHandle, key: &str, function: &mlua::Function) {
+    // The two fallback spellings a child can shadow are never remembered.
+    if matches!(key, "waitForChild" | "getFullName") {
+        return;
+    }
+    let Some(plans) = member_plans(lua) else { return };
+    let Ok(ctx) = this.ctx() else { return };
+    let Ok(world) = ctx.try_borrow() else { return };
+    let Some(class) = world.nodes.class_name(&this.id) else { return };
+    if plans.generation.get() != world.member_generation {
+        plans.by_class.borrow_mut().clear();
+        plans.generation.set(world.member_generation);
+    }
+    plans
+        .by_class
+        .borrow_mut()
+        .entry(class.into())
+        .or_default()
+        .insert(key.as_bytes().into(), MemberPlan::Method(function.clone()));
+}
+
+/// Called where `__index` is about to read a property the ordinary way.
+fn remember_plain_member(lua: &Lua, world: &World, class: &str, raw_key: &str, key: &str, property_key: &str) {
+    if raw_key != key
+        || key != property_key
+        || class == "DataModel"
+        || !super::reflection::plain_property(class, key)
+    {
+        return;
+    }
+    let Some(plans) = member_plans(lua) else { return };
+    if plans.generation.get() != world.member_generation {
+        plans.by_class.borrow_mut().clear();
+        plans.generation.set(world.member_generation);
+    }
+    let stub_safe = stub_property_always_answers(world, class, key, key);
+    plans
+        .by_class
+        .borrow_mut()
+        .entry(class.into())
+        .or_default()
+        .insert(key.as_bytes().into(), MemberPlan::Plain { stub_safe });
+}
+
+/// Called where `__index` has ruled out every kind of member but a property.
+fn remember_child_member(lua: &Lua, world: &World, class: &str, raw_key: &str, key: &str, property_key: &str) {
+    if raw_key != key
+        || key != property_key
+        || class == "DataModel"
+        || !super::reflection::no_member(class, key)
+    {
+        return;
+    }
+    let Some(plans) = member_plans(lua) else { return };
+    if plans.generation.get() != world.member_generation {
+        plans.by_class.borrow_mut().clear();
+        plans.generation.set(world.member_generation);
+    }
+    let mut by_class = plans.by_class.borrow_mut();
+    let members = by_class.entry(class.into()).or_default();
+    // Scripts index children by any name: keep the table bounded.
+    if members.len() >= 4096 {
+        return;
+    }
+    let schema_hidden = schema_hides_property(world, class, key);
+    members.insert(key.as_bytes().into(), MemberPlan::Child { schema_hidden });
+}
+
+/// Whether an executor changed any property's scriptability (setscriptable).
+fn scriptability_overridden(lua: &Lua) -> bool {
+    type ScriptabilityMap = Rc<RefCell<HashMap<(usize, String, String), bool>>>;
+    lua.app_data_ref::<ScriptabilityMap>()
+        .is_some_and(|store| !store.borrow().is_empty())
+}
+
+fn indexed_by_namecall_bytes(lua: &Lua, key: &[u8]) -> bool {
+    unsafe extern "C" {
+        fn rove_vm_index_by_namecall(
+            state: *mut mlua::ffi::lua_State,
+            key: *const std::os::raw::c_char,
+            key_len: usize,
+        ) -> std::os::raw::c_int;
+    }
+    // Only reads the call stack of the thread running this callback.
+    unsafe { rove_vm_index_by_namecall(lua.current_state_ptr(), key.as_ptr().cast(), key.len()) != 0 }
+}
+
+#[allow(dead_code)]
 fn indexed_by_namecall(lua: &Lua, key: &str) -> bool {
     unsafe extern "C" {
         fn rove_vm_index_by_namecall(

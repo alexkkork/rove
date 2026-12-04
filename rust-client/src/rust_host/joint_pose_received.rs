@@ -94,14 +94,14 @@ pub(crate) fn received(
         }
         let id = action["id"]
             .as_str()
-            .or_else(|| action.pointer("/node/id").and_then(Json::as_str))
+            .or_else(|| action.get("node").and_then(|v| v.get("id")).and_then(Json::as_str))
             .unwrap_or("");
         match action["kind"].as_str().unwrap_or("") {
             "create" => {
                 // Orphans received earlier, or children created in this batch, may hang
                 // under it: the whole subtree must be leaves.
                 if !(action
-                    .pointer("/node/class_name")
+                    .get("node").and_then(|v| v.get("class_name"))
                     .and_then(Json::as_str)
                     .is_some_and(crate::rust_host::joint_graph::leaf_class)
                     && crate::rust_host::joint_graph::leaf_instance(&ctx.borrow(), id))

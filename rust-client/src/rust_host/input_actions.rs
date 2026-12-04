@@ -30,7 +30,7 @@ fn action_type(ctx: &WorldRef, id: &str) -> mlua::Result<i64> {
     Ok(world::get_property(ctx, id, "Type")
         .ok()
         .and_then(|v| {
-            v.pointer("/$enum/value")
+            v.get("$enum").and_then(|v| v.get("value"))
                 .and_then(Json::as_i64)
                 .or_else(|| v.as_i64())
         })

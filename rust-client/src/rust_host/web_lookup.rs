@@ -332,10 +332,10 @@ fn group_roles_request(user_id: i64) -> Request {
 fn membership(json: &Json, group: i64) -> (bool, i64, String) {
     json.get("data")
         .and_then(Json::as_array)
-        .and_then(|list| list.iter().find(|item| item.pointer("/group/id").and_then(Json::as_i64) == Some(group)))
+        .and_then(|list| list.iter().find(|item| item.get("group").and_then(|v| v.get("id")).and_then(Json::as_i64) == Some(group)))
         .map(|item| {
-            let rank = item.pointer("/role/rank").and_then(Json::as_i64).unwrap_or(0);
-            let role = item.pointer("/role/name").and_then(Json::as_str).unwrap_or("Member").to_owned();
+            let rank = item.get("role").and_then(|v| v.get("rank")).and_then(Json::as_i64).unwrap_or(0);
+            let role = item.get("role").and_then(|v| v.get("name")).and_then(Json::as_str).unwrap_or("Member").to_owned();
             (rank > 0, rank, role)
         })
         .unwrap_or((false, 0, "Guest".to_owned()))

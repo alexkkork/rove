@@ -200,8 +200,52 @@ pub(super) fn class(name: &str) -> Option<Class> {
     class_index(name).map(|at| classes()[at])
 }
 
+/// The lookup tables here are static and read on every property access; the
+/// standard hasher was a tenth of a property read.
+type Fast<K, V> = std::collections::HashMap<K, V, foldhash::fast::FixedState>;
+
+/// A class's position in `classes()`. Every property read asks this several
+/// times (once per ancestor, for several checks); a binary search over ~1000
+/// names by string comparison was ~45% of the CPU of reading `part.Position`.
 fn class_index(name: &str) -> Option<usize> {
-    classes().binary_search_by(|class| class.name.cmp(name)).ok()
+    static BY_NAME: OnceLock<Fast<&'static str, usize>> = OnceLock::new();
+    BY_NAME
+        .get_or_init(|| classes().iter().enumerate().map(|(at, class)| (class.name, at)).collect())
+        .get(name)
+        .copied()
+}
+
+/// The position of class `at`'s parent, resolved once.
+fn parent_index(at: usize) -> Option<usize> {
+    static PARENTS: OnceLock<Box<[Option<usize>]>> = OnceLock::new();
+    PARENTS.get_or_init(|| {
+        classes()
+            .iter()
+            .map(|class| (!class.parent.is_empty()).then(|| class_index(class.parent)).flatten())
+            .collect()
+    })[at]
+}
+
+/// Every property class `at` has, its own and inherited (the nearest
+/// declaration wins), built on first use.
+fn inherited_properties(at: usize) -> &'static Fast<&'static str, (Class, Property)> {
+    static FLAT: OnceLock<Box<[OnceLock<Fast<&'static str, (Class, Property)>>]>> = OnceLock::new();
+    let slots = FLAT.get_or_init(|| (0..classes().len()).map(|_| OnceLock::new()).collect());
+    slots[at].get_or_init(|| {
+        let mut all = Fast::default();
+        let mut next = Some(at);
+        // Same bound as `lineage`.
+        let mut left = 64;
+        while let Some(index) = next {
+            let class = classes()[index];
+            for property in own_properties(index) {
+                all.entry(property.name).or_insert((class, *property));
+            }
+            left -= 1;
+            next = if left > 0 { parent_index(index) } else { None };
+        }
+        all
+    })
 }
 
 /// The properties class `index` declares, parsed once and sorted by name (stable, so
@@ -234,22 +278,33 @@ fn lineage(name: &str) -> impl Iterator<Item = Class> {
 
 /// The property `key` of `class_name`, with the class that declares it.
 pub(super) fn property(class_name: &str, key: &str) -> Option<(Class, Property)> {
-    let mut next = class_index(class_name);
-    // Same bound as `lineage`.
-    let mut left = 64;
-    while let Some(at) = next {
-        let class = classes()[at];
-        let own = own_properties(at);
-        let first = own.partition_point(|property| property.name < key);
-        if let Some(property) = own.get(first).filter(|property| property.name == key) {
-            return Some((class, *property));
-        }
-        left -= 1;
-        next = (left > 0 && !class.parent.is_empty())
-            .then(|| class_index(class.parent))
-            .flatten();
+    inherited_properties(class_index(class_name)?).get(key).copied()
+}
+
+/// A property scripts read with no rule beyond "return the value": declared
+/// for the class, spelled as declared, readable by any script, and not one of
+/// the string types whose scriptability the session's schema decides.
+pub(super) fn plain_property(class_name: &str, key: &str) -> bool {
+    key.starts_with(|c: char| c.is_ascii_uppercase())
+        && guarded(class_name, key).is_none()
+        && property(class_name, key).is_some_and(|(_, property)| {
+            !matches!(property.type_name, "BinaryString" | "SharedString" | "ProtectedString")
+        })
+}
+
+/// A name that is no property of the class under any rule: not declared in
+/// its lineage, and not the guarded property a lower-case first letter names.
+pub(super) fn no_member(class_name: &str, key: &str) -> bool {
+    if property(class_name, key).is_some() || guarded(class_name, key).is_some() {
+        return false;
     }
-    None
+    if key.starts_with(|c: char| c.is_ascii_lowercase()) {
+        let upper = format!("{}{}", key[..1].to_ascii_uppercase(), &key[1..]);
+        if guarded_names().contains(upper.as_str()) || deprecated_alias_of(class_name, key).is_some() {
+            return false;
+        }
+    }
+    true
 }
 
 /// The current property a deprecated lower-case alias reads and writes: `archivable` is
@@ -315,7 +370,33 @@ fn in_lineage<T: Copy>(table: &ByName<T>, class_name: &str, key: &str) -> Option
 }
 
 fn guarded(class_name: &str, key: &str) -> Option<Property> {
-    in_lineage(guarded_properties(), class_name, key)
+    // Most names are no guarded property of any class.
+    if !guarded_names().contains(key) {
+        return None;
+    }
+    static FLAT: OnceLock<Box<[OnceLock<Fast<&'static str, Property>>]>> = OnceLock::new();
+    let at = class_index(class_name)?;
+    let slots = FLAT.get_or_init(|| (0..classes().len()).map(|_| OnceLock::new()).collect());
+    slots[at]
+        .get_or_init(|| {
+            // The nearest declaring class wins, as `in_lineage` finds it.
+            let mut all = Fast::default();
+            for class in lineage(classes()[at].name) {
+                for (name, declared) in guarded_properties() {
+                    if let Some((_, property)) = declared.iter().find(|(owner, _)| *owner == class.name) {
+                        all.entry(*name).or_insert(*property);
+                    }
+                }
+            }
+            all
+        })
+        .get(key)
+        .copied()
+}
+
+fn guarded_names() -> &'static std::collections::HashSet<&'static str, foldhash::fast::FixedState> {
+    static NAMES: OnceLock<std::collections::HashSet<&'static str, foldhash::fast::FixedState>> = OnceLock::new();
+    NAMES.get_or_init(|| guarded_properties().keys().copied().collect())
 }
 
 /// Roblox (checked on a server): reading a property that needs a capability the thread

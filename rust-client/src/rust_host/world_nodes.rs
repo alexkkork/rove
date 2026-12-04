@@ -70,12 +70,21 @@ pub struct NodeMap {
     /// and Humanoids; rebuilding those lists by scanning every entry after each received
     /// batch cost three full scans a frame).
     tracked_classes: RefCell<std::collections::HashMap<Box<str>, std::collections::HashSet<Box<str>>>>,
+    /// Changes whenever any tracked set does, so `class_count` can remember
+    /// its answer: the joint graph checks a hundred leaf classes on every
+    /// CFrame write to see whether its cache still holds.
+    tracked_version: std::cell::Cell<u64>,
+    /// (classes pointer, length, `tracked_version`, count).
+    class_count_memo: std::cell::Cell<(usize, usize, u64, usize)>,
     // Parent -> child positions in the caller's order slice. Built only after
     // repeated full child scans with no mutation in between (scripts that call
     // FindFirstChild/GetChildren on every instance would otherwise be
     // quadratic) and dropped by any mutation. About 4 bytes per live child.
     child_index: RefCell<Option<ChildIndex>>,
     scans_since_mutation: std::cell::Cell<u32>,
+    /// Answers `child_named` gave since the last header change (see
+    /// `NamedChildren`).
+    named_children: RefCell<NamedChildren>,
     /// Which nodes changed since the raycast cache last looked.
     changes: RefCell<ChangeLog>,
     /// Records that carry any CollectionService tag, kept once `live_ids_with_tag` is
@@ -153,6 +162,20 @@ impl Default for ChangeLog {
         Self { ids: Vec::new(), overflow: true }
     }
 }
+
+/// `child_named` answers, valid for one `header_epoch`: a name lookup walks
+/// the parent's children in order (a record lookup each), and scripts look
+/// the same few children up again and again (`workspace.Map`, a character's
+/// `Humanoid`). Nothing but a header or membership change can alter an answer.
+#[derive(Default)]
+struct NamedChildren {
+    epoch: u64,
+    /// (parent, name, first child of that name).
+    found: HashTable<(Box<str>, Box<str>, Option<Box<str>>)>,
+}
+
+/// Remembered `child_named` answers; all are dropped when one more would not fit.
+const MAX_NAMED_CHILDREN: usize = 8192;
 
 /// Full child scans after which `children` builds a `ChildIndex`.
 const CHILD_INDEX_AFTER_SCANS: u32 = 4;
@@ -581,6 +604,7 @@ impl NodeMap {
         self.bump_header();
         self.bump_epoch_for(id);
         self.tracked_classes.get_mut().clear();
+        self.tracked_version.set(self.tracked_version.get() + 1);
         self.invalidate_child_index();
         self.orphan_cache.get_mut().take();
         *self.children_cache.get_mut() = std::collections::VecDeque::new();
@@ -861,6 +885,7 @@ impl NodeMap {
         if tracked.is_empty() || old == new {
             return;
         }
+        self.tracked_version.set(self.tracked_version.get() + 1);
         if let Some(set) = old.and_then(|class| tracked.get_mut(class)) {
             set.remove(id);
         }
@@ -870,12 +895,19 @@ impl NodeMap {
     }
     /// How many entries are of any of `classes` (the size of `class_ids_unordered`).
     pub fn class_count(&self, classes: &[&str]) -> usize {
+        let (at, len, version, count) = self.class_count_memo.get();
+        if at == classes.as_ptr() as usize && len == classes.len() && version == self.tracked_version.get() {
+            return count;
+        }
         let mut tracked = self.tracked_classes.borrow_mut();
         self.track_classes(&mut tracked, classes);
-        classes
+        let count = classes
             .iter()
             .map(|class| tracked.get(*class).map_or(0, |set| set.len()))
-            .sum()
+            .sum();
+        self.class_count_memo
+            .set((classes.as_ptr() as usize, classes.len(), self.tracked_version.get(), count));
+        count
     }
     /// The ids of entries of any of `classes`, in no particular order (same membership as
     /// `class_ids_any`: class only, destroyed entries included).
@@ -905,6 +937,7 @@ impl NodeMap {
         if missing.is_empty() {
             return;
         }
+        self.tracked_version.set(self.tracked_version.get() + 1);
         for class in &missing {
             tracked.insert((*class).into(), Default::default());
         }
@@ -1219,6 +1252,38 @@ impl NodeMap {
         name: &str,
         order: &[S],
     ) -> Option<String> {
+        let epoch = self.header_epoch();
+        let hash = self.hashes.hash_one((parent, name));
+        {
+            let mut known = self.named_children.borrow_mut();
+            if known.epoch != epoch {
+                known.found.clear();
+                known.epoch = epoch;
+            } else if let Some((_, _, found)) =
+                known.found.find(hash, |(p, n, _)| &**p == parent && &**n == name)
+            {
+                return found.as_deref().map(str::to_owned);
+            }
+        }
+        let found = self.child_named_uncached(parent, name, order);
+        let mut known = self.named_children.borrow_mut();
+        if known.found.len() >= MAX_NAMED_CHILDREN {
+            known.found.clear();
+        }
+        let hashes = &self.hashes;
+        known.found.insert_unique(
+            hash,
+            (parent.into(), name.into(), found.as_deref().map(Into::into)),
+            |(p, n, _)| hashes.hash_one((&**p, &**n)),
+        );
+        found
+    }
+    fn child_named_uncached<S: AsRef<str>>(
+        &self,
+        parent: &str,
+        name: &str,
+        order: &[S],
+    ) -> Option<String> {
         if let Some(found) = self.indexed_child_named(parent, name, order) {
             return found;
         }
@@ -1414,6 +1479,7 @@ impl NodeMap {
         self.bump_header();
         self.bump_epoch_all();
         self.tracked_classes.get_mut().clear();
+        self.tracked_version.set(self.tracked_version.get() + 1);
         self.invalidate_child_index();
         self.orphan_cache.get_mut().take();
         *self.children_cache.get_mut() = std::collections::VecDeque::new();

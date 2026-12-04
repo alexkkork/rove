@@ -344,8 +344,8 @@ fn blend_numbers(contributions: &mut [NumberContribution]) -> f64 {
 
 fn current_is(ctx: &WorldRef, id: &str, frame: &CFrameValue) -> bool {
     world::get_property(ctx, id, "Transform").is_ok_and(|v| {
-        let p = v.pointer("/$cframe/position").and_then(Json::as_array);
-        let r = v.pointer("/$cframe/rotation").and_then(Json::as_array);
+        let p = v.get("$cframe").and_then(|v| v.get("position")).and_then(Json::as_array);
+        let r = v.get("$cframe").and_then(|v| v.get("rotation")).and_then(Json::as_array);
         p.is_some_and(|v| {
             v.len() == 3
                 && v.iter()

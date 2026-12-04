@@ -2921,8 +2921,8 @@ fn legacy_ray(
                 let water = world::get_property_from_world(&world, &found.id, "Material")
                     .ok()
                     .is_some_and(|v| {
-                        v.pointer("/$enum/name").and_then(Json::as_str) == Some("Water")
-                            || v.pointer("/$enum/value").and_then(Json::as_i64) == Some(2048)
+                        v.get("$enum").and_then(|v| v.get("name")).and_then(Json::as_str) == Some("Water")
+                            || v.get("$enum").and_then(|v| v.get("value")).and_then(Json::as_i64) == Some(2048)
                     });
                 if !water {
                     break;

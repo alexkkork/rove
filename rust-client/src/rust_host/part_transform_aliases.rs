@@ -2,15 +2,22 @@
 //! stale aliases from an earlier local move.
 use super::*;
 
-fn raw(node: &world::Node, key: &str) -> Option<Json> {
-    node.local_overrides.get(key).cloned().or_else(|| {
-        if let Some(value) = received_joint_property(node, key) { return Some(value); }
-        if let Some(projected) = &node.projected {
-            projected.property(key).ok().flatten()
-        } else {
-            node.properties.get(key).cloned()
-        }
-    })
+/// The stored value, borrowed where the node holds it: a part's Position is
+/// read constantly, and copying its whole CFrame for each read was a third of
+/// the cost.
+fn raw<'a>(node: &'a world::Node, key: &str) -> Option<std::borrow::Cow<'a, Json>> {
+    use std::borrow::Cow;
+    if let Some(value) = node.local_overrides.get(key) {
+        return Some(Cow::Borrowed(value));
+    }
+    if let Some(value) = received_joint_property_ref(node, key) {
+        return Some(Cow::Borrowed(value));
+    }
+    if let Some(projected) = &node.projected {
+        projected.property(key).ok().flatten().map(Cow::Owned)
+    } else {
+        node.properties.get(key).map(Cow::Borrowed)
+    }
 }
 fn revision(node: &world::Node, key: &str) -> u64 {
     if let Some(value) = received_joint_revision(node, key) { return value; }
@@ -34,13 +41,14 @@ pub(crate) fn alias(node: &world::Node, key: &str) -> Option<mlua::Result<Json>>
         return None;
     }
     let cf = raw(node, "CFrame")?;
+    let cf = cf.as_ref();
     if raw(node, key).is_some() && revision(node, key) > revision(node, "CFrame") {
         return None;
     }
     // BasePart aliases must always answer: games iterate every part and read
     // `.Position` (loading-screen map framing), and a missing transform in a
     // partial snapshot should yield the pivot's position, not a runtime error.
-    Some(match from_frame(&cf, key) {
+    Some(match from_frame(cf, key) {
         Ok(value) => Ok(value),
         Err(_) if key == "Position" => Ok(json!({"$vector3":[0.,0.,0.]})),
         Err(e) => Err(e),
@@ -49,7 +57,7 @@ pub(crate) fn alias(node: &world::Node, key: &str) -> Option<mlua::Result<Json>>
 /// Use the same projection for reads and per-action notifications.
 pub(crate) fn from_frame(cf: &Json, key: &str) -> mlua::Result<Json> {
     if key == "Position" {
-        let p = cf.pointer("/$cframe/position").and_then(Json::as_array);
+        let p = cf.get("$cframe").and_then(|v| v.get("position")).and_then(Json::as_array);
         if p.is_some_and(|v| {
             v.len() == 3 && v.iter().all(|v| v.as_f64().is_some_and(f64::is_finite))
         }) {

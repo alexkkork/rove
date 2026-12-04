@@ -756,7 +756,7 @@ pub(crate) fn api_declares(class: &str, key: &str) -> bool {
 /// of a member declared directly on `class`; a property tagged ReadOnly is
 /// "ReadOnly".
 pub(crate) fn api_member_kind(class: &str, key: &str) -> Option<&'static str> {
-    type Members = std::collections::HashMap<String, std::collections::HashMap<String, &'static str>>;
+    type Members = std::collections::HashMap<String, std::collections::HashMap<String, &'static str, foldhash::fast::FixedState>, foldhash::fast::FixedState>;
     static MEMBERS: OnceLock<Members> = OnceLock::new();
     MEMBERS
         .get_or_init(|| {
@@ -797,7 +797,7 @@ pub(crate) fn api_member_kind(class: &str, key: &str) -> Option<&'static str> {
 
 /// The API dump's declared ValueType (category, name) of `class.key`.
 pub(crate) fn api_property_type(class: &str, key: &str) -> Option<(&'static str, &'static str)> {
-    type Types = std::collections::HashMap<String, std::collections::HashMap<String, (&'static str, &'static str)>>;
+    type Types = std::collections::HashMap<String, std::collections::HashMap<String, (&'static str, &'static str), foldhash::fast::FixedState>, foldhash::fast::FixedState>;
     static TYPES: OnceLock<Types> = OnceLock::new();
     TYPES
         .get_or_init(|| {
@@ -817,8 +817,8 @@ pub(crate) fn api_property_type(class: &str, key: &str) -> Option<(&'static str,
                     }
                     let (Some(name), Some(cat), Some(ty)) = (
                         member["Name"].as_str(),
-                        member.pointer("/ValueType/Category").and_then(Json::as_str),
-                        member.pointer("/ValueType/Name").and_then(Json::as_str),
+                        member.get("ValueType").and_then(|v| v.get("Category")).and_then(Json::as_str),
+                        member.get("ValueType").and_then(|v| v.get("Name")).and_then(Json::as_str),
                     ) else {
                         continue;
                     };
@@ -862,7 +862,7 @@ pub(crate) fn api_event_parameters(class: &str, event: &str) -> Option<&'static 
                         .map(|parameter| {
                             (
                                 parameter["Name"].as_str().unwrap_or_default().to_owned(),
-                                parameter.pointer("/Type/Name").and_then(Json::as_str).unwrap_or_default().to_owned(),
+                                parameter.get("Type").and_then(|v| v.get("Name")).and_then(Json::as_str).unwrap_or_default().to_owned(),
                             )
                         })
                         .collect();
@@ -994,10 +994,10 @@ fn property_enum_ref(class: &str, key: &str) -> Option<&'static str> {
                 let name = class["Name"].as_str().unwrap_or_default();
                 for member in class["Members"].as_array().into_iter().flatten() {
                     let Some(enum_name) = member
-                        .pointer("/ValueType/Name")
+                        .get("ValueType").and_then(|v| v.get("Name"))
                         .and_then(Json::as_str)
                         .filter(|_| {
-                            member.pointer("/ValueType/Category").and_then(Json::as_str)
+                            member.get("ValueType").and_then(|v| v.get("Category")).and_then(Json::as_str)
                                 == Some("Enum")
                         })
                     else {
@@ -1077,6 +1077,7 @@ fn get_or_create_enum_type(lua: &Lua, canonical_name: &'static str) -> Result<An
         name: canonical_name,
     })?;
     cache.raw_set(canonical_name, ud.clone())?;
+    ensure_enum_index_cache(lua, &ud, false)?;
     Ok(ud)
 }
 
@@ -1110,6 +1111,7 @@ fn get_or_create_enum_item(
         value: item.value,
     })?;
     subtable.raw_set(item.name, ud.clone())?;
+    ensure_enum_index_cache(lua, &ud, true)?;
     Ok(ud)
 }
 
@@ -1711,6 +1713,111 @@ impl mlua::UserData for EnumsRoot {
     }
 }
 
+/// Which enum metatables have their `__index` cache yet, the cache wrapper
+/// (compiled once) and the `Enum` global's userdata until its turn.
+#[derive(Default)]
+struct EnumIndexCaches {
+    root: Option<AnyUserData>,
+    types: bool,
+    items: bool,
+    wrap: Option<mlua::Function>,
+}
+
+/// Puts the `__index` cache on the metatable of `ud` (an EnumType when
+/// `item` is false, else an EnumItem) the first time one is made, and on the
+/// Enum global's with the first enum type.
+fn ensure_enum_index_cache(lua: &Lua, ud: &AnyUserData, item: bool) -> Result<()> {
+    let (pending_root, wrap) = {
+        let Some(mut caches) = lua.app_data_mut::<EnumIndexCaches>() else {
+            return Ok(());
+        };
+        if (item && caches.items) || (!item && caches.types) {
+            return Ok(());
+        }
+        if item {
+            caches.items = true;
+        } else {
+            caches.types = true;
+        }
+        let root = if item { None } else { caches.root.take() };
+        (root, caches.wrap.clone())
+    };
+    let wrap = match wrap {
+        Some(wrap) => wrap,
+        None => {
+            let wrap = cache_wrapper(lua)?;
+            if let Some(mut caches) = lua.app_data_mut::<EnumIndexCaches>() {
+                caches.wrap = Some(wrap.clone());
+            }
+            wrap
+        }
+    };
+    cache_index(lua, ud, &wrap)?;
+    if let Some(root) = pending_root {
+        cache_index(lua, &root, &wrap)?;
+    }
+    Ok(())
+}
+
+fn cache_wrapper(lua: &Lua) -> Result<mlua::Function> {
+    lua.load(
+        r#"
+        local orig = ...
+        local cache = setmetatable({}, { __mode = "k" })
+        return function(self, key)
+            local seen = cache[self]
+            if seen then
+                local value = seen[key]
+                if value ~= nil then
+                    return value
+                end
+            else
+                seen = {}
+                cache[self] = seen
+            end
+            local value = orig(self, key)
+            if value ~= nil then
+                seen[key] = value
+            end
+            return value
+        end
+        "#,
+    )
+    .set_name("=[C]")
+    .into_function()
+}
+
+/// Put a per-object cache in front of an immutable userdata type's `__index`:
+/// a value read once is returned from a table from then on. Failed reads
+/// still go through the original and raise the same error.
+fn cache_index(lua: &Lua, sample: &AnyUserData, wrap: &mlua::Function) -> Result<()> {
+    unsafe {
+        lua.exec_raw::<()>((sample.clone(), wrap.clone()), |state| {
+            use mlua::ffi;
+            // stack: userdata, wrap
+            if ffi::lua_getmetatable(state, -2) == 0 {
+                ffi::lua_pop(state, 2);
+                return;
+            }
+            ffi::lua_rawgetfield(state, -1, c"__index".as_ptr());
+            if ffi::lua_isfunction(state, -1) == 0 {
+                ffi::lua_pop(state, 4);
+                return;
+            }
+            // userdata, wrap, mt, orig -> call wrap(orig)
+            ffi::lua_pushvalue(state, -3);
+            ffi::lua_insert(state, -2);
+            ffi::lua_call(state, 1, 1);
+            let readonly = ffi::lua_getreadonly(state, -2) != 0;
+            ffi::lua_setreadonly(state, -2, 0);
+            ffi::lua_rawsetfield(state, -2, c"__index".as_ptr());
+            ffi::lua_setreadonly(state, -1, readonly as _);
+            ffi::lua_pop(state, 3);
+        })?;
+    }
+    Ok(())
+}
+
 pub fn install(lua: &Lua) -> Result<()> {
     lua.set_named_registry_value(ENUM_TYPES_REGISTRY_KEY, lua.create_table()?)?;
     lua.set_named_registry_value(ENUM_ITEMS_REGISTRY_KEY, lua.create_table()?)?;
@@ -1743,7 +1850,12 @@ pub fn install(lua: &Lua) -> Result<()> {
     // Roblox's Enum global is userdata: typeof(Enum) and tostring(Enum) are
     // "Enums" and its metatable is locked. Lookups go to the table above.
     lua.set_named_registry_value(ENUMS_TABLE_KEY, enums.clone())?;
-    lua.globals().set("Enum", lua.create_userdata(EnumsRoot)?)?;
+    let root = lua.create_userdata(EnumsRoot)?;
+    lua.globals().set("Enum", &root)?;
+    // Enums never change, so every answer is remembered (see `cache_index`).
+    // Installed when the first enum type or item is made, so a VM that never
+    // touches Enum pays nothing.
+    lua.set_app_data(EnumIndexCaches { root: Some(root), ..Default::default() });
     super::values::register_codec(
         lua,
         super::values::Codec {

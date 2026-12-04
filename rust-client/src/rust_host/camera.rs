@@ -175,7 +175,7 @@ fn mode_value(value: &Json) -> mlua::Result<i32> {
     }
     let mode = value
         .as_i64()
-        .or_else(|| value.pointer("/$enum/value").and_then(Json::as_i64));
+        .or_else(|| value.get("$enum").and_then(|v| v.get("value")).and_then(Json::as_i64));
     match mode {
         Some(v @ 0..=2) => Ok(v as i32),
         _ => Err(error("invalid FieldOfViewMode")),
@@ -244,7 +244,7 @@ pub(crate) fn refresh_after_delta(
     let supplied = actions
         .iter()
         .filter_map(|a| {
-            let fields = a.get("fields").or_else(|| a.pointer("/node/properties"));
+            let fields = a.get("fields").or_else(|| a.get("node").and_then(|v| v.get("properties")));
             let key = a
                 .get("property")
                 .or_else(|| a.get("key"))
@@ -252,7 +252,7 @@ pub(crate) fn refresh_after_delta(
             if fields.is_some_and(|f| f.get("FieldOfView").is_some()) || key == Some("FieldOfView")
             {
                 a.get("id")
-                    .or_else(|| a.pointer("/node/id"))
+                    .or_else(|| a.get("node").and_then(|v| v.get("id")))
                     .and_then(Json::as_str)
             } else {
                 None
@@ -473,7 +473,7 @@ pub(crate) fn observe_delta(ctx: &WorldRef, delta: &Json) -> CameraObservation {
             [
                 lens_changed.then(|| a.get("id")).flatten(),
                 a.pointer("/fields/CurrentCamera/$ref"),
-                a.pointer("/value/$ref"),
+                a.get("value").and_then(|v| v.get("$ref")),
             ]
         })
         .flatten()
@@ -582,7 +582,7 @@ fn lens(ctx: &WorldRef, id: &str, vp: Surface) -> mlua::Result<[f64; 2]> {
     // The pinned host supports perspective projection; do not interpret an
     // explicitly supplied orthographic camera as a perspective camera.
     if let Ok(kind) = world::get_property(ctx, id, "ProjectionType") {
-        if kind.pointer("/$enum/name").and_then(Json::as_str) != Some("Perspective")
+        if kind.get("$enum").and_then(|v| v.get("name")).and_then(Json::as_str) != Some("Perspective")
             && kind.as_i64() != Some(0)
         {
             return Err(error("orthographic camera projection is not implemented"));

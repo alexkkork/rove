@@ -187,7 +187,7 @@ impl Runtime {
             if command.get("loaded_animation_responses").is_some() {
                 return Err("Animation loading responses are owned by this runtime".into());
             }
-            if command.get("animation_responses").is_none() && command.pointer("/delta/animation_responses").is_none() {
+            if command.get("animation_responses").is_none() && command.get("delta").and_then(|v| v.get("animation_responses")).is_none() {
                 if let Some(service) = &self.animation_service {
                     let ready = service.drain();
                     if !ready.is_empty() { command["loaded_animation_responses"] = Value::Array(ready); }

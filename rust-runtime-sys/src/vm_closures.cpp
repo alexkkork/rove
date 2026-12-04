@@ -9,7 +9,9 @@
 #include "lstring.h"
 #include "lmem.h"
 #include "ltm.h"
+#include "ltable.h"
 #include <Luau/Bytecode.h>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
@@ -1212,6 +1214,154 @@ extern "C" int rove_resume_error(lua_State* co, const char** message, size_t* me
     *is_string = resume_error.is_string;
     *frames = resume_error.frames.data();
     *frames_len = resume_error.frames.size();
+    return 1;
+}
+
+// table[s] for a string key, without creating the string: every Luau string is
+// interned, so a key that is not in the string table is in no table. Nothing
+// here allocates or raises, so callers need no protected call (the host looks
+// an instance handle up by id on every instance it hands to a script).
+// Pushes the value (nil when absent).
+extern "C" void rove_vm_rawget_existing_str(lua_State* L, int idx, const char* s, size_t len) {
+    const TValue* t = luaA_toobject(L, idx);
+    if (t != nullptr && ttistable(t)) {
+        global_State* g = L->global;
+        const unsigned int hash = luaS_hash(s, len);
+        for (TString* el = g->strt.hash[lmod(hash, g->strt.size)]; el != nullptr; el = el->next) {
+            if (el->len == len && std::memcmp(s, getstr(el), len) == 0) {
+                setobj2s(L, L->top, luaH_getstr(hvalue(t), el));
+                L->top++;
+                return;
+            }
+        }
+    }
+    setnilvalue(L->top);
+    L->top++;
+}
+
+// How many VM interrupt points (loop iterations, calls) pass before the VM
+// calls the interrupt hook again; see global_State::roveInterruptCountdown.
+extern "C" void rove_vm_set_interrupt_countdown(lua_State* L, int count) {
+    L->global->roveInterruptCountdown = count;
+}
+
+// Vector3 fast paths. A vector is a native Luau value, and scripts build and
+// combine millions of them: going through the host's general callback layer
+// for `Vector3.new(x, y, z)`, `v.Magnitude` or `v:Dot(w)` cost 20-60x what
+// the arithmetic does. Each function answers the plain, well-typed case here
+// and hands everything else (argument conversion, errors, other members) to
+// the host function in upvalue 1, so behaviour is unchanged.
+static int vector_fallback(lua_State* L, int nargs, int nresults) {
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_insert(L, 1);
+    rove_mark_host_frame(L);
+    const bool neutral = L->nCcalls > 0;
+    if (neutral) L->nCcalls--;
+    const int status = lua_pcall(L, nargs, nresults, 0);
+    if (neutral) L->nCcalls++;
+    if (status != LUA_OK) {
+        // The host adds the calling script's position to argument errors
+        // from the frame below it, which is this one; add the script's.
+        size_t len = 0;
+        const char* msg = lua_type(L, -1) == LUA_TSTRING ? lua_tolstring(L, -1, &len) : nullptr;
+        if (msg != nullptr && (std::strncmp(msg, "invalid argument #", 18) == 0 ||
+                               std::strncmp(msg, "missing argument #", 18) == 0)) {
+            luaL_where(L, 1);
+            lua_insert(L, -2);
+            lua_concat(L, 2);
+        }
+        lua_error(L);
+    }
+    return nresults == LUA_MULTRET ? lua_gettop(L) : nresults;
+}
+
+static int vector3_new(lua_State* L) {
+    const int n = lua_gettop(L);
+    float c[3] = {0.0f, 0.0f, 0.0f};
+    for (int i = 0; i < 3 && i < n; i++) {
+        const int type = lua_type(L, i + 1);
+        if (type == LUA_TNUMBER) {
+            c[i] = float(lua_tonumber(L, i + 1));
+        } else if (type != LUA_TNIL) {
+            return vector_fallback(L, n, 1);
+        }
+    }
+    lua_pushvector(L, c[0], c[1], c[2]);
+    return 1;
+}
+
+static int vector_index(lua_State* L) {
+    lua_settop(L, 2);
+    size_t len = 0;
+    const char* key = lua_type(L, 2) == LUA_TSTRING ? lua_tolstring(L, 2, &len) : nullptr;
+    // v:X() is no method call on Roblox: the host reports it.
+    if (key != nullptr && lua_isvector(L, 1) && !rove_vm_index_by_namecall(L, key, len)) {
+        const float* v = lua_tovector(L, 1);
+        if (len == 9 && (std::memcmp(key, "Magnitude", 9) == 0 || std::memcmp(key, "magnitude", 9) == 0)) {
+            const float m = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            lua_pushnumber(L, double(m));
+            return 1;
+        }
+        if (len == 4 && (std::memcmp(key, "Unit", 4) == 0 || std::memcmp(key, "unit", 4) == 0)) {
+            const float inv = 1.0f / std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            lua_pushvector(L, v[0] * inv, v[1] * inv, v[2] * inv);
+            return 1;
+        }
+        if (len == 1) {
+            const int at = (key[0] | ' ') - 'x';
+            if (at >= 0 && at < 3) {
+                lua_pushnumber(L, double(v[at]));
+                return 1;
+            }
+        }
+    }
+    return vector_fallback(L, 2, 1);
+}
+
+// Each replaces the host function on top of the stack with its fast path.
+extern "C" void rove_vm_wrap_vector3_new(lua_State* L) {
+    lua_pushcclosurek(L, vector3_new, "new", 1, nullptr);
+}
+extern "C" void rove_vm_wrap_vector_index(lua_State* L) {
+    lua_pushcclosurek(L, vector_index, nullptr, 1, nullptr);
+}
+
+// Pushes the string when it is already interned and returns 1; pushes nothing
+// and returns 0 otherwise. Finding an existing string allocates nothing and
+// cannot raise, so the host needs no protected call for it (property names,
+// instance ids and table field names are pushed over and over).
+extern "C" int rove_vm_push_existing_str(lua_State* L, const char* s, size_t len) {
+    global_State* g = L->global;
+    const unsigned int hash = luaS_hash(s, len);
+    for (TString* el = g->strt.hash[lmod(hash, g->strt.size)]; el != nullptr; el = el->next) {
+        if (el->len == len && std::memcmp(s, getstr(el), len) == 0) {
+            // Like luaS_newlstr: a string waiting to be swept is live again.
+            if (isdead(g, obj2gco(el))) changewhite(obj2gco(el));
+            luaC_threadbarrier(L);
+            setsvalue(L, L->top, el);
+            L->top++;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// With a table, a key and a value on top of the stack: when the key names a
+// slot of the table's array part, stores the value there and returns 1. Such
+// a store allocates nothing and cannot raise, so the host needs no protected
+// call for it (filling the result of GetChildren was one per element). The
+// stack is left as it was.
+extern "C" int rove_vm_rawset_array_slot(lua_State* L) {
+    const TValue* t = L->top - 3;
+    const TValue* k = L->top - 2;
+    if (!ttistable(t) || !ttisnumber(k)) return 0;
+    LuaTable* h = hvalue(t);
+    const double n = nvalue(k);
+    if (h->readonly || !(n >= 1 && n <= double(h->sizearray))) return 0;
+    const int i = int(n);
+    if (double(i) != n) return 0;
+    setobj2t(L, &h->array[i - 1], L->top - 1);
+    luaC_barriert(L, h, L->top - 1);
     return 1;
 }
 

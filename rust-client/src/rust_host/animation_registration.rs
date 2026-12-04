@@ -13,7 +13,7 @@ fn name(ctx: &WorldRef, id: &str) -> mlua::Result<String> {
 fn enum_number(ctx: &WorldRef, id: &str, key: &str, default: i64) -> mlua::Result<Json> {
     match world::get_property(ctx, id, key) {
         Ok(v) => v
-            .pointer("/$enum/value")
+            .get("$enum").and_then(|v| v.get("value"))
             .and_then(Json::as_i64)
             .map(|n| json!(n))
             .ok_or_else(|| err(format!("{key} must be an EnumItem"))),
@@ -105,7 +105,7 @@ fn sequence(ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
             path.push(node_name.clone());
             if world::is_a(ctx, &node, "Pose") {
                 let frame = world::get_property(ctx, &node, "CFrame")?;
-                let mut sample = json!({"path":path,"position":frame.pointer("/$cframe/position"),"rotation":frame.pointer("/$cframe/rotation")});
+                let mut sample = json!({"path":path,"position":frame.get("$cframe").and_then(|v| v.get("position")),"rotation":frame.get("$cframe").and_then(|v| v.get("rotation"))});
                 for (property, field, default) in [
                     ("Weight", "weight", json!(1.)),
                     ("MaskWeight", "mask_weight", json!(0.)),

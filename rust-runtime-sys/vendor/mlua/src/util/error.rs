@@ -211,10 +211,24 @@ unsafe fn push_protected_cfunctions(state: *mut ffi::lua_State, f: ffi::lua_CFun
 #[cfg(not(any(feature = "lua51", feature = "luajit")))]
 #[inline]
 unsafe fn push_protected_cfunctions(state: *mut ffi::lua_State, f: ffi::lua_CFunction) -> Result<()> {
-    MemoryState::relax_limit_with(state, || {
-        ffi::lua_pushcfunction(state, error_traceback);
-        ffi::lua_pushcfunction(state, f);
-    });
+    // Rove: every protected call used to allocate these two C closures
+    // (garbage for the collector, on the host's hottest path). They carry no
+    // state, so each is made once per VM and kept in the registry under its
+    // own address.
+    unsafe fn push_cached(state: *mut ffi::lua_State, f: ffi::lua_CFunction) {
+        let key = f as *const c_void;
+        if ffi::lua_rawgetp(state, ffi::LUA_REGISTRYINDEX, key) == ffi::LUA_TFUNCTION {
+            return;
+        }
+        ffi::lua_pop(state, 1);
+        MemoryState::relax_limit_with(state, || {
+            ffi::lua_pushcfunction(state, f);
+            ffi::lua_pushvalue(state, -1);
+            ffi::lua_rawsetp(state, ffi::LUA_REGISTRYINDEX, key);
+        });
+    }
+    push_cached(state, error_traceback);
+    push_cached(state, f);
     Ok(())
 }
 

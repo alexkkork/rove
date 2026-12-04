@@ -114,7 +114,7 @@ pub(crate) fn apply_pose_command(
     } else {
         (16_384, 8 * 1024 * 1024)
     };
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::<&String, foldhash::fast::RandomState>::default();
     let mut changed = Vec::new();
     let mut rows = Vec::new();
     let mut actor_writes = Vec::new();
@@ -184,9 +184,9 @@ pub(crate) fn apply_pose_command(
                         return Err(error("invalid explicit pivot state"));
                     }
                 } else if key == "FieldOfViewMode" {
-                    if value.pointer("/$enum/type").and_then(Json::as_str) != Some("FieldOfViewMode")
+                    if value.get("$enum").and_then(|v| v.get("type")).and_then(Json::as_str) != Some("FieldOfViewMode")
                         || value
-                            .pointer("/$enum/value")
+                            .get("$enum").and_then(|v| v.get("value"))
                             .and_then(Json::as_i64)
                             .is_none_or(|n| !(0..=2).contains(&n))
                     {

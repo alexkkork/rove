@@ -730,7 +730,7 @@ fn rotation(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
     let values = axis_values(ctx, id, time)?.map(|v| v.unwrap_or(0.));
     let order = world::get_property(ctx, id, "RotationOrder")?;
     let index = order
-        .pointer("/$enum/value")
+        .get("$enum").and_then(|v| v.get("value"))
         .and_then(Json::as_u64)
         .filter(|n| *n < 6)
         .ok_or_else(|| err("EulerRotationCurve.RotationOrder is unavailable"))?

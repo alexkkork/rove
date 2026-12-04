@@ -85,6 +85,17 @@ impl Drop for StackGuard {
 // Uses 3 (or 1 if unprotected) stack spaces, does not call checkstack.
 #[inline(always)]
 pub(crate) unsafe fn push_string(state: *mut ffi::lua_State, s: &[u8], protect: bool) -> Result<()> {
+    // Rove: a string that is already interned is pushed without a protected
+    // call (nothing is allocated). Most strings the host pushes are.
+    #[cfg(feature = "luau")]
+    if protect && s.len() < 256 {
+        unsafe extern "C-unwind" {
+            fn rove_vm_push_existing_str(state: *mut ffi::lua_State, s: *const c_char, len: usize) -> c_int;
+        }
+        if rove_vm_push_existing_str(state, s.as_ptr() as *const c_char, s.len()) != 0 {
+            return Ok(());
+        }
+    }
     // Always use protected mode if the string is too long
     let protect = protect || s.len() >= const { 1 << 30 };
     protect_lua_mem!(state, if protect, 0, 1, |state| {

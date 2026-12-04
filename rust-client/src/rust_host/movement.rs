@@ -43,7 +43,8 @@ pub(crate) use pivots::joint_poses::{
     animate as apply_animation_poses,
     flush as flush_joint_poses, replay as replay_joint_pose,
     preserve_received as preserve_joint_pose, received as received_joint_poses,
-    received_property as received_joint_property, received_revision as received_joint_revision,
+    received_property as received_joint_property, received_property_ref as received_joint_property_ref,
+    received_revision as received_joint_revision,
     remember_received_motor,
     before_received as before_received_joint_poses,
 };

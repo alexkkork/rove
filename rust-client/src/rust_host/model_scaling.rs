@@ -16,6 +16,12 @@ struct ScaleCache {
     scale: f64,
     pivot: Json,
     rows: BTreeMap<String, BTreeMap<String, Entry>>,
+    /// `rows_bytes`, worked out once: a cache is not changed after it is
+    /// stored. Every Clone() and ScaleTo checks the budget of all caches, and
+    /// serializing them all each time to measure them was a third of a live
+    /// client's script time (Steal An Egg).
+    #[serde(skip)]
+    bytes: std::sync::OnceLock<usize>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Entry {
@@ -45,29 +51,39 @@ impl ScaleState {
         self.caches.remove(id);
     }
     fn cache_bytes(id: &str, cache: &ScaleCache) -> usize {
-        let mut bytes = id.len() + 128;
-        for (id, fields) in &cache.rows {
-            bytes = bytes.saturating_add(id.len() + 128);
-            for (key, entry) in fields {
-                bytes = bytes.saturating_add(key.len() + 256);
-                bytes = bytes.saturating_add(serde_json::to_vec(entry).map_or(usize::MAX / 4, |v| v.len()));
+        // Include map/key/container overhead as well as serialized geometry.
+        let rows = *cache.bytes.get_or_init(|| {
+            let mut bytes = 0usize;
+            for (id, fields) in &cache.rows {
+                bytes = bytes.saturating_add(id.len() + 128);
+                for (key, entry) in fields {
+                    bytes = bytes.saturating_add(key.len() + 256);
+                    bytes = bytes.saturating_add(serde_json::to_vec(entry).map_or(usize::MAX / 4, |v| v.len()));
+                }
             }
-        }
-        bytes
+            bytes
+        });
+        rows.saturating_add(id.len() + 128)
+    }
+    fn total_bytes(&self) -> usize {
+        self.caches
+            .iter()
+            .map(|(id, cache)| Self::cache_bytes(id, cache))
+            .fold(0, usize::saturating_add)
     }
     /// Roblox has no limit here, so over the budget the other models'
     /// baselines are dropped, largest first (their next ScaleTo starts from
     /// their current geometry), and only `keep` alone over budget errors.
     fn trim_to_budget(&mut self, keep: Option<&str>) -> mlua::Result<()> {
+        let mut total = self.total_bytes();
+        if total <= CACHE_LIMIT {
+            return Ok(());
+        }
         let mut sizes: Vec<(String, usize)> = self
             .caches
             .iter()
             .map(|(id, cache)| (id.clone(), Self::cache_bytes(id, cache)))
             .collect();
-        let mut total: usize = sizes.iter().map(|(_, n)| *n).fold(0, usize::saturating_add);
-        if total <= CACHE_LIMIT {
-            return Ok(());
-        }
         sizes.sort_by(|a, b| b.1.cmp(&a.1));
         for (id, n) in sizes {
             if total <= CACHE_LIMIT {
@@ -82,26 +98,7 @@ impl ScaleState {
         self.check_budget()
     }
     fn check_budget(&self) -> mlua::Result<()> {
-        let mut bytes = 0usize;
-        for (id, cache) in &self.caches {
-            // Include map/key/container overhead as well as serialized geometry.
-            bytes = bytes.saturating_add(id.len() + 128);
-            for (id, fields) in &cache.rows {
-                bytes = bytes.saturating_add(id.len() + 128);
-                for (key, entry) in fields {
-                    bytes = bytes.saturating_add(key.len() + 256);
-                    bytes = bytes.saturating_add(
-                        serde_json::to_vec(entry)
-                            .map_err(mlua::Error::external)?
-                            .len(),
-                    );
-                    if bytes > CACHE_LIMIT {
-                        return Err(err("ScaleTo baseline cache limit exceeded"));
-                    }
-                }
-            }
-        }
-        if bytes > CACHE_LIMIT {
+        if self.total_bytes() > CACHE_LIMIT {
             return Err(err("ScaleTo baseline cache limit exceeded"));
         }
         Ok(())
@@ -134,7 +131,7 @@ pub(crate) fn import_scale_baseline(
             serde_json::from_value(raw.clone()).map_err(mlua::Error::external)?;
         if !cache.scale.is_finite()
             || cache.scale <= 0.
-            || record.pointer("/properties/Scale").and_then(Json::as_f64) != Some(cache.scale)
+            || record.get("properties").and_then(|v| v.get("Scale")).and_then(Json::as_f64) != Some(cache.scale)
             || !world::class_chain(record["class_name"].as_str().unwrap_or(""))
                 .iter()
                 .any(|c| c == "Model")
@@ -173,6 +170,7 @@ pub(crate) fn clone_scale_state(
     for (old, new) in ids {
         if let Some(cache) = world.scale_state.caches.get(old) {
             let mut copy = (**cache).clone();
+            copy.bytes = Default::default();
             copy.rows = cache
                 .rows
                 .iter()
@@ -431,10 +429,10 @@ fn fields(ctx: &WorldRef, id: &str, root: &str) -> mlua::Result<Vec<Field>> {
             "SpecialMesh" => {
                 let value = world::get_property(ctx, id, "MeshType")?;
                 let kind = if value.is_object() {
-                    if value.pointer("/$enum/type").and_then(Json::as_str) != Some("MeshType") {
+                    if value.get("$enum").and_then(|v| v.get("type")).and_then(Json::as_str) != Some("MeshType") {
                         return Err(err("invalid MeshType"));
                     }
-                    value.pointer("/$enum/value").and_then(Json::as_i64)
+                    value.get("$enum").and_then(|v| v.get("value")).and_then(Json::as_i64)
                 } else {
                     value.as_i64()
                 };
@@ -658,6 +656,7 @@ fn apply(
         scale: target,
         pivot: pivot.json(),
         rows: BTreeMap::new(),
+        bytes: Default::default(),
     };
     let mut writes = Vec::new();
     for id in &ids {

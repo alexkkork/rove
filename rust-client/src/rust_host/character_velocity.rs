@@ -432,6 +432,17 @@ pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua
         return Ok(());
     };
     let world_key = Rc::as_ptr(ctx) as usize;
+    // This runs after every property change. With no mover in the world and
+    // none reported before, there is nothing to work out (finding the local
+    // character's root alone was a quarter of a property write).
+    if !state.borrow().contains_key(&world_key) {
+        let world = ctx.borrow();
+        if world.nodes.first_live_id_of_class("BodyVelocity").is_none()
+            && world.nodes.first_live_id_of_class("LinearVelocity").is_none()
+        {
+            return Ok(());
+        }
+    }
     let Some((player, character, root)) = local_root(ctx) else {
         state.borrow_mut().remove(&world_key);
         return Ok(());
