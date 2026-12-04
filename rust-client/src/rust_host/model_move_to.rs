@@ -163,6 +163,10 @@ fn move_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resul
         return Err(err("Model:MoveTo expects one Vector3"));
     }
     let position = vector(&args[0], "Model:MoveTo")?;
+    // Roblox (checked): MoveTo on a destroyed model does nothing.
+    if !ctx.borrow().nodes.is_live(id) && ctx.borrow().nodes.contains_key(id) {
+        return Ok(MultiValue::new());
+    }
     let ids = descendants(ctx, id)?;
     let primary = primary(ctx, id)?;
     if primary.as_ref().is_some_and(|part| !ids.contains(part)) {

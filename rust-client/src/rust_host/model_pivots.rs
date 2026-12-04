@@ -122,6 +122,21 @@ fn live(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
     }
     Ok(())
 }
+/// Roblox (checked on a server): PivotTo and WorldPivot writes on a destroyed
+/// Model or part succeed; nothing is left to move, the instance just keeps the
+/// new pivot (GetPivot reads it back). Blox Fruits pivots models it has
+/// already destroyed. Returns whether the write was handled here.
+fn store_detached_pivot(ctx: &WorldRef, id: &str, target: Frame) -> mlua::Result<bool> {
+    {
+        let world = ctx.borrow();
+        if world.nodes.is_live(id) || !world.nodes.contains_key(id) {
+            return Ok(false);
+        }
+    }
+    let key = if model(ctx, id) { "WorldPivot" } else { "CFrame" };
+    world::set_engine_property(ctx, id, key, target.json(), None)?;
+    Ok(true)
+}
 /// Reads (WorldPivot, GetPivot) work on an instance a script still holds after it was
 /// destroyed, as in Roblox, which answers with the last value; only writes need a live
 /// instance. A save script reading a model the game destroys mid-save otherwise fails.
@@ -727,6 +742,9 @@ fn pivot_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
         return Err(err("PivotTo expects a PVInstance and one CFrame"));
     }
     let target = Frame::from_cf(&cframe_arg(&args[0])?)?;
+    if store_detached_pivot(ctx, id, target)? {
+        return Ok(MultiValue::new());
+    }
     let ids = descendants(ctx, id)?;
     let primary = if model(ctx, id) {
         primary(ctx, id)?
@@ -793,6 +811,14 @@ fn legacy_move(
     if args.len() != 1 || !model(ctx, id) {
         return Err(err("model transform expects one argument"));
     }
+    // Roblox (checked): on a destroyed model MoveTo does nothing, and
+    // SetPrimaryPartCFrame fails for want of a PrimaryPart.
+    if !ctx.borrow().nodes.is_live(id) && ctx.borrow().nodes.contains_key(id) {
+        if primary_mode {
+            return Err(err("Model:SetPrimaryPartCFrame() failed because no PrimaryPart has been set, or the PrimaryPart no longer exists. Please set Model.PrimaryPart before using this."));
+        }
+        return Ok(MultiValue::new());
+    }
     let ids = descendants(ctx, id)?;
     let mut delta = Frame::identity();
     let mut exact = None;
@@ -848,8 +874,10 @@ fn set_world_pivot(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> mlua::R
     if !model(ctx, id) {
         return Ok(false);
     }
-    live(ctx, id)?;
     let value = Frame::from_cf(&cframe_arg(&value)?)?;
+    if store_detached_pivot(ctx, id, value)? {
+        return Ok(true);
+    }
     let before = world_pivot(ctx, id, None).ok();
     let record = Record {
         id: id.into(),

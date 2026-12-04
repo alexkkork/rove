@@ -1718,12 +1718,26 @@ fn blockcast(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
     let arg3 = iter.next();
 
     validate_root(ctx, root, "Blockcast")?;
+    // Roblox's argument rules and messages (checked on a server).
+    if let Value::UserData(ud) = &arg0 {
+        if let Ok(cf) = ud.borrow::<CFrameValue>() {
+            if !cf.position.iter().chain(cf.rotation.iter()).all(|v| v.is_finite()) {
+                return Err(err("Invalid CFrame. Must contain finite values."));
+            }
+        }
+    }
     let frame = finite_cframe_arg(lua, &arg0)?;
-    let size = read_vec(&arg1)?;
-    let direction = read_vec(&arg2)?;
+    let size = read_vec_any(&arg1)?;
+    if !finite3(&size) {
+        return Err(err("Invalid size. Must contain finite values."));
+    }
+    let direction = read_vec_any(&arg2)?;
+    if !finite3(&direction) || size.iter().any(|v| *v < 0.) {
+        return Ok(MultiValue::from_vec(vec![Value::Nil]));
+    }
     let length = length3(direction);
     if length > MAX_SWEEP {
-        return Err(err("Blockcast direction exceeds 1024 studs"));
+        return Err(err(format!("Attempt to shapecast with distance {length:.6}. The maximum distance is 1024.")));
     }
     let (filter, _, _) = params(ctx, arg3.as_ref(), false)?;
     if size.iter().any(|v| {
@@ -1762,24 +1776,32 @@ fn spherecast(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::
     let arg3 = iter.next();
 
     validate_root(ctx, root, "Spherecast")?;
-    let position = read_vec(&arg0)?;
-    if position.iter().any(|v| v.abs() > f32::MAX as f64) {
-        return Err(err(
-            "Spherecast position must fit finite Vector3 coordinates",
-        ));
+    // Roblox's argument rules and messages (checked on a server).
+    let position = read_vec_any(&arg0)?;
+    if !finite3(&position) || position.iter().any(|v| v.abs() > f32::MAX as f64) {
+        return Err(err("Invalid position. Must contain finite values."));
     }
     let radius = match arg1 {
         Value::Number(n) => n,
         Value::Integer(n) => n as f64,
         _ => return Err(err("radius requires a number")),
     };
-    if !radius.is_finite() || radius < 0. || radius > MAX_SIDE * 0.5 {
-        return Err(err("radius must be finite and between 0 and 256 studs"));
+    if !radius.is_finite() {
+        return Err(err("Invalid Radius. Must contain finite values."));
     }
-    let direction = read_vec(&arg2)?;
+    if radius < 0. {
+        return Err(err(format!("Invalid Radius. Must be greater than or equal to 0, got {radius:.6}.")));
+    }
+    if radius > MAX_SIDE * 0.5 {
+        return Err(err(format!("Attempt to spherecast with radius {radius:.6}. The maximum radius is 256.000000.")));
+    }
+    let direction = read_vec_any(&arg2)?;
+    if !finite3(&direction) {
+        return Ok(MultiValue::from_vec(vec![Value::Nil]));
+    }
     let length = length3(direction);
     if length > MAX_SWEEP {
-        return Err(err("Spherecast direction exceeds 1024 studs"));
+        return Err(err(format!("Attempt to shapecast with distance {length:.6}. The maximum distance is 1024.")));
     }
     let (filter, _, _) = params(ctx, arg3.as_ref(), false)?;
     let diameter = 2. * radius;

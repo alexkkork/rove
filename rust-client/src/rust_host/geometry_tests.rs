@@ -684,7 +684,8 @@ fn blockcast_sweeps_oriented_boxes_against_primitives_meshes_and_terrain() -> ml
 
             -- Argument validation
             assert(not pcall(function() workspace:Blockcast(Vector3.zero, Vector3.one, Vector3.xAxis) end))
-            assert(not pcall(function() workspace:Blockcast(CFrame.identity, Vector3.new(-1, 2, 2), Vector3.xAxis) end))
+            -- Roblox (checked): a negative size is no error, the cast just finds nothing.
+            assert(workspace:Blockcast(CFrame.identity, Vector3.new(-1, 2, 2), Vector3.xAxis) == nil)
             assert(not pcall(function() workspace:Blockcast(CFrame.identity, Vector3.new(513, 2, 2), Vector3.xAxis) end))
             assert(not pcall(function() workspace:Blockcast(CFrame.identity, Vector3.one, Vector3.new(1025, 0, 0)) end))
             assert(not pcall(function() workspace:Blockcast(CFrame.identity, Vector3.one, Vector3.xAxis, OverlapParams.new()) end))

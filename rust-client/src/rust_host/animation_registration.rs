@@ -194,7 +194,7 @@ fn register(lua: &Lua, ctx: &WorldRef, args: MultiValue, active: bool) -> mlua::
                 lua.create_string(&reference)?,
             )]));
         }
-        if store.animation_requested.len() >= 128 {
+        if store.animation_requested.len() >= 4096 {
             return Err(err("animation asset request limit exceeded"));
         }
         store.animation_requested.insert(reference.clone());

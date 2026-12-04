@@ -98,6 +98,22 @@ fn query_filter(config: &QueryConfig) -> Filter {
         group: config.group.clone(),
     }
 }
+/// The material a hit reports when the part's Material was never received:
+/// Roblox's default, Plastic (a missing value used to fail the whole raycast).
+fn plastic_material() -> Json {
+    json!({"$enum":{"type":"Material","name":"Plastic","value":256}})
+}
+/// A Vector3 argument as given, NaN and infinity included: Roblox's spatial
+/// queries answer those (usually with nil) instead of erroring.
+fn read_vec_any(v: &Value) -> mlua::Result<[f64; 3]> {
+    match v {
+        Value::Vector(v) => Ok([v.x() as f64, v.y() as f64, v.z() as f64]),
+        _ => Err(err("Vector3 expected")),
+    }
+}
+fn finite3(v: &[f64; 3]) -> bool {
+    v.iter().all(|x| x.is_finite())
+}
 fn read_vec(v: &Value) -> mlua::Result<[f64; 3]> {
     match v {
         Value::Vector(v) => {
@@ -144,9 +160,13 @@ fn point(v: &Json) -> mlua::Result<[f64; 3]> {
         x[i] = a[i]
             .as_f64()
             .ok_or_else(|| err("ray query geometry must be numeric"))?;
-        if !x[i].is_finite() || x[i] <= 0. || x[i] > f32::MAX as f64 {
-            return Err(err("ray query geometry must be finite and positive"));
+        // Roblox keeps every part dimension at 0.001 studs or more, so a zero
+        // or broken size is a sliver here too rather than failing the whole
+        // query (one such part made every raycast near it error in Brookhaven).
+        if !x[i].is_finite() || x[i] > f32::MAX as f64 {
+            x[i] = 0.001;
         }
+        x[i] = x[i].max(0.001);
     }
     Ok(x)
 }
@@ -603,7 +623,7 @@ fn ray_voxel_grid(
                 let material = match raw {
                     Some(raw) if raw.get("$enum").is_some() => raw.clone(),
                     Some(_) => json!({"$enum":{"type":"Material","value":mat.unwrap()}}),
-                    None => return Err(err("ray hit material is unavailable")),
+                    None => plastic_material(),
                 };
                 cur_limit = t;
                 ray_aabb = WorldAabb::from_ray(o, d, cur_limit);
@@ -2419,7 +2439,7 @@ fn cast_ray_in_world(
                         ]
                     };
                     let material = world::get_property_from_world(world, id, "Material")
-                        .map_err(|_| err("ray hit material is unavailable"))?;
+                        .unwrap_or_else(|_| plastic_material());
                     cur_limit = distance;
                     ray_aabb = WorldAabb::from_ray(origin, direction, cur_limit);
                     best = Some((distance, id, normal, material));
@@ -2477,9 +2497,7 @@ fn cast_ray_in_world(
                     };
                     if let Some((distance, normal, material)) = hit {
                         if better(distance, id, &best) {
-                            if material.is_null() {
-                                return Err(err("ray hit material is unavailable"));
-                            }
+                            let material = if material.is_null() { plastic_material() } else { material };
                             cur_limit = distance;
                             ray_aabb = WorldAabb::from_ray(origin, direction, cur_limit);
                             best = Some((distance, id, normal, material));
@@ -2523,7 +2541,7 @@ fn cast_ray_in_world(
                                     + frame.rotation[8] * local_normal[2],
                             ];
                             let material = world::get_property_from_world(world, id, "Material")
-                                .map_err(|_| err("ray hit material is unavailable"))?;
+                                .unwrap_or_else(|_| plastic_material());
                             cur_limit = distance;
                             ray_aabb = WorldAabb::from_ray(origin, direction, cur_limit);
                             best = Some((distance, id, normal, material));
@@ -2540,7 +2558,7 @@ fn cast_ray_in_world(
                             m.clone()
                         } else {
                             world::get_property_from_world(world, id, "Material")
-                                .map_err(|_| err("ray hit material is unavailable"))?
+                                .unwrap_or_else(|_| plastic_material())
                         };
                         cur_limit = distance;
                         ray_aabb = WorldAabb::from_ray(origin, direction, cur_limit);
@@ -2580,7 +2598,7 @@ fn cast_ray_in_world(
                             + frame.rotation[8] * local_normal[2],
                     ];
                     let material = world::get_property_from_world(world, id, "Material")
-                        .map_err(|_| err("ray hit material is unavailable"))?;
+                        .unwrap_or_else(|_| plastic_material());
                     cur_limit = distance;
                     ray_aabb = WorldAabb::from_ray(origin, direction, cur_limit);
                     best = Some((distance, id, normal, material));
@@ -2609,18 +2627,22 @@ fn raycast(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::Res
     let arg1 = iter.next().unwrap();
     let arg2 = iter.next();
 
-    let origin = read_vec(&arg0)?;
-    let mut direction = read_vec(&arg1)?;
-    let length = direction[0].hypot(direction[1]).hypot(direction[2]);
-    if length > MAX_DISTANCE {
-        return Err(err("Raycast direction exceeds 15000 studs"));
+    // Roblox (checked on a server): a NaN or infinite origin or direction
+    // gives nil, and a ray longer than 15000 studs is cut there (a hit at
+    // 13988 studs is reported, one at 15988 is not) with no error.
+    let origin = read_vec_any(&arg0)?;
+    let mut direction = read_vec_any(&arg1)?;
+    if !finite3(&origin) || !finite3(&direction) {
+        return Ok(single_return(Value::Nil));
     }
-    if length == 0. {
+    let full_length = direction[0].hypot(direction[1]).hypot(direction[2]);
+    if full_length == 0. || !full_length.is_finite() {
         return Ok(single_return(Value::Nil));
     }
     for x in &mut direction {
-        *x /= length
+        *x /= full_length
     }
+    let length = full_length.min(MAX_DISTANCE);
     let filter = if let Some(value) = arg2.as_ref().filter(|v| !matches!(v, Value::Nil)) {
         if !misc_values::query_params_belongs_to(value, ctx) {
             return Err(err("RaycastParams belongs to another world"));
@@ -3559,10 +3581,9 @@ fn overlap_query(
             Value::UserData(u) => u.borrow::<CFrameValue>()?.clone(),
             _ => return Err(err("CFrame expected")),
         };
-        let size = read_vec(&arg1)?;
-        if size.iter().any(|x| *x < 0.) {
-            return Err(err("box size must be non-negative"));
-        }
+        // Roblox (checked): a negative or NaN size is no error; the query
+        // still finds what contains the box's centre.
+        let size = read_vec_any(&arg1)?.map(|x| if x.is_finite() { x.abs() } else { 0. });
         (cf, [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5], None)
     } else {
         let center = read_vec(&arg0)?;
@@ -3571,9 +3592,8 @@ fn overlap_query(
             Value::Integer(n) => n as f64,
             _ => return Err(err("radius requires a number")),
         };
-        if !r.is_finite() || r < 0. {
-            return Err(err("radius must be finite and non-negative"));
-        }
+        // Roblox (checked): a negative or NaN radius behaves like 0.
+        let r = if r.is_finite() && r > 0. { r } else { 0. };
         (
             CFrameValue::new(center, IDENTITY_ROT),
             [0.; 3],

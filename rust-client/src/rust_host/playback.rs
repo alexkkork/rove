@@ -2587,9 +2587,12 @@ impl UserData for TrackHandle {
 }
 fn request_animation(store: &mut Store, ctx: &WorldRef, reference: &str) -> mlua::Result<()> {
     if store.animation_requested.contains(reference) { return Ok(()); }
-    if store.animation_requested.len() >= 128 { return Err(err("animation asset request limit exceeded")); }
-    if ctx.borrow().effects.get("animation_requests").and_then(Json::as_array).map_or(0, Vec::len) >= 128 {
-        return Err(err("animation request effect queue limit exceeded"));
+    // Roblox has no cap on animations loading at once (Brookhaven preloads
+    // hundreds): the bounds here only protect memory, and a request that does
+    // not fit is left for a later call rather than failing the script.
+    if store.animation_requested.len() >= 4096 { return Ok(()); }
+    if ctx.borrow().effects.get("animation_requests").and_then(Json::as_array).map_or(0, Vec::len) >= 1024 {
+        return Ok(());
     }
     store.animation_requested.insert(reference.to_owned());
     world::emit(ctx, "animation_requests", json!({"reference":reference}));
