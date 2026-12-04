@@ -189,17 +189,21 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
     closures::name_unnamed(lua, canonical)?;
     // Globals Roblox registers twice (stats / Stats, version / Version) are
     // separate functions there, each reporting its own key as its name.
-    for pair in [["stats", "Stats"], ["version", "Version"]] {
-        for key in pair {
-            if let Ok(mlua::Value::Function(f)) = globals.raw_get::<mlua::Value>(key) {
-                let one = lua.create_table()?;
-                one.raw_set(key, f)?;
-                closures::name_aliases(lua, one.clone())?;
-                globals.raw_set(key, one.raw_get::<mlua::Value>(key)?)?;
+    // The same in the table game scripts read their globals from, which has
+    // its own Stats, Version, elapsedTime and ElapsedTime.
+    for table in &tables {
+        for pair in [["stats", "Stats"], ["version", "Version"]] {
+            for key in pair {
+                if let Ok(mlua::Value::Function(f)) = table.raw_get::<mlua::Value>(key) {
+                    let one = lua.create_table()?;
+                    one.raw_set(key, f)?;
+                    closures::name_aliases(lua, one.clone())?;
+                    table.raw_set(key, one.raw_get::<mlua::Value>(key)?)?;
+                }
             }
         }
+        closures::name_unnamed(lua, table.clone())?;
     }
-    closures::name_unnamed(lua, globals.clone())?;
     // Roblox's built-in libraries are read-only ("attempt to modify a
     // readonly table"); obfuscators such as Luraph test it. _G, shared and
     // the script environment stay writable.

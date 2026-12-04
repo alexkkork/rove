@@ -17,6 +17,12 @@
 #include "lbytecode.h"
 
 #include <string.h>
+
+// Rove (ldo.cpp): a method lookup the host's __index answers, see luaD_checkCstack.
+extern thread_local const Instruction* rove_namecall_lookup_pc;
+extern thread_local const Instruction* rove_global_lookup_pc;
+bool rove_host_namecall(lua_State* L, const TValue* obj);
+
 #if defined(__SSE__) || defined(_M_X64) || defined(__x86_64__)
 #include <xmmintrin.h>
 #endif
@@ -421,7 +427,11 @@ reentry:
                     TValue g;
                     sethvalue(L, &g, h);
                     L->cachedslot = slot;
+                    if (LUAU_UNLIKELY(L->nCcalls >= LUAI_MAXCCALLS - 1))
+                        rove_global_lookup_pc = pc; // Rove: see luaD_checkCstack
                     VM_PROTECT(luaV_gettable(L, &g, kv, ra));
+                    if (LUAU_UNLIKELY(L->nCcalls >= LUAI_MAXCCALLS - 1))
+                        rove_global_lookup_pc = nullptr;
                     // save cachedslot to accelerate future lookups; patches currently executing instruction since pc-2 rolls back two pc++
                     VM_PATCH_C(pc - 2, L->cachedslot);
                     VM_NEXT();
@@ -1048,7 +1058,13 @@ reentry:
                         // Rove: like Roblox's datatypes, whose __namecall is native, a
                         // method call on any userdata leaves its name for getnamecallmethod.
                         if (ttisuserdata(rb) || ttisvector(rb))
+                        {
                             L->namecall = tsvalue(kv);
+                            // ... and finding the method costs no C-call depth
+                            // when the host's __index does it (see luaD_checkCstack).
+                            if (LUAU_UNLIKELY(L->nCcalls >= LUAI_MAXCCALLS - 1))
+                                rove_namecall_lookup_pc = rove_host_namecall(L, rb) ? pc : nullptr;
+                        }
                         // slow-path: handles non-table __index
                         setobj2s(L, ra + 1, rb);
                         VM_PROTECT(luaV_gettable(L, rb, kv, ra));

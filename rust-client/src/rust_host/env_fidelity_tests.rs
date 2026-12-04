@@ -471,3 +471,176 @@ fn debug_getupvalues_and_setupvalue_accept_live_stack_levels_and_reject_c_frames
         assert(make_one(5) == 5)
     "#);
 }
+
+// Luraph's built-in check (Steal An Egg's ReplicatedFirst scripts) walks the
+// globals it knows and spins forever when one is not a native function.
+// Checked on a Roblox server: every one is "[C]", -1, its own name, and
+// setfenv on it fails.
+#[test]
+fn every_function_global_of_a_game_script_is_native() {
+    let (lua, _ctx, sched) = setup();
+    run(&lua, &sched, r#"
+        local renv = getrenv()
+        for _, name in {"loadstring", "PluginManager", "elapsedTime", "ElapsedTime", "stats", "Stats", "version",
+            "Version", "settings", "UserSettings", "require", "wait", "Wait", "spawn", "Spawn", "delay", "Delay",
+            "tick", "time", "print", "warn", "printidentity", "newproxy", "gcinfo", "collectgarbage"} do
+            local f = renv[name]
+            assert(type(f) == "function", name)
+            local s, l, n, a, v = debug.info(f, "slna")
+            assert(s == "[C]" and l == -1 and n == name and a == 0 and v == true,
+                `{name}: {s} {l} {n} {a} {v}`)
+            local ok, e = pcall(setfenv, f, {})
+            assert(not ok and e == "'setfenv' cannot change environment of given object", name)
+        end
+        for name, value in renv do
+            if type(value) == "function" then
+                assert(debug.info(value, "s") == "[C]" and debug.info(value, "l") == -1, name)
+            end
+        end
+        for _, name in {"PluginDrag", "CellId"} do
+            local datatype = renv[name]
+            assert(table.isfrozen(datatype), name)
+            local s, l, n = debug.info(datatype.new, "sln")
+            assert(s == "[C]" and l == -1 and n == "new", name)
+            assert(not pcall(setfenv, datatype.new, {}), name)
+            assert(tostring(datatype.new()) ~= "", name)
+        end
+        setthreadidentity(2)
+        local ok, e = pcall(renv.loadstring, "return 1")
+        assert(not ok and e == "loadstring() is not available", tostring(e))
+        ok, e = pcall(renv.loadstring)
+        assert(not ok and e == "loadstring() is not available", tostring(e))
+        ok, e = pcall(renv.PluginManager)
+        assert(not ok and e == "The current thread cannot call 'PluginManager' (lacking capability Plugin)", tostring(e))
+    "#);
+}
+
+/// Like `run`, with a chunk name a game script has. `run`'s chunks are named
+/// after this Rust file, which is how the VM recognises the host's own Luau
+/// helpers (their calls cost no C-call depth at the limit).
+fn run_as_game_script(lua: &Lua, sched: &scheduler::SchedulerRef, source: &str) {
+    lua.globals().set("__done", false).unwrap();
+    let source = format!("{source}\n__done = true");
+    let f = lua.load(&source).set_name("=Workspace.LocalScript").into_function().unwrap();
+    scheduler::enqueue_with_policy(lua, f, MultiValue::new(), scheduler::TaskPolicy::default()).unwrap();
+    for _ in 0..20 {
+        let report = scheduler::step(lua, sched, Instant::now(), Duration::from_millis(50));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        if lua.globals().get::<bool>("__done").unwrap() {
+            return;
+        }
+    }
+    panic!("task did not finish");
+}
+
+// Checked on a Roblox server: a coroutine.wrap call costs one C-call level
+// and the one at the limit fails with "C stack overflow", each level adding
+// its position to the message. Luraph counts exactly this (and calls
+// game:GetService on the last levels). After getfenv(), which Luraph calls
+// first, pcall costs a level too: 198 nested wraps under a pcall call
+// through and 199 don't (199 and 200 before getfenv).
+#[test]
+fn nested_coroutine_wrap_overflows_the_c_stack_at_200() {
+    let (lua, _ctx, sched) = setup();
+    run_as_game_script(&lua, &sched, r#"
+        getfenv()
+        local function chain(n, f, ...)
+            for _ = 1, n do f = coroutine.wrap(f) end
+            return pcall(f, ...)
+        end
+        assert(chain(198, function() return 7 end))
+        local ok, e = chain(199, function() return 7 end)
+        assert(not ok and e == "C stack overflow", tostring(e))
+        ok, e = chain(260, math.abs, -1)
+        assert(not ok and e == "C stack overflow", tostring(e))
+
+        local count = 0
+        local function o()
+            count += 1
+            if count > 195 then game:GetService("RunService") end
+            coroutine.wrap(o)()
+        end
+        local ok2, message = pcall(o)
+        local positions = 0
+        for _ in string.gmatch(message, ":%d+: ") do positions += 1 end
+        assert(not ok2 and count == 200 and positions == 200, `{count} {positions}`)
+        assert(string.sub(message, -18) == ": C stack overflow")
+    "#);
+}
+
+// Checked on a Roblox server (after getfenv(), 198 nested coroutine.wrap
+// calls under a pcall put a function at the C-call limit): built-ins are leaf
+// native functions and still run there, while a metamethod the script calls
+// itself overflows one level before the limit and, by Luau's exact
+// comparison, not at it.
+#[test]
+fn host_functions_cost_no_c_call_depth_at_the_limit() {
+    let (lua, _ctx, sched) = setup();
+    run_as_game_script(&lua, &sched, r#"
+        getfenv()
+        local function at(n, f)
+            for _ = 1, n do f = coroutine.wrap(f) end
+            return pcall(f)
+        end
+        local folder, gui, frame = Instance.new("Folder"), Instance.new("ScreenGui"), Instance.new("Frame")
+        local path = Instance.new("Path2D")
+        local v = Vector3.new(1, 2, 3)
+        local free = {
+            GetService = function() return game:GetService("RunService") ~= nil end,
+            InstanceNew = function() return Instance.new("Folder") ~= nil end,
+            IsA = function() return folder:IsA("Folder") end,
+            GetFullName = function() return folder:GetFullName() ~= nil end,
+            GetChildren = function() return #gui:GetChildren() == 0 end,
+            FindFirstChild = function() return gui:FindFirstChild("zz") == nil end,
+            Clone = function() return folder:Clone() ~= nil end,
+            Destroy = function() Instance.new("Folder"):Destroy() return true end,
+            GetControlPoints = function() return #path:GetControlPoints() == 0 end,
+            Dot = function() return v:Dot(v) == 14 end,
+            Vector3New = function() return Vector3.new(1, 2, 3).X == 1 end,
+            TaskSpawn = function() local ran = false task.spawn(function() ran = true end) return ran end,
+            TaskDefer = function() task.defer(function() end) return true end,
+            TaskWait = function() task.wait() return true end,
+            Typeof = function() return typeof(folder) == "Instance" end,
+            UndefinedGlobal = function() return undefined_global_zz == nil end,
+        }
+        for name, f in free do
+            for _, n in {150, 195, 196, 197, 198} do
+                local ok, result = at(n, f)
+                assert(ok and (result == true or name == "TaskWait"), `{name} at {n}: {result}`)
+            end
+        end
+        path:SetControlPoints({Path2DControlPoint.new(UDim2.new(0, 1, 0, 2)), Path2DControlPoint.new(UDim2.new(0, 5, 0, 9))})
+        for _, n in {196, 197, 198} do
+            local ok, e = at(n, function() return path:GetLength() end)
+            assert(not ok and e == "Attempting to use Path2D with invalid parent", `{n}: {e}`)
+        end
+
+        local proxy = setmetatable({}, {__index = function() return 1 end, __newindex = function() end})
+        local signal, item = folder.Changed, Enum.KeyCode.A
+        local counted = {
+            function() return folder.Name end,
+            function() folder.Name = "x" return 1 end,
+            function() frame.Parent = gui return 1 end,
+            function() return proxy.x end,
+            function() proxy.x = 1 return 1 end,
+            function() return (string.gsub("a", "a", function() return "b" end)) end,
+            function() return signal:Connect(function() end) end,
+            function() return item:IsA("KeyCode") end,
+        }
+        for index, f in counted do
+            assert(at(196, f), index)
+            local ok, e = at(197, f)
+            assert(not ok and string.find(e, "C stack overflow", 1, true), `{index}: {e}`)
+            assert(at(198, f), index)
+        end
+
+        -- An executor C closure under 198 nested wraps (Myriad's overflow case).
+        local c = newcclosure(function(...) task.wait() return select('#', ...), ... end, "MYR1AD")
+        for _ = 1, 198 do c = coroutine.wrap(c) end
+        assert(coroutine.resume(coroutine.create(c)))
+    "#);
+    // Let the waits started above finish.
+    for _ in 0..5 {
+        scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
+    }
+}

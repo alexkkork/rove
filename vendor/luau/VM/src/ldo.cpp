@@ -29,7 +29,8 @@ LUAU_FASTFLAGVARIABLE(LuauIsYieldableSimplify)
 #define MAX_STACK_SIZE (int(1024 / sizeof(TValue)) * 1024 * 1024)
 
 /*
-** {======================================================
+** {===============================================}
+
 ** Error-recovery functions
 ** =======================================================
 */
@@ -275,15 +276,29 @@ void rove_ci_slack_check(lua_State* L)
 // script's behalf don't cost the script extra call-stack depth.
 extern "C" void rove_mark_host_frame(lua_State* L)
 {
-    // Only near the call-stack limit does the mark matter; leaving ordinary
-    // frames untouched keeps everyday execution exactly as before.
-    if (L->ci != L->base_ci && cast_int(L->ci - L->base_ci) > LUAI_MAXCALLS - 64)
+    // Only near the call-stack limit (or the C-call limit, see
+    // luaD_checkCstack) does the mark matter; leaving ordinary frames
+    // untouched keeps everyday execution exactly as before.
+    if (L->ci != L->base_ci && (cast_int(L->ci - L->base_ci) > LUAI_MAXCALLS - 64 || L->nCcalls >= LUAI_MAXCCALLS - 16))
         L->ci->flags |= ROVE_CALLINFO_HOST;
 }
 
+// The frames mlua's protected helper calls run in (the C function lua_pcall
+// is about to call): thread and frame index, innermost last.
+static const int ROVE_HOST_PROTECTED_MAX = 32;
+static thread_local struct
+{
+    lua_State* L;
+    int frame;
+} rove_host_protected[ROVE_HOST_PROTECTED_MAX];
+
 extern "C" void rove_host_call_enter(lua_State* L)
 {
-    (void)L;
+    if (rove_host_call_depth >= 0 && rove_host_call_depth < ROVE_HOST_PROTECTED_MAX)
+    {
+        rove_host_protected[rove_host_call_depth].L = L;
+        rove_host_protected[rove_host_call_depth].frame = cast_int(L->ci - L->base_ci) + 1;
+    }
     rove_host_call_depth++;
 }
 
@@ -356,6 +371,90 @@ extern "C" int rove_keep_host_thread(lua_State* L, lua_State* thread)
 extern "C" lua_State* rove_host_thread(lua_State* L)
 {
     return L->global->roveHostThread;
+=======
+// Rove: Roblox's built-ins are leaf native functions: calling one costs a
+// script no C-call depth, so it works at the very edge of LUAI_MAXCCALLS
+// (checked on a server: 199 nested coroutine.wrap calls deep, GetService,
+// Instance.new, obj:Method(), task.spawn ... still run; Luraph calls
+// GetService there on purpose). Rove's host functions nest calls of their own
+// (mlua's protected helpers, its Luau __index helpers, a method looked up
+// through __index where Roblox has a native __namecall). Those calls don't
+// raise "C stack overflow" at the limit; the hard limit above it still ends
+// runaway recursion. Calls a script makes itself (metamethods, pcall,
+// string.gsub callbacks ...) are counted as before.
+thread_local const Instruction* rove_namecall_lookup_pc = nullptr; // set by LOP_NAMECALL (lvmexecute.cpp)
+// A global variable read (GETGLOBAL, the first step of GETIMPORT) in progress,
+// and the function luaD_call is about to call: on Roblox a script's globals
+// are plain table entries, where Rove's environments answer some names from a
+// native __index (a script's own __index function is Luau and still counts).
+thread_local const Instruction* rove_global_lookup_pc = nullptr;
+static thread_local const TValue* rove_cstack_callee = nullptr;
+
+static bool rove_host_chunk(TString* source)
+{
+    if (!source)
+        return false;
+    const char* s = getstr(source);
+    if (strncmp(s, "=__mlua_", 8) == 0 || strncmp(s, "=rove-", 6) == 0 || strcmp(s, "=[C]") == 0 || strcmp(s, "=Signal") == 0 ||
+        strcmp(s, "=local-host-io") == 0)
+        return true;
+    // Luau the host loads without a name is called after its Rust source line.
+    return s[0] == '@' && strstr(s, ".rs:") != nullptr;
+}
+
+// Whether obj:Method() on this value finds its method for free: the host's
+// __index (a C function or one of its Luau helpers) stands in for the native
+// __namecall Roblox gives Instances and the math datatypes. Signals,
+// connections and enums have none there either (checked on a server:
+// signal:Connect(f) and Enum.KeyCode:GetEnumItems() cost a C-call level).
+bool rove_host_namecall(lua_State* L, const TValue* obj)
+{
+    const TValue* tm = luaT_gettmbyobj(L, obj, TM_INDEX);
+    if (!ttisfunction(tm))
+        return false;
+    Closure* cl = clvalue(tm);
+    if (!cl->isC && !rove_host_chunk(cl->l.p->source))
+        return false;
+    if (!ttisuserdata(obj))
+        return true;
+    const char* type = luaT_objtypename(L, obj);
+    static const char* const counted[] = {"RBXScriptSignal", "RBXScriptConnection", "EnumItem", "Enum", "Enums"};
+    for (const char* name : counted)
+        if (strcmp(type, name) == 0)
+            return false;
+    return true;
+}
+
+static bool rove_cstack_host(lua_State* L)
+{
+    const TValue* callee = rove_cstack_callee;
+    rove_cstack_callee = nullptr;
+    CallInfo* ci = L->ci;
+    if (!ttisfunction(ci->func))
+        return false;
+    Closure* cl = clvalue(ci->func);
+    if (!cl->isC)
+    {
+        if (rove_host_chunk(cl->l.p->source))
+            return true;
+        if (rove_namecall_lookup_pc != nullptr && ci->savedpc == rove_namecall_lookup_pc)
+            return true;
+        return rove_global_lookup_pc != nullptr && ci->savedpc == rove_global_lookup_pc && callee && ttisfunction(callee) &&
+               clvalue(callee)->isC;
+    }
+    if (ci->flags & ROVE_CALLINFO_HOST)
+        return true;
+    // A library function (pcall, error ...) one of the host's Luau helpers called.
+    if (ci > L->base_ci && ttisfunction((ci - 1)->func) && !clvalue((ci - 1)->func)->isC &&
+        rove_host_chunk(clvalue((ci - 1)->func)->l.p->source))
+        return true;
+    const int depth = rove_host_call_depth;
+    if (depth > 0 && depth <= ROVE_HOST_PROTECTED_MAX)
+    {
+        const auto& top = rove_host_protected[depth - 1];
+        return top.L == L && top.frame == cast_int(ci - L->base_ci);
+    }
+    return false;
 }
 
 CallInfo* luaD_growCI(lua_State* L)
@@ -385,7 +484,10 @@ void luaD_checkCstack(lua_State* L)
     const int hardlimit = LUAI_MAXCCALLS + (LUAI_MAXCCALLS >> 3);
 
     if (L->nCcalls == LUAI_MAXCCALLS)
-        luaG_runerror(L, "C stack overflow");
+    {
+        if (!rove_cstack_host(L))
+            luaG_runerror(L, "C stack overflow");
+    }
     else if (L->nCcalls >= hardlimit)
         luaD_throw(L, LUA_ERRERR); // error while handling stack error
 }
@@ -428,7 +530,10 @@ static void performcall(lua_State* L, StkId func, int nresults, bool preparereen
 bool luaD_performcally(lua_State* L, StkId func, int nresults)
 {
     if (++L->nCcalls >= LUAI_MAXCCALLS)
+    {
+        rove_cstack_callee = func;
         luaD_checkCstack(L);
+    }
 
     L->baseCcalls++; // Allow yielding across this C call
 
@@ -473,7 +578,10 @@ bool luaD_performcally(lua_State* L, StkId func, int nresults)
 void luaD_callint(lua_State* L, StkId func, int nresults, bool preparereentry)
 {
     if (++L->nCcalls >= LUAI_MAXCCALLS)
+    {
+        rove_cstack_callee = func;
         luaD_checkCstack(L);
+    }
 
     // when called from a yieldable C function, maintain yieldable invariant (baseCcalls <= nCcalls)
     bool fromyieldableccall = false;
@@ -528,7 +636,10 @@ void luaD_call(lua_State* L, StkId func, int nresults)
 void luaD_callny(lua_State* L, StkId func, int nresults)
 {
     if (++L->nCcalls >= LUAI_MAXCCALLS)
+    {
+        rove_cstack_callee = func;
         luaD_checkCstack(L);
+    }
 
     LUAU_ASSERT(L->nCcalls > L->baseCcalls);
 
