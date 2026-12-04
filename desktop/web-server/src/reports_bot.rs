@@ -13,6 +13,8 @@
 //! - `/tickets`: their tickets, each with its status and messages, a button
 //!   to add a message and a menu to change the urgency;
 //! - a direct message when Rove answers or the status changes;
+//! - `/run`: Luau run in a fresh sandbox client (no Roblox connection), the
+//!   output shown in Discord;
 //! - `/status` and `/rove`.
 //!
 //! What the owner gets: new reports and new messages posted to a channel of
@@ -100,6 +102,10 @@ pub fn commands(everywhere: bool) -> Value {
             ]},
         ]},
         {"name": "tickets", "description": "Your reports: where each one stands, and Rove's replies."},
+        {"name": "run", "description": "Run Luau in a fresh Rove sandbox and see what it prints.", "options": [
+            {"type": 3, "name": "code", "description": "The code. Leave this out to get a bigger box to type in.", "max_length": 3000},
+            {"type": 5, "name": "share", "description": "Show the result to everyone here. Only you see it otherwise."},
+        ]},
         {"name": "status", "description": "Is Rove up, and how busy is it right now?"},
         {"name": "rove", "description": "What Rove is and where everything lives."},
     ]);
@@ -117,6 +123,104 @@ pub enum Outcome {
     Reply(Value),
     /// `/status`: the caller knows the numbers; see `status_reply`.
     Status,
+    /// `/run`: the caller runs the code and reports with `run_finish`.
+    Run(Run),
+}
+
+/// Code to run in a sandbox for someone on Discord.
+pub struct Run {
+    pub code: String,
+    /// Everyone in the channel sees the result, not only the caller.
+    pub share: bool,
+    /// The result replaces the message the "edit and run again" button is on.
+    pub update: bool,
+    /// Where the result goes: the application and this call's own token.
+    pub app_id: String,
+    pub token: String,
+}
+
+impl Run {
+    /// What Discord is told at once: the answer is coming.
+    pub fn ack(&self) -> Value {
+        if self.update {
+            json!({"type": 6})
+        } else {
+            json!({"type": 5, "data": {"flags": if self.share { 0 } else { EPHEMERAL }}})
+        }
+    }
+}
+
+/// When the sandboxes are all taken.
+pub fn busy_reply() -> Value {
+    note("Rove's server is busy right now. Try again in a minute.")
+}
+
+fn code_form(share: bool, code: &str) -> Value {
+    let mut input = json!({"type": 4, "custom_id": "code", "style": 2, "label": "Luau", "required": true, "min_length": 1, "max_length": 3500,
+        "placeholder": "print(\"hello from Rove\")"});
+    if !code.is_empty() {
+        input["value"] = json!(code);
+    }
+    modal(format!("run:new:{}", share as u8), "Run Luau in a sandbox", vec![input])
+}
+
+/// The result of a run, as a message. `lines` are `(level, text)`.
+pub fn run_card(run: &Run, lines: &[(String, String)], failed: Option<&str>, took: Duration) -> Value {
+    let mut out = String::new();
+    let mut shown = 0;
+    let mut bad = failed.is_some();
+    for (level, text) in lines {
+        let text = text.replace("```", "'''");
+        let line = match level.as_str() {
+            "error" => {
+                bad = true;
+                // The first line says what went wrong; the traceback is noise here.
+                format!("error: {}", text.lines().next().unwrap_or("").trim_start_matches("runtime error: ").replace("persistent-source:", "line "))
+            }
+            "warn" => format!("warn: {text}"),
+            "result" => format!("= {text}"),
+            "notice" => format!("({text})"),
+            _ => text,
+        };
+        if out.chars().count() + line.chars().count() > 3300 || shown >= 60 {
+            break;
+        }
+        out.push_str(&line);
+        out.push('\n');
+        shown += 1;
+    }
+    if shown < lines.len() {
+        out.push_str(&format!("… {} more line{}\n", lines.len() - shown, if lines.len() - shown == 1 { "" } else { "s" }));
+    }
+    let description = match (failed, out.is_empty()) {
+        (Some(why), _) => why.to_owned(),
+        (None, true) => "It ran and printed nothing in the first few seconds.".to_owned(),
+        (None, false) => format!("```\n{}```", out),
+    };
+    let whole = run.code.chars().count() <= 950 && !run.code.contains("```");
+    let mut buttons = vec![];
+    if whole {
+        buttons.push(button("Edit and run again", format!("run:edit:{}", run.share as u8), 2));
+    }
+    buttons.push(link("Docs", "https://docs.rove.wtf".to_owned()));
+    json!({
+        "content": "",
+        "embeds": [{
+            "title": if bad { "Ran with an error" } else { "Ran in a Rove sandbox" },
+            "description": description,
+            "color": if bad { RED } else { GREEN },
+            "fields": [{"name": "Code", "value": format!("```lua\n{}\n```", clip(&run.code, 950).replace("```", "'''"))}],
+            "footer": {"text": format!("{:.1} s · a fresh sandbox on Rove's own Luau, no Roblox connection", took.as_secs_f32())},
+        }],
+        "components": [{"type": 1, "components": buttons}],
+        "allowed_mentions": {"parse": []},
+    })
+}
+
+/// Puts a run's result where its "the answer is coming" was.
+pub async fn run_finish(run: &Run, message: &Value) {
+    let url = format!("{}/api/v10/webhooks/{}/{}/messages/@original", discord_base(), run.app_id, run.token);
+    let _ = reqwest::Client::new().patch(url).header("user-agent", "DiscordBot (https://rove.wtf, 1)").json(message).timeout(Duration::from_secs(15)).send().await;
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -346,6 +450,7 @@ fn about_reply() -> Value {
             "fields": [
                 {"name": "/report", "value": "Tell Rove what broke. It becomes a ticket, and you get a message here when Rove answers."},
                 {"name": "/tickets", "value": "Your reports: where each one stands, Rove's replies, and a button to add more."},
+                {"name": "/run", "value": "Run Luau in a fresh Rove sandbox and see what it prints."},
                 {"name": "/status", "value": "Whether Rove is up and how busy it is."},
             ],
         }],
@@ -412,12 +517,55 @@ impl Reports {
             return Some(Outcome::Reply(json!({"type": 1})));
         }
         let Some(user) = caller(&i) else { return Some(Outcome::Reply(note("That only works for people."))) };
+        let custom = i["data"]["custom_id"].as_str().unwrap_or("");
         Some(match i["type"].as_u64() {
+            Some(2) if i["data"]["name"] == "run" => {
+                let option = |name: &str| i["data"]["options"].as_array().into_iter().flatten().find(|o| o["name"] == name).map(|o| &o["value"]);
+                let share = option("share").and_then(Value::as_bool).unwrap_or(false);
+                match option("code").and_then(Value::as_str).map(str::trim).filter(|code| !code.is_empty()) {
+                    Some(code) => self.run(&i, &user, code, share, false),
+                    None => Outcome::Reply(code_form(share, "")),
+                }
+            }
             Some(2) => self.command(&i, &user),
+            // "Edit and run again": the form again, with the code the message shows.
+            Some(3) if custom.starts_with("run:edit:") => {
+                let shown = i["message"]["embeds"][0]["fields"][0]["value"].as_str().unwrap_or("");
+                let code = shown.strip_prefix("```lua\n").and_then(|c| c.strip_suffix("\n```")).unwrap_or("");
+                Outcome::Reply(code_form(custom.ends_with('1'), code))
+            }
             Some(3) => Outcome::Reply(self.component(&s, &i, &user)),
+            Some(5) if custom.starts_with("run:new:") => {
+                let mut fields = HashMap::new();
+                inputs(&i["data"]["components"], &mut fields);
+                let code = fields.get("code").map(|c| c.trim().to_owned()).unwrap_or_default();
+                if code.is_empty() {
+                    Outcome::Reply(note("There was no code to run."))
+                } else {
+                    self.run(&i, &user, &code, custom.ends_with('1'), i["message"].is_object())
+                }
+            }
             Some(5) => Outcome::Reply(self.form(&s, &i, &user)),
             _ => Outcome::Reply(note("Rove doesn't know that one yet.")),
         })
+    }
+
+    /// A run someone asked for, if they have runs left: 8 per account per
+    /// 10 minutes.
+    fn run(&self, i: &Value, user: &DiscordUser, code: &str, share: bool, update: bool) -> Outcome {
+        let token_ok = |t: &&str| !t.is_empty() && t.len() <= 400 && t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+        let (Some(app_id), Some(token)) = (i["application_id"].as_str().filter(|id| snowflake(id)), i["token"].as_str().filter(token_ok)) else {
+            return Outcome::Reply(note("Discord didn't say where to send the result. Try again."));
+        };
+        if code.len() > 16_000 {
+            return Outcome::Reply(note("That's too much code for one run."));
+        }
+        let address = address_of(&user.id);
+        if recent(&self.runs, address, Duration::from_secs(600)) >= 8 {
+            return Outcome::Reply(note("That's a lot of runs. Try again in a few minutes, or use the sandbox on play.rove.wtf."));
+        }
+        note_use(&self.runs, address);
+        Outcome::Run(Run { code: code.to_owned(), share, update, app_id: app_id.to_owned(), token: token.to_owned() })
     }
 
     fn command(&self, i: &Value, user: &DiscordUser) -> Outcome {
