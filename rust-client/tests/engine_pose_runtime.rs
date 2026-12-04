@@ -270,3 +270,402 @@ fn multi_part_feedback_keeps_reads_current_and_refreshes_attachment_observations
         json!([1., 1.])
     );
 }
+
+#[test]
+fn mid_respawn_humanoid_removal_and_foreign_root_keep_vm_session_alive() {
+    let mut vm = Runtime::new(
+        json!({
+            "version": 1, "sequence": 0, "local_player": "player",
+            "services": {"Workspace": "ws", "Players": "players"},
+            "nodes": [
+                {"id": "game", "class_name": "DataModel", "name": "game"},
+                {"id": "ws", "class_name": "Workspace", "name": "Workspace", "parent": "game"},
+                {"id": "players", "class_name": "Players", "name": "Players", "parent": "game"},
+                {"id": "player", "class_name": "Player", "name": "LocalPlayer", "parent": "players",
+                 "properties": {"Character": {"$ref": "char"}}},
+                {"id": "char", "class_name": "Model", "name": "Character", "parent": "ws"},
+                {"id": "hum", "class_name": "Humanoid", "name": "Humanoid", "parent": "char",
+                 "properties": {"WalkSpeed": 16.0}},
+                {"id": "root", "class_name": "Part", "name": "HumanoidRootPart", "parent": "char",
+                 "properties": {"CFrame": frame(0, false)}},
+                {"id": "foreign", "class_name": "Part", "name": "ForeignRoot", "parent": "ws",
+                 "properties": {"CFrame": frame(0, false)}}
+            ]
+        }),
+        32,
+    )
+    .unwrap();
+
+    let feedback_payload = |hum: &str, root: &str| {
+        json!({
+            "humanoid_id": hum,
+            "running_speed": 12.0,
+            "state": {"name": "Running", "value": 8},
+            "motion": {"root_id": root, "linear_velocity": [4.0, 0.0, 0.0]}
+        })
+    };
+
+    let foreign = call(
+        &mut vm,
+        json!({
+            "op": "physics_feedback",
+            "feedback": feedback_payload("hum", "foreign"),
+            "engine_poses": {
+                "character_id": "char",
+                "root_id": "foreign",
+                "frames": [{"id": "foreign", "cframe": frame(5, false)}]
+            }
+        }),
+    );
+    assert_eq!(foreign["engine_pose_result"]["status"], "foreign_root");
+
+    // Establish an active predicted hold at x=4 while Humanoid is still live.
+    let active = call(
+        &mut vm,
+        json!({
+            "op": "physics_feedback",
+            "hold_pose": true,
+            "feedback": feedback_payload("hum", "root"),
+            "engine_poses": {
+                "character_id": "char",
+                "root_id": "root",
+                "frames": [{"id": "root", "cframe": frame(4, false)}]
+            }
+        }),
+    );
+    assert_eq!(active["engine_pose_result"]["status"], "applied");
+    assert_eq!(
+        run(&mut vm, "return workspace.Character.HumanoidRootPart.Position.X"),
+        json!([4.0])
+    );
+
+    call(
+        &mut vm,
+        json!({
+            "op": "update", "timeout_ms": 100,
+            "delta": {
+                "version": 1, "delta": true, "sequence": 1,
+                "actions": [{"kind": "remove", "sequence": 1, "id": "hum"}]
+            }
+        }),
+    );
+    let mid_respawn = call(
+        &mut vm,
+        json!({
+            "op": "physics_feedback",
+            "hold_pose": true,
+            "feedback": feedback_payload("hum", "root"),
+            "engine_poses": {
+                "character_id": "char",
+                "root_id": "root",
+                "frames": [{"id": "root", "cframe": frame(10, false)}]
+            }
+        }),
+    );
+    assert_eq!(mid_respawn["ok"], true);
+    assert_eq!(mid_respawn["engine_pose_result"]["status"], "stale_character");
+    assert_eq!(mid_respawn["engine_pose_result"]["frames_applied"], 0);
+    assert_eq!(mid_respawn["feedback_status"], "stale_character");
+    // Partial root.CFrame mutation was skipped (stays at 4.0, not 10.0) and __PredictedPose was cleared,
+    // so a subsequent received CFrame update for root is NOT blocked.
+    assert_eq!(
+        run(&mut vm, "return workspace.Character.HumanoidRootPart.Position.X"),
+        json!([4.0])
+    );
+    call(
+        &mut vm,
+        json!({
+            "op": "update", "timeout_ms": 100,
+            "delta": {
+                "version": 1, "delta": true, "sequence": 2,
+                "actions": [{
+                    "kind": "set", "sequence": 2, "id": "root",
+                    "fields": {"CFrame": frame(123, false)}
+                }]
+            }
+        }),
+    );
+    assert_eq!(
+        run(&mut vm, "return workspace.Character.HumanoidRootPart.Position.X"),
+        json!([123.0])
+    );
+
+    call(
+        &mut vm,
+        json!({
+            "op": "update", "timeout_ms": 100,
+            "delta": {
+                "version": 1, "delta": true, "sequence": 6,
+                "actions": [
+                    {"kind": "create", "sequence": 3, "id": "char2",
+                     "node": {"id": "char2", "class_name": "Model", "name": "Character2", "parent": "ws"}},
+                    {"kind": "create", "sequence": 4, "id": "hum2",
+                     "node": {"id": "hum2", "class_name": "Humanoid", "name": "Humanoid", "parent": "char2",
+                              "properties": {"WalkSpeed": 16.0}}},
+                    {"kind": "create", "sequence": 5, "id": "root2",
+                     "node": {"id": "root2", "class_name": "Part", "name": "HumanoidRootPart", "parent": "char2",
+                              "properties": {"CFrame": frame(0, false)}}},
+                    {"kind": "set", "sequence": 6, "id": "player",
+                     "fields": {"Character": {"$ref": "char2"}}}
+                ]
+            }
+        }),
+    );
+    let after_respawn = call(
+        &mut vm,
+        json!({
+            "op": "physics_feedback",
+            "feedback": feedback_payload("hum2", "root2"),
+            "engine_poses": {
+                "character_id": "char2",
+                "root_id": "root2",
+                "frames": [{"id": "root2", "cframe": frame(25, false)}]
+            }
+        }),
+    );
+    assert_eq!(after_respawn["engine_pose_result"]["status"], "applied");
+    assert_eq!(
+        run(&mut vm, "return workspace.Character2.HumanoidRootPart.Position.X"),
+        json!([25.0])
+    );
+
+    call(
+        &mut vm,
+        json!({
+            "op": "update", "timeout_ms": 100,
+            "delta": {
+                "version": 1, "delta": true, "sequence": 7,
+                "actions": [{"kind": "remove", "sequence": 7, "id": "char2"}]
+            }
+        }),
+    );
+    let destroyed_char = call(
+        &mut vm,
+        json!({
+            "op": "physics_feedback",
+            "feedback": feedback_payload("hum2", "root2"),
+            "engine_poses": {
+                "character_id": "char2",
+                "root_id": "root2",
+                "frames": [{"id": "root2", "cframe": frame(30, false)}]
+            }
+        }),
+    );
+    assert_eq!(destroyed_char["ok"], true);
+    assert_eq!(destroyed_char["engine_pose_result"]["status"], "stale_character");
+}
+
+#[test]
+fn character_swap_and_foreign_root_release_predicted_pose_unless_owned_by_new_character() {
+    let mut vm = Runtime::new(
+        json!({
+            "version": 1, "sequence": 0, "local_player": "player",
+            "services": {"Workspace": "ws", "Players": "players"},
+            "nodes": [
+                {"id": "game", "class_name": "DataModel", "name": "game"},
+                {"id": "ws", "class_name": "Workspace", "name": "Workspace", "parent": "game"},
+                {"id": "players", "class_name": "Players", "name": "Players", "parent": "game"},
+                {"id": "player", "class_name": "Player", "name": "LocalPlayer", "parent": "players",
+                 "properties": {"Character": {"$ref": "char1"}}},
+                {"id": "char1", "class_name": "Model", "name": "Char1", "parent": "ws"},
+                {"id": "hum1", "class_name": "Humanoid", "name": "Humanoid", "parent": "char1",
+                 "properties": {"WalkSpeed": 16.0}},
+                {"id": "root1", "class_name": "Part", "name": "HumanoidRootPart", "parent": "char1",
+                 "properties": {"CFrame": frame(0, false)}},
+                {"id": "char2", "class_name": "Model", "name": "Char2", "parent": "ws"},
+                {"id": "hum2", "class_name": "Humanoid", "name": "Humanoid", "parent": "char2",
+                 "properties": {"WalkSpeed": 16.0}},
+                {"id": "root2", "class_name": "Part", "name": "HumanoidRootPart", "parent": "char2",
+                 "properties": {"CFrame": frame(0, false)}},
+                {"id": "char3", "class_name": "Model", "name": "Char3", "parent": "ws"}
+            ]
+        }),
+        32,
+    )
+    .unwrap();
+
+    let feedback_payload = |hum: &str, root: &str| {
+        json!({
+            "humanoid_id": hum,
+            "running_speed": 12.0,
+            "state": {"name": "Running", "value": 8},
+            "motion": {"root_id": root, "linear_velocity": [4.0, 0.0, 0.0]}
+        })
+    };
+
+    // 1. Hold predicted pose on char1/root1 at x=4, then swap Player.Character -> char2
+    //    while char1/root1 remain live. A stale batch for char1/root1 must release
+    //    __PredictedPose on root1 so subsequent received CFrame updates reach root1.
+    let active1 = call(
+        &mut vm,
+        json!({
+            "op": "physics_feedback",
+            "hold_pose": true,
+            "feedback": feedback_payload("hum1", "root1"),
+            "engine_poses": {
+                "character_id": "char1",
+                "root_id": "root1",
+                "frames": [{"id": "root1", "cframe": frame(4, false)}]
+            }
+        }),
+    );
+    assert_eq!(active1["engine_pose_result"]["status"], "applied");
+
+    call(
+        &mut vm,
+        json!({
+            "op": "update", "timeout_ms": 100,
+            "delta": {
+                "version": 1, "delta": true, "sequence": 1,
+                "actions": [{"kind": "set", "sequence": 1, "id": "player", "fields": {"Character": {"$ref": "char2"}}}]
+            }
+        }),
+    );
+    let stale_after_swap = call(
+        &mut vm,
+        json!({
+            "op": "physics_feedback",
+            "hold_pose": true,
+            "feedback": feedback_payload("hum1", "root1"),
+            "engine_poses": {
+                "character_id": "char1",
+                "root_id": "root1",
+                "frames": [{"id": "root1", "cframe": frame(10, false)}]
+            }
+        }),
+    );
+    assert_eq!(stale_after_swap["engine_pose_result"]["status"], "stale_character");
+    assert_eq!(
+        run(&mut vm, "return workspace.Char1.HumanoidRootPart.Position.X"),
+        json!([4.0])
+    );
+    call(
+        &mut vm,
+        json!({
+            "op": "update", "timeout_ms": 100,
+            "delta": {
+                "version": 1, "delta": true, "sequence": 2,
+                "actions": [{"kind": "set", "sequence": 2, "id": "root1", "fields": {"CFrame": frame(88, false)}}]
+            }
+        }),
+    );
+    assert_eq!(
+        run(&mut vm, "return workspace.Char1.HumanoidRootPart.Position.X"),
+        json!([88.0])
+    );
+
+    // 2. Hold predicted pose on char2/root2 at x=25, then reparent root2 into Workspace
+    //    (foreign_root). Subsequent feedback for char2/root2 returns foreign_root and
+    //    releases __PredictedPose so server CFrame updates reach root2 again.
+    let active2 = call(
+        &mut vm,
+        json!({
+            "op": "physics_feedback",
+            "hold_pose": true,
+            "feedback": feedback_payload("hum2", "root2"),
+            "engine_poses": {
+                "character_id": "char2",
+                "root_id": "root2",
+                "frames": [{"id": "root2", "cframe": frame(25, false)}]
+            }
+        }),
+    );
+    assert_eq!(active2["engine_pose_result"]["status"], "applied");
+    call(
+        &mut vm,
+        json!({
+            "op": "update", "timeout_ms": 100,
+            "delta": {
+                "version": 1, "delta": true, "sequence": 3,
+                "actions": [{"kind": "set", "sequence": 3, "id": "root2", "fields": {"Parent": {"$ref": "ws"}}}]
+            }
+        }),
+    );
+    let foreign = call(
+        &mut vm,
+        json!({
+            "op": "physics_feedback",
+            "hold_pose": true,
+            "feedback": feedback_payload("hum2", "root2"),
+            "engine_poses": {
+                "character_id": "char2",
+                "root_id": "root2",
+                "frames": [{"id": "root2", "cframe": frame(30, false)}]
+            }
+        }),
+    );
+    assert_eq!(foreign["engine_pose_result"]["status"], "foreign_root");
+    assert_eq!(run(&mut vm, "return workspace.HumanoidRootPart.Position.X"), json!([25.0]));
+    call(
+        &mut vm,
+        json!({
+            "op": "update", "timeout_ms": 100,
+            "delta": {
+                "version": 1, "delta": true, "sequence": 4,
+                "actions": [{"kind": "set", "sequence": 4, "id": "root2", "fields": {"CFrame": frame(99, false)}}]
+            }
+        }),
+    );
+    assert_eq!(run(&mut vm, "return workspace.HumanoidRootPart.Position.X"), json!([99.0]));
+
+    // 3. Guard: if LocalPlayer.Character swapped to char3 and char3 now owns root2 with an
+    //    active hold, a stale batch referencing (char2, root2) must NOT clear char3's hold.
+    call(
+        &mut vm,
+        json!({
+            "op": "update", "timeout_ms": 100,
+            "delta": {
+                "version": 1, "delta": true, "sequence": 7,
+                "actions": [
+                    {"kind": "create", "sequence": 5, "id": "hum3",
+                     "node": {"id": "hum3", "class_name": "Humanoid", "name": "Humanoid", "parent": "char3",
+                              "properties": {"WalkSpeed": 16.0}}},
+                    {"kind": "set", "sequence": 6, "id": "root2", "fields": {"Parent": {"$ref": "char3"}}},
+                    {"kind": "set", "sequence": 7, "id": "player", "fields": {"Character": {"$ref": "char3"}}}
+                ]
+            }
+        }),
+    );
+    let active3 = call(
+        &mut vm,
+        json!({
+            "op": "physics_feedback",
+            "hold_pose": true,
+            "feedback": feedback_payload("hum3", "root2"),
+            "engine_poses": {
+                "character_id": "char3",
+                "root_id": "root2",
+                "frames": [{"id": "root2", "cframe": frame(50, false)}]
+            }
+        }),
+    );
+    assert_eq!(active3["engine_pose_result"]["status"], "applied");
+    let stale_for_char2 = call(
+        &mut vm,
+        json!({
+            "op": "physics_feedback",
+            "hold_pose": true,
+            "feedback": feedback_payload("hum2", "root2"),
+            "engine_poses": {
+                "character_id": "char2",
+                "root_id": "root2",
+                "frames": [{"id": "root2", "cframe": frame(1, false)}]
+            }
+        }),
+    );
+    assert_eq!(stale_for_char2["engine_pose_result"]["status"], "stale_character");
+    call(
+        &mut vm,
+        json!({
+            "op": "update", "timeout_ms": 100,
+            "delta": {
+                "version": 1, "delta": true, "sequence": 8,
+                "actions": [{"kind": "set", "sequence": 8, "id": "root2", "fields": {"CFrame": frame(-999, false)}}]
+            }
+        }),
+    );
+    assert_eq!(
+        run(&mut vm, "return workspace.Char3.HumanoidRootPart.Position.X"),
+        json!([50.0])
+    );
+}

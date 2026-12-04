@@ -13,6 +13,53 @@ unsafe extern "C" {
     fn rove_vm_preempt_held() -> std::os::raw::c_int;
     /// Interrupt points the VM itself skips before calling the hook again.
     fn rove_vm_set_interrupt_countdown(state: *mut ffi::lua_State, count: std::os::raw::c_int);
+    /// "chunk:line" of the innermost running Lua function.
+    fn rove_vm_sample_location(
+        state: *mut ffi::lua_State,
+        out: *mut std::os::raw::c_char,
+        cap: std::os::raw::c_int,
+    ) -> std::os::raw::c_int;
+}
+
+thread_local! {
+    /// Where running scripts were found, sampled about once per millisecond
+    /// of script time: the session reports the hottest lines.
+    static HOT_LINES: std::cell::RefCell<std::collections::HashMap<String, u32>> = Default::default();
+    static LAST_SAMPLE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+fn sample(state: *mut ffi::lua_State, now: Instant) {
+    if LAST_SAMPLE.with(Cell::get).is_some_and(|last| now.duration_since(last) < std::time::Duration::from_millis(1)) {
+        return;
+    }
+    LAST_SAMPLE.with(|last| last.set(Some(now)));
+    let mut buf = [0 as std::os::raw::c_char; 160];
+    if unsafe { rove_vm_sample_location(state, buf.as_mut_ptr(), buf.len() as _) } == 0 {
+        return;
+    }
+    let text = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned();
+    HOT_LINES.with(|lines| {
+        let mut lines = lines.borrow_mut();
+        let known = lines.len();
+        match lines.get_mut(&text) {
+            Some(count) => *count += 1,
+            None if known < 4096 => {
+                lines.insert(text, 1);
+            }
+            None => {}
+        }
+    });
+}
+
+/// The `n` most sampled script lines on this thread, with their sample counts
+/// (about one per millisecond of script time).
+pub(super) fn hot_lines(n: usize) -> Vec<(String, u32)> {
+    HOT_LINES.with(|lines| {
+        let mut all: Vec<(String, u32)> = lines.borrow().iter().map(|(k, v)| (k.clone(), *v)).collect();
+        all.sort_by(|a, b| b.1.cmp(&a.1));
+        all.truncate(n);
+        all
+    })
 }
 
 pub(super) const MARKER_KEY: &str = "__rove_host_deadline_interrupt";
@@ -62,6 +109,7 @@ unsafe extern "C-unwind" fn interrupt(state: *mut ffi::lua_State, gc: i32) {
     // The VM counts the interval itself (it calls here only when the count
     // set below runs out), so a loop iteration costs no call in between.
     let now = Instant::now();
+    sample(state, now);
     let stride = budget.stride.get();
     let stride = if now.duration_since(budget.last_read.get()) < FAST_GAP {
         (stride * 2).min(MAX_STRIDE)

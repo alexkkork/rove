@@ -978,6 +978,18 @@ fn runtime_executor_globals_are_marked_isolated_from_getrenv_and_excluded_from_f
         assert(debug.info(setthreadidentity, "n") == "setthreadidentity")
         assert(debug.info(identifyexecutor, "n") == "identifyexecutor")
         assert(debug.info(getcallingscript, "n") == "getcallingscript")
+        assert(debug.info(newlclosure, "n") == "newlclosure")
+        assert(iscclosure(newlclosure) and isexecutorclosure(newlclosure) and renv.newlclosure == nil)
+
+        local wrapped_print = newlclosure(print)
+        assert(islclosure(wrapped_print) and not iscclosure(wrapped_print) and isexecutorclosure(wrapped_print))
+        assert(getfenv(wrapped_print) == getfenv(print), "newlclosure(C) must inherit active thread env, not mainthread->gt")
+        local wrapped_game_probe = newlclosure(game_probe_marker)
+        assert(wrapped_game_probe ~= game_probe_marker)
+        assert(islclosure(wrapped_game_probe) and not iscclosure(wrapped_game_probe))
+        assert(not isnewcclosure(wrapped_game_probe) and isexecutorclosure(wrapped_game_probe))
+        assert(wrapped_game_probe() == "host_game_probe_const")
+        _G.__host_newlclosure_probe = wrapped_game_probe
 
         -- Every engine function in getrenv() (including task/debug/coroutine) must NOT be
         -- marked as executor closure (printidentity is explicitly marked in source_helpers.rs
@@ -1029,6 +1041,7 @@ fn runtime_executor_globals_are_marked_isolated_from_getrenv_and_excluded_from_f
         local saw_game_probe = false
         for _, candidate in ipairs(filtergc("function", { IgnoreExecutor = true })) do
             assert(not isexecutorclosure(candidate), "filtergc IgnoreExecutor returned an executor closure")
+            assert(candidate ~= wrapped_game_probe, "filtergc IgnoreExecutor returned wrapped newlclosure")
             assert(marked_set[candidate] == nil, "filtergc returned marked executor global: " .. tostring(marked_set[candidate]))
             if candidate == game_probe_marker then
                 saw_game_probe = true
@@ -1036,6 +1049,7 @@ fn runtime_executor_globals_are_marked_isolated_from_getrenv_and_excluded_from_f
         end
         assert(saw_game_probe, "expected unmarked game closure in filtergc result")
         _G.__host_game_probe = nil
+        _G.__host_newlclosure_probe = nil
         return true
     "#;
 
@@ -1052,6 +1066,10 @@ fn runtime_executor_globals_are_marked_isolated_from_getrenv_and_excluded_from_f
             r#"
             local actor = getactors()[1]
             assert(actor ~= nil, "expected Actor instance")
+            assert(run_on_actor(actor, [[
+                local w = newlclosure(print)
+                return islclosure(w) and isexecutorclosure(w) and getfenv(w) == getfenv(print) and getfenv(w) ~= getgenv()
+            ]]), "newlclosure(C) inside actor job env must inherit job L->gt, not root getgenv()")
             return run_on_actor(actor, __actor_check_script)
         "#,
         )

@@ -203,6 +203,10 @@ pub struct SchedulerSnapshot {
 
 #[derive(Default)]
 pub struct Scheduler {
+    /// Milliseconds of resumes per owning script ("script:<id>" or another
+    /// owner), for the session's diagnostics: which game scripts use the
+    /// client's time. At most 8192 owners are counted.
+    owner_cpu: HashMap<Arc<str>, f64>,
     ready: VecDeque<Pending>,
     /// Threads that resume only once `ready` has run dry, after every
     /// deferred thread queued in the same cycle (Roblox's WaitForChild).
@@ -990,6 +994,20 @@ fn enqueue_inner(
 
 /// Returns the current scheduler-tracked coroutine's identity. Untracked host
 /// and direct `coroutine.create` threads use the native default identity 8.
+/// See `deadline_interrupt::hot_lines`.
+pub(crate) fn hot_lines(n: usize) -> Vec<(String, u32)> {
+    deadline_interrupt::hot_lines(n)
+}
+
+/// The `n` owners whose tasks have run longest, with their milliseconds.
+pub(crate) fn top_owner_cpu(scheduler: &SchedulerRef, n: usize) -> Vec<(Arc<str>, f64)> {
+    let state = scheduler.borrow();
+    let mut all: Vec<(Arc<str>, f64)> = state.owner_cpu.iter().map(|(o, ms)| (Arc::clone(o), *ms)).collect();
+    all.sort_by(|a, b| b.1.total_cmp(&a.1));
+    all.truncate(n);
+    all
+}
+
 /// See `deadline_interrupt::request_preemption`.
 pub(crate) fn request_preemption() {
     deadline_interrupt::request_preemption();
@@ -2360,6 +2378,17 @@ fn step_with_limits_for(
 
         let mut state = scheduler.borrow_mut();
         state.total_resumes = state.total_resumes.saturating_add(1);
+        if let Some(owner) = state.tasks.get(&key).map(|task| Arc::clone(&task.owner)).filter(|o| !o.is_empty()) {
+            let ms = elapsed.as_secs_f64() * 1000.0;
+            let counted = state.owner_cpu.len();
+            match state.owner_cpu.get_mut(&owner) {
+                Some(total) => *total += ms,
+                None if counted < 8192 => {
+                    state.owner_cpu.insert(owner, ms);
+                }
+                None => {}
+            }
+        }
         if state.tasks.get(&key).is_some_and(|task| task.cancelled) {
             state.set_diagnostic_state(key, TaskStateKind::Cancelled);
             state.diagnostics.entry(key).or_default().execution_ms +=

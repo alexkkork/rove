@@ -27,7 +27,12 @@ const MAX_WAYPOINTS: usize = 4_096;
 const MAX_COST_ENTRIES: usize = 256;
 const MAX_LABEL_BYTES: usize = 128;
 const MAX_LIVE_PATHS: usize = 512;
-const PRUNE_THRESHOLD_PATHS: usize = 128;
+/// Registered Paths of a world above which CreatePath drops the ones no
+/// script holds any more. Each is checked with one handle-cache lookup, so
+/// this can be low: with the earlier 128 (and a walk over every handle of the
+/// world), up to 127 dropped Paths stayed for good whenever a collection
+/// happened to finish before the 128th was made.
+const PRUNE_THRESHOLD_PATHS: usize = 32;
 
 const STEP_CLIMB: f64 = 2.5;
 const MAX_JUMP_HEIGHT: f64 = 7.2;
@@ -270,7 +275,6 @@ fn prune_paths(lua: &Lua, ctx: &WorldRef, reg: &PathRegistry) -> mlua::Result<()
         .filter(|(owner, _)| *owner == wkey)
         .count();
     if world_count >= PRUNE_THRESHOLD_PATHS {
-        let cached: HashSet<String> = world::cached_instance_ids(lua, ctx)?.into_iter().collect();
         let candidate_ids: Vec<String> = reg
             .borrow()
             .paths
@@ -280,7 +284,7 @@ fn prune_paths(lua: &Lua, ctx: &WorldRef, reg: &PathRegistry) -> mlua::Result<()
             .collect();
         let mut removable = Vec::new();
         for id in candidate_ids {
-            if cached.contains(&id) {
+            if world::has_cached_instance(lua, ctx, &id)? {
                 continue;
             }
             let unparented = ctx.borrow().nodes.parent(&id).flatten().is_none();

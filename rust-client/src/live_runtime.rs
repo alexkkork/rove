@@ -2125,7 +2125,11 @@ fn deliver_physics_feedback(
     }
     let response = vm.call(command)?;
     successful(&response)?;
-    if response["engine_pose_result"]["status"] == "stale_character" {
+    if response["engine_pose_result"]["status"]
+        .as_str()
+        .is_some_and(|s| s != "applied")
+        || response["feedback_status"] == "stale_character"
+    {
         pending.lock().map_err(|_| "Physics feedback queue poisoned")?.stale_character += 1;
         return Ok(false);
     }
@@ -3069,6 +3073,80 @@ mod tests {
         assert!(!deliver_physics_feedback(&mut vm, &pending, 10).unwrap());
         let result=vm.execute_control("local c=game:GetService('Players').LocalPlayer.Character; local v=c.HumanoidRootPart.AssemblyLinearVelocity; return c.Humanoid:GetState().Name,v.X,v.Y,v.Z,c.HumanoidRootPart.Position.Y".into(),50).unwrap();
         assert_eq!(result["values"], json!(["Freefall", 3., -4., 4., 6.]));
+    }
+
+    #[test]
+    fn deliver_physics_feedback_counts_stale_character_and_foreign_root_as_non_fatal() {
+        let mut snapshot = json!({"version":1,"sequence":10,"local_player":"player",
+            "services":{"Players":"players","Workspace":"workspace"},
+            "nodes":[
+                {"id":"players","class_name":"Players","properties":{}},
+                {"id":"workspace","class_name":"Workspace","properties":{}},
+                {"id":"player","class_name":"Player","parent":"players","properties":{"Character":{"$ref":"char_new"}}},
+                {"id":"char_new","class_name":"Model","parent":"workspace","properties":{"PrimaryPart":{"$ref":"root_new"}}},
+                {"id":"hum_new","class_name":"Humanoid","name":"Humanoid","parent":"char_new","properties":{}},
+                {"id":"root_new","class_name":"Part","name":"HumanoidRootPart","parent":"char_new","properties":{}},
+                {"id":"char_old","class_name":"Model","parent":"workspace","properties":{"PrimaryPart":{"$ref":"root_old"}}},
+                {"id":"hum_old","class_name":"Humanoid","name":"Humanoid","parent":"char_old","properties":{}},
+                {"id":"root_old","class_name":"Part","name":"HumanoidRootPart","parent":"char_old","properties":{}}
+            ]});
+        for node in snapshot["nodes"].as_array_mut().unwrap() {
+            if node.get("name").is_none() {
+                node["name"] = node["class_name"].clone();
+            }
+        }
+        let mut vm = Runtime::new(snapshot, 32).unwrap();
+        let pending = Arc::new(Mutex::new(PhysicsFeedbackQueue::default()));
+
+        // feedback_status == "stale_character" (old Humanoid no longer under LocalPlayer.Character)
+        pending.lock().unwrap().push(
+            10,
+            json!({
+                "humanoid_id": "hum_old",
+                "running_speed": 8.0,
+                "motion": {"root_id": "root_old", "linear_velocity": [1, 0, 0]}
+            }),
+        ).unwrap();
+        assert!(!deliver_physics_feedback(&mut vm, &pending, 10).unwrap());
+        assert_eq!(pending.lock().unwrap().stale_character, 1);
+
+        // engine_pose_result.status == "stale_character" (valid current Humanoid, old character in engine_poses)
+        pending.lock().unwrap().push(
+            10,
+            json!({
+                "humanoid_id": "hum_new",
+                "running_speed": 8.0,
+                "engine_poses": {
+                    "character_id": "char_old",
+                    "root_id": "root_old",
+                    "frames": [{
+                        "id": "root_old",
+                        "cframe": {"$cframe": {"position": [1, 2, 3], "rotation": [1,0,0,0,1,0,0,0,1]}}
+                    }]
+                }
+            }),
+        ).unwrap();
+        assert!(!deliver_physics_feedback(&mut vm, &pending, 10).unwrap());
+        assert_eq!(pending.lock().unwrap().stale_character, 2);
+
+        // engine_pose_result.status == "foreign_root" (current Character matches, root belongs to another model)
+        pending.lock().unwrap().push(
+            10,
+            json!({
+                "humanoid_id": "hum_new",
+                "running_speed": 8.0,
+                "engine_poses": {
+                    "character_id": "char_new",
+                    "root_id": "root_old",
+                    "frames": [{
+                        "id": "root_old",
+                        "cframe": {"$cframe": {"position": [4, 5, 6], "rotation": [1,0,0,0,1,0,0,0,1]}}
+                    }]
+                }
+            }),
+        ).unwrap();
+        assert!(!deliver_physics_feedback(&mut vm, &pending, 10).unwrap());
+        assert_eq!(pending.lock().unwrap().stale_character, 3);
     }
 
     #[test]

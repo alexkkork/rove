@@ -334,6 +334,8 @@ impl Runtime {
             "frame_stage_timings",
             "actor_stage_timings",
             "far_nodes_pruned",
+            "script_cpu_ms",
+            "lua_hot_lines",
         ] {
             if let Some(value) = response.get(key) {
                 // Keep a compact diagnostic view; full actor/source catalogs

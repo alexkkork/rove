@@ -590,33 +590,84 @@ impl Vm {
                 }
             }
             "physics_feedback" => {
+                let feedback = command.get("feedback").ok_or("physics feedback missing")?;
+                let mut prepared_feedback = None;
                 if let Some(poses) = command.get("engine_poses") {
-                    engine_pose = Some(
-                        movement::apply_engine_poses_with_lua(&self.lua, &self.world, poses)
-                            .map_err(|e| e.to_string())?,
-                    );
-                    if engine_pose.as_ref().is_some_and(|r| r["status"] == "applied") {
-                        movement::hold_predicted_pose(
-                            &self.world,
-                            poses,
-                            command.get("hold_pose") == Some(&Json::Bool(true)),
-                        );
+                    match movement::prepare_engine_poses(&self.world, poses)
+                        .map_err(|e| e.to_string())?
+                    {
+                        movement::PreparedEnginePoses::NonApplied(non_applied) => {
+                            movement::release_stale_predicted_pose(&self.world, poses);
+                            engine_pose = Some(non_applied);
+                        }
+                        movement::PreparedEnginePoses::Ready(writes) => {
+                            let prepared =
+                                movement::prepare_physics_feedback(&self.world, feedback)
+                                    .map_err(|e| e.to_string())?;
+                            if matches!(prepared, movement::PreparedPhysicsFeedback::Stale) {
+                                movement::hold_predicted_pose(&self.world, poses, false);
+                                return Ok(json!({
+                                    "ok": true,
+                                    "values": [],
+                                    "persistent": true,
+                                    "engine_pose_result": json!({
+                                        "status": "stale_character",
+                                        "frames_applied": 0
+                                    }),
+                                    "feedback_status": "stale_character",
+                                }));
+                            }
+                            prepared_feedback = Some(prepared);
+                            let applied = movement::commit_engine_poses_with_lua(
+                                &self.lua,
+                                &self.world,
+                                poses,
+                                &writes,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            if applied["status"] == "applied" {
+                                movement::hold_predicted_pose(
+                                    &self.world,
+                                    poses,
+                                    command.get("hold_pose") == Some(&Json::Bool(true)),
+                                );
+                            }
+                            engine_pose = Some(applied);
+                        }
                     }
                 }
+                let mut feedback_status = None;
                 if engine_pose
                     .as_ref()
-                    .is_none_or(|r| r["status"] != "stale_character")
+                    .is_none_or(|r| r["status"] == "applied")
                 {
-                    movement::apply_physics_feedback(
-                        &self.lua,
-                        &self.world,
-                        command.get("feedback").ok_or("physics feedback missing")?,
-                    )
+                    let status = match prepared_feedback {
+                        Some(prepared) => movement::commit_prepared_physics_feedback(
+                            &self.lua,
+                            &self.world,
+                            prepared,
+                        ),
+                        None => movement::apply_physics_feedback_status(
+                            &self.lua,
+                            &self.world,
+                            feedback,
+                        ),
+                    }
                     .map_err(|e| e.to_string())?;
+                    if status == "stale_character" {
+                        feedback_status = Some(status);
+                    }
                 }
-                return Ok(
-                    json!({"ok":true,"values":[],"persistent":true,"engine_pose_result":engine_pose}),
-                );
+                let mut reply = json!({
+                    "ok": true,
+                    "values": [],
+                    "persistent": true,
+                    "engine_pose_result": engine_pose,
+                });
+                if let Some(status) = feedback_status {
+                    reply["feedback_status"] = json!(status);
+                }
+                return Ok(reply);
             }
             "gui_action" => input::action(
                 &self.lua,
@@ -946,6 +997,28 @@ impl Vm {
             "running_tasks":queues.running,"done_tasks":queues.done,"cancelled_tasks":queues.cancelled,
             "ready_queue_entries":queues.ready_queue_entries,"sleeping_queue_entries":queues.sleeping_queue_entries,
             "callback_task_limit":queues.active_task_limit,"callback_ready_queue_limit":queues.queue_limit});
+        // The scripts that have used the most of this client's time so far.
+        response["script_cpu_ms"] = {
+            let world = self.world.borrow();
+            Json::Array(
+                scheduler::top_owner_cpu(&self.scheduler, 8)
+                    .into_iter()
+                    .map(|(owner, ms)| {
+                        let name = owner
+                            .strip_prefix("script:")
+                            .and_then(|id| super::world::instance_full_name(&world, id).ok())
+                            .unwrap_or_else(|| owner.to_string());
+                        json!({"script": name, "ms": (ms * 10.0).round() / 10.0})
+                    })
+                    .collect(),
+            )
+        };
+        response["lua_hot_lines"] = Json::Array(
+            scheduler::hot_lines(16)
+                .into_iter()
+                .map(|(line, samples)| json!({"line": line, "samples": samples}))
+                .collect(),
+        );
         response["host_stage_timings"] = json!(self.stage_timings);
         response["frame_stage_timings"] = super::frame_phases::timings(&self.lua);
         response["actor_stage_timings"] = super::actors::diagnostics(&self.lua).map_err(|e|e.to_string())?;
