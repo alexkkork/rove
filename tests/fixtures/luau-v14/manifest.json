@@ -1,0 +1,15 @@
+{
+  "description": "Programs compiled by the pinned Luau compiler (vendor/luau) the way a current Roblox server compiles: bytecode version 14 with FASTPCALL, call feedback (CALLFB and feedback slots) and inlining costs. Used to test the conversion to the classic layout by running both forms.",
+  "compiler": {
+    "options": "optimization 1, debug 1, type information 1",
+    "fflags": [
+      "LuauCompileFastpcall",
+      "LuauEmitCallFeedback",
+      "LuauCompileRefactorFeedback",
+      "LuauCompileCallFbRemap",
+      "LuauBytecodeCostModel"
+    ]
+  },
+  "regenerate": "cargo test --release --locked --manifest-path rust-client/Cargo.toml --lib regenerate_v14_fixtures -- --ignored --test-threads=1",
+  "files": ["calls", "values"]
+}

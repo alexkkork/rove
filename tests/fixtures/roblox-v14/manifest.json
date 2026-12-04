@@ -1,0 +1,34 @@
+{
+  "description": "Roblox's own default player scripts as a live Roblox server sent them on 4 Dec 2026 (bytecode version 14), captured with getscriptbytecode(script, true): signature-verified, opcodes decoded from the wire encoding (x203), the 24-byte signature trailer kept. Used to test the conversion to the classic layout.",
+  "scripts": {
+    "RbxCharacterSounds": "StarterPlayer.StarterPlayerScripts.RbxCharacterSounds",
+    "AtomicBinding": "StarterPlayer.StarterPlayerScripts.RbxCharacterSounds.AtomicBinding",
+    "Animate": "<character>.Animate"
+  },
+  "files": [
+    {
+      "name": "RbxCharacterSounds",
+      "path": "RbxCharacterSounds.luac",
+      "bytes": 14116,
+      "sha256": "fcac2a220e259d71b879d0e4172fcd837561c30124626ab41bd3ff8323744a7a",
+      "bytecode_version": 14,
+      "type_version": 3
+    },
+    {
+      "name": "AtomicBinding",
+      "path": "AtomicBinding.luac",
+      "bytes": 4596,
+      "sha256": "de6aaf0d267205e22f1217361ba1a8326c12a04d3e0d213d0011ab5784ba22bf",
+      "bytecode_version": 14,
+      "type_version": 3
+    },
+    {
+      "name": "Animate",
+      "path": "Animate.luac",
+      "bytes": 20031,
+      "sha256": "3ff65d3e3f15c04863ba7dd8c6439abc73ab60324266ea9ee15042e265c65166",
+      "bytecode_version": 14,
+      "type_version": 3
+    }
+  ]
+}
