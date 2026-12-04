@@ -1326,6 +1326,46 @@ extern "C" void rove_vm_wrap_vector_index(lua_State* L) {
     lua_pushcclosurek(L, vector_index, nullptr, 1, nullptr);
 }
 
+// GetChildren/GetDescendants in one call: with the instance handle cache and a
+// result table presized to n array slots at cache_idx and result_idx, stores
+// cache[ids[i]] at result[i + 1] for every id that already has a handle and
+// writes the indexes of the others to `missing`. Pushes how many are missing.
+// Looks up without creating strings and stores into existing array slots, so
+// nothing allocates or raises (per-element host calls were most of the cost).
+extern "C" void rove_vm_fill_cached_instances(lua_State* L, int cache_idx, int result_idx,
+    const char* const* ids, const size_t* lens, size_t n, size_t* missing) {
+    const TValue* cache_tv = luaA_toobject(L, cache_idx);
+    const TValue* result_tv = luaA_toobject(L, result_idx);
+    size_t count = 0;
+    if (cache_tv == nullptr || result_tv == nullptr || !ttistable(cache_tv) || !ttistable(result_tv)) {
+        for (size_t i = 0; i < n; i++) missing[i] = i;
+        lua_pushnumber(L, double(n));
+        return;
+    }
+    LuaTable* cache = hvalue(cache_tv);
+    LuaTable* result = hvalue(result_tv);
+    global_State* g = L->global;
+    for (size_t i = 0; i < n; i++) {
+        const char* s = ids[i];
+        const size_t len = lens[i];
+        const TValue* value = nullptr;
+        const unsigned int hash = luaS_hash(s, len);
+        for (TString* el = g->strt.hash[lmod(hash, g->strt.size)]; el != nullptr; el = el->next) {
+            if (el->len == len && std::memcmp(s, getstr(el), len) == 0) {
+                value = luaH_getstr(cache, el);
+                break;
+            }
+        }
+        if (value != nullptr && ttisuserdata(value) && i < size_t(result->sizearray) && !result->readonly) {
+            setobj2t(L, &result->array[i], value);
+            luaC_barriert(L, result, value);
+        } else {
+            missing[count++] = i;
+        }
+    }
+    lua_pushnumber(L, double(count));
+}
+
 // Pushes the string when it is already interned and returns 1; pushes nothing
 // and returns 0 otherwise. Finding an existing string allocates nothing and
 // cannot raise, so the host needs no protected call for it (property names,

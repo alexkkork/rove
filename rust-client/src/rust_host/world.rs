@@ -3459,6 +3459,55 @@ fn instance_from_parts(
     Ok(Value::UserData(userdata))
 }
 
+/// An array of the instances `ids` (GetChildren, GetDescendants). Handles that
+/// already exist are placed by one native call; only the rest go through
+/// `instance_from_parts`.
+fn instance_array(lua: &Lua, ctx: &WorldRef, ids: &[String]) -> mlua::Result<mlua::Table> {
+    unsafe extern "C-unwind" {
+        fn rove_vm_fill_cached_instances(
+            state: *mut mlua::ffi::lua_State,
+            cache_idx: std::os::raw::c_int,
+            result_idx: std::os::raw::c_int,
+            ids: *const *const std::os::raw::c_char,
+            lens: *const usize,
+            n: usize,
+            missing: *mut usize,
+        );
+    }
+    let table = lua.create_table_with_capacity(ids.len(), 0)?;
+    if ids.is_empty() {
+        return Ok(table);
+    }
+    let cache = instance_cache_table(lua, ctx)?;
+    let pointers: Vec<*const std::os::raw::c_char> = ids.iter().map(|id| id.as_ptr().cast()).collect();
+    let lens: Vec<usize> = ids.iter().map(String::len).collect();
+    let mut missing = vec![0usize; ids.len()];
+    let count: usize = unsafe {
+        lua.exec_raw::<usize>((cache.clone(), table.clone()), |state| {
+            rove_vm_fill_cached_instances(
+                state,
+                -2,
+                -1,
+                pointers.as_ptr(),
+                lens.as_ptr(),
+                ids.len(),
+                missing.as_mut_ptr(),
+            );
+            // Leave only the count: exec_raw returns everything above its start.
+            mlua::ffi::lua_replace(state, -3);
+            mlua::ffi::lua_pop(state, 1);
+        })?
+    };
+    if count > 0 {
+        let world = ctx.borrow();
+        let weak = Rc::downgrade(ctx);
+        for &i in &missing[..count.min(ids.len())] {
+            table.raw_set(i + 1, instance_from_parts(lua, &cache, &world, &weak, &ids[i])?)?;
+        }
+    }
+    Ok(table)
+}
+
 #[inline]
 fn instance_with_world(
     lua: &Lua,
@@ -8525,16 +8574,7 @@ impl UserData for InstanceHandle {
         methods.add_method("GetChildren", |lua, this, ()| {
             let ctx = this.ctx()?;
             let ids = children(&ctx, &this.id);
-            let table = lua.create_table_with_capacity(ids.len(), 0)?;
-            if !ids.is_empty() {
-                let cache = instance_cache_table(lua, &ctx)?;
-                let world = ctx.borrow();
-                let weak = Rc::downgrade(&ctx);
-                for (i, id) in ids.iter().enumerate() {
-                    table.raw_set(i + 1, instance_from_parts(lua, &cache, &world, &weak, id)?)?;
-                }
-            }
-            Ok(table)
+            instance_array(lua, &ctx, &ids)
         });
         methods.add_method("GetDescendants", |lua, this, ()| {
             let ctx = this.ctx()?;
@@ -8544,16 +8584,7 @@ impl UserData for InstanceHandle {
                     "descendant limit exceeded".into(),
                 ));
             }
-            let table = lua.create_table_with_capacity(out.len(), 0)?;
-            if !out.is_empty() {
-                let cache = instance_cache_table(lua, &ctx)?;
-                let world = ctx.borrow();
-                let weak = Rc::downgrade(&ctx);
-                for (i, id) in out.iter().enumerate() {
-                    table.raw_set(i + 1, instance_from_parts(lua, &cache, &world, &weak, id)?)?;
-                }
-            }
-            Ok(table)
+            instance_array(lua, &ctx, &out)
         });
         methods.add_method("QueryDescendants", |lua, this, selector: String| {
             let ctx = this.ctx()?;

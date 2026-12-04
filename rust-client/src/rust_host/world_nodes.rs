@@ -183,7 +183,7 @@ const CHILD_INDEX_AFTER_SCANS: u32 = 4;
 struct ChildIndex {
     order_ptr: usize,
     order_len: usize,
-    parents: std::collections::HashMap<Box<str>, Vec<u32>>,
+    parents: std::collections::HashMap<Box<str>, Vec<u32>, foldhash::fast::RandomState>,
     /// IDs mutated since the build, each with the parent it had when first
     /// marked (before the change). Their indexed edges may be stale and they
     /// may have gained a parent; child queries re-check them individually, and
@@ -1679,7 +1679,7 @@ impl NodeMap {
         if order.len() > u32::MAX as usize {
             return false;
         }
-        let mut parents: std::collections::HashMap<Box<str>, Vec<u32>> = Default::default();
+        let mut parents: std::collections::HashMap<Box<str>, Vec<u32>, foldhash::fast::RandomState> = Default::default();
         for (position, id) in order.iter().enumerate() {
             let id = id.as_ref();
             let Some(entry) = self
@@ -1702,7 +1702,7 @@ impl NodeMap {
                 }
             }
         }
-        let mut compact_parents: std::collections::HashMap<Box<str>, Vec<u32>> = parents
+        let mut compact_parents: std::collections::HashMap<Box<str>, Vec<u32>, foldhash::fast::RandomState> = parents
             .into_iter()
             .map(|(owner, mut children)| {
                 children.shrink_to_fit();
@@ -1808,7 +1808,13 @@ impl NodeMap {
         let mut queue: Vec<(u32, u32)> = parents
             .get(root)
             .map_or_else(Vec::new, |positions| positions.iter().map(|&position| (position, ROOT)).collect());
-        let mut seen = std::collections::HashSet::from([root]);
+        // A cycle guard only (the index is a tree); the fast hasher and a
+        // presized set were a third of GetDescendants with SipHash growth.
+        let mut seen = std::collections::HashSet::<&str, foldhash::fast::RandomState>::with_capacity_and_hasher(
+            queue.len() * 4 + 16,
+            Default::default(),
+        );
+        seen.insert(root);
         let mut result = Vec::new();
         let mut cursor = 0;
         while cursor < queue.len() {
