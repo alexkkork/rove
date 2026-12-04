@@ -149,6 +149,7 @@ impl Simulation {
             self.scene.refresh_poses(view, &self.pose_changes);
             self.scene_pose_refreshes += 1;
         }
+        self.scene.refresh_listener_bounds(view);
         self.pose_changes.clear();
     }
     pub fn observe_replication(&mut self, record: &SessionRecord) {

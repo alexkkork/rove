@@ -154,15 +154,21 @@ fn touch_shape_node(view: &WorldView, node: &ReadOnlyNode) -> Option<i64> {
 }
 
 fn node_bounds(view: &WorldView, node: &ReadOnlyNode) -> Option<OrientedBox> {
+    // The same precedence scripts see (engine_world_projection): ReplicationPV
+    // wins only when strictly newer than CFrame, and a missing revision counts
+    // as the creation sequence. Preferring ReplicationPV on a tie put a touch
+    // listener at a stale pose (the sUNC game's CP9 trigger sat at the origin
+    // in some sessions, so its touch was never detected).
+    let created = node.created_sequence().unwrap_or(0);
     let revision = |key| {
         node.metadata_field("property_revisions", key)
             .and_then(|v| v.as_u64())
-            .unwrap_or(0)
+            .unwrap_or(created)
     };
-    let keys = if revision("CFrame") > revision("ReplicationPV") {
-        ["CFrame", "ReplicationPV"]
-    } else {
+    let keys = if revision("ReplicationPV") > revision("CFrame") {
         ["ReplicationPV", "CFrame"]
+    } else {
+        ["CFrame", "ReplicationPV"]
     };
     let (value, pos) = keys.into_iter().find_map(|key| {
         let value = node.property(key)?;
@@ -502,6 +508,17 @@ impl Scene {
     pub fn refresh_poses(&mut self, view: &WorldView, changed: &HashSet<String>) {
         for item in self.colliders.iter_mut().chain(self.listeners.iter_mut()) {
             if changed.contains(&item.id) {
+                item.bounds = bounds(view, &item.id);
+            }
+        }
+    }
+
+    /// Re-read every touch listener's box when there are few of them, so a
+    /// pose that reached the world by a route the change tracking didn't see
+    /// can't leave a listener stale.
+    pub fn refresh_listener_bounds(&mut self, view: &WorldView) {
+        if self.listeners.len() <= 256 {
+            for item in self.listeners.iter_mut() {
                 item.bounds = bounds(view, &item.id);
             }
         }
