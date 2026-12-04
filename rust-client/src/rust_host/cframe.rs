@@ -218,6 +218,10 @@ fn compose_pose(ap: [f64; 3], ar: [f64; 9], bp: [f64; 3], br: [f64; 9]) -> CFram
 fn compose(a: &CFrameValue, b: &CFrameValue) -> CFrameValue {
     compose_pose(a.position, a.rotation, b.position, b.rotation)
 }
+/// `a * b` with Roblox's float32 arithmetic, as the `*` operator computes it.
+pub(crate) fn compose_roblox(a: &CFrameValue, b: &CFrameValue) -> CFrameValue {
+    compose_pose(a.position, a.rotation, b.position, b.rotation)
+}
 #[inline]
 fn inverse_pose(pos: [f64; 3], rot: [f64; 9]) -> ([f64; 3], [f64; 9]) {
     let r = transpose(rot);

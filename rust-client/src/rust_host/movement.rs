@@ -203,6 +203,38 @@ fn unpack_wire_quaternion(hex: &str) -> Option<[f64; 9]> {
 /// Validate a right-handed rotation matrix (tolerating up to `2e-3` `f32` drift from
 /// `CFrame.lookAt` / `CFrame.Angles` chains) and Gram-Schmidt re-orthonormalize to `f64`
 /// precision whenever drift exceeds `1e-12`.
+/// The rotation Roblox stores for a part or pivot write (checked bit for bit on a
+/// server, 4 Dec 2026). A matrix whose columns are orthonormal to within 1e-5
+/// (every |ci.cj - delta_ij|, in float32) is kept exactly as given, mirrored ones
+/// included; any other is rebuilt by Gram-Schmidt over the columns in float32
+/// (each column times the reciprocal of its length, the third projected off the
+/// first two, not a cross product), and a degenerate one becomes the identity.
+fn roblox_orthonormalize(r: [f64; 9]) -> [f64; 9] {
+    let m: [f32; 9] = r.map(|v| v as f32);
+    let col = |i: usize| [m[i], m[3 + i], m[6 + i]];
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let orthonormal = (0..3).all(|i| {
+        (0..3).all(|j| (dot(col(i), col(j)) - if i == j { 1. } else { 0. }).abs() < 1e-5)
+    });
+    if orthonormal {
+        return r;
+    }
+    let normalize = |v: [f32; 3]| -> Option<[f32; 3]> {
+        let inv = 1. / dot(v, v).sqrt();
+        let out = v.map(|x| x * inv);
+        out.iter().all(|x| x.is_finite()).then_some(out)
+    };
+    let minus = |a: [f32; 3], b: [f32; 3], s: f32| [a[0] - b[0] * s, a[1] - b[1] * s, a[2] - b[2] * s];
+    let built = (|| {
+        let x = normalize(col(0))?;
+        let y = normalize(minus(col(1), x, dot(x, col(1))))?;
+        let z = minus(col(2), x, dot(x, col(2)));
+        let z = normalize(minus(z, y, dot(y, col(2))))?;
+        Some([x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]].map(f64::from))
+    })();
+    built.unwrap_or([1., 0., 0., 0., 1., 0., 0., 0., 1.])
+}
+
 pub(super) fn orthonormalize_rotation(r: [f64; 9]) -> Option<[f64; 9]> {
     if r.iter().any(|v| !v.is_finite()) {
         return None;
@@ -617,9 +649,7 @@ fn set_part_transform(
     if !ctx.borrow().nodes.is_live(id) {
         return Ok(false);
     }
-    if let Some(ortho) = orthonormalize_rotation(frame.rotation) {
-        frame.rotation = ortho;
-    }
+    frame.rotation = roblox_orthonormalize(frame.rotation);
     let handled = if key == "CFrame" {
         if let Some(other_char) = character_velocity::remote_character_for_root(ctx, id) {
             let has_rigid_links = crate::rust_host::joint_graph::Graph::build(
@@ -2760,5 +2790,49 @@ mod wave9_teleport_mover_tests {
         )
         .exec()
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod roblox_orthonormalize_tests {
+    use super::roblox_orthonormalize;
+
+    // CFrame.Angles(0.3, 0.7, 0.2) as Roblox stores it (float32).
+    const BASE: [f32; 9] = [
+        0.749596298, -0.151950687, 0.64421767, 0.376380503, 0.898470879, -0.226026341, -0.544465959,
+        0.411899477, 0.730681717,
+    ];
+
+    fn scaled_column(column: usize, s: f64) -> [f64; 9] {
+        let mut m = BASE.map(f64::from);
+        for row in 0..3 {
+            m[row * 3 + column] = (m[row * 3 + column] * s) as f32 as f64;
+        }
+        m
+    }
+
+    #[test]
+    fn matches_roblox_bit_for_bit() {
+        // Kept exactly while within 1e-5 of orthonormal (Roblox keeps a 4.5e-6
+        // column scale, rebuilds 5e-6).
+        let near = scaled_column(0, 1. + 4.5e-6);
+        assert_eq!(roblox_orthonormalize(near), near);
+        assert_ne!(roblox_orthonormalize(scaled_column(0, 1. + 5e-6)), scaled_column(0, 1. + 5e-6));
+        // Rebuilt values read from a Roblox server for these inputs.
+        let cases: [(usize, f64, [f32; 9]); 3] = [
+            (0, 1.0001, [0.749596298, -0.151950702, 0.64421767, 0.376380503, 0.898470879, -0.226026326, -0.544465899, 0.411899507, 0.730681717]),
+            (0, 1.5, [0.749596298, -0.151950702, 0.64421773, 0.376380533, 0.898470879, -0.226026312, -0.544465959, 0.411899507, 0.730681658]),
+            (1, 1.01, [0.749596298, -0.151950657, 0.64421773, 0.376380503, 0.898470759, -0.226026341, -0.544465959, 0.411899447, 0.730681658]),
+        ];
+        for (column, s, want) in cases {
+            let got = roblox_orthonormalize(scaled_column(column, s)).map(|v| v as f32);
+            assert_eq!(got, want, "column {column} scaled {s}");
+        }
+        // Degenerate input becomes the identity; a mirror is kept.
+        let identity = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+        assert_eq!(roblox_orthonormalize([0.; 9]), identity);
+        assert_eq!(roblox_orthonormalize([1., 1., 0., 0., 0., 0., 0., 0., 1.]), identity);
+        let mirror = [-1., 0., 0., 0., 1., 0., 0., 0., 1.];
+        assert_eq!(roblox_orthonormalize(mirror), mirror);
     }
 }

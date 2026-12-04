@@ -50,27 +50,9 @@ impl Frame {
         {
             return Err(err("pivot requires a finite, complete CFrame"));
         }
-        // Roblox never refuses a pivot's rotation: a mirrored (left-handed)
-        // orthonormal rotation is kept as given, and a scaled or degenerate one
-        // is replaced (a zero or scaled matrix becomes the identity), checked
-        // against a live server on 2 Dec 2026.
-        let r = cf.rotation;
-        let ortho = orthonormalize_rotation(r).unwrap_or_else(|| {
-            let orthonormal = (0..3).all(|i| {
-                (0..3).all(|j| {
-                    let dot = (0..3).map(|k| r[k * 3 + i] * r[k * 3 + j]).sum::<f64>();
-                    (dot - if i == j { 1. } else { 0. }).abs() <= 2e-3
-                })
-            });
-            if orthonormal {
-                r
-            } else {
-                Self::identity().r
-            }
-        });
         Ok(Self {
             p: cf.position,
-            r: ortho,
+            r: roblox_orthonormalize(cf.rotation),
         })
     }
     fn decode(v: &Json) -> mlua::Result<Self> {
@@ -102,7 +84,9 @@ impl Frame {
         fixed.json()
     }
     fn mul(self, b: Self) -> mlua::Result<Self> {
-        Self::from_cf(&compose(&self.value(), &b.value()))
+        // Roblox composes pivots (CFrame * PivotOffset, PivotTo's moves) in
+        // float32 like the CFrame `*` operator: GetPivot matches it bit for bit.
+        Self::from_cf(&super::super::cframe::compose_roblox(&self.value(), &b.value()))
     }
     fn inv(self) -> Self {
         let cf = inverse(&self.value());
