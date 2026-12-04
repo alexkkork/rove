@@ -4763,9 +4763,16 @@ include!("instance_new_defaults.rs");
 include!("not_replicated.rs");
 
 fn is_not_replicated(class: &str, key: &str) -> bool {
-    class_chain(class)
-        .iter()
-        .any(|c| NOT_REPLICATED.binary_search(&(c.as_str(), key)).is_ok())
+    // Asked for every name a read falls back to defaults for (each
+    // `parent.Child` index among them).
+    thread_local! {
+        static KNOWN: ClassKeyMemo = RefCell::new(FastMap::default());
+    }
+    remembered(&KNOWN, class, key, || {
+        class_chain(class)
+            .iter()
+            .any(|c| NOT_REPLICATED.binary_search(&(c.as_str(), key)).is_ok())
+    })
 }
 
 /// `Enum.Font` for a FontFace: the legacy font with the same family, weight

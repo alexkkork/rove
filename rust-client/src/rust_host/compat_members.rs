@@ -736,7 +736,10 @@ pub(super) fn install(ctx: &WorldRef) {
 /// Client-side values Roblox gives these properties when the server doesn't
 /// send one (a public server, a client with no VR or on-screen keyboard).
 pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
-    let identity = json!({"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}});
+    // Built only for the one property that needs it: this function is asked
+    // about every name a read falls back to defaults for (each `parent.Child`
+    // index among them), and nearly always answers None.
+    let identity = || json!({"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}});
     Some(match (class, key) {
         ("DataModel", "PrivateServerId" | "VIPServerId") => json!(""),
         ("DataModel", "PrivateServerOwnerId" | "VIPServerOwnerId") => json!(0),
@@ -760,7 +763,7 @@ pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
         ("UserInputService", "MouseIcon") => json!(""),
         ("UserInputService", "ModalEnabled" | "OnScreenKeyboardVisible") => json!(false),
         ("UserInputService", "OnScreenKeyboardPosition" | "OnScreenKeyboardSize") => json!({"$vector2":[0,0]}),
-        ("UserInputService", "UserHeadCFrame") => identity,
+        ("UserInputService", "UserHeadCFrame") => identity(),
         ("PlayerGui", "SelectionImageObject") => Json::Null,
         // A desktop window is landscape (inferred; not measurable on a server,
         // which has no PlayerGui).
