@@ -340,8 +340,28 @@ int rove_vm_getprotos(lua_State* L) {
 
 // Debug stack access is defined over the VM register slots in a running Luau
 // frame, including temporary registers without source-level local names.
+// A stack level counted the way scripts see it: hookfunction's forwarding
+// stubs are not frames of their own (an executor that hooks in place has
+// none), so level 2 inside a hook is the hooked function's caller (sUNC
+// debug.getstack/setstack on a hooked game function).
+int effective_level(lua_State* L, int level) {
+    int seen = 0;
+    int distance = 0;
+    while (seen < level) {
+        ++distance;
+        if (distance >= L->ci - L->base_ci)
+            return distance;
+        const CallInfo* frame = L->ci - distance;
+        const bool forwarder = isLua(frame) && isLfunction(frame->func) &&
+            (clvalue(frame->func)->l.p->execflags & PEF_HOOK_FORWARD) != 0;
+        if (!forwarder)
+            ++seen;
+    }
+    return distance;
+}
+
 CallInfo* checked_stack_frame(lua_State* L, int level_argument) {
-    const int level = checked_index(L, level_argument, 1);
+    const int level = effective_level(L, checked_index(L, level_argument, 1));
     if (level >= L->ci - L->base_ci) {
         luaL_error(L, "stack level out of range");
         return nullptr;
@@ -379,7 +399,7 @@ void reserve_debug_stack_output(lua_State* L) {
 
 int rove_vm_getstack(lua_State* L) {
     CallInfo* frame = checked_stack_frame(L, 1);
-    const int level = checked_index(L, 1, 1);
+    const int level = effective_level(L, checked_index(L, 1, 1));
     const ptrdiff_t register_count = frame->top - frame->base;
     if (register_count < 0 || register_count > INT32_MAX) {
         luaL_error(L, "stack frame is unavailable");

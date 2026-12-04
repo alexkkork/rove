@@ -2223,8 +2223,11 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
                     eligible_flag && initial_ready,
                     // The load gate only delays starts: a ReplicatedFirst script
                     // already running keeps running if it moves before the game
-                    // has loaded.
-                    eligible_flag,
+                    // has loaded. A running script that sets its own Parent to
+                    // nil keeps running too, as on Roblox (only Destroy or
+                    // disabling stops it); the sUNC game's looping
+                    // `script.Parent = nil` scripts rely on it.
+                    eligible_flag || reason == "outside_game",
                     if initial_ready {
                         reason
                     } else {
