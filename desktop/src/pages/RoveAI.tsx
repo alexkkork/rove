@@ -18,6 +18,7 @@ import { MODES, registerAccounts, useWizard, type Item, type Mode } from "../wiz
 type ToolItem = Extract<Item, { kind: "tool" }>;
 type Turn = { id: number; user?: string; blocks: ({ kind: "text"; id: number; text: string } | { kind: "steps"; id: number; steps: ToolItem[] } | { kind: "error" | "note"; id: number; text: string })[] };
 
+const JOINS = new Set(["join_game", "join_server", "server_hop", "rejoin", "join_friend", "join_private_server"]);
 const IDLE: JoinState = { stage: "idle", tone: "violet", label: "Ready", progress: 0, still: true };
 const MODE_LABEL: Record<Mode, string> = { ask: "Ask first", auto: "Auto", bypass: "Full access" };
 const STARTERS: { skill: string; title: string; prompt: string }[] = [
@@ -70,7 +71,7 @@ export function RoveAI() {
   }, [text]);
 
   // the client a join_game started, followed until it's in
-  const lastJoin = [...w.items].reverse().find((i): i is ToolItem => i.kind === "tool" && i.name === "join_game" && i.status === "done");
+  const lastJoin = [...w.items].reverse().find((i): i is ToolItem => i.kind === "tool" && JOINS.has(i.name) && i.status === "done");
   const joinAt = useRef<{ id: number; at: number } | null>(null);
   if (lastJoin && joinAt.current?.id !== lastJoin.id) joinAt.current = { id: lastJoin.id, at: Date.now() };
   const joining = joinAt.current && now - joinAt.current.at < 180_000
