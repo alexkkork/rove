@@ -157,11 +157,13 @@ impl PingWriter {
             };
             let mut token = None;
             let mut prepare_error = None;
+            let mut sent: (u8, usize) = (0, 0);
             let written = match route {
                 DeliveryRoute::Reliable => {
                     let mut prepare = || match responder.prepare(telemetry) {
                         Ok(Some(value)) => {
                             token = Some(value.token());
+                            sent = (crate::net_inspector::payload_id(value.payload()), value.payload().len());
                             Some(PreparedPayload(value))
                         }
                         Ok(None) => None,
@@ -177,6 +179,7 @@ impl PingWriter {
                 DeliveryRoute::Unreliable => match responder.prepare(telemetry) {
                     Ok(Some(value)) => {
                         token = Some(value.token());
+                        sent = (crate::net_inspector::payload_id(value.payload()), value.payload().len());
                         self.send_unreliable(sender, connection, value.payload())
                             .await
                             .map(|_| true)
@@ -193,6 +196,11 @@ impl PingWriter {
                 responder
                     .commit(token, matches!(written, Ok(true)))
                     .map_err(|_| "ping-send-accounting-invalid")?;
+            }
+            if matches!(written, Ok(true)) {
+                crate::net_inspector::packet(crate::net_inspector::Dir::Out, sent.0,
+                    crate::net_inspector::Category::Connection, sent.1, None,
+                    || ("Ping reply".into(), Vec::new()));
             }
             written.map_err(|_| "ping-reply-send-failed")?;
             match prepare_error {

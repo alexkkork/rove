@@ -272,6 +272,21 @@ fn send_stdout(event: &Value) -> io::Result<()> {
     stdout.flush()
 }
 
+/// Answer one `{"op":"net","id":…,"action":…}` request with a `net_reply`
+/// carrying the same id.
+#[cfg(feature = "embedded-worker")]
+fn net_reply(request: &Value) -> Value {
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    if !(id.is_u64() || id.as_str().is_some_and(|s| s.len() <= 64)) {
+        return json!({"kind":"net_reply","id":Value::Null,"ok":false,"error":"Network request needs an id"});
+    }
+    let action = request["action"].as_str().unwrap_or("");
+    match headless_luau::net_inspector::handle(action, request) {
+        Ok(data) => json!({"kind":"net_reply","id":id,"ok":true,"data":data}),
+        Err(error) => json!({"kind":"net_reply","id":id,"ok":false,"error":error}),
+    }
+}
+
 #[cfg(feature = "embedded-worker")]
 pub fn worker(target: Target, options: Options) -> Result<(), String> {
     if options.lightweight {
@@ -307,6 +322,16 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
                 {
                     let op = value["op"].as_str().or(value["kind"].as_str()).unwrap_or("").to_owned();
                     input_control.ui_request(&op, value)
+                }
+                // The network inspector, spy and controls: answered here, on
+                // the input thread, from the session's shared state (never
+                // waits for the Luau engine).
+                Ok(Some(value)) if value["op"] == "net" => {
+                    let reply = net_reply(&value);
+                    if send_stdout(&reply).is_err() {
+                        break;
+                    }
+                    Ok(())
                 }
                 Ok(Some(value)) => match value["op"].as_str() {
                     Some("execute") => value["source"]

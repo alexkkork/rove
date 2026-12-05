@@ -3492,7 +3492,13 @@ fn sync_replicated_tracks(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Resu
             .collect()
     };
     let mut seen: HashSet<(String, u32)> = HashSet::new();
+    // The network controls can skip other players' tracks (a performance
+    // option); their slots then read as freed, so playing ones stop.
+    let ignore_others = crate::net_inspector::ignores(crate::net_inspector::Ignore::OtherAnimation);
     for animator in &animators {
+        if ignore_others && !animator_is_local_character(ctx, animator) {
+            continue;
+        }
         for slot in 0..REPLICATED_MAX_SLOTS {
             let Some(asset) = world::stored_property(ctx, animator, &format!("AnimationId{slot}")) else {
                 // Slots are filled from 0 upwards; a missing one ends the list.
