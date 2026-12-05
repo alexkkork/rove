@@ -44,6 +44,13 @@ const sources: Record<string, string> = {
   s3: `print(game.JobId, #game:GetService("Players"):GetPlayers(), "players")\nreturn workspace:GetServerTimeNow()\n`,
 };
 
+let favorites = [GAMES[1].place_id, GAMES[2].place_id];
+const workspace = new Map<string, string | null>([
+  ["configs", null],
+  ["configs/settings.json", '{\n  "walkspeed": 32,\n  "esp": true\n}\n'],
+  ["notes.txt", "written by writefile\n"],
+]);
+
 let nextId = 1;
 let seq = 1;
 const instances: (Instance & { _t0: number; _target: number })[] = [];
@@ -199,9 +206,12 @@ export async function mockCall(cmd: string, a: Record<string, any>): Promise<unk
     case "game_details":
       return details(a.placeId);
     case "games_saved":
-      return { favorites: GAMES.slice(1, 3).map(ref), recents: [GAMES[0], GAMES[2], GAMES[3], GAMES[4]].map(ref) };
-    case "game_favorite":
-      return true;
+      return { favorites: favorites.map((id) => ref(GAMES.find((g) => g.place_id === id) ?? { ...GAMES[0], place_id: id, name: `Place ${id}` })), recents: [GAMES[0], GAMES[2], GAMES[3], GAMES[4]].map(ref) };
+    case "game_favorite": {
+      const id = Number(a.game?.place_id);
+      favorites = favorites.includes(id) ? favorites.filter((x) => x !== id) : [...favorites, id];
+      return favorites.includes(id);
+    }
     case "servers_list":
       return {
         servers: Array.from({ length: 18 }, (_, i) => ({
@@ -227,6 +237,8 @@ export async function mockCall(cmd: string, a: Record<string, any>): Promise<unk
     case "private_server_link":
     case "private_server_create":
       return { id: 1, name: a.name ?? "rove", place_id: 1, link: "https://www.roblox.com/share?code=0123456789abcdef0123456789abcdef&type=Server" };
+    case "user_follow":
+      return { user_id: 156, name: a.name, display_name: a.name, avatar: null, presence: { user_id: 156, kind: 2, location: GAMES[2].name, place_id: GAMES[2].place_id, job_id: crypto.randomUUID() } };
     case "user_lookup":
       return { user_id: 42, name: a.name, display_name: a.name, avatar: null };
     case "launch": {
@@ -320,6 +332,37 @@ export async function mockCall(cmd: string, a: Record<string, any>): Promise<unk
     case "ui_display":
       mockDisplay = a.display?.size ?? mockDisplay;
       return { ok: true, display: a.display, state: "applied_local" };
+    // The scripts' workspace (readfile/writefile): folders map to null.
+    case "files_list": {
+      const entries = [...workspace].map(([path, body]) => ({ path, kind: body == null ? "folder" : "file", size: body?.length ?? 0, modified: Date.now() - 3600e3 }));
+      return { entries, used: entries.reduce((n, e) => n + e.size, 0), limit: 256 * 1048576, file_limit: 100 * 1048576, keep_days: 30 };
+    }
+    case "file_read": {
+      const body = workspace.get(a.path);
+      if (body === undefined) throw "That file doesn't exist";
+      if (body === null) throw "That's a folder";
+      return { path: a.path, size: body.length, text: body };
+    }
+    case "file_write":
+      if (workspace.get(a.path) === null) throw "A folder has that name";
+      for (let i = a.path.indexOf("/"); i > 0; i = a.path.indexOf("/", i + 1)) workspace.set(a.path.slice(0, i), null);
+      workspace.set(a.path, a.text ?? (a.base64 ? atob(a.base64) : ""));
+      return { path: a.path };
+    case "folder_make":
+      workspace.set(a.path, null);
+      return { path: a.path };
+    case "file_rename": {
+      if (!workspace.has(a.from)) throw "That file doesn't exist";
+      if (workspace.has(a.to)) throw "Something already has that name";
+      for (const [path, body] of [...workspace]) {
+        if (path === a.from || path.startsWith(`${a.from}/`)) { workspace.delete(path); workspace.set(a.to + path.slice(a.from.length), body); }
+      }
+      return { path: a.to };
+    }
+    case "file_delete":
+      if (!workspace.has(a.path)) throw "That file doesn't exist";
+      for (const path of [...workspace.keys()]) if (path === a.path || path.startsWith(`${a.path}/`)) workspace.delete(path);
+      return null;
     case "scripts_list":
       return scripts;
     case "script_read":

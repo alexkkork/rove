@@ -208,7 +208,7 @@ export const useWizard = create<State>((set, get) => {
             }
             patch(id, { status: "running" });
             try {
-              const out = await runTool(use.name, use.input ?? {});
+              const out = await runTool(use.name, use.input ?? {}, signal);
               patch(id, { status: "done", result: out });
               results.push({ type: "tool_result", tool_use_id: use.id, content: out });
             } catch (e) {

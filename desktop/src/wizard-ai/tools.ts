@@ -1,11 +1,20 @@
-// What the wizard can do inside Rove. Each tool maps onto the same actions the
-// app's own buttons use; rove.wtf only decides which tool to call.
+// What Rove AI can do inside Rove. Each tool maps onto the same actions the
+// app's own buttons use (the same IPC calls, so it works in the desktop app,
+// on Rove on the web and in the browser preview); rove.wtf only decides which
+// tool to call. No tool reads, takes or returns a Roblox cookie or another
+// secret: adding accounts stays on the Accounts page, and private server
+// links are used here without ever going back to the model.
 import { call, errorText } from "../lib/ipc";
-import { live, useStore } from "../lib/store";
-import type { Account, GameCard, GameDetails, Instance, LaunchRequest, LogLine, Page, ScriptMeta, Server } from "../lib/types";
+import { buildReportContext, looksLikeCookie, recentErrors, sendReport, useTickets, type Priority } from "../lib/report";
+import { applyAppearance, live, useStore } from "../lib/store";
+import type {
+  Account, AppInfo, Friend, FriendsPage, GameCard, GameDetails, GameRef, Instance, LaunchRequest, LogLine, Page, PrivateServerInfo, PrivateServerLink,
+  Presence, ScriptMeta, Server, Settings, UiGuiObject, UiRenderReply,
+} from "../lib/types";
 
 export type Risk = "read" | "act" | "danger";
 export type ToolInfo = { name: string; risk: Risk; group: string; example: string; description: string };
+type Input = Record<string, any>;
 
 const MAX_RESULT = 12_000;
 const clip = (value: unknown) => {
@@ -21,148 +30,746 @@ const ids = (v: unknown, what: string): number[] => {
   if (!Array.isArray(v) || !v.length) throw new Error(`${what} is missing`);
   return v.map((x) => num(x, what));
 };
+const text = (v: unknown, what: string, max = 100_000) => {
+  if (typeof v !== "string" || !v.trim()) throw new Error(`${what} is missing`);
+  if (v.length > max) throw new Error(`${what} is too long (max ${max} characters)`);
+  return v;
+};
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+const JOB = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-function account(a: Account) {
-  return { id: a.id, username: a.name, display_name: a.display_name, alias: a.alias || undefined, status: a.status, user_id: a.user_id };
+function sleep(ms: number, signal?: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) return reject(new Error("Stopped."));
+    const t = setTimeout(() => { signal?.removeEventListener("abort", stop); resolve(); }, ms);
+    const stop = () => { clearTimeout(t); reject(new Error("Stopped.")); };
+    signal?.addEventListener("abort", stop, { once: true });
+  });
+}
+
+// ---------- shaping results for the model ----------
+
+function where(p: Presence | undefined): string | undefined {
+  if (!p) return undefined;
+  if (p.kind === 2) return p.location ? `in ${p.location}` : "in a game";
+  if (p.kind === 3) return "in Roblox Studio";
+  if (p.kind === 1) return "online";
+  return "offline";
+}
+function account(a: Account, presence?: Record<string, Presence>) {
+  return {
+    id: a.id, username: a.name, display_name: a.display_name, alias: a.alias || undefined, group: a.group || undefined,
+    favorite: a.favorite || undefined, status: a.status, robux: a.robux ?? undefined, user_id: a.user_id,
+    now: where(presence?.[String(a.user_id)]),
+  };
+}
+function stage(i: Instance): string {
+  if (i.ended_at && i.rejoin_at) return "rejoining";
+  if (i.ended_at) return i.failed ? `failed: ${i.end_reason || "unknown reason"}` : `ended: ${i.end_reason || "left"}`;
+  if (i.luau_ready) return i.sandbox ? "sandbox ready" : "in game, Luau ready";
+  return i.status || i.phase || "starting";
 }
 function client(i: Instance) {
   return {
-    id: i.id, account: i.user_name || i.label, game: i.game_name, place_id: i.place_id, server: i.job_id, status: i.status,
-    phase: i.phase, luau_ready: i.luau_ready, running: !i.ended_at, ended_reason: i.end_reason || undefined,
-    ram_mb: Math.round(i.rss / 1048576), ping_ms: i.rtt_ms ? Math.round(i.rtt_ms) : undefined, sandbox: i.sandbox || undefined,
+    id: i.id, account: i.user_name || i.label, account_id: i.account_id ?? undefined, game: i.game_name, place_id: i.place_id ?? undefined,
+    server: i.job_id ?? undefined, private_server: i.private || undefined, stage: stage(i), luau_ready: i.luau_ready, running: !i.ended_at,
+    ended_reason: i.end_reason || undefined, rejoining: !!i.rejoin_at || undefined, sandbox: i.sandbox || undefined,
+    ram_mb: Math.round(i.rss / 1048576), peak_mb: Math.round(i.peak / 1048576), cpu: Math.round(i.cpu * 10) / 10,
+    ping_ms: i.rtt_ms ? Math.round(i.rtt_ms) : undefined, uptime_s: Math.round(((i.ended_at ?? Date.now()) - i.started_at) / 1000),
+    restarts: i.generation > 1 ? i.generation - 1 : undefined, running_scripts: i.active_jobs || undefined,
+  };
+}
+function game(g: GameRef) {
+  return { place_id: g.place_id, name: g.name, creator: g.creator, last_played: g.last_played ? new Date(g.last_played).toISOString() : undefined };
+}
+
+// ---------- shared steps ----------
+
+const instancesNow = () => call<Instance[]>("instances_list");
+const settingsNow = () => useStore.getState().settings;
+
+function firstAccount(): Account {
+  const s = useStore.getState();
+  const a = s.accounts.find((x) => x.status !== "expired") ?? s.accounts[0];
+  if (!a) throw new Error("No accounts yet. The user adds one on the Accounts page (open_page accounts).");
+  return a;
+}
+function knownAccount(id: unknown): Account {
+  const a = useStore.getState().accounts.find((x) => x.id === String(id));
+  if (!a) throw new Error(`Unknown account id ${id}. Use list_accounts.`);
+  return a;
+}
+function chooseAccounts(list: unknown): string[] {
+  const s = useStore.getState();
+  if (Array.isArray(list) && list.length) {
+    const chosen = list.map(String);
+    const unknown = chosen.filter((id) => !s.accounts.some((a) => a.id === id));
+    if (unknown.length) throw new Error(`Unknown account id(s): ${unknown.join(", ")}. Use list_accounts.`);
+    return chosen;
+  }
+  const valid = s.accounts.filter((a) => a.status !== "expired");
+  if (!valid.length) throw new Error("No usable account. The user adds or signs in one on the Accounts page.");
+  return [valid[0].id];
+}
+function options(sandbox = false): LaunchRequest["options"] {
+  const l = settingsNow()?.launch;
+  return {
+    lightweight: l?.lightweight ?? false, physics: l?.physics ?? true, lua_memory_mib: l?.lua_memory_mib ?? 64, minutes: l?.minutes ?? 60,
+    auto_rejoin: sandbox ? false : l?.auto_rejoin ?? true, endless: l?.endless ?? true,
+  };
+}
+function gameRequest(accounts: string[], target: LaunchRequest["target"], mode?: string): LaunchRequest {
+  const l = settingsNow()?.launch;
+  return {
+    accounts, sandbox: 0, target,
+    server_mode: target.job_id ? "job" : ((mode as LaunchRequest["server_mode"]) || (l?.server_mode === "job" ? "any" : l?.server_mode) || "any"),
+    options: options(), stagger_seconds: l?.stagger_seconds ?? 6,
   };
 }
 
+/** The clients the last launch from here started, for wait_for_client. */
+let lastLaunch: { before: Set<number>; expected: number; accounts: string[]; sandbox: boolean } | null = null;
+
+/** Launches, then waits a few seconds for the first clients to appear and returns their ids. */
+async function launch(request: LaunchRequest, signal?: AbortSignal): Promise<{ ids: number[]; expected: number }> {
+  const before = new Set((await instancesNow()).map((i) => i.id));
+  const expected = request.sandbox || request.accounts.length;
+  await call<string>("launch", { request });
+  void useStore.getState().refreshSaved();
+  lastLaunch = { before, expected, accounts: request.accounts, sandbox: request.sandbox > 0 };
+  let found: number[] = [];
+  for (let t = 0; t < 16 && found.length < expected; t++) {
+    await sleep(250, signal);
+    found = launched(await instancesNow()).map((i) => i.id);
+  }
+  return { ids: found, expected };
+}
+function launched(list: Instance[]): Instance[] {
+  const l = lastLaunch;
+  if (!l) return [];
+  return list.filter((i) => !l.before.has(i.id) && (l.sandbox ? i.sandbox : !i.sandbox && (!i.account_id || l.accounts.includes(i.account_id))));
+}
+function launchText(what: string, r: { ids: number[]; expected: number }) {
+  const more = r.expected - r.ids.length;
+  return `${what}. ${r.ids.length ? `Client id${r.ids.length > 1 ? "s" : ""} ${r.ids.join(", ")}` : "No client has started yet"}${more > 0 ? `; ${more} more on the way` : ""}. Joining takes 10-60 seconds: call wait_for_client.`;
+}
+const settled = (i: Instance) => (i.luau_ready && !i.ended_at) || (!!i.ended_at && !i.rejoin_at);
+
+async function waitFor(clientIds: number[] | null, timeoutS: number, signal?: AbortSignal) {
+  const started = Date.now();
+  const deadline = started + timeoutS * 1000;
+  for (;;) {
+    const list = await instancesNow();
+    let targets: Instance[];
+    let complete = true;
+    if (clientIds) {
+      targets = clientIds.map((id) => list.find((i) => i.id === id)).filter((i): i is Instance => !!i);
+      const missing = clientIds.filter((id) => !list.some((i) => i.id === id));
+      if (missing.length) throw new Error(`Unknown client id(s): ${missing.join(", ")}. Use list_clients.`);
+    } else {
+      targets = launched(list);
+      complete = targets.length >= (lastLaunch?.expected ?? 0);
+    }
+    const done = complete && targets.length > 0 && targets.every(settled);
+    if (done || Date.now() >= deadline) {
+      const waited = Math.round((Date.now() - started) / 1000);
+      const rows = targets.map((i) => ({ id: i.id, account: i.user_name || i.label, game: i.game_name, server: i.job_id ?? undefined, stage: stage(i), luau_ready: i.luau_ready && !i.ended_at }));
+      const ready = rows.filter((r) => r.luau_ready).length;
+      const summary = done
+        ? `${ready} of ${rows.length} in and ready after ${waited} s.`
+        : `Still waiting after ${waited} s: ${ready} of ${Math.max(rows.length, lastLaunch?.expected ?? 0)} ready.`;
+      return clip({ summary, clients: rows });
+    }
+    await sleep(1000, signal);
+  }
+}
+
+/** Runs Luau and collects what the clients print for up to `wait` seconds. */
+async function execute(targets: number[], source: string, wait: number, signal?: AbortSignal) {
+  const seqNow = async () => Math.max(0, ...(await call<LogLine[]>("logs_get", { instance: null, limit: 50 })).map((l) => l.seq));
+  const since = await seqNow();
+  const states = await call<{ id: number; state: string }[]>("execute", { ids: targets, source });
+  const sent = states.filter((r) => r.state === "sent" || r.state === "queued").map((r) => r.id);
+  let out: LogLine[] = [];
+  let lastNew = Date.now();
+  const deadline = Date.now() + wait * 1000;
+  while (sent.length && Date.now() < deadline) {
+    await sleep(400, signal);
+    const lines = (await call<LogLine[]>("logs_get", { instance: sent.length === 1 ? sent[0] : null, limit: 300 }))
+      .filter((l) => l.seq > since && sent.includes(l.instance) && l.level !== "input" && l.level !== "debug");
+    if (lines.length > out.length) { out = lines; lastNew = Date.now(); }
+    // Every client answered and nothing new for a moment: done.
+    const answered = new Set(out.map((l) => l.instance));
+    if (sent.every((id) => answered.has(id)) && Date.now() - lastNew > 700) break;
+  }
+  const output = out.map((l) => `[client ${l.instance}] ${l.level}: ${l.text}`).join("\n");
+  return clip({ clients: states, output: output || (sent.length ? `(nothing printed within ${wait} s; read_logs shows later output)` : "(not run)") });
+}
+
+async function readyClient(id: number) {
+  const i = (await instancesNow()).find((x) => x.id === id);
+  if (!i) throw new Error(`Unknown client id ${id}. Use list_clients.`);
+  if (i.ended_at) throw new Error(`Client ${id} isn't running (${stage(i)}).`);
+  return i;
+}
+
+/** Leaves (if needed) and launches the same account again, optionally on a given server. */
+async function relaunch(i: Instance, jobId: string | null, signal?: AbortSignal) {
+  if (i.sandbox || !i.account_id) throw new Error("Sandboxes don't join servers; use launch_sandbox for a fresh one.");
+  if (i.private) throw new Error("That client is on a private server; use join_private_server to go back.");
+  if (!i.place_id) throw new Error("Rove doesn't know which game that client was in.");
+  if (!i.ended_at) {
+    await call("instances_stop", { ids: [i.id] });
+    for (let t = 0; t < 20; t++) {
+      await sleep(400, signal);
+      if ((await instancesNow()).find((x) => x.id === i.id)?.ended_at) break;
+    }
+  }
+  return launch(gameRequest([i.account_id], { place_id: i.place_id, job_id: jobId, game_name: i.game_name }), signal);
+}
+
+async function universeOf(placeId: number) {
+  const g = await call<GameDetails>("game_details", { placeId });
+  if (!g.universe_id) throw new Error("Couldn't find that game's universe.");
+  return g;
+}
+
+async function findFriend(accountId: string, who: string): Promise<Friend> {
+  const want = who.trim().replace(/^@/, "").toLowerCase();
+  let offset: number | null = 0;
+  for (let page = 0; page < 10 && offset != null; page++) {
+    const p: FriendsPage = await call<FriendsPage>("friends_list", { accountId, offset });
+    const hit = p.friends.find((f) => String(f.user_id) === want || f.name?.toLowerCase() === want || f.display_name?.toLowerCase() === want);
+    if (hit) return hit;
+    offset = p.next;
+  }
+  throw new Error(`No friend called “${who}” on that account. Use list_friends.`);
+}
+
+type GuiItem = { id: string; class: string; name: string; text?: string; x: number; y: number; w: number; h: number; clickable?: boolean };
+
+// ---------- the catalog ----------
+
 /** Plain-language one-liner for the action card. */
-export function describe(name: string, input: Record<string, any>): string {
+export function describe(name: string, input: Input): string {
   const s = useStore.getState();
-  const acct = (id: string) => s.accounts.find((a) => a.id === id)?.name ?? id;
+  const acct = (id: string) => { const a = s.accounts.find((x) => x.id === id); return a ? a.alias || a.display_name || a.name : id; };
+  const who = (list: unknown, fallback = "your first account") => (Array.isArray(list) && list.length ? list.map((x) => acct(String(x))).join(", ") : fallback);
+  const script = (id: unknown) => s.scripts.find((x) => x.id === id)?.name ?? String(id);
+  const clients = (list: unknown) => { const l = Array.isArray(list) ? list : []; return `client${l.length > 1 ? "s" : ""} ${l.join(", ")}`; };
+  const gameName = (i: Input) => i.game_name || (i.place_id ? `place ${i.place_id}` : "the game");
   switch (name) {
+    case "list_accounts": return "List your accounts";
+    case "check_accounts": return input.account_ids?.length ? `Check the sign-in of ${who(input.account_ids)}` : "Check every account's sign-in";
+    case "update_account": return `Update ${acct(String(input.account_id))}'s label`;
+    case "remove_accounts": return `Remove ${who(input.account_ids, "accounts")} from Rove`;
+    case "list_clients": return "List clients";
+    case "wait_for_client": return input.client_ids?.length ? `Wait for ${clients(input.client_ids)} to get in` : "Wait for the new clients to get in";
+    case "read_logs": return input.client_id ? `Read client ${input.client_id}'s console` : "Read the console";
+    case "client_history": return `Read client ${input.client_id}'s memory over time`;
+    case "leave_clients": return `Leave ${clients(input.client_ids)}`;
+    case "rejoin": return `Rejoin client ${input.client_id}${input.same_server === false ? " on a new server" : ""}`;
+    case "clear_ended": return "Clear ended clients from the list";
+    case "cancel_launch": return "Stop the launch in progress";
+    case "launch_sandbox": return `Open ${input.count > 1 ? `${input.count} sandboxes` : "a sandbox"}`;
+    case "leave_all": return "Leave every running game";
     case "search_games": return `Search games for “${input.query}”`;
     case "game_details": return `Look up place ${input.place_id}`;
+    case "list_favorites": return "List your favorite games";
+    case "list_recents": return "List recent games";
+    case "favorite_game": return `${input.favorite === false ? "Unstar" : "Star"} place ${input.place_id}`;
+    case "find_player": return `Find @${String(input.username ?? "").replace(/^@/, "")}`;
+    case "join_game": return `Join ${gameName(input)} with ${who(input.account_ids)}${input.job_id ? " on a chosen server" : input.private_link ? " (private server)" : ""}`;
     case "list_servers": return `List servers of place ${input.place_id}`;
-    case "read_logs": return input.client_id ? `Read client ${input.client_id}'s console` : "Read the console";
-    case "read_script": return `Read script ${s.scripts.find((x) => x.id === input.script_id)?.name ?? input.script_id}`;
-    case "open_page": return `Open ${input.page}`;
-    case "join_game": {
-      const who = (input.account_ids?.length ? input.account_ids.map(acct).join(", ") : "your first account");
-      return `Join ${input.game_name || `place ${input.place_id}`} with ${who}${input.job_id ? " on a chosen server" : input.private_link ? " (private server)" : ""}`;
-    }
-    case "run_script": return `Run a script in client${input.client_ids?.length > 1 ? "s" : ""} ${(input.client_ids ?? []).join(", ")}`;
-    case "leave_clients": return `Leave client${input.client_ids?.length > 1 ? "s" : ""} ${(input.client_ids ?? []).join(", ")}`;
-    case "save_script": return input.script_id ? "Overwrite a saved script" : `Save script “${input.name || "untitled"}”`;
+    case "join_server": return `Join server ${String(input.job_id ?? "").slice(0, 8)}… of ${gameName(input)} with ${who(input.account_ids)}`;
+    case "server_hop": return `Move client ${input.client_id} to another server`;
+    case "list_friends": return `List ${input.account_id ? `${acct(String(input.account_id))}'s` : "your"} friends`;
+    case "join_friend": return `Join ${input.friend} with ${who(input.account_ids, input.via_account_id ? acct(String(input.via_account_id)) : "your first account")}`;
+    case "private_server_info": return `Check private servers in place ${input.place_id}`;
+    case "create_private_server": return `Create a free private server in place ${input.place_id}`;
+    case "join_private_server": return `Join private server ${input.server_id} with ${who(input.account_ids, input.owner_account_id ? acct(String(input.owner_account_id)) : "its owner")}`;
+    case "run_script": return `Run a script in ${clients(input.client_ids)}`;
+    case "run_saved_script": return `Run “${script(input.script_id)}” in ${clients(input.client_ids)}`;
+    case "run_in_sandbox": return "Run a script in a sandbox";
+    case "list_scripts": return "List saved scripts";
+    case "read_script": return `Read script ${script(input.script_id)}`;
+    case "save_script": return input.script_id ? `Overwrite script ${script(input.script_id)}` : `Save script “${input.name || "untitled"}”`;
+    case "rename_script": return `Rename ${script(input.script_id)} to “${input.name}”`;
+    case "set_autoexec": return `${input.on ? "Auto-run" : "Stop auto-running"} ${script(input.script_id)}`;
+    case "delete_script": return `Delete script ${script(input.script_id)}`;
+    case "list_files": return input.folder ? `List files in ${input.folder}` : "List workspace files";
+    case "read_file": return `Read ${input.path}`;
+    case "write_file": return `${input.overwrite ? "Write (replacing)" : "Write"} ${input.path}`;
+    case "make_folder": return `Make folder ${input.path}`;
+    case "rename_file": return `Rename ${input.from} to ${input.to}`;
+    case "delete_file": return `Delete ${input.path}`;
+    case "read_gui": return `Read client ${input.client_id}'s screen`;
+    case "click_gui": return `Click ${input.element_id} in client ${input.client_id}`;
+    case "type_gui": return `Type into ${input.element_id} in client ${input.client_id}${input.submit ? " and press Enter" : ""}`;
+    case "get_settings": return "Read settings";
     case "change_settings": return `Change settings: ${JSON.stringify(input.patch)}`;
-    case "leave_all": return "Leave every running game";
-    case "remove_accounts": return `Remove ${(input.account_ids ?? []).map(acct).join(", ")} from Rove`;
-    case "delete_script": return `Delete script ${s.scripts.find((x) => x.id === input.script_id)?.name ?? input.script_id}`;
+    case "open_page": return `Open ${input.page}`;
+    case "app_info": return "Check Rove's version";
+    case "wait": return `Wait ${input.seconds} s`;
+    case "report_bug": return `Report a bug${input.priority && input.priority !== "low" ? ` (${input.priority})` : ""}`;
+    case "my_reports": return "Check your bug reports";
     default: return name.replace(/_/g, " ");
   }
 }
 
-export async function runTool(name: string, input: Record<string, any>): Promise<string> {
+export async function runTool(name: string, input: Input, signal?: AbortSignal): Promise<string> {
   const store = useStore.getState();
   switch (name) {
+    // ---------- accounts ----------
     case "list_accounts": {
       await store.refreshAccounts();
-      return clip(useStore.getState().accounts.map(account));
+      await useStore.getState().refreshAccountInfo();
+      const s = useStore.getState();
+      return clip(s.accounts.map((a) => account(a, s.presence)));
     }
-    case "list_clients":
-      return clip(useStore.getState().instances.map(client));
+    case "check_accounts": {
+      const wanted = Array.isArray(input.account_ids) ? input.account_ids.map(String) : [];
+      for (const id of wanted) knownAccount(id);
+      const list = await call<Account[]>("accounts_check", { ids: wanted });
+      if (Array.isArray(list) && list.length) store.setAccounts(list);
+      const shown = (Array.isArray(list) ? list : []).filter((a) => !wanted.length || wanted.includes(a.id));
+      const expired = shown.filter((a) => a.status === "expired").length;
+      return clip({ summary: `${shown.length - expired} signed in, ${expired} expired${expired ? " (the user signs those in again on the Accounts page)" : ""}.`, accounts: shown.map((a) => account(a)) });
+    }
+    case "update_account": {
+      const a = knownAccount(input.account_id);
+      const patch: Record<string, unknown> = {};
+      for (const k of ["alias", "note", "group"] as const) if (typeof input[k] === "string") patch[k] = input[k];
+      if (typeof input.favorite === "boolean") patch.favorite = input.favorite;
+      if (!Object.keys(patch).length) throw new Error("Nothing to change: give alias, note, group or favorite.");
+      const list = await call<Account[]>("accounts_update", { ids: [a.id], patch });
+      store.setAccounts(list);
+      return clip(account(list.find((x) => x.id === a.id) ?? a));
+    }
+    case "remove_accounts": {
+      const list = (Array.isArray(input.account_ids) ? input.account_ids : []).map(String);
+      if (!list.length) throw new Error("account_ids is missing");
+      for (const id of list) knownAccount(id);
+      const left = await call<Account[]>("accounts_remove", { ids: list });
+      store.setAccounts(left);
+      return `Removed ${plural(list.length, "account")}.`;
+    }
+
+    // ---------- clients ----------
+    case "list_clients": {
+      const list = await instancesNow();
+      return list.length ? clip(list.map(client)) : "No clients. Use join_game or launch_sandbox.";
+    }
+    case "wait_for_client": {
+      const timeout = Math.min(120, Math.max(5, Number(input.timeout_seconds) || 60));
+      const targets = Array.isArray(input.client_ids) && input.client_ids.length ? ids(input.client_ids, "client_ids") : null;
+      if (!targets && !lastLaunch) {
+        const pending = (await instancesNow()).filter((i) => !settled(i)).map((i) => i.id);
+        if (!pending.length) return "Nothing is joining right now. list_clients shows every client.";
+        return waitFor(pending, timeout, signal);
+      }
+      return waitFor(targets, timeout, signal);
+    }
+    case "read_logs": {
+      const limit = Math.min(300, Math.max(1, Number(input.limit) || 80));
+      const only = input.client_id ? num(input.client_id, "client_id") : null;
+      const levels: string[] | null = Array.isArray(input.levels) && input.levels.length ? input.levels.map(String) : null;
+      const lines = (await call<LogLine[]>("logs_get", { instance: only, limit: levels ? 1500 : limit }))
+        .filter((l) => (only == null || l.instance === only) && (!levels || levels.includes(l.level)))
+        .slice(-limit);
+      return clip(lines.map((l) => `[client ${l.instance}] ${l.level}: ${l.text}`).join("\n") || "(no output yet)");
+    }
+    case "client_history": {
+      const id = num(input.client_id, "client_id");
+      const samples = await call<[number, number][]>("instance_history", { id });
+      if (!samples?.length) return `No memory samples for client ${id} yet.`;
+      const t0 = samples[0][0];
+      const mb = (b: number) => Math.round((b / 1048576) * 10) / 10;
+      const step = Math.max(1, Math.ceil(samples.length / 24));
+      const picked = samples.filter((_, i) => i % step === 0 || i === samples.length - 1);
+      const values = samples.map((x) => x[1]);
+      return clip({
+        client: id, span_s: Math.round((samples.at(-1)![0] - t0) / 1000), start_mb: mb(values[0]), now_mb: mb(values.at(-1)!),
+        min_mb: mb(Math.min(...values)), max_mb: mb(Math.max(...values)),
+        samples: picked.map(([t, b]) => ({ s: Math.round((t - t0) / 1000), mb: mb(b) })),
+      });
+    }
+    case "leave_clients": {
+      const targets = ids(input.client_ids, "client_ids");
+      await store.stop(targets);
+      return `Leaving ${plural(targets.length, "client")}. They close within a few seconds.`;
+    }
+    case "rejoin": {
+      const id = num(input.client_id, "client_id");
+      const i = (await instancesNow()).find((x) => x.id === id);
+      if (!i) throw new Error(`Unknown client id ${id}. Use list_clients.`);
+      const same = input.same_server !== false && !!i.job_id;
+      const r = await relaunch(i, same ? i.job_id : null, signal);
+      return launchText(`Rejoining ${i.game_name ?? `place ${i.place_id}`} as ${i.user_name ?? i.label}${same ? " on the same server" : ""}`, r);
+    }
+    case "clear_ended": {
+      const n = (await instancesNow()).filter((i) => i.ended_at && !i.rejoin_at).length;
+      if (!n) return "No ended clients to clear.";
+      await store.clearEnded();
+      return `Cleared ${plural(n, "ended client")}.`;
+    }
+    case "cancel_launch": {
+      const batch = useStore.getState().batch;
+      if (!batch || batch.done) return "Nothing is launching right now.";
+      await call("batch_cancel", { id: batch.id });
+      return `Stopped the launch after ${batch.launched} of ${batch.total}. Clients already launched keep running.`;
+    }
+    case "launch_sandbox": {
+      const n = Math.min(4, Math.max(1, Math.floor(Number(input.count) || 1)));
+      const r = await launch({ accounts: [], sandbox: n, target: {}, server_mode: "any", stagger_seconds: 0, options: options(true) }, signal);
+      return launchText(`Opening ${plural(n, "sandbox")}`, r).replace("Joining takes 10-60 seconds", "Sandboxes are ready in a second or two");
+    }
+    case "leave_all": {
+      const n = (await instancesNow()).filter(live).length;
+      await store.stopAll();
+      return `Leaving ${plural(n, "client")}.`;
+    }
+
+    // ---------- games ----------
     case "search_games": {
-      if (typeof input.query !== "string" || !input.query.trim()) throw new Error("query is missing");
-      const games = await call<GameCard[]>("games_search", { query: input.query.slice(0, 80) });
-      return clip(games.slice(0, 10).map(({ place_id, name, creator, players, approval }) => ({ place_id, name, creator, players, approval })));
+      const games = await call<GameCard[]>("games_search", { query: text(input.query, "query", 80) });
+      return games.length ? clip(games.slice(0, 10).map(({ place_id, name, creator, players, approval }) => ({ place_id, name, creator, players, approval }))) : "No games found.";
     }
     case "game_details": {
       const g = await call<GameDetails>("game_details", { placeId: num(input.place_id, "place_id") });
       return clip({ ...g, description: g.description.slice(0, 600), icon: undefined, thumbnail: undefined });
     }
-    case "list_servers": {
-      const r = await call<{ servers: Server[] }>("servers_list", { placeId: num(input.place_id, "place_id"), cursor: null });
-      return clip(r.servers.slice(0, 25));
+    case "list_favorites":
+    case "list_recents": {
+      const saved = await call<{ favorites: GameRef[]; recents: GameRef[] }>("games_saved");
+      const list = name === "list_favorites" ? saved.favorites : saved.recents;
+      return list.length ? clip(list.map(game)) : name === "list_favorites" ? "No favorite games yet." : "No recent games yet.";
     }
-    case "read_logs": {
-      const limit = Math.min(300, Math.max(1, Number(input.limit) || 80));
-      const lines = await call<LogLine[]>("logs_get", { instance: input.client_id ? num(input.client_id, "client_id") : null, limit });
-      return clip(lines.map((l) => `[client ${l.instance}] ${l.level}: ${l.text}`).join("\n") || "(no output yet)");
+    case "favorite_game": {
+      const placeId = num(input.place_id, "place_id");
+      const want = input.favorite !== false;
+      const saved = await call<{ favorites: GameRef[]; recents: GameRef[] }>("games_saved");
+      const known = saved.favorites.find((g) => g.place_id === placeId);
+      if (!!known === want) return want ? `${known!.name} is already a favorite.` : "That game isn't a favorite.";
+      let ref = known ?? saved.recents.find((g) => g.place_id === placeId);
+      if (!ref) {
+        const g = await call<GameDetails>("game_details", { placeId });
+        ref = { place_id: g.place_id, universe_id: g.universe_id, name: g.name, creator: g.creator, icon: g.icon, last_played: 0 };
+      }
+      await call("game_favorite", { game: { ...ref, last_played: 0 } });
+      await store.refreshSaved();
+      return want ? `Added ${ref.name} to favorites.` : `Removed ${ref.name} from favorites.`;
+    }
+    case "find_player": {
+      const username = text(input.username, "username", 21).replace(/^@/, "");
+      const f = await call<{ user_id: number; name: string; display_name: string; presence: Presence | null } | null>("user_follow", { name: username });
+      if (!f?.user_id) throw new Error(`Couldn't find a Roblox user called ${username}.`);
+      const p = f.presence;
+      return clip({
+        user_id: f.user_id, username: f.name, display_name: f.display_name, now: where(p ?? undefined) ?? "unknown (no signed-in account to ask with)",
+        place_id: p?.place_id ?? undefined, server: p?.job_id ?? undefined,
+        joinable: !!(p?.place_id && p?.job_id), note: p?.kind === 2 && !p.job_id ? "Their server is hidden by their privacy settings." : undefined,
+      });
+    }
+
+    // ---------- play ----------
+    case "join_game": {
+      const chosen = chooseAccounts(input.account_ids);
+      if (!input.place_id && !input.private_link) throw new Error("place_id or private_link is required");
+      if (input.job_id && !JOB.test(String(input.job_id))) throw new Error("A server id looks like 8-4-4-4-12 hex digits. Use list_servers.");
+      const r = await launch(gameRequest(chosen, {
+        place_id: input.place_id ? num(input.place_id, "place_id") : null, job_id: input.job_id ? String(input.job_id).toLowerCase() : null,
+        private_link: input.private_link || null, game_name: input.game_name || null,
+      }, input.server_mode), signal);
+      return launchText(`Launching ${plural(chosen.length, "client")}`, r);
+    }
+    case "list_servers": {
+      const r = await call<{ servers: Server[] }>("servers_list", { placeId: num(input.place_id, "place_id"), cursor: null, emptiest: input.sort === "empty" });
+      if (!r.servers.length) return "No public servers right now.";
+      return clip(r.servers.slice(0, 25).map((x) => ({ ...x, ping: x.ping == null ? undefined : Math.round(x.ping), fps: x.fps == null ? undefined : Math.round(x.fps) })));
+    }
+    case "join_server": {
+      const job = String(input.job_id ?? "");
+      if (!JOB.test(job)) throw new Error("A server id looks like 8-4-4-4-12 hex digits. Use list_servers.");
+      const chosen = chooseAccounts(input.account_ids);
+      const r = await launch(gameRequest(chosen, { place_id: num(input.place_id, "place_id"), job_id: job.toLowerCase(), game_name: input.game_name || null }), signal);
+      return launchText(`Launching ${plural(chosen.length, "client")} into server ${job.slice(0, 8)}…`, r);
+    }
+    case "server_hop": {
+      const i = await readyClient(num(input.client_id, "client_id"));
+      if (!i.place_id) throw new Error("Rove doesn't know which game that client is in.");
+      const { servers } = await call<{ servers: Server[] }>("servers_list", { placeId: i.place_id, cursor: null, emptiest: input.prefer === "empty" });
+      const open = servers.filter((x) => x.id !== i.job_id && x.playing < x.max_players);
+      if (!open.length) throw new Error("No other public server with room right now.");
+      const pick = input.prefer === "empty" ? open.reduce((a, b) => (b.playing < a.playing ? b : a))
+        : input.prefer === "full" ? open.reduce((a, b) => (b.playing > a.playing ? b : a))
+        : open[Math.floor(Math.random() * open.length)];
+      const r = await relaunch(i, pick.id, signal);
+      return launchText(`Hopping ${i.user_name ?? i.label} to server ${pick.id} (${pick.playing}/${pick.max_players} players)`, r);
+    }
+    case "list_friends": {
+      const owner = input.account_id ? knownAccount(input.account_id) : firstAccount();
+      const p = await call<FriendsPage>("friends_list", { accountId: owner.id, offset: Math.max(0, Math.floor(Number(input.offset) || 0)) });
+      const keep = (f: Friend) => input.filter === "in_game" ? ["joinable", "game", "hidden"].includes(f.status) : input.filter === "online" ? f.status !== "offline" : true;
+      return clip({
+        of: owner.name, total: p.total, in_game: p.in_game, online: p.online, next_offset: p.next ?? undefined,
+        friends: p.friends.filter(keep).map((f) => ({ user_id: f.user_id, username: f.name, display_name: f.display_name, status: f.status, game: f.game ?? undefined, place_id: f.presence?.place_id ?? undefined, server: f.presence?.job_id ?? undefined })),
+      });
+    }
+    case "join_friend": {
+      const via = input.via_account_id ? knownAccount(input.via_account_id) : firstAccount();
+      const f = await findFriend(via.id, text(input.friend, "friend", 40));
+      const p = f.presence;
+      if (f.status !== "joinable" || !p?.place_id || !p.job_id) {
+        const why = f.status === "game" ? `is in ${f.game ?? "a game"} but Roblox hides their server${p?.place_id ? ` (join_game with place ${p.place_id} gets you into the same game)` : ""}`
+          : f.status === "hidden" ? "is in a game their privacy settings hide" : f.status === "online" ? "is online but not in a game" : f.status === "studio" ? "is in Roblox Studio" : "is offline";
+        throw new Error(`${f.display_name || f.name} ${why}.`);
+      }
+      const chosen = Array.isArray(input.account_ids) && input.account_ids.length ? chooseAccounts(input.account_ids) : [via.id];
+      const r = await launch(gameRequest(chosen, { place_id: p.place_id, job_id: p.job_id, game_name: f.game }), signal);
+      return launchText(`Joining ${f.display_name || f.name} in ${f.game ?? `place ${p.place_id}`}`, r);
+    }
+
+    // ---------- private servers ----------
+    case "private_server_info": {
+      const owner = input.account_id ? knownAccount(input.account_id) : firstAccount();
+      const g = await universeOf(num(input.place_id, "place_id"));
+      const info = await call<PrivateServerInfo>("private_server_info", { accountId: owner.id, universeId: g.universe_id });
+      return clip({ game: g.name, owner: owner.name, owner_account_id: owner.id, allowed: info.available, price_robux_per_month: info.price, can_own: info.limit, robux: info.robux ?? undefined, owned: info.owned });
+    }
+    case "create_private_server": {
+      const owner = input.account_id ? knownAccount(input.account_id) : firstAccount();
+      const g = await universeOf(num(input.place_id, "place_id"));
+      const info = await call<PrivateServerInfo>("private_server_info", { accountId: owner.id, universeId: g.universe_id });
+      if (!info.available) throw new Error(`${g.name} doesn't allow private servers.`);
+      if (info.price > 0) throw new Error(`A private server in ${g.name} costs R$ ${info.price} a month. Rove AI only makes free ones; the user can buy it on the Play page.`);
+      if (info.owned.length >= info.limit) throw new Error(`${owner.name} already owns as many private servers here as Roblox allows: ${info.owned.map((x) => `${x.name} (${x.id})`).join(", ")}. Use join_private_server.`);
+      const made = await call<PrivateServerLink>("private_server_create", { accountId: owner.id, universeId: g.universe_id, name: String(input.name || "rove").slice(0, 50), expectedPrice: 0 });
+      return clip({ created: true, server_id: made.id, name: made.name, game: g.name, owner_account_id: owner.id, next: "join_private_server with this server_id" });
+    }
+    case "join_private_server": {
+      const owner = input.owner_account_id ? knownAccount(input.owner_account_id) : firstAccount();
+      const link = await call<PrivateServerLink>("private_server_link", { accountId: owner.id, serverId: num(input.server_id, "server_id") });
+      const chosen = Array.isArray(input.account_ids) && input.account_ids.length ? chooseAccounts(input.account_ids) : [owner.id];
+      // The link is a secret: it goes straight to the launch, never into the reply.
+      const r = await launch(gameRequest(chosen, { private_link: link.link, game_name: input.game_name || link.name || "Private server" }), signal);
+      return launchText(`Joining private server ${link.name || link.id} with ${plural(chosen.length, "account")}`, r);
+    }
+
+    // ---------- scripts ----------
+    case "run_script":
+      return execute(ids(input.client_ids, "client_ids"), text(input.source, "source"), Math.min(20, Math.max(0, Number(input.wait_seconds ?? 3))), signal);
+    case "run_saved_script": {
+      const source = await call<string>("script_read", { id: String(input.script_id ?? "") });
+      if (!source?.trim()) throw new Error("That script is empty or doesn't exist. Use list_scripts.");
+      return execute(ids(input.client_ids, "client_ids"), source, Math.min(20, Math.max(0, Number(input.wait_seconds ?? 3))), signal);
+    }
+    case "run_in_sandbox": {
+      const source = text(input.source, "source");
+      let box = (await instancesNow()).find((i) => i.sandbox && live(i) && i.luau_ready) ?? (await instancesNow()).find((i) => i.sandbox && live(i));
+      let note = "";
+      if (!box) {
+        const r = await launch({ accounts: [], sandbox: 1, target: {}, server_mode: "any", stagger_seconds: 0, options: options(true) }, signal);
+        if (!r.ids.length) throw new Error("The sandbox didn't start. Try launch_sandbox.");
+        box = (await instancesNow()).find((i) => i.id === r.ids[0])!;
+        note = `Started sandbox client ${box.id}. `;
+      }
+      for (let t = 0; t < 40 && !box.luau_ready; t++) {
+        await sleep(500, signal);
+        box = (await instancesNow()).find((i) => i.id === box!.id) ?? box;
+        if (box.ended_at) throw new Error(`The sandbox ended: ${stage(box)}`);
+      }
+      if (!box.luau_ready) throw new Error("The sandbox isn't ready after 20 s.");
+      return note + await execute([box.id], source, Math.min(20, Math.max(0, Number(input.wait_seconds ?? 3))), signal);
     }
     case "list_scripts": {
       await store.refreshScripts();
-      return clip(useStore.getState().scripts.map((s: ScriptMeta) => ({ id: s.id, name: s.name, autoexec: s.autoexec })));
+      const list = useStore.getState().scripts;
+      return list.length ? clip(list.map((s: ScriptMeta) => ({ id: s.id, name: s.name, autoexec: s.autoexec }))) : "No saved scripts yet.";
     }
     case "read_script":
       return clip(await call<string>("script_read", { id: String(input.script_id) }));
-    case "get_settings":
-      return clip(useStore.getState().settings);
-    case "open_page": {
-      const pages: Page[] = ["home", "accounts", "play", "servers", "execute", "monitor", "settings"];
-      if (!pages.includes(input.page)) throw new Error("unknown page");
-      store.go(input.page);
-      return `Opened ${input.page}.`;
-    }
-    case "join_game": {
-      const s = useStore.getState();
-      const valid = s.accounts.filter((a) => a.status !== "expired");
-      const chosen: string[] = Array.isArray(input.account_ids) && input.account_ids.length ? input.account_ids.map(String) : valid.slice(0, 1).map((a) => a.id);
-      if (!chosen.length) throw new Error("No usable account. Add one on the Accounts page first.");
-      const unknown = chosen.filter((id) => !s.accounts.some((a) => a.id === id));
-      if (unknown.length) throw new Error(`Unknown account id(s): ${unknown.join(", ")}. Use list_accounts.`);
-      if (!input.place_id && !input.private_link) throw new Error("place_id or private_link is required");
-      const launch = s.settings!.launch;
-      const request: LaunchRequest = {
-        accounts: chosen,
-        sandbox: 0,
-        target: { place_id: input.place_id ? num(input.place_id, "place_id") : null, job_id: input.job_id || null, private_link: input.private_link || null, game_name: input.game_name || null },
-        server_mode: input.job_id ? "job" : (input.server_mode || launch.server_mode || "any"),
-        options: { lightweight: launch.lightweight, physics: launch.physics, lua_memory_mib: launch.lua_memory_mib, minutes: launch.minutes, auto_rejoin: launch.auto_rejoin, endless: launch.endless },
-        stagger_seconds: launch.stagger_seconds,
-      };
-      await call<string>("launch", { request });
-      void store.refreshSaved();
-      return `Launching ${chosen.length} client${chosen.length > 1 ? "s" : ""}. They take 10-60 seconds to join; check list_clients for progress.`;
-    }
-    case "run_script": {
-      const targets = ids(input.client_ids, "client_ids");
-      if (typeof input.source !== "string" || !input.source.trim()) throw new Error("source is missing");
-      const results = await call<{ id: number; state: string }[]>("execute", { ids: targets, source: input.source });
-      return clip(results);
-    }
-    case "leave_clients":
-      await store.stop(ids(input.client_ids, "client_ids"));
-      return "Leaving. Clients close within a few seconds.";
     case "save_script": {
       if (typeof input.source !== "string") throw new Error("source is missing");
       if (input.script_id) {
         await call("script_save", { id: String(input.script_id), source: input.source });
-      } else {
-        const meta = await call<ScriptMeta>("script_create", { name: String(input.name || "wizard script").slice(0, 60), source: input.source });
         await store.refreshScripts();
-        return `Saved as “${meta.name}” (${meta.id}).`;
+        return `Saved over ${useStore.getState().scripts.find((x) => x.id === input.script_id)?.name ?? input.script_id}.`;
       }
+      const meta = await call<ScriptMeta>("script_create", { name: String(input.name || "Rove AI script").slice(0, 60), source: input.source });
       await store.refreshScripts();
-      return "Saved.";
+      return `Saved as “${meta.name}” (${meta.id}).`;
     }
-    case "change_settings": {
-      if (!input.patch || typeof input.patch !== "object") throw new Error("patch is missing");
-      await store.saveSettings(input.patch);
-      return "Settings saved.";
+    case "rename_script": {
+      const name = text(input.name, "name", 60).trim();
+      await call("script_rename", { id: String(input.script_id), name });
+      await store.refreshScripts();
+      return `Renamed to “${name}”.`;
     }
-    case "leave_all": {
-      const n = useStore.getState().instances.filter(live).length;
-      await store.stopAll();
-      return `Leaving ${n} client${n === 1 ? "" : "s"}.`;
-    }
-    case "remove_accounts": {
-      const list = (Array.isArray(input.account_ids) ? input.account_ids : []).map(String);
-      if (!list.length) throw new Error("account_ids is missing");
-      const left = await call<Account[]>("accounts_remove", { ids: list });
-      store.setAccounts(left);
-      return `Removed ${list.length} account${list.length > 1 ? "s" : ""}.`;
+    case "set_autoexec": {
+      const on = input.on === true;
+      await call("script_autoexec", { id: String(input.script_id), on });
+      await store.refreshScripts();
+      const autoexec = useStore.getState().settings?.execution.autoexec;
+      return on ? `It now runs in every client as it joins${autoexec === false ? " (once autoexec is turned on in settings: execution.autoexec is off)" : ""}.` : "It no longer runs on join.";
     }
     case "delete_script":
       await call("script_delete", { id: String(input.script_id) });
       await store.refreshScripts();
       return "Deleted.";
+
+    // ---------- files ----------
+    case "list_files": {
+      const l = await call<{ entries: { path: string; kind: string; size: number; modified: number }[]; used: number; limit: number } | null>("files_list");
+      if (!l) return "The workspace isn't available here.";
+      const folder = typeof input.folder === "string" ? input.folder.replace(/^\/+|\/+$/g, "") : "";
+      const entries = l.entries.filter((e) => !folder || e.path.startsWith(`${folder}/`));
+      return clip({
+        used_kb: Math.round(l.used / 1024), limit_mb: Math.round(l.limit / 1048576),
+        entries: entries.slice(0, 300).map((e) => ({ path: e.path, kind: e.kind, size: e.kind === "file" ? e.size : undefined, modified: new Date(e.modified).toISOString() })),
+        more: entries.length > 300 ? entries.length - 300 : undefined,
+      });
+    }
+    case "read_file": {
+      const f = await call<{ path: string; size: number; text?: string; base64?: string; too_large?: boolean } | null>("file_read", { path: text(input.path, "path", 260) });
+      if (!f) throw new Error("The workspace isn't available here.");
+      if (f.too_large) return `${f.path} is ${Math.round(f.size / 1024)} KB, too large to read here.`;
+      if (f.text == null) return `${f.path} is a binary file (${f.size} bytes).`;
+      return clip(f.text || "(empty file)");
+    }
+    case "write_file": {
+      const path = text(input.path, "path", 260);
+      if (typeof input.text !== "string") throw new Error("text is missing");
+      if (looksLikeCookie(input.text)) throw new Error("That looks like a Roblox sign-in cookie. Rove AI never writes those.");
+      if (input.overwrite !== true) {
+        const l = await call<{ entries: { path: string }[] } | null>("files_list");
+        if (l?.entries.some((e) => e.path === path.replace(/^\/+/, ""))) throw new Error(`${path} already exists. Read it first, then write with overwrite: true to replace it.`);
+      }
+      await call("file_write", { path, text: input.text });
+      return `Wrote ${path} (${new Blob([input.text]).size} bytes).`;
+    }
+    case "make_folder": {
+      const path = text(input.path, "path", 260);
+      await call("folder_make", { path });
+      return `Made ${path}.`;
+    }
+    case "rename_file": {
+      const from = text(input.from, "from", 260), to = text(input.to, "to", 260);
+      await call("file_rename", { from, to });
+      return `Renamed ${from} to ${to}.`;
+    }
+    case "delete_file": {
+      const path = text(input.path, "path", 260);
+      await call("file_delete", { path });
+      return `Deleted ${path}.`;
+    }
+
+    // ---------- a client's screen ----------
+    case "read_gui": {
+      const id = num(input.client_id, "client_id");
+      await readyClient(id);
+      const reply = await call<UiRenderReply>("ui_render", { instance: id });
+      if (!reply?.frame) throw new Error("No picture of that client's screen yet. Try again in a moment.");
+      const f = reply.frame;
+      const q = typeof input.contains === "string" ? input.contains.toLowerCase() : "";
+      const items: (GuiItem & { score: number })[] = f.gui
+        .filter((o: UiGuiObject) => o.box[2] > 0 && o.box[3] > 0)
+        .filter((o) => !q || `${o.name} ${o.text}`.toLowerCase().includes(q))
+        .filter((o) => !input.interactive_only || o.interactive || o.class === "TextBox")
+        .map((o) => ({
+          id: o.id, class: o.class, name: o.name, text: o.text ? o.text.slice(0, 80) : undefined,
+          x: Math.round(o.box[0]), y: Math.round(o.box[1]), w: Math.round(o.box[2]), h: Math.round(o.box[3]),
+          clickable: o.interactive || o.class === "TextBox" || undefined,
+          score: (o.interactive ? 2 : 0) + (o.text ? 1 : 0),
+        }));
+      const shown = items.length > 150 ? [...items].sort((a, b) => b.score - a.score).slice(0, 150) : items;
+      return clip({
+        screen: f.viewport, players_in_server: f.players?.length, elements: items.length, shown: shown.length,
+        gui: shown.map(({ score, ...rest }) => { void score; return rest; }),
+      });
+    }
+    case "click_gui": {
+      const id = num(input.client_id, "client_id");
+      await readyClient(id);
+      await call("ui_gui", { instance: id, action: { kind: "click", id: text(input.element_id, "element_id", 128) } });
+      return `Clicked ${input.element_id}. read_gui shows what changed.`;
+    }
+    case "type_gui": {
+      const id = num(input.client_id, "client_id");
+      await readyClient(id);
+      const el = text(input.element_id, "element_id", 128);
+      if (typeof input.text !== "string" || input.text.length > 4096) throw new Error("text is missing or too long");
+      if (!input.submit) {
+        await call("ui_gui", { instance: id, action: { kind: "text", id: el, text: input.text } });
+        return `Typed into ${el}.`;
+      }
+      // Pressing Enter goes through a focused TextBox, like a person typing.
+      await call("ui_gui", { instance: id, action: { kind: "text_focus", id: el } });
+      const r = await call<UiRenderReply>("ui_render", { instance: id });
+      const focus = r?.frame?.textFocus;
+      if (!focus || focus.id !== el) {
+        await call("ui_gui", { instance: id, action: { kind: "text", id: el, text: input.text } });
+        return `Typed into ${el}, but couldn't press Enter there (it didn't take focus).`;
+      }
+      await call("ui_gui", { instance: id, action: { kind: "text_edit", id: el, revision: focus.revision, text: input.text } });
+      await call("ui_gui", { instance: id, action: { kind: "text_blur", id: el, revision: focus.revision, submitted: true } });
+      return `Typed into ${el} and pressed Enter.`;
+    }
+
+    // ---------- settings and the app ----------
+    case "get_settings": {
+      const s = await call<Settings>("settings_get");
+      const { identity, onboarding, ...shown } = s;
+      void identity; void onboarding;
+      return clip(shown);
+    }
+    case "change_settings": {
+      const patch = input.patch;
+      if (!patch || typeof patch !== "object" || Array.isArray(patch)) throw new Error("patch is missing");
+      const sections = Object.keys(patch);
+      const bad = sections.filter((k) => !["launch", "execution", "appearance"].includes(k));
+      if (bad.length) throw new Error(`Rove AI can only change launch, execution and appearance settings, not ${bad.join(", ")}.`);
+      if (!sections.length) throw new Error("patch is empty");
+      const settings = await call<Settings>("settings_set", { patch });
+      useStore.setState({ settings });
+      applyAppearance(settings);
+      return clip({ saved: true, now: Object.fromEntries(sections.map((k) => [k, settings[k as keyof Settings]])) });
+    }
+    case "open_page": {
+      const pages: Page[] = ["home", "accounts", "play", "servers", "execute", "files", "monitor", "uipreview", "settings"];
+      if (!pages.includes(input.page)) throw new Error("unknown page");
+      store.go(input.page);
+      return `Opened ${input.page}.`;
+    }
+    case "app_info": {
+      const i = useStore.getState().info ?? await call<AppInfo>("app_info");
+      return clip({ version: i.version, platform: i.platform, arch: i.arch, engine_found: i.worker_found, web: i.web });
+    }
+    case "wait": {
+      const seconds = Math.min(30, Math.max(1, Math.floor(Number(input.seconds) || 1)));
+      await sleep(seconds * 1000, signal);
+      return `Waited ${seconds} s.`;
+    }
+
+    // ---------- reports ----------
+    case "report_bug": {
+      const body = text(input.text, "text", 4000).trim();
+      if (looksLikeCookie(body)) throw new Error("That text contains what looks like a Roblox sign-in cookie. Reports must never include one.");
+      const priority: Priority = ["low", "medium", "high"].includes(input.priority) ? input.priority : "low";
+      const id = await sendReport(`${body}\n\n(Filed by Rove AI for the user.)`, recentErrors(), buildReportContext(), priority);
+      return `Report ${id} sent (${priority} priority). Replies show up under “your reports” in the report dialog.`;
+    }
+    case "my_reports": {
+      await useTickets.getState().refresh();
+      const { tickets, error } = useTickets.getState();
+      if (error) throw new Error(error);
+      if (!tickets.length) return "No reports from this device yet.";
+      return clip(tickets.slice(0, 20).map((t) => ({
+        id: t.id, sent: new Date(t.at).toISOString(), status: t.state, priority: t.priority, text: t.text.slice(0, 200),
+        latest_reply: [...t.thread].reverse().find((m) => m.from === "rove")?.text.slice(0, 400),
+      })));
+    }
+
     default:
       throw new Error(`Rove doesn't know how to ${name.replace(/_/g, " ")}.`);
   }
