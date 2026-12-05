@@ -1175,3 +1175,16 @@ fn a_run_card_shows_the_output_the_error_line_and_the_code() {
     let failed = commands::run_card("a fresh sandbox", "x", &[], Some("session-expired"), Duration::ZERO);
     assert!(failed["embeds"][0]["description"].as_str().unwrap().contains("Rove session ended"));
 }
+
+/// The real gateway is `wss://`: TLS websockets must work in this build.
+/// Reads Discord's public HELLO and sends nothing. Run by hand with --ignored.
+#[tokio::test]
+#[ignore]
+async fn tls_websockets_reach_discords_gateway() {
+    use futures::StreamExt;
+    let (mut socket, _) = tokio_tungstenite::connect_async("wss://gateway.discord.gg/?v=10&encoding=json").await.expect("TLS websocket");
+    let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(hello))) = socket.next().await else { panic!("no HELLO") };
+    let v: Value = serde_json::from_str(&hello).unwrap();
+    assert_eq!(v["op"], 10);
+    assert!(v["d"]["heartbeat_interval"].as_u64().unwrap() > 1000);
+}
