@@ -857,3 +857,35 @@ fn server_sent_binary_values_are_not_held_to_the_outgoing_argument_limit() {
     let mut items = super::MAX_ITEMS;
     assert!(super::validate_remote_json_detailed(&big, 0, &mut items, "$".to_owned(), false).is_err());
 }
+
+#[test]
+fn invoke_server_is_one_native_method_for_every_remote_function() {
+    // Roblox: rf.InvokeServer is the same C function for every RemoteFunction
+    // and acts on the self it is given; a hookfunction on it sees every call.
+    let (lua, ctx, sched) = runtime();
+    lua.load(
+        r#"
+        local a = workspace.Function
+        local first = a.InvokeServer
+        same = first == a.InvokeServer and first == workspace.Function.InvokeServer
+        native = debug.info(a.InvokeServer, "s") == "[C]"
+            and debug.info(a.InvokeServer, "n") == "InvokeServer"
+        dot_ok, dot_err = pcall(a.InvokeServer, "not an instance")
+        task.spawn(function() pcall(a.InvokeServer, a, "via method") end)
+        task.spawn(function() pcall(function() return a:InvokeServer("via namecall") end) end)
+        "#,
+    )
+    .exec()
+    .unwrap();
+    let report = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(100));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(lua.globals().get::<bool>("same").unwrap());
+    assert!(lua.globals().get::<bool>("native").unwrap());
+    assert!(!lua.globals().get::<bool>("dot_ok").unwrap());
+    let calls = super::drain_outbound(&ctx);
+    let calls = calls["remote_server_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|c| c["node"] == "function"));
+    assert_eq!(calls[0]["arguments"][0], json!("via method"));
+    assert_eq!(calls[1]["arguments"][0], json!("via namecall"));
+}
