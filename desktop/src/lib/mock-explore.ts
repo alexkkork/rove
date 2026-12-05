@@ -2,6 +2,7 @@
 // real client would (the same tagged console lines), from a small fake game,
 // so the whole explore → write → test → fix loop can be tried in a browser.
 import { chunkLines, EXPLORE_HEADER, TEST_HEADER, testLine, unluaString, type TestReport } from "../wizard-ai/explore";
+import { CHAT_HEADER } from "../wizard-ai/chat";
 
 type Node = { name: string; cls: string; kids?: Node[]; props?: Record<string, unknown>; attrs?: Record<string, unknown>; tags?: string[]; src?: string; nil?: boolean };
 type Placed = { node: Node; parent: Placed | null };
@@ -265,6 +266,19 @@ export function mockAiRun(source: string): { level: string; text: string; after:
     let body: unknown;
     try { body = answer(tool, JSON.parse(unluaString(m[3]))); } catch (e) { body = { error: e instanceof Error ? e.message : String(e) }; }
     return chunkLines(nonce, JSON.stringify(body), 3000).map((text, i) => ({ level: "print", text, after: 250 + i * 30 }));
+  }
+  if (source.startsWith(CHAT_HEADER)) {
+    const m = /^local NONCE, ACTION, ARGS_JSON = ("(?:\\.|[^"\\])*"), ("(?:\\.|[^"\\])*"), ("(?:\\.|[^"\\])*")$/m.exec(source);
+    if (!m) return [{ level: "error", text: "chat:1: malformed header", after: 200 }];
+    const nonce = unluaString(m[1]), action = unluaString(m[2]), args = JSON.parse(unluaString(m[3]));
+    const body = action === "send"
+      ? { chat_system: "TextChatService", channel: args.channel ?? "RBXGeneral", sent: true, status: "Success", delivered_text: String(args.text ?? ""), filtered: false }
+      : { chat_system: "TextChatService", source: "history", me: "Orbit", channels: ["RBXGeneral", "RBXSystem (read-only)"], count: 3, messages: [
+          { ago_s: 41, channel: "RBXGeneral", from: "Lantern", display_name: "lantern", text: "anyone got the golden coin yet?" },
+          { ago_s: 22, channel: "RBXGeneral", from: "builderman", display_name: "builderman", text: "it's behind the waterfall" },
+          { ago_s: 5, channel: "RBXGeneral", from: "Orbit", display_name: "Orbit", text: "thanks!", mine: true },
+        ] };
+    return chunkLines(nonce, JSON.stringify(body), 3000).map((text, i) => ({ level: "print", text, after: 300 + i * 30 }));
   }
   if (source.startsWith(TEST_HEADER)) {
     const m = /^local NONCE, SOURCE = ("(?:\\.|[^"\\])*"), ("(?:\\.|[^"\\])*")$/m.exec(source);

@@ -6,6 +6,7 @@
 // links are used here without ever going back to the model.
 import { call, errorText } from "../lib/ipc";
 import { exploreSource, formatExplore, newNonce, readChunks, readTest, testSource, type ExploreTool, type TestReport } from "./explore";
+import { chatRefusal, chatSource, formatChat, noteSent, type ChatAction } from "./chat";
 import { useMemory } from "./memory";
 import { buildReportContext, looksLikeCookie, recentErrors, sendReport, useTickets, type Priority } from "../lib/report";
 import { applyAppearance, live, useStore } from "../lib/store";
@@ -265,6 +266,47 @@ async function explore(tool: ExploreTool, input: Input, signal?: AbortSignal): P
   return clip(formatExplore(tool, answer, clientLabel(target)));
 }
 
+// ---------- chat (TextChatService, or the legacy chat in games still on it) ----------
+
+async function chat(action: ChatAction, input: Input, signal?: AbortSignal): Promise<string> {
+  const target = await exploreClient(input.client_id);
+  if (target.sandbox) throw new Error(`Client ${target.id} is a sandbox, which has no game chat. Use a client that is in a game.`);
+  const { client_id, ...args } = input;
+  void client_id;
+  if (action === "send") {
+    const why = chatRefusal(target.id, input.text);
+    if (why) throw new Error(why);
+  }
+  const nonce = newNonce();
+  const wait = action === "send" ? 14 : 6 + Math.min(15, Math.max(1, Number(input.listen_seconds ?? 6)));
+  const texts = (lines: LogLine[]) => lines.filter((l) => l.instance === target.id && l.level === "print").map((l) => l.text);
+  const r = await collect([target.id], chatSource(action, args, nonce), wait, signal, (lines) => readChunks(nonce, texts(lines)) != null);
+  const state = r.states.find((x) => x.id === target.id)?.state;
+  if (!r.sent.length) throw new Error(`Client ${target.id} didn't take the script (${state ?? "not running"}).`);
+  if (action === "send") noteSent(target.id, String(input.text));
+  const text = readChunks(nonce, texts(r.lines));
+  if (text == null) {
+    const err = errorLines(r.lines)[0];
+    throw new Error(err ? `Client ${target.id} failed to ${action} the chat: ${err}` : `Client ${target.id} didn't answer within ${wait} s; read_logs shows its console.`);
+  }
+  let answer: any;
+  try { answer = JSON.parse(text); } catch { throw new Error(`Client ${target.id} sent back an answer that isn't valid JSON.`); }
+  if (answer && typeof answer.error === "string") throw new Error(answer.error);
+  if (action === "read") return clip(formatChat(answer, clientLabel(target)));
+  const status = String(answer?.status ?? "unknown");
+  const said = `${clientLabel(target)} ${answer?.sent ? "sent" : "did not send"} the message in ${answer?.channel ?? "chat"}: status ${status}`;
+  const delivered = answer?.delivered_text != null ? `; Roblox delivered it as “${answer.delivered_text}”${answer.filtered ? " (changed by Roblox's filter)" : ""}` : "";
+  const why: Record<string, string> = {
+    Floodchecked: " Roblox's rate limit stopped it: wait before sending again.",
+    MessageTooLong: " It was too long for Roblox chat.",
+    InvalidTextChannelPermissions: " This account can't chat in that channel.",
+    InvalidPrivacySettings: " The account's privacy or age settings don't allow chat.",
+    TextFilterFailed: " Roblox's filter refused it.",
+    ModerationTimeout: " The account is in a chat timeout.",
+  };
+  return `${said}${delivered}.${why[status] ?? ""}${answer?.note ? ` ${answer.note}` : ""}`;
+}
+
 /** Where a test runs: the client asked for, else a sandbox (reused, or started). */
 async function sandboxClient(signal?: AbortSignal): Promise<{ box: Instance; note: string }> {
   let box = (await instancesNow()).find((i) => i.sandbox && live(i) && i.luau_ready) ?? (await instancesNow()).find((i) => i.sandbox && live(i));
@@ -440,6 +482,8 @@ export function describe(name: string, input: Input): string {
     case "list_remotes": return `List remotes in ${input.root || "the game"}${on(input)}`;
     case "list_scripts_in_game": return `List the scripts in ${input.root || "the game"}${on(input)}`;
     case "decompile": return `Decompile ${input.path}${input.start_line > 1 ? ` from line ${input.start_line}` : ""}${on(input)}`;
+    case "read_chat": return `Read the chat${on(input)}`;
+    case "send_chat": return `Say “${clipText(String(input.text ?? ""), 70)}” in chat${on(input)}`;
     case "remember": return `Remember “${clipText(String(input.fact ?? ""), 70)}”`;
     case "forget": {
       const f = useMemory.getState().facts.find((x) => x.id === input.fact_id);
@@ -763,6 +807,12 @@ export async function runTool(name: string, input: Input, signal?: AbortSignal):
     case "list_scripts_in_game":
     case "decompile":
       return explore(name as ExploreTool, input, signal);
+
+    // ---------- chat ----------
+    case "read_chat":
+      return chat("read", input, signal);
+    case "send_chat":
+      return chat("send", input, signal);
 
     // ---------- memory ----------
     case "remember": {
