@@ -436,7 +436,11 @@ fn live_detached_character_root(
                     || world::get_property_from_world(&w, r, "Size").is_err()
                     || world::get_property_from_world(&w, r, "Anchored").is_err())
         });
-        projected_char || has_external_feedback || incomplete_snapshot_root
+        // A live session with character physics on predicts this character
+        // itself (and sends it to the server): never simulate it here too.
+        let session_predicts = crate::session_control::character_physics()
+            && root_id.as_deref().is_some_and(|r| w.nodes.server_owned(r) == Some(true));
+        projected_char || has_external_feedback || incomplete_snapshot_root || session_predicts
     };
 
     is_live_detached.then_some(ExcludedLiveCharacter {

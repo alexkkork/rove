@@ -1327,35 +1327,43 @@ fn resolve_snapshot_parts(
         is_character_root_class(view.class_name(id), class_parents)
             && view.parent(id) == Some(character.as_str())
     };
+    // Humanoid.RootPart is the character's HumanoidRootPart (Roblox derives
+    // it; it is not replicated), the part the server gives this client
+    // ownership of. Model.PrimaryPart is only a fallback: games set it to
+    // another part (weird strict dad's R6 lobby characters: the Head), whose
+    // received NetworkOwnerV3 stays the server's.
     let primary = received_reference(view.get_property(&character, "PrimaryPart"));
     let mut root = received_reference(view.get_property(&humanoid, "RootPart"))
-        .filter(|id| valid_root(id))
-        .or_else(|| primary.clone().filter(|id| valid_root(id)));
-    if root.is_none() {
-        for candidate_name in ["HumanoidRootPart", "Torso", "UpperTorso"] {
-            if root.is_some() {
-                break;
-            }
-            if let Some(children) = character_children {
-                for id in children {
-                    if valid_root(id) && received::name_is(view, id, candidate_name) {
-                        root = Some(id.clone());
-                        break;
-                    }
-                }
-            } else {
-                view.for_each_node(|node| {
-                    if root.is_none()
-                        && view.parent(node.id()) == Some(character.as_str())
-                        && is_character_root_class(Some(node.class_name()), class_parents)
-                        && received::name_is(view, node.id(), candidate_name)
-                    {
-                        root = Some(node.id().to_owned());
-                    }
-                });
-            }
+        .filter(|id| valid_root(id));
+    let named_root = |root: &mut Option<String>, candidate_name: &str| {
+        if root.is_some() {
+            return;
         }
+        if let Some(children) = character_children {
+            for id in children {
+                if valid_root(id) && received::name_is(view, id, candidate_name) {
+                    *root = Some(id.clone());
+                    return;
+                }
+            }
+        } else {
+            view.for_each_node(|node| {
+                if root.is_none()
+                    && view.parent(node.id()) == Some(character.as_str())
+                    && is_character_root_class(Some(node.class_name()), class_parents)
+                    && received::name_is(view, node.id(), candidate_name)
+                {
+                    *root = Some(node.id().to_owned());
+                }
+            });
+        }
+    };
+    named_root(&mut root, "HumanoidRootPart");
+    if root.is_none() {
+        root = primary.clone().filter(|id| valid_root(id));
     }
+    named_root(&mut root, "Torso");
+    named_root(&mut root, "UpperTorso");
     let root = root?;
     let root_node = view.read_only_node(&root)?;
     let frame = read_node_frame(&root_node)?;
@@ -2052,6 +2060,22 @@ pub struct LocalPrediction {
     dropped_seconds: f64,
     ground_contacts: u64,
     last_reason: &'static str,
+    /// The received evidence when prediction last refused to run.
+    refused_evidence: Option<OwnCharacterEvidence>,
+    /// Intents seen by kind (bounded), for the report.
+    intent_kinds: std::collections::BTreeMap<String, u64>,
+    /// Why prediction restarted or paused, by reason (diagnostics).
+    resets: std::collections::BTreeMap<&'static str, u64>,
+    /// The newest character pivot a script made before there was a body to
+    /// move (a game's LocalScript places the character as it spawns): it
+    /// applies when the body exists, as the move would on a Roblox client.
+    deferred_pivot: Option<serde_json::Value>,
+    last_rejected: Option<serde_json::Value>,
+    /// Welds created since the session began that may be a SeatWeld
+    /// (the server's seat holding a root); bounded.
+    seat_welds: Vec<String>,
+    /// The seat holding this character, while seated.
+    seated_on: Option<String>,
     /// Server-authority prediction (`prediction_rewind`).
     rewind: prediction_rewind::Rewind,
     server_authority: bool,
@@ -2114,6 +2138,13 @@ impl Default for LocalPrediction {
             dropped_seconds: 0.,
             ground_contacts: 0,
             last_reason: "waiting_for_received_character",
+            refused_evidence: None,
+            intent_kinds: Default::default(),
+            resets: Default::default(),
+            deferred_pivot: None,
+            last_rejected: None,
+            seat_welds: Vec::new(),
+            seated_on: None,
             rewind: prediction_rewind::Rewind::default(),
             server_authority: false,
             input_target: None,
@@ -2126,11 +2157,28 @@ impl Default for LocalPrediction {
 }
 
 impl LocalPrediction {
+    #[cfg(test)]
+    fn note_weld(&mut self, id: &str) {
+        self.seat_welds.push(id.to_owned());
+    }
+
     /// A repeated server pose is still a correction. Watch committed receipts
     /// for this root without expanding shared payloads or treating unrelated
     /// world updates as corrections to our local prediction.
     pub fn observe_replication(&mut self, record: &SessionRecord) {
         self.character_children.observe(record.world_sequence, record.world_delta.lifecycle_actions());
+        if let Some(actions) = record.world_delta.lifecycle_actions() {
+            for action in actions {
+                if action["kind"] == "create" && action["node"]["class_name"] == "Weld" {
+                    if let Some(id) = action["node"]["id"].as_str() {
+                        if self.seat_welds.len() >= 64 {
+                            self.seat_welds.remove(0);
+                        }
+                        self.seat_welds.push(id.to_owned());
+                    }
+                }
+            }
+        }
         let Some(simulator) = self.simulator.as_ref() else {
             return;
         };
@@ -2275,6 +2323,7 @@ impl LocalPrediction {
             self.received_state_dirty = true;
             self.humanoid = None;
             self.last_reason = "waiting_for_received_character";
+            *self.resets.entry("no_character").or_default() += 1;
             self.accept_gravity_without_body(view, intents, client_scope)?;
             return Ok(None);
         };
@@ -2296,9 +2345,17 @@ impl LocalPrediction {
         self.observed_world_revision = view.sequence();
         let mut pending_pivot = None;
         let mut controls = Vec::new();
-        for intent in intents {
+        let deferred = self
+            .deferred_pivot
+            .take()
+            .filter(|_| !intents.iter().any(|intent| intent["kind"] == "PivotTo"));
+        for intent in deferred.iter().chain(intents) {
             let sequence = intent["sequence"].as_u64().unwrap();
             let kind = intent.get("kind").and_then(serde_json::Value::as_str);
+            let label = kind.unwrap_or("?");
+            if self.intent_kinds.len() < 32 || self.intent_kinds.contains_key(label) {
+                *self.intent_kinds.entry(label.to_owned()).or_default() += 1;
+            }
             // Isolated received parts have their own authority-checked sender.
             if matches!(kind,Some("OwnedPartCFrame"|"OwnedPartStop")) { continue; }
             if kind == Some("Gravity") {
@@ -2340,7 +2397,12 @@ impl LocalPrediction {
             if kind == Some("PivotTo") {
                 if intent["instance_id"].as_str()!=character.as_deref()
                     || intent["player_id"].as_str()!=Some(player_id)
-                { self.rejected_intents+=1; continue; }
+                {
+                    self.rejected_intents+=1;
+                    self.last_rejected = Some(serde_json::json!({"kind":kind,"instance":intent["instance_id"],
+                        "player_id":intent["player_id"],"player":player_id,"character":character}));
+                    continue;
+                }
                 let frame=&intent["cframe"]["$cframe"];
                 let position=received_vector_ref(frame.get("position")).ok_or(LivePhysicsError::InvalidIntent)?;
                 let rotation=frame["rotation"].as_array().filter(|v|v.len()==9).ok_or(LivePhysicsError::InvalidIntent)?;
@@ -2405,6 +2467,8 @@ impl LocalPrediction {
                 .ok_or(LivePhysicsError::InvalidIntent)?;
             if receiver != humanoid && receiver != player_id {
                 self.rejected_intents = self.rejected_intents.saturating_add(1);
+                self.last_rejected = Some(serde_json::json!({"kind":kind,"receiver":receiver,
+                    "humanoid":humanoid,"player":player_id,"character":character}));
                 continue;
             }
             if matches!(kind,Some("Jump" | "ChangeState" | "SetStateEnabled")) {
@@ -2450,7 +2514,9 @@ impl LocalPrediction {
             if self.move_to.is_some() && direction.iter().all(|v| *v == 0.0) {
                 continue;
             }
-            self.move_to = None;
+            if self.move_to.take().is_some() {
+                *self.resets.entry("move_to_cancelled_by_move").or_default() += 1;
+            }
             let direction = if relative_to_camera {
                 camera_relative_direction(direction, intent.get("camera"))
                     .ok_or(LivePhysicsError::InvalidIntent)?
@@ -2565,6 +2631,7 @@ impl LocalPrediction {
             self.move_to = None;
             self.received_state_dirty = true;
             self.last_reason = "waiting_for_received_physics_properties";
+            *self.resets.entry("no_physics_properties").or_default() += 1;
             self.accept_gravity_without_body(view, intents, client_scope)?;
             return Ok(None);
         };
@@ -2573,6 +2640,8 @@ impl LocalPrediction {
             self.geometry = Arc::clone(&snapshot.surfaces);
         }
         if !snapshot.evidence.eligible() {
+            self.refused_evidence = Some(snapshot.evidence);
+            *self.resets.entry("ineligible").or_default() += 1;
             self.simulator = None;
             self.frame = None;
             self.last_received_pose = None;
@@ -2646,6 +2715,7 @@ impl LocalPrediction {
                 if self.last_received_pose != Some(received_pose)
                     && snapshot.revision > simulator.received_revision()
                 {
+                    *self.resets.entry("reconciled").or_default() += 1;
                     simulator.reconcile_received_arc(
                         snapshot.evidence,
                         snapshot.revision,
@@ -2674,6 +2744,7 @@ impl LocalPrediction {
                 }
             }
             _ => {
+                *self.resets.entry(if self.simulator.is_some() { "rebound" } else { "created" }).or_default() += 1;
                 self.simulator = Some(LivePhysicsSimulator::from_received_arc(
                     snapshot.evidence,
                     snapshot.revision,
@@ -2914,6 +2985,40 @@ impl LocalPrediction {
         } else {
             simulator.advance_with_policy(now_monotonic, self.intent, true)?
         };
+        // Seated: the server's SeatWeld holds the root to the seat (Roblox
+        // welds the occupant's root to it); the Humanoid neither walks nor
+        // falls until the weld goes (a jump, Sit = false or the server).
+        let root_id = StackInstanceKey::new(simulator.binding().root_part_id);
+        match seat_pose(view, &self.seat_welds, root_id.as_str()) {
+            Some((position, rotation, seat)) => {
+                if self.seated_on.as_deref() != Some(seat.as_str()) {
+                    *self.resets.entry("seated").or_default() += 1;
+                    self.seated_on = Some(seat);
+                }
+                simulator.apply_humanoid_state(13);
+                simulator.state.center = position;
+                simulator.state.velocity = [0.0; 3];
+                simulator.state.grounded = true;
+                simulator.rotation = rotation;
+                simulator.sync_motion_from_body();
+                frame.position = position;
+                frame.rotation = rotation;
+                frame.velocity = [0.0; 3];
+                frame.grounded = true;
+                frame.humanoid_state = 13;
+                self.move_to = None;
+                self.intent = MovementIntent { direction: [0.0; 3] };
+            }
+            None if self.seated_on.take().is_some() => {
+                // Out of the seat: the controller takes the body again from
+                // where the seat left it.
+                simulator.apply_humanoid_state(8);
+                simulator.motion.state = humanoid_motion::RUNNING;
+                frame.humanoid_state = humanoid_motion::RUNNING;
+                frame.passed_state = None;
+            }
+            None => {}
+        }
         frame.pivoted = pivoted;
         self.fixed_steps = self.fixed_steps.saturating_add(frame.fixed_steps as u64);
         self.simulated_seconds += frame.simulated_seconds;
@@ -2960,6 +3065,9 @@ impl LocalPrediction {
 
     fn accept_gravity_without_body(&mut self, view: &WorldView,
         intents: &[serde_json::Value], scope: u64) -> Result<(), LivePhysicsError> {
+        if let Some(pivot) = intents.iter().rev().find(|intent| intent["kind"] == "PivotTo") {
+            self.deferred_pivot = Some(pivot.clone());
+        }
         for intent in intents.iter().filter(|intent| intent["kind"] == "Gravity") {
             if self.gravity_setting.apply(view, intent, scope, None)?.is_none() {
                 self.rejected_intents += 1;
@@ -3023,7 +3131,7 @@ impl LocalPrediction {
     }
 
     pub fn report(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut report = serde_json::json!({
             "server_authority":self.server_authority,
             "rewind":self.rewind.report(),
             "active":self.simulator.is_some(),
@@ -3063,8 +3171,43 @@ impl LocalPrediction {
                 "based_on_received_revision":frame.based_on_received_revision,
                 "server_acceptance_confirmed":frame.server_acceptance_confirmed
             }))
-        })
+        });
+        report["intent_kinds"] = serde_json::json!(self.intent_kinds);
+        report["resets"] = serde_json::json!(self.resets);
+        report["last_rejected"] = serde_json::json!(self.last_rejected);
+        report["refused_evidence"] = serde_json::json!(self.refused_evidence.map(|e| serde_json::json!({
+            "anchored":e.anchored.map(|f| f.value),"owner":e.network_owner_scope,
+            "server_owner":e.server_owner_id,"client_scope":e.client_scope,
+            "granted":e.ownership_granted.map(|f| f.value),"assembly_root":e.assembly_root_confirmed,
+            "streaming_region":e.streaming_region_confirmed})));
+        report
     }
+}
+
+/// Where the server's SeatWeld holds `root`: the seat's received pose times
+/// C0 times C1 inverse (Part0 the seat, Part1 the root), and the seat. Only
+/// welds the session saw created are checked (`seat_welds`).
+fn seat_pose(view: &WorldView, welds: &[String], root: &str) -> Option<([f64; 3], [f64; 9], String)> {
+    use crate::character_contacts::{inverse, mul, parse_frame, received_frame};
+    for weld in welds.iter().rev() {
+        if view.class_name(weld) != Some("Weld") || !received::name_is(view, weld, "SeatWeld") {
+            continue;
+        }
+        if received_reference(view.get_property(weld, "Part1")).as_deref() != Some(root) {
+            continue;
+        }
+        let seat = received_reference(view.get_property(weld, "Part0"))?;
+        if !matches!(view.class_name(&seat), Some("Seat" | "VehicleSeat"))
+            || view.parent(weld) != Some(seat.as_str())
+        {
+            continue;
+        }
+        let c0 = parse_frame(&view.get_property(weld, "C0")?)?;
+        let c1 = parse_frame(&view.get_property(weld, "C1")?)?;
+        let pose = mul(&mul(&received_frame(view, &seat)?, &c0), &inverse(&c1));
+        return Some((pose.0, pose.1, seat));
+    }
+    None
 }
 
 fn validate_snapshot_parts(
@@ -4612,6 +4755,94 @@ mod tests {
             assert!(frame.grounded);
             assert!((prediction.report()["gravity"].as_f64().unwrap() - 196.2).abs() < 1e-9);
         }
+    }
+
+    /// weird strict dad's lobby character: R6, Model.PrimaryPart = Head, and
+    /// only the HumanoidRootPart carries this client's network owner (the
+    /// limbs keep the server's). Optionally a SeatWeld holds the root to a seat.
+    fn head_primary_world(root_owner: u64, seated: bool) -> rove_client_core::world::WorldStore {
+        let part = |id: &str, name: &str, y: f64, size: [f64; 3], owner: u64| serde_json::json!({
+            "id": id, "class_name": "Part", "name": name, "parent": "1:3", "received_creation_complete": true,
+            "properties": {"CFrame": {"position": [0, y, 0], "rotation_id": 2}, "Size": {"$vector3": size}, "NetworkOwnerV3": owner}});
+        let mut nodes = vec![
+            serde_json::json!({"id":"1:1","class_name":"Players","parent":null,"properties":{}}),
+            serde_json::json!({"id":"1:2","class_name":"Player","parent":"1:1","properties":{"UserId":42,"Character":{"$ref":"1:3"}}}),
+            serde_json::json!({"id":"1:3","class_name":"Model","parent":"1:4","properties":{"PrimaryPart":{"$ref":"1:8"}}}),
+            serde_json::json!({"id":"1:4","class_name":"Workspace","parent":null,"properties":{}}),
+            serde_json::json!({"id":"1:5","class_name":"Humanoid","parent":"1:3","received_creation_complete":true,"properties":{"HipHeight":0,"RigType":0}}),
+            part("1:6", "HumanoidRootPart", 3.0, [2., 2., 1.], root_owner),
+            part("1:7", "Torso", 3.0, [2., 2., 1.], 2),
+            part("1:8", "Head", 4.5, [2., 1., 1.], 2),
+            part("1:9", "Left Leg", 1.0, [1., 2., 1.], 2),
+            serde_json::json!({"id":"1:20","class_name":"SpawnLocation","parent":"1:4","received_creation_complete":true,"properties":{
+                "Anchored":true,"Size":{"$vector3":[40,1,40]},"CFrame":{"position":[0,-0.5,0],"rotation_id":2}}}),
+        ];
+        if seated {
+            nodes.push(serde_json::json!({"id":"1:30","class_name":"Seat","parent":"1:4","received_creation_complete":true,"properties":{
+                "Anchored":true,"Size":{"$vector3":[2,1,2]},"CFrame":{"position":[10,1,10],"rotation_id":2}}}));
+            nodes.push(serde_json::json!({"id":"1:31","class_name":"Weld","name":"SeatWeld","parent":"1:30","received_creation_complete":true,"properties":{
+                "Part0":{"$ref":"1:30"},"Part1":{"$ref":"1:6"},
+                "C0":{"position":[0,0.5,0],"rotation_id":2},"C1":{"position":[0,-1.5,0],"rotation_id":2}}}));
+        }
+        rove_client_core::world::WorldStore::from_snapshot(&serde_json::json!({"version":1,"sequence":5,"nodes":nodes})).unwrap()
+    }
+
+    #[test]
+    fn the_humanoid_root_part_is_the_root_even_when_the_primary_part_is_the_head() {
+        // Binding the Head (the PrimaryPart, server-owned) left the character
+        // unsimulated for the whole session: "not_owned_by_this_session".
+        let world = head_primary_world(7, false);
+        let mut prediction = LocalPrediction::default();
+        let frame = prediction
+            .advance(&world.view(), &test_parents(), "1:2", 42, 7, true, &[], 1.0)
+            .unwrap()
+            .expect("the root is owned by this client");
+        assert_eq!(frame.binding.root_part_id, (1u64 << 32) | 6);
+        assert_eq!(prediction.report()["status"], "active");
+    }
+
+    #[test]
+    fn a_pivot_made_before_the_body_exists_applies_when_it_does() {
+        // A game's LocalScript places the character as it spawns, before this
+        // client owns it; the move must still happen once it does.
+        let pivot = serde_json::json!({"sequence":1,"kind":"PivotTo","instance_id":"1:3","player_id":"1:2","root_id":"1:6",
+            "cframe":{"$cframe":{"position":[5.0,3.0,6.0],"rotation":[1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0]}}});
+        let mut prediction = LocalPrediction::default();
+        let unowned = head_primary_world(2, false);
+        assert!(prediction.advance(&unowned.view(), &test_parents(), "1:2", 42, 7, true, &[pivot], 1.0).unwrap().is_none());
+        let owned = head_primary_world(7, false);
+        let frame = prediction
+            .advance(&owned.view(), &test_parents(), "1:2", 42, 7, true, &[], 1.1)
+            .unwrap()
+            .expect("owned now");
+        assert!((frame.position[0] - 5.0).abs() < 1e-6 && (frame.position[2] - 6.0).abs() < 1e-6, "{:?}", frame.position);
+        assert_eq!(prediction.report()["accepted_pivots"], 1);
+    }
+
+    #[test]
+    fn a_seat_weld_holds_the_root_on_the_seat_and_seats_the_humanoid() {
+        let world = head_primary_world(7, true);
+        let mut prediction = LocalPrediction::default();
+        prediction.note_weld("1:31");
+        let mut frame = None;
+        for step in 0..5 {
+            frame = prediction
+                .advance(&world.view(), &test_parents(), "1:2", 42, 7, true, &[], 1.0 + step as f64 * 0.05)
+                .unwrap();
+        }
+        let frame = frame.expect("simulated");
+        // seat (10, 1, 10) * C0 (0, 0.5, 0) * C1^-1 (0, 1.5, 0)
+        assert!((frame.position[0] - 10.0).abs() < 1e-6 && (frame.position[1] - 3.0).abs() < 1e-6 && (frame.position[2] - 10.0).abs() < 1e-6,
+            "{:?}", frame.position);
+        assert_eq!(frame.velocity, [0.0; 3]);
+        assert_eq!(frame.wire_humanoid_state(), 13);
+        // The weld goes (a jump, or the server): the character stands again.
+        let free = head_primary_world(7, false);
+        let frame = prediction
+            .advance(&free.view(), &test_parents(), "1:2", 42, 7, true, &[], 1.5)
+            .unwrap()
+            .expect("simulated");
+        assert_ne!(frame.wire_humanoid_state(), 13);
     }
 
     #[test]

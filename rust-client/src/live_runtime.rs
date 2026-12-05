@@ -36,6 +36,7 @@ const LARGE_SHARED_BYTES: usize = 256 * 1024;
 const MAILBOX_SHRINK_MIN_CAPACITY: usize = 16;
 const MAILBOX_IDLE_CAPACITY: usize = 8;
 
+#[derive(Clone)]
 pub struct RuntimeConfig {
     source: String,
     memory: u32,
@@ -2527,6 +2528,62 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn r6_character_with_head_primary_part_takes_root_writes_and_feedback() {
+        r6_head_primary_case(true);
+    }
+    fn r6_head_primary_case(complete: bool) {
+        // weird strict dad: R6, Model.PrimaryPart = Head, the root owned by
+        // this client, the limbs by the server, created at the template pose.
+        let part = move |id: &str, name: &str, y: f64, size: [f64; 3], owner: u64| json!({"id": id, "class_name": "Part", "name": name, "parent": "character",
+            "received_creation_complete": complete, "properties": {
+            "Size": {"$vector3": size}, "NetworkOwnerV3": owner, "CanCollide": name != "HumanoidRootPart",
+            "PivotOffset": {"$cframe": {"position": [0, 0, 0], "rotation_id": 2}},
+            "CFrame": {"$cframe": {"position": [97.5, y, 96.0], "rotation_id": 2, "packed_rotation": null}}}});
+        let motor = |id: &str, name: &str, parent: &str, p0: &str, p1: &str, c0: f64, c1: f64| json!({"id": id, "class_name": "Motor6D", "name": name, "parent": parent, "properties": {
+            "Enabled": true, "Part0": {"$ref": p0}, "Part1": {"$ref": p1},
+            "C0": {"$cframe": {"position": [0, c0, 0], "rotation_id": 2}},
+            "C1": {"$cframe": {"position": [0, c1, 0], "rotation_id": 2}}}});
+        let snapshot = json!({"version":1,"sequence":10,"local_player":"player",
+            "services":{"Players":"players","Workspace":"workspace"},
+            "nodes":[{"id":"game","class_name":"DataModel","name":"Game","properties":{}},
+                {"id":"players","class_name":"Players","name":"Players","parent":"game","properties":{}},
+                {"id":"workspace","class_name":"Workspace","name":"Workspace","parent":"game","properties":{"Gravity":196.2}},
+                {"id":"player","class_name":"Player","name":"Player","parent":"players","properties":{"Character":{"$ref":"character"}}},
+                {"id":"character","class_name":"Model","name":"Player","parent":"workspace","properties":{"PrimaryPart":{"$ref":"head"}}},
+                {"id":"humanoid","class_name":"Humanoid","name":"Humanoid","parent":"character","properties":{"HipHeight":0,"RigType":0}},
+                part("root", "HumanoidRootPart", 4.5, [2., 2., 1.], 227),
+                part("torso", "Torso", 4.5, [2., 2., 1.], 2),
+                part("head", "Head", 6.0, [2., 1., 1.], 2),
+                part("lleg", "Left Leg", 2.5, [1., 2., 1.], 2),
+                motor("rootj", "RootJoint", "root", "root", "torso", 0., 0.),
+                motor("neck", "Neck", "torso", "torso", "head", 1., -0.5),
+                motor("lhip", "Left Hip", "torso", "torso", "lleg", -1., 1.)
+        ]});
+        let view = fixture_shared_view(&snapshot);
+        // As `rove join` runs live sessions.
+        std::env::set_var("ROVE_TOLERATE_UNKNOWN_SETS", "1");
+        let vm = Runtime::new_with_shared_world(snapshot, 32, &view);
+        std::env::remove_var("ROVE_TOLERATE_UNKNOWN_SETS");
+        let mut vm = vm.unwrap();
+        let pending = Arc::new(Mutex::new(PhysicsFeedbackQueue::default()));
+        pending.lock().unwrap().push(10, json!({"humanoid_id":"humanoid",
+            "state":{"name":"Running","value":8},"running_speed":0,
+            "motion":{"root_id":"root","linear_velocity":[0,0,0]},
+            "engine_poses":{"character_id":"character","root_id":"root","frames":[
+                {"id":"root","cframe":{"$cframe":{"position":[97.5,5.5,96],"rotation":[1,0,0,0,1,0,0,0,1]}}}]}})).unwrap();
+        // A game LocalScript places the character before the first prediction.
+        let early = vm.execute_control("local c=game:GetService('Players').LocalPlayer.Character; c.HumanoidRootPart.CFrame = CFrame.new(98.5,5.51,92.2)*CFrame.Angles(0,math.pi,0); return c.HumanoidRootPart.Position.Z".into(), 50).unwrap();
+        assert_eq!(early["values"][0].as_f64().map(|z| (z * 10.).round() / 10.), Some(92.2), "{early}");
+        assert!(deliver_physics_feedback(&mut vm, &pending, 10).unwrap());
+        let result = vm.execute_control("local r=game:GetService('Players').LocalPlayer.Character.HumanoidRootPart; local y0=r.Position.Y; r.CFrame=r.CFrame+Vector3.new(0,15,0); return y0, r.Position.Y, r.Position.Z".into(), 50).unwrap();
+        assert_eq!(result["values"], json!([5.5, 20.5, 96.0]), "{result}");
+        let queue = Arc::new(Mutex::new(Vec::new()));
+        forward_movement_intents(&mut vm, &queue).unwrap();
+        let intents = queue.lock().unwrap().clone();
+        assert!(intents.iter().any(|i| i["kind"] == "PivotTo" && i["root_id"] == "root"), "{intents:?}");
+    }
+
     #[test]
     fn movement_backpressure_preserves_commands_until_physics_drains_them() {
         let snapshot = json!({"version":1,"sequence":0,
