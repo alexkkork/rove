@@ -16,6 +16,7 @@ pub mod bindables;
 pub mod camera;
 pub mod cframe;
 pub(crate) mod collection_events;
+mod core_scripts;
 pub(crate) mod curves;
 pub mod closures;
 pub mod drawing;

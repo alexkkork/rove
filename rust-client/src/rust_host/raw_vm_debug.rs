@@ -794,9 +794,70 @@ mod vm_inspection_tests {
             assert(#protos == 1 and type(protos[1]) == 'function')
             local active = debug.getproto(parent, 1, true)
             assert(type(active) == 'table')
-            assert(not pcall(protos[1]))
+            -- An inactive prototype is callable but runs nothing and returns nothing.
+            assert(select('#', protos[1]()) == 0)
             assert(not pcall(debug.getconstant, print, 1))
             assert(not pcall(debug.getconstant, with_literal, 100000))
+        "#,
+        )
+        .exec()
+        .unwrap();
+    }
+
+    /// The UNC environment check calls both forms: `debug.getproto(f, i, true)[1]`
+    /// must run, and the plain `debug.getproto(f, i)` must be callable without an
+    /// error ("Proto return values are disabled on this executor" when it returns
+    /// nothing). sUNC and Myriad only require that the inactive form does not run
+    /// the nested function's code.
+    #[test]
+    fn calling_an_inactive_prototype_runs_nothing_and_returns_no_values() {
+        let lua = Lua::new();
+        super::super::install(&lua).unwrap();
+        lua.load(
+            r#"
+            local ran = 0
+            local function parent()
+                local function child(...) ran += 1; return 'ran', ... end
+                return child
+            end
+            local active_child = parent()
+            local inactive = debug.getproto(parent, 1)
+            assert(type(inactive) == 'function' and inactive ~= active_child)
+            -- every call shape: open results, fixed results, protected, coroutine
+            assert(select('#', inactive(1, 2, 3)) == 0)
+            local a, b, c = inactive('x')
+            assert(a == nil and b == nil and c == nil)
+            local packed = table.pack(pcall(inactive, 1))
+            assert(packed.n == 1 and packed[1] == true)
+            assert(select('#', coroutine.wrap(inactive)(1)) == 0)
+            local ok, first = coroutine.resume(coroutine.create(inactive), 1)
+            assert(ok == true and first == nil)
+            local t = { inactive() }
+            assert(#t == 0)
+            assert(not inactive())
+            assert(ran == 0, 'an inactive prototype ran its code')
+            -- its debug information is still that of the nested function
+            local name, arity, variadic = debug.info(inactive, 'na')
+            assert(name == 'child' and arity == 0 and variadic == true)
+            -- the active form is the real closure
+            local active = debug.getproto(parent, 1, true)
+            assert(#active == 1 and active[1] == active_child)
+            assert(active[1]('arg') == 'ran' and select(2, active[1]('arg')) == 'arg' and ran == 2)
+            -- UNC environment check shape (`test` is never called: the nested function
+            -- captures nothing, so its one closure already exists as a constant)
+            local function test()
+                local function proto() return true end
+            end
+            local proto = debug.getproto(test, 1, true)[1]
+            local realproto = debug.getproto(test, 1)
+            assert(proto and proto() == true)
+            assert(not realproto())
+            for i in ipairs(debug.getprotos(test)) do
+                assert(not debug.getproto(test, i)())
+                assert(not debug.getprotos(test)[i]())
+            end
+            -- still not hookable
+            assert(not pcall(hookfunction, inactive, function() end))
         "#,
         )
         .exec()

@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <cstdio>
 #include <cstdlib>
 #include <utility>
 #include <string>
@@ -1237,6 +1238,21 @@ extern "C" void rove_vm_rawget_existing_str(lua_State* L, int idx, const char* s
     }
     setnilvalue(L->top);
     L->top++;
+}
+
+// Writes "chunk:line" for the innermost Lua function running on L (skipping
+// native frames) into out and returns 1, or returns 0. For the host's
+// sampling of where scripts spend their time.
+extern "C" int rove_vm_sample_location(lua_State* L, char* out, int cap) {
+    lua_Debug ar;
+    for (int level = 0; level < 4; level++) {
+        if (!lua_getinfo(L, level, "sl", &ar)) return 0;
+        if (ar.currentline > 0) {
+            std::snprintf(out, size_t(cap), "%s:%d", ar.short_src, ar.currentline);
+            return 1;
+        }
+    }
+    return 0;
 }
 
 // How many VM interrupt points (loop iterations, calls) pass before the VM
