@@ -1,4 +1,4 @@
-export type Page = "ai" | "home" | "accounts" | "play" | "servers" | "execute" | "files" | "monitor" | "uipreview" | "settings";
+export type Page = "ai" | "home" | "accounts" | "play" | "servers" | "execute" | "files" | "monitor" | "uipreview" | "network" | "settings";
 
 export interface AppInfo {
   version: string;
@@ -67,6 +67,107 @@ export interface Instance {
   generation: number;
   pending: number;
   ram: number[];
+}
+
+// ----- Network inspector, remote spy and packet controls (per client) -----
+// The worker answers these through `net_*` commands (Tauri, rove-web, mock).
+
+export type NetDir = "in" | "out";
+/** connection = keepalive, acks, login, time sync: never blocked or held. */
+export type NetCategory = "connection" | "replication" | "remotes" | "movement" | "physics" | "animation" | "chat" | "touches" | "other";
+/** What the controls can block or hold (outgoing). */
+export type NetBlockCategory = "movement" | "physics" | "animation" | "chat" | "remotes" | "touches";
+/** What the controls can ignore (incoming; a performance option). */
+export type NetIgnoreCategory = "other_physics" | "other_animation";
+
+export interface NetPacket {
+  seq: number;
+  /** ms since the session connected */
+  t: number;
+  dir: NetDir;
+  /** message ID (first byte; the inner ID for timestamped packets) */
+  id: number;
+  name: string;
+  category: NetCategory;
+  size: number;
+  summary: string;
+  /** up to 16 item summaries of a replication packet */
+  items?: string[];
+  /** what the controls did with it */
+  action?: "blocked" | "held" | "ignored";
+}
+
+export interface NetLog {
+  enabled: boolean;
+  /** newest seq in the buffer */
+  seq: number;
+  packets: NetPacket[];
+}
+
+export type NetCallKind = "FireServer" | "InvokeServer" | "OnClientEvent" | "OnClientInvoke" | "Return" | "Error" | "Reply";
+
+export interface NetRemoteCall {
+  seq: number;
+  t: number;
+  dir: NetDir;
+  kind: NetCallKind;
+  /** RemoteEvent, UnreliableRemoteEvent or RemoteFunction */
+  class: string;
+  path: string;
+  /** arguments (or returned values) as Luau-like text */
+  args: string[];
+  /** the calling script for outgoing calls, when known ("executor" for Rove's own scripts) */
+  script?: string;
+  request_id?: number;
+  blocked?: boolean;
+}
+
+export interface NetSpy {
+  enabled: boolean;
+  seq: number;
+  calls: NetRemoteCall[];
+}
+
+export interface NetControls {
+  freeze: boolean;
+  block: Record<NetBlockCategory, boolean>;
+  block_remotes: string[];
+  hold: { active: boolean; remaining_ms: number; delay_ms: number; queued: number; queued_bytes: number };
+  ignore: Record<NetIgnoreCategory, boolean>;
+  counters: { blocked: number; held: number; released: number; ignored: number; dropped: number };
+}
+
+export interface NetCount { packets: number; bytes: number }
+
+export interface NetStats {
+  connected: boolean;
+  uptime_ms: number;
+  log: boolean;
+  spy: boolean;
+  totals: { in: NetCount; out: NetCount };
+  /** over the last ~2 s */
+  rates: { in_pps: number; out_pps: number; in_bps: number; out_bps: number };
+  types: (NetCount & { dir: NetDir; id: number; name: string })[];
+  categories: (NetCount & { dir: NetDir; category: NetCategory })[];
+  controls: NetControls;
+  log_size: number;
+  spy_size: number;
+  memory_bytes: number;
+}
+
+/** Arguments of `net_control`; every field is optional. */
+export interface NetControlPatch {
+  freeze?: boolean;
+  block?: Partial<Record<NetBlockCategory, boolean>>;
+  block_remote?: string;
+  unblock_remote?: string;
+  /** queue holdable outgoing traffic for this many seconds (0 releases now) */
+  hold_seconds?: number;
+  /** delay every holdable outgoing packet by this much (0 = off) */
+  delay_ms?: number;
+  ignore?: Partial<Record<NetIgnoreCategory, boolean>>;
+  /** everything back to off, releasing anything held */
+  reset?: boolean;
 }
 
 export interface LogLine {

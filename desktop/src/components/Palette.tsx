@@ -16,7 +16,7 @@ interface Item {
 }
 
 const PAGE_ICONS: Record<Page, IconName> = {
-  ai: "sparkles", home: "home", accounts: "users", play: "play", servers: "servers", execute: "code", files: "folder", monitor: "activity", uipreview: "eye", settings: "settings",
+  ai: "sparkles", home: "home", accounts: "users", play: "play", servers: "servers", execute: "code", files: "folder", monitor: "activity", uipreview: "eye", network: "wifi", settings: "settings",
 };
 
 export function Palette() {

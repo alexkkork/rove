@@ -32,6 +32,9 @@ const MAX_FRAME: usize = 8 * 1024 * 1024 + 1;
 /// UI preview requests one client may have waiting for a reply at once.
 const UI_MAX_IN_FLIGHT: usize = 24;
 const UI_UNSUPPORTED: &str = "This client's Rove worker has no UI preview; update Rove and relaunch the client";
+const NET_UNSUPPORTED: &str = "This client's Rove worker has no network tools; update Rove and relaunch the client";
+/// What the network inspector, spy and controls answer (`net_request`).
+const NET_ACTIONS: [&str; 6] = ["stats", "log", "spy", "set", "clear", "control"];
 const REJOIN_WINDOW_MS: u64 = 10 * 60 * 1000;
 const REJOIN_LIMIT: usize = 3;
 
@@ -220,6 +223,8 @@ impl Instance {
 struct UiWaiter {
     instance: u32,
     generation: u32,
+    /// A network tools request (`net_reply`) rather than a UI preview one.
+    net: bool,
     reply: oneshot::Sender<Result<Value, String>>,
 }
 
@@ -753,9 +758,10 @@ impl Manager {
                     inner.log(id, "notice", message.trim().to_owned());
                 }
             }
-            "ui_reply" => {
+            "ui_reply" | "net_reply" => {
                 let Some(request) = frame["id"].as_u64() else { return };
-                let mine = inner.ui_waiters.get(&request).is_some_and(|w| w.instance == id && w.generation == generation);
+                let net = kind == "net_reply";
+                let mine = inner.ui_waiters.get(&request).is_some_and(|w| w.instance == id && w.generation == generation && w.net == net);
                 if let Some(waiter) = mine.then(|| inner.ui_waiters.remove(&request)).flatten() {
                     drop(inner);
                     let result = if frame["ok"] == false || frame["error"].is_string() {
@@ -769,15 +775,28 @@ impl Manager {
             }
             "error" => {
                 let message = frame["message"].as_str().unwrap_or("The client reported an error").to_owned();
+                // A worker from before the network tools refuses their
+                // requests the same way: fail those, not the UI preview.
+                if message == "Unknown console request" {
+                    let net: Vec<u64> = inner.ui_waiters.iter().filter(|(_, w)| w.instance == id && w.net).map(|(k, _)| *k).collect();
+                    if !net.is_empty() {
+                        for key in net {
+                            if let Some(w) = inner.ui_waiters.remove(&key) {
+                                let _ = w.reply.send(Err(NET_UNSUPPORTED.into()));
+                            }
+                        }
+                        return;
+                    }
+                }
                 // A worker from before UI preview refuses its requests with
                 // this (and no request id): fail them now, and from now on.
-                let waiting = inner.ui_waiters.values().any(|w| w.instance == id);
+                let waiting = inner.ui_waiters.values().any(|w| w.instance == id && !w.net);
                 if message == "Unknown console request" && (waiting || inner.instances[index].ui_unsupported) {
                     if !inner.instances[index].ui_unsupported {
                         inner.instances[index].ui_unsupported = true;
                         inner.log(id, "notice", UI_UNSUPPORTED);
                     }
-                    let ids: Vec<u64> = inner.ui_waiters.iter().filter(|(_, w)| w.instance == id).map(|(k, _)| *k).collect();
+                    let ids: Vec<u64> = inner.ui_waiters.iter().filter(|(_, w)| w.instance == id && !w.net).map(|(k, _)| *k).collect();
                     for key in ids {
                         if let Some(w) = inner.ui_waiters.remove(&key) {
                             let _ = w.reply.send(Err(UI_UNSUPPORTED.into()));
@@ -1062,11 +1081,11 @@ impl Manager {
                 return Err("That client is still loading".into());
             }
             let generation = inst.generation;
-            if inner.ui_waiters.values().filter(|w| w.instance == instance).count() >= UI_MAX_IN_FLIGHT {
+            if inner.ui_waiters.values().filter(|w| w.instance == instance && !w.net).count() >= UI_MAX_IN_FLIGHT {
                 return Err("Too many UI requests are waiting on this client".into());
             }
             let (tx, rx) = oneshot::channel();
-            inner.ui_waiters.insert(key, UiWaiter { instance, generation, reply: tx });
+            inner.ui_waiters.insert(key, UiWaiter { instance, generation, net: false, reply: tx });
             let frame = request.frame(key);
             let sent = inner.instances[index].stdin.as_mut().map(|stdin| send(stdin, &frame));
             if !matches!(sent, Some(Ok(()))) {
@@ -1089,6 +1108,66 @@ impl Manager {
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(result)) => result,
             // The waiter was dropped: the client exited (or the app is closing).
+            Ok(Err(_)) => Err("The client exited".into()),
+            Err(_) => Err("The client didn't answer in time".into()),
+        }
+    }
+
+    /// One network inspector, remote spy or packet controls request (`action`
+    /// is stats, log, spy, set, clear or control; `args` its fields) for a
+    /// running client's worker, answered from the worker's input thread
+    /// without waiting on its Luau engine. Works from the moment the worker
+    /// runs, before the client is in the game.
+    pub async fn net_request(&self, instance: u32, action: &str, args: Value) -> Result<Value, String> {
+        if !NET_ACTIONS.contains(&action) {
+            return Err(format!("Unknown network request: {action}"));
+        }
+        let Value::Object(mut frame) = args else {
+            return Err("Invalid network request".into());
+        };
+        if serde_json::to_vec(&frame).map_or(usize::MAX, |b| b.len()) > 4096 {
+            return Err("The network request is too large".into());
+        }
+        let key = self.ui_next.fetch_add(1, Ordering::Relaxed);
+        frame.remove("instance");
+        frame.insert("op".into(), json!("net"));
+        frame.insert("id".into(), json!(key));
+        frame.insert("action".into(), json!(action));
+        let rx = {
+            let mut inner = self.inner.lock().unwrap();
+            let index = inner.instances.iter().position(|i| i.id == instance).ok_or("That client is gone")?;
+            let inst = &inner.instances[index];
+            if !inst.alive() || inst.stopping.is_some() {
+                return Err("That client isn't running".into());
+            }
+            if inst.spec.sandbox {
+                return Err("A sandbox has no network connection".into());
+            }
+            let generation = inst.generation;
+            if inner.ui_waiters.values().filter(|w| w.instance == instance && w.net).count() >= UI_MAX_IN_FLIGHT {
+                return Err("Too many network requests are waiting on this client".into());
+            }
+            let (tx, rx) = oneshot::channel();
+            inner.ui_waiters.insert(key, UiWaiter { instance, generation, net: true, reply: tx });
+            let sent = inner.instances[index].stdin.as_mut().map(|stdin| send(stdin, &Value::Object(frame)));
+            if !matches!(sent, Some(Ok(()))) {
+                inner.ui_waiters.remove(&key);
+                return Err("Could not reach this client".into());
+            }
+            rx
+        };
+        struct Forget<'a>(&'a Manager, u64);
+        impl Drop for Forget<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut inner) = self.0.inner.lock() {
+                    inner.ui_waiters.remove(&self.1);
+                }
+            }
+        }
+        let _forget = Forget(self, key);
+        let timeout = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(8) };
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(result)) => result,
             Ok(Err(_)) => Err("The client exited".into()),
             Err(_) => Err("The client didn't answer in time".into()),
         }
@@ -1463,6 +1542,59 @@ done
             );
         });
         assert!(manager.inner.lock().unwrap().ui_waiters.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Network tools requests reach the worker as `{"op":"net",...}` with
+    /// their fields, are matched to `net_reply` by id, and an old worker's
+    /// refusal fails them without turning off the UI preview.
+    #[test]
+    fn net_requests_match_replies_and_old_workers_fail_cleanly() {
+        let dir = std::env::temp_dir().join(format!("rove-net-test-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-worker");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+echo '{"kind":"telemetry","data":{"phase":"connecting","luau_ready":false}}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"op":"leave"'*) exit 0 ;;
+    *'"action":"stats"'*) echo '{"kind":"net_reply","id":'$id',"ok":true,"data":{"connected":true}}' ;;
+    *'"action":"control"'*'"freeze":true'*) echo '{"kind":"net_reply","id":'$id',"ok":true,"data":{"freeze":true}}' ;;
+    *'"action":"set"'*) echo '{"kind":"net_reply","id":'$id',"ok":false,"error":"bad field"}' ;;
+    *'"action":"log"'*) echo '{"kind":"error","message":"Unknown console request"}' ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let manager = Manager::new(Arc::new(|_, _| {}), script, dir.join("handoff"));
+        let options = LaunchOptions { lightweight: false, physics: true, lua_memory_mib: 32, minutes: 1, auto_rejoin: false, endless: false };
+        let spec = LaunchSpec { account_id: None, label: "fake".into(), sandbox: false, place_id: Some(1), job_id: None,
+            private_link: None, game_name: None, options };
+        let id = manager.spawn(spec, Some("cookie".into())).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async {
+            // Before Luau is ready: the network tools already answer.
+            assert_eq!(manager.net_request(id, "stats", json!({"instance": id})).await.unwrap()["connected"], true);
+            assert_eq!(manager.net_request(id, "control", json!({"freeze": true})).await.unwrap()["freeze"], true);
+            assert_eq!(manager.net_request(id, "set", json!({"log": 1})).await.unwrap_err(), "bad field");
+            assert!(manager.net_request(id, "raw_send", json!({})).await.unwrap_err().contains("Unknown network request"));
+            assert!(manager.net_request(id, "stats", json!("x")).await.is_err());
+            assert!(manager.net_request(id, "log", json!({"text": "a".repeat(5000)})).await.unwrap_err().contains("too large"));
+            assert_eq!(manager.net_request(999, "stats", json!({})).await.unwrap_err(), "That client is gone");
+            assert_eq!(manager.net_request(id, "log", json!({})).await.unwrap_err(), NET_UNSUPPORTED);
+            assert!(!manager.inner.lock().unwrap().instances[0].ui_unsupported);
+        });
+        assert!(manager.inner.lock().unwrap().ui_waiters.is_empty());
+        manager.stop(&[id]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

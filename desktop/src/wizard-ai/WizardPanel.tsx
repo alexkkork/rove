@@ -20,6 +20,8 @@ const FRIENDLY: Record<string, string> = {
   read_logs: "Read console", list_scripts: "List scripts", read_script: "Read a script", get_settings: "Read settings", open_page: "Open a page",
   join_game: "Join a game", run_script: "Run a script", leave_clients: "Leave clients", save_script: "Save a script", change_settings: "Change settings",
   leave_all: "Leave everything", remove_accounts: "Remove accounts", delete_script: "Delete a script",
+  packet_log: "Capture packets", spy_remotes: "Spy on remotes", packet_stats: "Network stats", freeze_character: "Freeze character",
+  block_traffic: "Block traffic", unblock_traffic: "Unblock traffic", fire_remote: "Fire a remote",
 };
 const RISK_LABEL = { read: "looks", act: "acts", danger: "risky" } as const;
 

@@ -6,6 +6,7 @@
 // runs the script the agent is testing (test_script).
 import EXPLORE_LUA from "./explore.lua?raw";
 import TEST_LUA from "./test-run.lua?raw";
+import FIRE_LUA from "./fire-remote.lua?raw";
 
 export const EXPLORE_TOOLS = ["find_instances", "get_tree", "get_properties", "list_remotes", "list_scripts_in_game", "decompile"] as const;
 export type ExploreTool = (typeof EXPLORE_TOOLS)[number];
@@ -89,6 +90,34 @@ export function formatExplore(tool: ExploreTool, answer: any, where: string): st
     return `${head}\n${answer.source}${answer.next_start_line ? `\n-- … cut here (line ${answer.to_line} of ${answer.total_lines})` : ""}`;
   }
   return `${where}: ${JSON.stringify(answer)}`;
+}
+
+// ---------- firing a game remote (fire_remote, always asked first) ----------
+
+export const FIRE_HEADER = "-- Rove AI fire_remote:";
+
+/** The explorer's helpers (fail, emit, encode, paths, resolve) without its tools. */
+function explorePrelude(): string {
+  const start = EXPLORE_LUA.indexOf("local HttpService");
+  const end = EXPLORE_LUA.indexOf("-- ---------- values ----------");
+  if (start < 0 || end < start) throw new Error("The explorer's path resolver is missing from this build.");
+  return EXPLORE_LUA.slice(start, end);
+}
+
+/** Luau that fires (or invokes) one remote through the game's own remote, answering like the explorer. */
+export function fireRemoteSource(args: { path: string; args: unknown[]; method?: string; timeout?: number }, nonce: string): string {
+  // JSON null would leave a hole in a Luau array: send it as {"$nil":true} and say how many there are.
+  // Keys starting with $ travel as "__rove_tag:" keys, because the client's own JSONDecode reads some
+  // $-tagged objects (like {"$cframe":…}) as datatypes in its own format; fire-remote.lua turns them back.
+  const retag = (v: unknown): unknown =>
+    Array.isArray(v) ? v.map(retag)
+    : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k.startsWith("$") ? `__rove_tag:${k.slice(1)}` : k, retag(x)]))
+    : v;
+  const list = args.args.map((v) => retag(v === null ? { $nil: true } : v));
+  const body = { path: args.path, args: list, count: list.length, method: args.method, timeout: args.timeout };
+  return `${FIRE_HEADER} ${args.path} (approved by the user)\n`
+    + `local NONCE, ARGS_JSON = ${luaString(nonce)}, ${luaString(JSON.stringify(body))}\n`
+    + explorePrelude() + FIRE_LUA;
 }
 
 // ---------- test runs ----------

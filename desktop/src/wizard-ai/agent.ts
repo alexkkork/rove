@@ -84,7 +84,11 @@ export async function registerAccounts() {
   }
 }
 
-function needsApproval(mode: Mode, risk: Risk) {
+/** Skills that ask every time, even when permissions are bypassed: firing a game's remote can spend currency or flag the account. */
+const ALWAYS_ASK = new Set(["fire_remote"]);
+
+function needsApproval(mode: Mode, risk: Risk, name?: string) {
+  if (name && ALWAYS_ASK.has(name)) return true;
   if (risk === "read") return false;
   if (mode === "bypass") return false;
   if (mode === "auto") return risk === "danger";
@@ -148,7 +152,7 @@ export const useWizard = create<State>((set, get) => {
       set({ mode });
       // Switching to a looser mode settles anything already waiting.
       for (const item of get().items) {
-        if (item.kind === "tool" && item.status === "approval" && !needsApproval(mode, item.risk)) get().decide(item.id, true);
+        if (item.kind === "tool" && item.status === "approval" && !needsApproval(mode, item.risk, item.name)) get().decide(item.id, true);
       }
     },
     ackNotice: () => {
@@ -245,7 +249,7 @@ export const useWizard = create<State>((set, get) => {
             const risk: Risk = catalog.find((t) => t.name === use.name)?.risk ?? "danger";
             const id = push({ kind: "tool", name: use.name, label: describe(use.name, use.input ?? {}), input: use.input, risk, status: "waiting" });
             let allowed = true;
-            if (needsApproval(get().mode, risk)) {
+            if (needsApproval(get().mode, risk, use.name)) {
               patch(id, { status: "approval" });
               allowed = await new Promise<boolean>((resolve) => approvals.set(id, resolve));
             }

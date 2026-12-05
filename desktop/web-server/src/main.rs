@@ -1558,6 +1558,17 @@ async fn run(app: &Arc<App>, s: &Arc<Session>, cmd: &str, args: Value) -> Res<Va
         "ui_gui" => s.manager.ui_request(arg(&args, "instance")?, UiRequest::Gui(arg(&args, "action")?)).await,
         "ui_asset" => s.manager.ui_request(arg(&args, "instance")?, UiRequest::Asset(arg(&args, "request")?)).await,
         "ui_display" => s.manager.ui_request(arg(&args, "instance")?, UiRequest::Display(arg(&args, "display")?)).await,
+        // Network inspector, remote spy and packet controls. Like the UI
+        // preview, only this visitor's own clients are found.
+        "net_stats" | "net_log" | "net_spy" | "net_set" | "net_clear" | "net_control" => {
+            let instance: u32 = arg(&args, "instance")?;
+            let mut fields = match args {
+                Value::Object(map) => map,
+                _ => Default::default(),
+            };
+            fields.remove("instance");
+            s.manager.net_request(instance, &cmd[4..], Value::Object(fields)).await
+        }
         "execute" => {
             let ids: Vec<u32> = arg(&args, "ids")?;
             let source: String = arg(&args, "source")?;
