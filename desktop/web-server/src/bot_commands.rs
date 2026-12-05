@@ -1458,7 +1458,7 @@ async fn autocomplete(app: &Arc<App>, c: &Call<'_>) -> Value {
         }
         ("join", "account") => {
             choices.push(choice("My first signed-in account".into(), "first".into()));
-            choices.push(choice("Every signed-in account (up to 8)".into(), "all".into()));
+            choices.push(choice("Every signed-in account".into(), "all".into()));
             if let Some(rove) = &rove {
                 if let Ok(list) = rove.call("accounts_list", json!({})).await {
                     for a in list.as_array().into_iter().flatten() {
