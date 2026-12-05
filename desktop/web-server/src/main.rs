@@ -380,23 +380,43 @@ impl App {
             return self.owner_session(ip, key, hwid_hint);
         }
         {
-            let sessions = self.sessions.lock().unwrap();
-            if sessions.len() >= self.cfg.max_sessions {
-                return Err("Rove is full right now. Try again in a few minutes.".into());
-            }
-            if sessions.values().filter(|s| s.ip == ip).count() >= self.cfg.max_sessions_per_ip {
-                return Err("Too many open Rove tabs from your network. Close one and try again.".into());
-            }
-        }
-        {
-            // At most 10 new sessions per address per 10 minutes.
+            // At most 20 new sessions per address per 10 minutes.
             let mut created = self.created.lock().unwrap();
             let list = created.entry(ip).or_default();
             list.retain(|t| t.elapsed() < Duration::from_secs(600));
-            if list.len() >= 10 {
+            if list.len() >= 20 {
                 return Err("Slow down: too many new sessions from your network.".into());
             }
             list.push(Instant::now());
+        }
+        let evicted = {
+            let mut sessions = self.sessions.lock().unwrap();
+            if sessions.len() >= self.cfg.max_sessions {
+                return Err("Rove is full right now. Try again in a few minutes.".into());
+            }
+            let mut evicted = None;
+            if sessions.values().filter(|s| s.ip == ip).count() >= self.cfg.max_sessions_per_ip {
+                // Every Rove page (the site, the docs, the web app, each on its
+                // own address) keeps its own session, and an unused one lives
+                // for the idle time. Rather than refuse the visitor, end this
+                // network's least recently used session that runs no client
+                // and has no page connected, or that runs no client and has
+                // been quiet for two minutes.
+                let spare = sessions
+                    .values()
+                    .filter(|s| s.ip == ip && s.owner.is_none() && s.active_clients() == 0)
+                    .filter(|s| *s.sockets.lock().unwrap() == 0 || s.last_seen.lock().unwrap().elapsed() > Duration::from_secs(120))
+                    .max_by_key(|s| s.last_seen.lock().unwrap().elapsed())
+                    .map(|s| s.id.clone());
+                match spare {
+                    Some(id) => evicted = sessions.remove(&id),
+                    None => return Err("Too many open Rove tabs from your network. Close one and try again.".into()),
+                }
+            }
+            evicted
+        };
+        if let Some(old) = evicted {
+            old.end();
         }
         // The visitor's saved profile: keyed by a hash of their secret key, so
         // the key itself is never stored here.
