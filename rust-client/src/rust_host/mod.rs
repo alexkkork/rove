@@ -17,6 +17,7 @@ pub mod camera;
 pub mod cframe;
 mod fast_paths;
 pub(crate) mod collection_events;
+mod core_scripts;
 pub(crate) mod curves;
 pub mod closures;
 pub mod drawing;

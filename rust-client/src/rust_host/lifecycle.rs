@@ -1901,6 +1901,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
         state.bump_revision();
         Ok(())
     })?;
+    install_core_scripts(lua, ctx, &state)?;
     let client: Table = globals.get("client").unwrap_or(lua.create_table()?);
     client.set("registerScriptSource", register)?;
     let status_state = state.clone();
@@ -1963,6 +1964,53 @@ pub fn set_actor_id(lua: &Lua, actor_id: Option<String>) -> Result<()> {
     let mut guard = state.borrow_mut();
     guard.actor_id = actor_id;
     guard.bump_revision();
+    Ok(())
+}
+
+/// `CoreGui.RobloxGui.Modules`: the client's own interface modules. A real
+/// client has this tree from the moment the DataModel exists, so it is built
+/// with the VM: `RobloxGui` and its `Modules` folder always, and in it the
+/// modules the content folder provides (see `core_scripts`; none without it).
+/// Their code is registered like the pinned PlayerScripts: `Source` reads stay
+/// empty, and require, getscriptclosure and getscriptbytecode compile the text.
+fn install_core_scripts(lua: &Lua, ctx: &WorldRef, state: &Rc<RefCell<Lifecycle>>) -> Result<()> {
+    let modules = super::core_scripts::shipped();
+    // An Actor VM sees the tree its root VM made; it only learns the code.
+    let may_create = state.borrow().actor_id.is_none();
+    let Some(core_gui) = world::instance_id(&world::ensure_client_service(lua, ctx, "CoreGui")?) else {
+        return Ok(());
+    };
+    let child = |parent: &str, name: &str, class: &str| -> Result<Option<String>> {
+        if let Some(existing) = find_named_child(ctx, parent, name) {
+            return Ok(world::is_a(ctx, &existing, class).then_some(existing));
+        }
+        if !may_create {
+            return Ok(None);
+        }
+        let value = world::create_instance(lua, ctx, class, None)?;
+        let id = world::instance_id(&value).ok_or_else(|| err("could not create a CoreGui Instance"))?;
+        world::set_property(lua, ctx, &id, "Name", json!(name))?;
+        world::set_property(lua, ctx, &id, "Parent", json!({"$ref":parent}))?;
+        Ok(Some(id))
+    };
+    let Some(roblox_gui) = child(&core_gui, "RobloxGui", "ScreenGui")? else {
+        return Ok(());
+    };
+    child(&roblox_gui, "Modules", "Folder")?;
+    'modules: for module in modules.iter() {
+        let mut parent = roblox_gui.clone();
+        let mut names = module.path.split('/').peekable();
+        while let Some(name) = names.next() {
+            let class = if names.peek().is_some() { "Folder" } else { "ModuleScript" };
+            match child(&parent, name, class)? {
+                Some(id) => parent = id,
+                None => continue 'modules,
+            }
+        }
+        let mut guard = state.borrow_mut();
+        guard.builtin_sources.insert(parent, module.item.clone());
+        guard.bump_revision();
+    }
     Ok(())
 }
 
