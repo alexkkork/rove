@@ -11,6 +11,8 @@
 //! and the whole session, cookies included, is erased. The browser keeps its
 //! own copy and re-sends it when the visitor comes back.
 
+#[path = "../../src-tauri/src/chat_history.rs"]
+mod chat_history;
 #[path = "../../src-tauri/src/files.rs"]
 mod files;
 mod owner;
@@ -481,6 +483,8 @@ impl App {
         let manager = Manager::new(emit, self.cfg.worker.clone(), dir.join("handoff"));
         let workspace = files::Workspace::open(profile.join("workspace"))?;
         manager.set_workspace(Some(workspace.root().to_path_buf()));
+        // The visitor's in-game chat history lives in their own profile.
+        manager.set_chat_history(Some(profile.join("chat")));
         // Clients run here; the visitor's browser copies what scripts copy.
         manager.set_clipboard_to_app(true);
         // UNC request headers. Every visitor shares this machine's hardware,
@@ -1625,6 +1629,13 @@ async fn run(app: &Arc<App>, s: &Arc<Session>, cmd: &str, args: Value) -> Res<Va
             Ok(Value::Null)
         }
         // ----- workspace files -----
+        "chat_history" => Ok(chat_history::read(
+            &s.profile.join("chat"),
+            arg(&args, "user_id")?,
+            arg(&args, "place_id")?,
+            arg(&args, "since")?,
+            arg::<Option<usize>>(&args, "limit")?.unwrap_or(500),
+        )),
         "files_list" => Ok(s.workspace.list()),
         "file_read" => s.workspace.read(&arg::<String>(&args, "path")?),
         "file_write" => {

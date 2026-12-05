@@ -283,6 +283,23 @@ export async function mockCall(cmd: string, a: Record<string, any>): Promise<unk
       const inst = instances.find((i) => i.id === a.id);
       return (inst?.ram ?? []).map((v, i) => [Date.now() - (inst!.ram.length - i) * 1000, v]);
     }
+    case "chat_history": {
+      // Design preview: a little kept chat for the first account in a game.
+      const live = instances.find((i) => !i.ended_at && !i.sandbox && i.user_id && i.place_id);
+      if (!live) return { places: [], messages: [] };
+      const now = Date.now() / 1000;
+      const line = (ago: number, from: string, text: string, user: number, job = "a1") => ({ kind: "received", time: now - ago, channel: "RBXGeneral", from, display_name: from.toLowerCase(), user_id: user, text, status: "Success", message_id: `${user}-${ago}`, place_id: live.place_id, job_id: job });
+      return {
+        places: [{ user_id: live.user_id, place_id: live.place_id, messages: 5, last_time: now - 4 }],
+        messages: [
+          line(7200, "Lantern", "gg everyone", 11, "old"),
+          line(95, "builderman", "anyone want to trade?", 156),
+          line(60, "Lantern", "what are you trading", 11),
+          line(30, "builderman", "the golden sword", 156),
+          line(4, live.display_name ?? "you", "nice", live.user_id!),
+        ],
+      };
+    }
     case "logs_get":
       return logs.slice(-1500);
     case "execute": {

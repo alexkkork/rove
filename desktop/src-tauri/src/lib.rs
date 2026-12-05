@@ -1,3 +1,4 @@
+mod chat_history;
 mod files;
 mod instances;
 #[cfg(target_os = "macos")]
@@ -715,6 +716,12 @@ fn workspace(state: &AppState) -> Res<files::Workspace> {
     files::Workspace::open(state.data_dir.join("workspace"))
 }
 
+/// The chat history kept for an account (and place), and what places have one.
+#[tauri::command]
+fn chat_history(state: State<'_, AppState>, user_id: Option<i64>, place_id: Option<i64>, since: Option<f64>, limit: Option<usize>) -> Value {
+    chat_history::read(&state.data_dir.join("chat"), user_id, place_id, since, limit.unwrap_or(500))
+}
+
 #[tauri::command]
 fn files_list(state: State<'_, AppState>) -> Res<Value> {
     Ok(workspace(&state)?.list())
@@ -987,6 +994,8 @@ pub fn run() {
             // writefile/readfile persist here, like a classic executor's
             // workspace folder; the Files page edits it.
             manager.set_workspace(Some(data_dir.join("workspace")));
+            // The in-game chat clients see, kept per account and place.
+            manager.set_chat_history(Some(data_dir.join("chat")));
             // Scripts' setclipboard goes to this computer's clipboard and is
             // also listed in the app's clipboard history.
             manager.set_clipboard_to_app(true);
@@ -1015,6 +1024,7 @@ pub fn run() {
             ticket_message,
             ticket_priority,
             files_list,
+            chat_history,
             file_read,
             file_write,
             folder_make,
