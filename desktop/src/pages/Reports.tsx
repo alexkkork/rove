@@ -11,6 +11,7 @@
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChatBox } from "../components/ReportDialog";
+import { BotFeatures } from "../components/BotFeatures";
 import { Icon } from "../components/Icon";
 import { useDiscord } from "../lib/discord";
 import { ago, REPORTS_API, splitTopic } from "../lib/report";
@@ -591,6 +592,7 @@ function SettingsPane({ token, onSignedOut, onBack, narrow }: { token: string; o
       <div className="ib-pane-body ib-pane-scroll">
         <DiscordSettings token={token} onSignedOut={onSignedOut} />
         <BotSettings token={token} onSignedOut={onSignedOut} />
+        <BotFeatures token={token} onSignedOut={onSignedOut} />
       </div>
     </div>
   );
