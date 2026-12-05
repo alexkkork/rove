@@ -20,7 +20,6 @@ import { Settings } from "./pages/Settings";
 import { UiPreview } from "./pages/UiPreview";
 import { Tour } from "./tour/Tour";
 import { registerAccounts } from "./wizard-ai/agent";
-import { WizardPanel } from "./wizard-ai/WizardPanel";
 import { modKey } from "./lib/platform";
 
 const PAGES = { ai: RoveAI, home: Home, accounts: Accounts, play: Play, servers: Servers, execute: Execute, files: Files, monitor: Monitor, uipreview: UiPreview, settings: Settings };
@@ -70,7 +69,7 @@ export function App() {
         <AnimatePresence mode="wait" initial={false}>
           <motion.div
             key={page}
-            style={{ height: page === "execute" || page === "files" || page === "uipreview" ? "100%" : undefined }}
+            style={{ height: page === "execute" || page === "files" || page === "uipreview" || page === "ai" ? "100%" : undefined }}
             // No filter here: a lingering `filter` keeps the whole page in its
             // own GPU layer. Transforms are cleared once the entrance ends.
             initial={reduced ? { opacity: 0 } : { opacity: 0, y: 10 }}
@@ -87,7 +86,6 @@ export function App() {
       {(inWeb || inApp) && <ReportDialog />}
       {(inWeb || inApp) && <DiscordWelcome />}
       <Tour />
-      <WizardPanel />
       {settings?.appearance.cursor !== false && <Cursor />}
     </div>
   );

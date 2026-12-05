@@ -1,19 +1,49 @@
-// Rove AI: the real Rove agent (Claude through rove.wtf, the same one as the
-// wizard) with the dot matrix showing what it's doing. Every skill has its own
-// animation (see components/skillAnims.ts): it searches, joins, reads output,
-// runs scripts, changes settings and more, and a join keeps going on the
-// matrix through finding a server, connecting and the world replicating.
+// Rove AI: the Rove agent (Claude through rove.wtf). You say what to do; it
+// plans and runs Rove's skills (search, join, servers, scripts, output,
+// settings) and the purple dot matrix shows what it is doing. Each skill has
+// its own animation (components/skillAnims.ts). A join keeps going on the
+// side panel through finding a server, connecting and replicating.
 import { AnimatePresence, motion } from "motion/react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { DotMatrix } from "../components/DotMatrix";
 import { Icon } from "../components/Icon";
 import { JoinPill, joinState, type JoinState } from "../components/JoinPill";
-import { ANIMATIONS, SKILLS, skillAnim } from "../components/skillAnims";
+import { SKILLS, skillAnim } from "../components/skillAnims";
+import { mb } from "../lib/format";
 import { useNow } from "../lib/hooks";
-import { useStore } from "../lib/store";
-import { MODES, registerAccounts, useWizard, type Item } from "../wizard-ai/agent";
+import { live, useStore } from "../lib/store";
+import type { Instance } from "../lib/types";
+import { MODES, registerAccounts, useWizard, type Item, type Mode } from "../wizard-ai/agent";
+
+type ToolItem = Extract<Item, { kind: "tool" }>;
+type Turn = { id: number; user?: string; blocks: ({ kind: "text"; id: number; text: string } | { kind: "steps"; id: number; steps: ToolItem[] } | { kind: "error" | "note"; id: number; text: string })[] };
 
 const IDLE: JoinState = { stage: "idle", tone: "violet", label: "Ready", progress: 0, still: true };
+const MODE_LABEL: Record<Mode, string> = { ask: "Ask first", auto: "Auto", bypass: "Full access" };
+const STARTERS: { skill: string; title: string; prompt: string }[] = [
+  { skill: "join_game", title: "Join a game", prompt: "Join Grow a Garden on my first account" },
+  { skill: "list_servers", title: "Find a quiet server", prompt: "Show me emptier servers of Brookhaven" },
+  { skill: "run_script", title: "Run Luau in a client", prompt: "Print how many players are in client 1's server" },
+  { skill: "read_logs", title: "Read the output", prompt: "What did my clients print in the last minute?" },
+  { skill: "list_clients", title: "Check my clients", prompt: "What's running right now and how much memory does it use?" },
+  { skill: "change_settings", title: "Tune Rove", prompt: "Turn physics off and use 64 MB of Luau memory" },
+];
+
+/** The conversation as turns: a question, then what Rove said and did. */
+function toTurns(items: Item[]): Turn[] {
+  const turns: Turn[] = [];
+  let cur: Turn | null = null;
+  for (const it of items) {
+    if (it.kind === "user") { cur = { id: it.id, user: it.text, blocks: [] }; turns.push(cur); continue; }
+    if (!cur) { cur = { id: it.id, blocks: [] }; turns.push(cur); }
+    const last = cur.blocks.at(-1);
+    if (it.kind === "tool") {
+      if (last?.kind === "steps") last.steps.push(it);
+      else cur.blocks.push({ kind: "steps", id: it.id, steps: [it] });
+    } else cur.blocks.push({ kind: it.kind, id: it.id, text: it.text } as Turn["blocks"][number]);
+  }
+  return turns;
+}
 
 export function RoveAI() {
   const w = useWizard();
@@ -21,174 +51,286 @@ export function RoveAI() {
   const instances = useStore((s) => s.instances);
   const go = useStore((s) => s.go);
   const [text, setText] = useState("");
-  const [skillsOpen, setSkillsOpen] = useState(false);
-  const input = useRef<HTMLInputElement>(null);
-  const feed = useRef<HTMLDivElement>(null);
-  useNow(200);
+  const box = useRef<HTMLTextAreaElement>(null);
+  const scroll = useRef<HTMLDivElement>(null);
+  useNow(250);
   const now = Date.now();
-
-  useEffect(() => { void w.loadConfig(); void registerAccounts(); }, [accounts.length]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => { if (matchMedia("(pointer: fine)").matches) input.current?.focus(); }, []);
-  useEffect(() => { feed.current?.scrollTo({ top: feed.current.scrollHeight, behavior: "smooth" }); }, [w.items]);
-
-  // A join the agent started: follow the client it launched on the matrix until it's in.
-  const lastJoin = [...w.items].reverse().find((i) => i.kind === "tool" && i.name === "join_game" && i.status === "done");
-  const joinAt = useRef<{ id: number; at: number } | null>(null);
-  if (lastJoin && joinAt.current?.id !== lastJoin.id) joinAt.current = { id: lastJoin.id, at: Date.now() };
-  const joining = joinAt.current ? [...instances].reverse().find((i) => !i.sandbox && i.started_at >= joinAt.current!.at - 10_000) : undefined;
-
-  let pill: { state: JoinState; text?: string } = { state: IDLE };
-  const last = w.items.at(-1);
-  const running = [...w.items].reverse().find((i) => i.kind === "tool" && (i.status === "running" || i.status === "approval" || i.status === "waiting"));
-  if (running && running.kind === "tool") {
-    if (running.status === "approval") pill = { state: { stage: "pulse", tone: "violet", label: "Needs your OK", progress: 0 } };
-    else { const s = skillAnim(running.name); pill = { state: { stage: s.anim, tone: "violet", label: s.label, progress: 0 } }; }
-  } else if (joining && joinAt.current && now - joinAt.current.at < 120_000 && (!joining.luau_ready || now - (joining.connected_at ?? now) < 8_000 || w.busy)) {
-    const js = joinState(joining, now);
-    pill = { state: js, text: js.stage === "joined" ? `In ${joining.game_name ?? "game"}` : undefined };
-  } else if (w.busy) pill = { state: { stage: "thinking", tone: "violet", label: "Thinking", progress: 0 } };
-  else if (last?.kind === "error") pill = { state: { stage: "error", tone: "bad", label: "Couldn't do it", progress: 0, still: true } };
-  else if (last && last.kind !== "user") pill = { state: { stage: "joined", tone: "ok", label: "Done", progress: 1, still: true } };
-
-  const examples = useMemo(() => {
-    const picks = ["join_game", "list_clients", "search_games", "run_script", "read_logs", "list_servers"];
-    const fromCatalog = picks.map((n) => w.tools.find((t) => t.name === n)?.example).filter(Boolean) as string[];
-    return fromCatalog.length ? fromCatalog : ["join grow a garden", "what's running right now?", "find greenville", "make my character jump in client 1"];
-  }, [w.tools]);
-
-  const submit = () => {
-    const t = text.trim();
-    if (w.busy && !t) { w.stop(); return; }
-    if (!t || w.busy) return;
-    setText("");
-    void w.send(t);
-  };
   const noAccount = !accounts.length;
 
+  useEffect(() => { void w.loadConfig(); void registerAccounts(); }, [accounts.length]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (matchMedia("(pointer: fine)").matches) box.current?.focus(); }, []);
+  useEffect(() => { scroll.current?.scrollTo({ top: scroll.current.scrollHeight, behavior: "smooth" }); }, [w.items]);
+  useEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    el.style.height = "0px";
+    el.style.height = `${Math.min(168, el.scrollHeight)}px`;
+  }, [text]);
+
+  // the client a join_game started, followed until it's in
+  const lastJoin = [...w.items].reverse().find((i): i is ToolItem => i.kind === "tool" && i.name === "join_game" && i.status === "done");
+  const joinAt = useRef<{ id: number; at: number } | null>(null);
+  if (lastJoin && joinAt.current?.id !== lastJoin.id) joinAt.current = { id: lastJoin.id, at: Date.now() };
+  const joining = joinAt.current && now - joinAt.current.at < 180_000
+    ? [...instances].reverse().find((i) => !i.sandbox && i.started_at >= joinAt.current!.at - 10_000) : undefined;
+
+  // what the matrix shows
+  const running = [...w.items].reverse().find((i): i is ToolItem => i.kind === "tool" && (i.status === "running" || i.status === "approval" || i.status === "waiting"));
+  const last = w.items.at(-1);
+  let pill: JoinState = IDLE, pillText: string | undefined, detail = noAccount ? "Add a Roblox account to start" : "Waiting for you";
+  if (running) {
+    const s = skillAnim(running.name);
+    pill = running.status === "approval" ? { stage: "pulse", tone: "violet", label: "Needs your OK", progress: 0 } : { stage: s.anim, tone: "violet", label: s.label, progress: 0 };
+    detail = running.label;
+  } else if (joining && (!joining.luau_ready || now - (joining.connected_at ?? now) < 8000)) {
+    pill = joinState(joining, now);
+    pillText = pill.stage === "joined" ? "Joined" : undefined;
+    detail = joining.game_name ?? `place ${joining.place_id ?? "…"}`;
+  } else if (w.busy) { pill = { stage: "thinking", tone: "violet", label: "Thinking", progress: 0 }; detail = "Planning the next step"; }
+  else if (last?.kind === "error") { pill = { stage: "error", tone: "bad", label: "Stopped", progress: 0, still: true }; detail = "Something went wrong; see the chat"; }
+  else if (last && last.kind !== "user") { pill = { stage: "joined", tone: "ok", label: "Done", progress: 1, still: true }; detail = "Ready for the next thing"; }
+
+  const turns = useMemo(() => toTurns(w.items), [w.items]);
+  const send = (t: string) => { const q = t.trim(); if (!q || w.busy || noAccount) return; setText(""); void w.send(q); };
+  const onKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send(text); }
+    if (e.key === "Escape" && w.busy) w.stop();
+  };
+  const running_clients = instances.filter(live);
+
   return (
-    <div className="rai">
-      <div className="rai-head">
-        <div className="rai-brand">rove <span>ai</span></div>
-        <div className="rai-tools">
-          <div className="rai-modes" role="radiogroup" aria-label="What Rove AI may do on its own">
-            {MODES.map((m) => (
-              <button key={m.id} type="button" role="radio" aria-checked={w.mode === m.id} title={m.hint} onClick={() => w.setMode(m.id)}>{m.label}</button>
-            ))}
-          </div>
-          <button type="button" className="rai-pillbtn" onClick={() => setSkillsOpen(!skillsOpen)} aria-expanded={skillsOpen}>
-            <Icon name="sparkles" size={13} /> skills
-          </button>
-          {w.items.length > 0 && <button type="button" className="rai-pillbtn" onClick={() => w.reset()}><Icon name="refresh" size={13} /> new chat</button>}
-        </div>
-      </div>
-
-      <JoinPill state={pill.state} size="lg" text={pill.text} />
-
-      <div className="rai-feed" ref={feed} aria-live="polite">
-        {w.items.length === 0 && (
-          <p className="rai-hello">
-            Tell Rove what to do: join a game, find emptier servers, run Luau in a client, read what it printed, save a script, change settings.
-            {w.enabled === false && <> <b>Rove AI is resting right now.</b></>}
-          </p>
-        )}
-        <AnimatePresence initial={false}>
-          {w.items.map((it) => <FeedItem key={it.id} it={it} onDecide={w.decide} />)}
-        </AnimatePresence>
-      </div>
-
-      <form className={`rai-composer ${text.trim() ? "has-text" : ""} ${w.busy ? "busy" : ""}`} onSubmit={(e) => { e.preventDefault(); submit(); }} autoComplete="off">
-        <input ref={input} value={text} onChange={(e) => setText(e.target.value)} placeholder={noAccount ? "Add a Roblox account first…" : "Tell Rove what to do…"} aria-label="Tell Rove what to do" spellCheck={false}
-          onKeyDown={(e) => { if (e.key === "Escape" && w.busy) w.stop(); }} />
-        <button className="rai-go" type="submit" aria-label={w.busy && !text.trim() ? "Stop" : "Send"}>
-          {w.busy && !text.trim() ? <svg width="12" height="12" viewBox="0 0 12 12"><rect width="12" height="12" rx="2.5" fill="currentColor" /></svg>
-            : <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5" /></svg>}
-        </button>
-      </form>
-      {!w.busy && (
-        <div className="rai-chips">
-          {examples.map((g) => <button key={g} type="button" onClick={() => void w.send(g)} disabled={noAccount}>{g}</button>)}
-        </div>
-      )}
-      <p className="rai-note">
-        {noAccount ? <>Rove AI works for people signed in to Rove. <button type="button" className="rai-link" onClick={() => go("accounts")}><Icon name="users" size={12} /> add an account</button></>
-          : <>{MODES.find((m) => m.id === w.mode)?.hint} {w.perHour} questions an hour.</>}
-      </p>
-
-      <AnimatePresence>
-        {skillsOpen && (
-          <motion.section className="rai-skills" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 12 }}>
-            <header>
-              <b>What Rove AI can do</b>
-              <span className="mono">{w.tools.length} skills now · {ANIMATIONS.length} animations</span>
-              <button type="button" className="iconbtn" onClick={() => setSkillsOpen(false)} aria-label="Close"><Icon name="x" size={14} /></button>
-            </header>
-            <div className="rai-skill-grid">
-              {w.tools.map((t) => {
-                const s = skillAnim(t.name);
-                return (
-                  <button key={t.name} type="button" className={`rai-skill ${t.risk}`} onClick={() => { setSkillsOpen(false); void w.send(t.example); }} disabled={noAccount || w.busy} title={t.description}>
-                    <DotMatrix stage={s.anim} size={22} />
-                    <span><b>{s.label}</b><small>“{t.example}”</small></span>
-                  </button>
-                );
-              })}
+    <div className="ai">
+      <section className="ai-main">
+        <header className="ai-head">
+          <div className="ai-title">
+            <span className="ai-avatar"><DotMatrix stage={pill.stage} tone={pill.tone} progress={pill.progress} size={20} /></span>
+            <div>
+              <h1>Rove AI</h1>
+              <p>Tell it what to do. It runs Rove for you.</p>
             </div>
-            <h4>On the way</h4>
-            <div className="rai-skill-grid soon">
-              {Object.entries(SKILLS).filter(([n]) => !w.tools.some((t) => t.name === n)).map(([n, s]) => (
-                <div key={n} className="rai-skill">
-                  <DotMatrix stage={s.anim} size={22} />
-                  <span><b>{s.label}</b><small className="mono">{n}</small></span>
+          </div>
+          <div className="ai-head-actions">
+            <div className="ai-seg" role="radiogroup" aria-label="What Rove AI may do without asking">
+              {MODES.map((m) => (
+                <button key={m.id} type="button" role="radio" aria-checked={w.mode === m.id} title={m.hint} onClick={() => w.setMode(m.id)}>{MODE_LABEL[m.id]}</button>
+              ))}
+            </div>
+            <button type="button" className="ai-btn" onClick={() => w.reset()} disabled={!w.items.length}><Icon name="plus" size={14} /> New chat</button>
+          </div>
+        </header>
+
+        <div className="ai-scroll" ref={scroll}>
+          {turns.length === 0 ? (
+            <div className="ai-empty">
+              <JoinPill state={pill} size="lg" text={pillText} />
+              <h2>What should Rove do?</h2>
+              <p>Rove AI can search games, join them, find servers, run Luau in your clients, read their output and change settings. You see every step it takes.</p>
+              <div className="ai-starters">
+                {STARTERS.map((s) => (
+                  <button key={s.title} type="button" className="ai-starter" onClick={() => send(s.prompt)} disabled={noAccount || w.busy}>
+                    <span className="ai-starter-icon"><DotMatrix stage={skillAnim(s.skill).anim} size={18} /></span>
+                    <span><b>{s.title}</b><small>{s.prompt}</small></span>
+                  </button>
+                ))}
+              </div>
+              {noAccount && <button type="button" className="ai-btn primary" onClick={() => go("accounts")}><Icon name="users" size={14} /> Add a Roblox account</button>}
+              {w.enabled === false && <p className="ai-warn">Rove AI is resting right now. Try again later.</p>}
+            </div>
+          ) : (
+            <div className="ai-thread">
+              {turns.map((t, ti) => (
+                <div key={t.id} className="ai-turn">
+                  {t.user && <div className="ai-user"><div>{t.user}</div></div>}
+                  {(t.blocks.length > 0 || (ti === turns.length - 1 && w.busy)) && (
+                    <div className="ai-reply">
+                      <span className="ai-reply-mark"><DotMatrix stage={ti === turns.length - 1 && w.busy ? pill.stage : "idle"} size={14} /></span>
+                      <div className="ai-reply-body">
+                        {t.blocks.map((b) =>
+                          b.kind === "text" ? <div key={b.id} className="ai-md">{rich(b.text)}</div>
+                            : b.kind === "steps" ? <Steps key={b.id} steps={b.steps} onDecide={w.decide} />
+                            : <div key={b.id} className={`ai-inline ${b.kind}`}><Icon name={b.kind === "error" ? "x" : "dot"} size={12} /> {b.text}</div>)}
+                        {ti === turns.length - 1 && w.busy && !running && <div className="ai-typing"><i /><i /><i /></div>}
+                      </div>
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
-          </motion.section>
+          )}
+        </div>
+
+        <footer className="ai-compose">
+          <div className={`ai-box ${w.busy ? "busy" : ""}`}>
+            <textarea ref={box} rows={1} value={text} onChange={(e) => setText(e.target.value)} onKeyDown={onKey}
+              placeholder={noAccount ? "Add a Roblox account to use Rove AI" : "Ask Rove to join a game, run a script, find a server…"} aria-label="Message Rove AI" disabled={noAccount} />
+            {w.busy ? (
+              <button type="button" className="ai-send stop" onClick={() => w.stop()} aria-label="Stop"><svg width="11" height="11" viewBox="0 0 12 12"><rect width="12" height="12" rx="2.5" fill="currentColor" /></svg></button>
+            ) : (
+              <button type="button" className="ai-send" onClick={() => send(text)} disabled={!text.trim() || noAccount} aria-label="Send">
+                <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5" /></svg>
+              </button>
+            )}
+          </div>
+          <p className="ai-fine">Enter to send · Shift+Enter for a new line · {MODES.find((m) => m.id === w.mode)?.hint}</p>
+        </footer>
+      </section>
+
+      <aside className="ai-side">
+        <Card title="Status">
+          <div className="ai-status">
+            <JoinPill state={pill} size="md" text={pillText} />
+            <p>{detail}</p>
+          </div>
+        </Card>
+        {joining && <JoinCard inst={joining} now={now} />}
+        <Card title="Clients" extra={<button type="button" className="ai-link" onClick={() => go("monitor")}>monitor</button>}>
+          {running_clients.length === 0 ? <p className="ai-muted">Nothing running.</p> : (
+            <ul className="ai-clients">
+              {running_clients.slice(0, 6).map((i) => (
+                <li key={i.id}>
+                  <span className={`ai-dot ${i.luau_ready ? "ok" : "busy"}`} />
+                  <span className="ellipsis">{i.sandbox ? "Sandbox" : i.game_name ?? `Place ${i.place_id ?? "…"}`}</span>
+                  <span className="mono ai-muted">{mb(i.rss)} MB</span>
+                </li>
+              ))}
+              {running_clients.length > 6 && <li className="ai-muted">and {running_clients.length - 6} more</li>}
+            </ul>
+          )}
+        </Card>
+        <Card title="Skills" extra={<span className="mono ai-muted">{w.tools.length}</span>}>
+          <ul className="ai-skills">
+            {w.tools.map((t) => {
+              const s = skillAnim(t.name);
+              return (
+                <li key={t.name}>
+                  <button type="button" onClick={() => setText(t.example)} title={t.description} disabled={noAccount}>
+                    <DotMatrix stage={s.anim} size={14} />
+                    <span className="ellipsis">{s.label}</span>
+                    {t.risk === "danger" && <em>asks</em>}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+          <p className="ai-muted ai-soon">{Object.keys(SKILLS).filter((n) => !w.tools.some((t) => t.name === n)).length} more skills are on the way.</p>
+        </Card>
+      </aside>
+    </div>
+  );
+}
+
+function Card({ title, extra, children }: { title: string; extra?: ReactNode; children: ReactNode }) {
+  return (
+    <section className="ai-card">
+      <header><h3>{title}</h3>{extra}</header>
+      {children}
+    </section>
+  );
+}
+
+const JOIN_STEPS: { stage: string; label: string }[] = [
+  { stage: "thinking", label: "Signing in" },
+  { stage: "locating", label: "Finding a server" },
+  { stage: "connecting", label: "Connecting" },
+  { stage: "replicating", label: "Replicating the world" },
+  { stage: "joined", label: "In game" },
+];
+function JoinCard({ inst, now }: { inst: Instance; now: number }) {
+  const js = joinState(inst, now);
+  const at = js.stage === "error" ? -1 : JOIN_STEPS.findIndex((s) => s.stage === js.stage);
+  return (
+    <Card title="Joining" extra={<span className="mono ai-muted">#{inst.id}</span>}>
+      <p className="ai-join-game ellipsis">{inst.game_name ?? `Place ${inst.place_id ?? "…"}`}</p>
+      <ol className="ai-join">
+        {JOIN_STEPS.map((s, i) => {
+          const state = js.stage === "error" ? (i === 0 ? "fail" : "todo") : i < at || js.stage === "joined" ? "done" : i === at ? "now" : "todo";
+          return (
+            <li key={s.stage} className={state}>
+              <span className="ai-join-icon">{state === "now" ? <DotMatrix stage={s.stage} progress={js.progress} size={14} /> : state === "done" ? <Icon name="check" size={12} /> : state === "fail" ? <Icon name="x" size={12} /> : <i />}</span>
+              <span>{s.label}</span>
+              {state === "now" && s.stage === "replicating" && <span className="mono ai-muted">{Math.round(js.progress * 100)}%</span>}
+            </li>
+          );
+        })}
+      </ol>
+      {js.stage === "replicating" && <div className="ai-bar"><i style={{ width: `${Math.round(js.progress * 100)}%` }} /></div>}
+      {js.stage === "error" && inst.end_reason && <p className="ai-warn">{inst.end_reason}</p>}
+    </Card>
+  );
+}
+
+function Steps({ steps, onDecide }: { steps: ToolItem[]; onDecide: (id: number, ok: boolean) => void }) {
+  const active = steps.some((s) => s.status === "running" || s.status === "waiting" || s.status === "approval");
+  const failed = steps.some((s) => s.status === "failed");
+  const [open, setOpen] = useState<boolean | null>(null);
+  const shown = open ?? active;
+  const cur = steps.find((s) => s.status === "running" || s.status === "approval" || s.status === "waiting");
+  return (
+    <div className={`ai-steps ${active ? "active" : ""}`}>
+      <button type="button" className="ai-steps-head" onClick={() => setOpen(!shown)} aria-expanded={shown}>
+        <span className="ai-steps-icon">{active ? <DotMatrix stage={skillAnim(cur!.name).anim} size={14} /> : failed ? <Icon name="x" size={12} /> : <Icon name="check" size={12} />}</span>
+        <span>{active ? `${skillAnim(cur!.name).label}…` : `Used ${steps.length} skill${steps.length === 1 ? "" : "s"}`}</span>
+        <span className="ai-steps-names ai-muted ellipsis">{!active && steps.map((s) => skillAnim(s.name).label).join(" · ")}</span>
+        <Icon name="more" size={14} />
+      </button>
+      <AnimatePresence initial={false}>
+        {shown && (
+          <motion.ol className="ai-steps-list" initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}>
+            {steps.map((s) => <Step key={s.id} s={s} onDecide={onDecide} />)}
+          </motion.ol>
         )}
       </AnimatePresence>
     </div>
   );
 }
 
-function FeedItem({ it, onDecide }: { it: Item; onDecide: (id: number, ok: boolean) => void }) {
+function Step({ s, onDecide }: { s: ToolItem; onDecide: (id: number, ok: boolean) => void }) {
   const [open, setOpen] = useState(false);
-  const anim = { initial: { opacity: 0, y: 8 }, animate: { opacity: 1, y: 0 }, transition: { type: "spring" as const, stiffness: 420, damping: 34 } };
-  if (it.kind === "user") return <motion.div {...anim} className="rai-user">{it.text}</motion.div>;
-  if (it.kind === "text") return <motion.div {...anim} className="rai-text">{rich(it.text)}</motion.div>;
-  if (it.kind === "error") return <motion.div {...anim} className="rai-row fail"><span className="rai-mini"><span className="dot" /></span><span className="call">{it.text}</span></motion.div>;
-  if (it.kind === "note") return <motion.div {...anim} className="rai-row hint"><span className="rai-mini" /><span className="call">{it.text}</span></motion.div>;
-  const s = skillAnim(it.name);
-  const live = it.status === "running" || it.status === "waiting" || it.status === "approval";
-  const cls = it.status === "done" ? "done" : it.status === "failed" || it.status === "denied" ? "fail" : it.status === "approval" ? "ask" : "run";
-  const result = it.result ?? "";
-  const first = result.split("\n")[0].slice(0, 60);
-  const long = result.length > 60 || result.includes("\n");
+  const a = skillAnim(s.name);
+  const live = s.status === "running" || s.status === "waiting" || s.status === "approval";
+  const result = s.result ?? "";
   return (
-    <motion.div {...anim} className={`rai-row tool ${cls}`}>
-      <span className="rai-mini">{live ? <DotMatrix stage={s.anim} size={14} /> : <span className="dot" />}</span>
-      <button type="button" className="call" onClick={() => long && setOpen(!open)} aria-expanded={long ? open : undefined}>{it.label}</button>
-      <span className="res">
-        {it.status === "approval" ? (
-          <>
-            <button type="button" className="rai-act ok" onClick={() => onDecide(it.id, true)}>allow</button>
-            <button type="button" className="rai-act" onClick={() => onDecide(it.id, false)}>no</button>
-          </>
-        ) : it.status === "denied" ? "declined"
-          : it.status === "failed" ? first || "failed"
-          : it.status === "done" ? (long ? <button type="button" className="rai-more" onClick={() => setOpen(!open)}>{open ? "hide" : "details"}</button> : first)
-          : `${s.label.toLowerCase()}…`}
-      </span>
-      {open && result && <pre className="rai-result">{result}</pre>}
-    </motion.div>
+    <li className={`ai-step ${s.status}`}>
+      <div className="ai-step-row">
+        <span className="ai-step-icon">{live ? <DotMatrix stage={a.anim} size={14} /> : s.status === "done" ? <Icon name="check" size={12} /> : <Icon name="x" size={12} />}</span>
+        <span className="ai-step-label ellipsis">{s.label}</span>
+        {s.status === "approval" ? (
+          <span className="ai-step-ask">
+            <button type="button" className="ai-btn primary sm" onClick={() => onDecide(s.id, true)}>Allow</button>
+            <button type="button" className="ai-btn sm" onClick={() => onDecide(s.id, false)}>Deny</button>
+          </span>
+        ) : result ? (
+          <button type="button" className="ai-link" onClick={() => setOpen(!open)}>{open ? "hide" : s.status === "failed" ? "why" : "result"}</button>
+        ) : (
+          <span className="ai-muted mono">{s.status === "denied" ? "declined" : live ? "running" : ""}</span>
+        )}
+      </div>
+      {open && result && <pre className="ai-result">{result}</pre>}
+    </li>
   );
 }
 
-/** Line breaks, `code` and **bold** in the agent's replies. */
-function rich(text: string) {
-  return text.split("\n").map((line, i) => (
-    <p key={i}>
-      {line.split(/(`[^`]+`|\*\*[^*]+\*\*)/g).map((part, j) =>
-        part.startsWith("`") && part.endsWith("`") && part.length > 2 ? <code key={j}>{part.slice(1, -1)}</code>
-          : part.startsWith("**") && part.endsWith("**") && part.length > 4 ? <b key={j}>{part.slice(2, -2)}</b> : part)}
-    </p>
-  ));
+/** Paragraphs, lists, `code`, ```blocks``` and **bold** in replies. */
+function rich(text: string): ReactNode {
+  const out: ReactNode[] = [];
+  const parts = text.split(/```(?:\w+)?\n?([\s\S]*?)```/g);
+  parts.forEach((part, i) => {
+    if (i % 2 === 1) { out.push(<pre key={i} className="ai-code">{part.replace(/\n$/, "")}</pre>); return; }
+    const lines = part.split("\n");
+    let list: string[] = [];
+    const flush = (k: string) => { if (list.length) { out.push(<ul key={k}>{list.map((l, j) => <li key={j}>{inline(l)}</li>)}</ul>); list = []; } };
+    lines.forEach((line, j) => {
+      const m = /^\s*(?:[-*•]|\d+\.)\s+(.*)$/.exec(line);
+      if (m) { list.push(m[1]); return; }
+      flush(`${i}-${j}-l`);
+      if (line.trim()) out.push(<p key={`${i}-${j}`}>{inline(line)}</p>);
+    });
+    flush(`${i}-end`);
+  });
+  return out;
+}
+function inline(line: string): ReactNode[] {
+  return line.split(/(`[^`]+`|\*\*[^*]+\*\*)/g).map((p, k) =>
+    p.length > 2 && p.startsWith("`") && p.endsWith("`") ? <code key={k}>{p.slice(1, -1)}</code>
+      : p.length > 4 && p.startsWith("**") && p.endsWith("**") ? <b key={k}>{p.slice(2, -2)}</b> : p);
 }

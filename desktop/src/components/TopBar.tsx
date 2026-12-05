@@ -6,10 +6,8 @@ import { accountLabel, live, useStore } from "../lib/store";
 import type { Page } from "../lib/types";
 import { Avatar, StatusDot } from "./Controls";
 import { Icon } from "./Icon";
-import { useWizard } from "../wizard-ai/agent";
 import { call, inApp, inWeb } from "../lib/ipc";
 import { useReport, useTickets } from "../lib/report";
-import { WizardSprite } from "../tour/Wizard";
 
 export const NAV: { page: Page; label: string; key: string }[] = [
   { page: "home", label: "home", key: "1" },
@@ -48,9 +46,6 @@ export function TopBar() {
         ))}
       </nav>
       <div className="top-actions">
-        <button className="wizard-btn" data-tour="wizard" onClick={() => useWizard.getState().setOpen(true)} title="Ask the wizard" aria-label="Ask the wizard">
-          <WizardSprite pose="idle" scale={0.5} />
-        </button>
         {(inWeb || inApp) && (
           <button className="kbd-hint" onClick={() => (unreadTickets ? useReport.getState().showMine() : useReport.getState().show())}
             title={unreadTickets ? "Rove replied to your report" : "Report a problem"} aria-label={unreadTickets ? "Rove replied to your report" : "Report a problem"}>
