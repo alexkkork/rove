@@ -7,7 +7,7 @@
 // where the owner enters their Discord application and lists the Discord
 // accounts that may open this page without the password.
 import { AnimatePresence, motion } from "motion/react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Segmented } from "../components/Controls";
 import { Icon } from "../components/Icon";
 import { useDiscord } from "../lib/discord";
@@ -133,6 +133,16 @@ function ReportCard({ r, open, onToggle, onPriority, onDelete, onReply, busy }: 
   const own = r.origin === "owner";
   const thread = open ? r.thread : r.thread.slice(-2);
   const sendReply = async () => { if (await onReply(reply.trim())) setReply(""); };
+  const box = useRef<HTMLTextAreaElement>(null);
+  const end = useRef<HTMLDivElement>(null);
+  const canReply = own || r.has_ticket;
+  useEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    el.style.height = "0px";
+    el.style.height = `${Math.min(220, Math.max(64, el.scrollHeight))}px`;
+  }, [reply, open]);
+  useEffect(() => { if (open) end.current?.scrollIntoView({ block: "nearest" }); }, [open, r.thread.length]);
   return (
     <motion.div layout="position" className={`rp-card tone-${st.tone} ${open ? "open" : ""}`} onClick={onToggle}
       initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>
@@ -187,14 +197,28 @@ function ReportCard({ r, open, onToggle, onPriority, onDelete, onReply, busy }: 
           ))}
         </div>
       )}
-      {open && (own || r.has_ticket) && (
+      <div ref={end} />
+      {!open && canReply && (
+        <button className="rp-reply-cue" onClick={(e) => { e.stopPropagation(); onToggle(); setTimeout(() => box.current?.focus(), 250); }}>
+          <Icon name="edit" size={13} /> {own ? "add something for Claude" : r.needs_reply ? "reply to the sender" : "write to the sender"}
+        </button>
+      )}
+      {open && canReply && (
         <div className="rp-reply" onClick={(e) => e.stopPropagation()}>
-          <textarea className="textarea" rows={2} value={reply} onChange={(e) => setReply(e.target.value)}
-            placeholder={own ? "Add something for Claude…" : "Reply to the sender (they see it as from Rove)…"}
-            onKeyDown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && reply.trim() && !busy) void sendReply(); }} />
-          <button className="btn sm primary" disabled={busy || !reply.trim()} onClick={() => void sendReply()}>{own ? "add" : "reply"}</button>
+          <div className="rp-reply-head">
+            <b>{own ? "Add something for Claude" : "Reply as Rove"}</b>
+            <span className="faint">{own ? "Claude reads it with the report" : "the sender sees it in the app, signed Rove"}</span>
+          </div>
+          <textarea ref={box} className="textarea" value={reply} onChange={(e) => setReply(e.target.value)}
+            placeholder={own ? "Add something for Claude…" : "Write your reply…"}
+            onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); if (reply.trim() && !busy) void sendReply(); } }} />
+          <div className="rp-reply-foot">
+            <span className="faint">Enter to send · Shift+Enter for a new line</span>
+            <button className="btn primary" disabled={busy || !reply.trim()} onClick={() => void sendReply()}><Icon name="upload" size={14} /> {own ? "add" : "send reply"}</button>
+          </div>
         </div>
       )}
+      {open && !canReply && <div className="faint rp-noreply">This report came without a way to reply (sent before tickets existed).</div>}
       <AnimatePresence initial={false}>
         {open && (
           <motion.div className="rp-detail" initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: "auto" }} exit={{ opacity: 0, height: 0 }}>
