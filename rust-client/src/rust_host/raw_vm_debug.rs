@@ -196,19 +196,6 @@ fn vm_c_function(lua: &Lua, callback: mlua::ffi::lua_CFunction) -> mlua::Result<
     Ok(function)
 }
 
-/// What the VM holds for a loaded Luau function, as `getfunctionhash` hashes
-/// it: parameters, constants, instructions and nested prototypes, in order.
-#[cfg(test)]
-pub(crate) fn function_data(lua: &Lua, function: &Function) -> mlua::Result<Vec<u8>> {
-    let read = unsafe {
-        lua.exec_raw::<Function>((), |state| {
-            mlua::ffi::lua_pushcfunction(state, rove_vm_functiondata);
-        })?
-    };
-    let data: mlua::LuaString = read.call(function.clone())?;
-    Ok(data.as_bytes().to_vec())
-}
-
 fn sha384_hex(bytes: &[u8]) -> String {
     use sha2::Digest;
     use std::fmt::Write;

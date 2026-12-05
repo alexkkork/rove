@@ -70,47 +70,22 @@ pub(super) fn bytes(lua: &Lua, ctx: &WorldRef, value: Value, normalized: bool) -
     item_bytes(&item, normalized)
 }
 
-/// What `getscriptbytecode` and `dumpstring` hand to scripts.
-///
-/// Roblox now sends Luau bytecode version 13 or 14. Tools written against
-/// executors read the classic layout (versions up to 10; sUNC, for one, checks
-/// the version byte), so the module is re-emitted in that layout when
-/// `bytecode_format::to_classic` can do it exactly: a real, loadable
-/// version-10 module with the same prototypes, constants and instructions.
-/// When it cannot (see that function for the cases), the admitted bytes are
-/// returned unchanged, newer version and all. Nothing is ever relabelled.
-///
-/// Opcodes are plain, as this VM holds them, not Roblox's wire encoding
-/// (each opcode times 227): the result loads in a stock Luau VM, and
-/// `getscripthash` covers the bytes exactly as received.
-/// `getscriptbytecode(script, true)` returns the admitted bytes unconverted.
-fn classic_layout(code: Vec<u8>) -> Vec<u8> {
-    match code.first() {
-        Some(version) if *version > crate::bytecode_format::CLASSIC_VERSION => {
-            crate::bytecode_format::to_classic(&code).unwrap_or(code)
-        }
-        _ => code,
-    }
-}
-
-fn script_bytecode_value(lua: &Lua, ctx: &WorldRef, value: Value, unconverted: bool) -> mlua::Result<Value> {
+fn script_bytecode_value(lua: &Lua, ctx: &WorldRef, value: Value) -> mlua::Result<Value> {
     let code = match bytes(lua, ctx, value, true) {
         Err(mlua::Error::RuntimeError(message)) if message == "code_unavailable" => {
             return Ok(Value::Nil);
         }
         result => result?,
     };
-    let code = if unconverted { code } else { classic_layout(code) };
     Ok(Value::String(lua.create_string(code)?))
 }
 
 pub(super) fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let weak = Rc::downgrade(ctx);
-    let get_bytecode = lua.create_function(move |lua, (value, unconverted): (Value, Option<bool>)| {
+    let get_bytecode = lua.create_function(move |lua, value: Value| {
         let ctx = weak.upgrade().ok_or_else(|| error("world has been released"))?;
-        // `getscriptbytecode` exposes the admitted, VM-ready form, in the
-        // classic layout unless the caller asks for it unconverted.
-        script_bytecode_value(lua, &ctx, value, unconverted == Some(true))
+        // `getscriptbytecode` exposes the admitted, VM-ready form.
+        script_bytecode_value(lua, &ctx, value)
     })?;
     super::closures::mark_executor_closure(lua, &get_bytecode)?;
     lua.globals().set("getscriptbytecode", get_bytecode)?;
@@ -144,11 +119,11 @@ pub(super) fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
                 .set_debug_level(2)
                 .compile(&*raw)
                 .map_err(|err| error(&format!("dumpstring failed to compile Luau source: {err}")))?;
-            Ok(Value::String(lua.create_string(classic_layout(bytecode))?))
+            Ok(Value::String(lua.create_string(bytecode)?))
         }
         value @ Value::UserData(_) => {
             let ctx = weak.upgrade().ok_or_else(|| error("world has been released"))?;
-            script_bytecode_value(lua, &ctx, value, false)
+            script_bytecode_value(lua, &ctx, value)
         }
         _ => Err(error("dumpstring expects a Luau string or script Instance")),
     })?;
@@ -196,27 +171,6 @@ mod tests {
         assert!(item_bytes(&json!({"reason":"code_unavailable"}),false).is_err());
     }
 
-    #[test]
-    fn bytecode_that_cannot_be_converted_exactly_is_handed_out_unchanged() {
-        // One version 13 prototype that only returns, flagged LPF_USES_EXPORT
-        // (16): the classic format has no such flag, so there is no exact
-        // older form and the module keeps its own version.
-        let proto = [2, 0, 0, 1, 16, 0, 1, 0x16, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
-        let module = [&[13, 3, 0, 0, 1, proto.len() as u8][..], &proto, &[0]].concat();
-        assert!(crate::bytecode_format::to_classic(&module).is_err());
-        assert_eq!(classic_layout(module.clone()), module);
-        // Without the flag it converts, and the VM runs the result.
-        let mut plain = module.clone();
-        plain[10] = 0;
-        let classic = classic_layout(plain);
-        assert_eq!(&classic[..2], &[10, 3]);
-        Lua::new().load(classic.as_slice()).set_mode(mlua::chunk::ChunkMode::Binary).exec().unwrap();
-        // Classic versions and non-bytecode pass through.
-        for bytes in [vec![6, 3, 0xff], vec![14, 3, 0xff], Vec::new()] {
-            assert_eq!(classic_layout(bytes.clone()), bytes);
-        }
-    }
-
     fn pack_rsb1_uncompressed(body: &[u8]) -> Vec<u8> {
         let mut raw = b"RSB1\0\0\0\0".to_vec();
         raw.extend_from_slice(body);
@@ -250,11 +204,6 @@ mod tests {
             local before=getscriptbytecode(script)
             assert(dumpstring(script)==before)
             assert(dumpstring('return 42')==before)
-            -- The classic layout by default; the compiler's own bytes on request.
-            local unconverted=getscriptbytecode(script, true)
-            assert(string.byte(before, 1)==10 and string.byte(before, 2)==3)
-            assert(string.byte(unconverted, 1)>=13 and unconverted~=before)
-            assert(getscriptbytecode(script, false)==before and getscriptbytecode(script, nil)==before)
             local hash=getscripthash(script)
             assert(#hash==96 and hash==getscripthash(script))
             script.Source='return 43'
@@ -310,22 +259,8 @@ mod tests {
         let sched_bin = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
         super::super::scheduler::install(&lua_bin, &sched_bin).unwrap();
         super::super::install_bindings(&lua_bin, &ctx_bin).unwrap();
-        // Received bytecode newer than the classic layout is handed out
-        // converted; the received bytes stay available, and stay what
-        // `getscripthash` covers.
-        assert!(binary[0] >= 13, "the pinned compiler emits version {}", binary[0]);
-        let got: mlua::LuaString = lua_bin.load("return getscriptbytecode(game.BinMod, true)").eval().unwrap();
+        let got: mlua::LuaString = lua_bin.load("return getscriptbytecode(game.BinMod)").eval().unwrap();
         assert_eq!(got.as_bytes().as_ref(), binary.as_slice());
-        let classic = crate::bytecode_format::to_classic(&binary).unwrap();
-        assert_eq!(&classic[..2], &[crate::bytecode_format::CLASSIC_VERSION, 3]);
-        for call in ["getscriptbytecode(game.BinMod)", "dumpstring(game.BinMod)"] {
-            let got: mlua::LuaString = lua_bin.load(format!("return {call}")).eval().unwrap();
-            assert_eq!(got.as_bytes().as_ref(), classic.as_slice(), "{call}");
-        }
-        let hash: String = lua_bin.load("return getscripthash(game.BinMod)").eval().unwrap();
-        assert_eq!(hash, format!("{:x}", Sha384::digest(&binary)));
-        let loaded: mlua::Table = lua_bin.load(classic.as_slice()).set_mode(mlua::chunk::ChunkMode::Binary).eval().unwrap();
-        assert_eq!(loaded.get::<i32>("value").unwrap(), 99);
         lua_bin
             .load("task.spawn(function() local r = require(game.BinMod); bin_mod_value = r.value; bin_mod_leaked = r.leaked end)")
             .exec()
