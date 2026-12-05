@@ -503,12 +503,47 @@ fn join(
                 "user_id":allocation.user_id,"user_name":allocation.user_name,"display_name":allocation.display_name,
                 "private":invite.is_some()}));
             control.update(json!({"phase":"connecting","place_id":allocation.place_id,"job_id":allocation.game_id}));
-            let assets = Arc::new(headless_luau::animation_assets::AnimationAssetBackend::authenticated(headless_luau::engine_services::local_text::default_content_root(), account.with_asset_place(allocation.place_id)));
-            if let Some(ui) = control.ui() {
-                ui.set_image_backend(assets.clone());
-            }
-            let config = RuntimeConfig::interactive(options.memory_mib, control.clone())?.with_animation_backend(assets);
-            let report = headless_luau::live_session::run_with_options(&allocation, options.seconds, Some(config), options.physics)?;
+            let started = std::time::Instant::now();
+            let mut allocation = allocation;
+            let mut teleports = Vec::new();
+            let report = loop {
+                let assets = Arc::new(headless_luau::animation_assets::AnimationAssetBackend::authenticated(headless_luau::engine_services::local_text::default_content_root(), account.fork().map_err(|e| e.to_string())?.with_asset_place(allocation.place_id)));
+                if let Some(ui) = control.ui() {
+                    ui.set_image_backend(assets.clone());
+                }
+                let config = RuntimeConfig::interactive(options.memory_mib, control.clone())?.with_animation_backend(assets);
+                let left = options.seconds.saturating_sub(started.elapsed().as_secs()).max(1);
+                let resolver = join_coordinator::TeleportResolver::spawn(account.fork().map_err(|e| e.to_string())?, user_id, cancel.clone());
+                let report = headless_luau::live_session::run_with_options(&allocation, left, Some(config), options.physics)?;
+                drop(resolver);
+                // The game server teleported this client (a lobby sending its
+                // players into a round's reserved server): join the
+                // destination, as Roblox does, while the session time lasts.
+                let Some(request) = headless_luau::session_control::take_teleport() else { break report };
+                if teleports.len() >= 4 || cancel.is_cancelled() || started.elapsed().as_secs() + 10 > options.seconds {
+                    break report;
+                }
+                control.emit(json!({"kind":"notice","message":format!("The game is teleporting you to place {}…", request.place_id)}));
+                control.update(json!({"phase":"teleporting","place_id":request.place_id}));
+                let outcome = match headless_luau::session_control::take_teleport_outcome() {
+                    Some(outcome) => outcome?,
+                    None => join_coordinator::request_teleport_until_ready(&mut account, &request, user_id, cancel).map_err(|e| e.to_string())?,
+                };
+                match outcome {
+                    JoinOutcome::Ready { allocation: next, .. } => {
+                        teleports.push(json!({"from_place":allocation.place_id,"to_place":next.place_id,"job_id":next.game_id}));
+                        control.emit(json!({"kind":"joined","place_id":next.place_id,"job_id":next.game_id,
+                            "user_id":next.user_id,"user_name":next.user_name,"display_name":next.display_name,
+                            "private":true,"teleported":true}));
+                        control.update(json!({"phase":"connecting","place_id":next.place_id,"job_id":next.game_id}));
+                        allocation = next;
+                    }
+                    other => {
+                        control.emit(json!({"kind":"notice","message":format!("The teleport did not go through: {}", format!("{other:?}").chars().take(200).collect::<String>())}));
+                        break report;
+                    }
+                }
+            };
             let mut public = json!({});
             for key in ["ok", "stage", "error", "transport_error", "stopped_by_user", "connected_seconds", "elapsed_seconds", "close_kind", "close_code", "application_close", "receive_failure", "player_spawned", "application_messages_received", "application_ping_requests_received", "application_ping_replies_sent", "peak_kernel_resident_bytes", "owned_part_physics", "physics_contact_packets_sent", "character_physics", "remote_client_replies_sent", "remote_server_calls_sent", "remote_server_results_received", "remote_server_errors_received", "remote_rpc_pending", "remote_rpc_pending_details", "remote_receive_error", "engine_error", "streaming_ready_sent", "instance_state_replication", "unknown_datagrams", "fragmented_datagrams", "unhandled_game_packets", "unreliable_packets_received", "quic_datagram_frames_received", "unreliable_channels_received", "unreliable_channel_mappings", "world_stage_timings", "attribute_receipts", "archivable_receipts", "time_sync", "remote_client_callback_successes", "remote_client_callback_errors", "last_client_callback_error"] {
                 if let Some(value) = report.get(key) { public[key] = value.clone(); }
@@ -526,6 +561,9 @@ fn join(
             public["vm_stage_timings"] = report["engine_runtime"]["vm_stage_timings"].clone();
             public["script_runtime"] = report["engine_runtime"]["runtime"]["diagnostics"]["script_runtime"].clone();
             public["engine_runtime_error"] = report["engine_runtime"]["error"].clone();
+            if !teleports.is_empty() {
+                public["teleports"] = json!(teleports);
+            }
             Ok(public)
         }
         JoinOutcome::Cancelled { .. } => Ok(json!({"ok":true,"stopped_by_user":true})),

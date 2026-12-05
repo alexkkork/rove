@@ -300,15 +300,75 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                         ready["transport"] = probe;
                     }
                     if let Some(seconds) = session_seconds {
+                        let base_config = runtime_config.clone();
+                        let asset_session = session.fork().map_err(safe_session_error)?;
                         let runtime_config = runtime_config.map(|config| config.with_animation_backend(
                             std::sync::Arc::new(crate::animation_assets::AnimationAssetBackend::authenticated(
-                                crate::engine_services::local_text::default_content_root(), session.with_asset_place(allocation.place_id)))));
-                        let live = crate::live_session::run_with_options(
+                                crate::engine_services::local_text::default_content_root(), asset_session.with_asset_place(allocation.place_id)))));
+                        let started = std::time::Instant::now();
+                        let resolver = crate::join_coordinator::TeleportResolver::spawn(
+                            session.fork().map_err(safe_session_error)?, user_id, cancellation.clone());
+                        let mut live = crate::live_session::run_with_options(
                             &allocation,
                             seconds,
                             runtime_config,
                             physics,
                         )?;
+                        drop(resolver);
+                        // Follow the game server's teleports, as a real client
+                        // does, while the requested time lasts (at most 4 hops).
+                        let mut hops = Vec::new();
+                        while let Some(request) = crate::session_control::take_teleport() {
+                            let left = seconds.saturating_sub(started.elapsed().as_secs());
+                            if hops.len() >= 4 || left < 10 {
+                                hops.push(json!({"teleport": request.summary(), "followed": false,
+                                    "reason": if left < 10 {"session_time_used"} else {"hop_limit"}}));
+                                break;
+                            }
+                            let mut hop = json!({"teleport": request.summary(),
+                                "from_place": allocation.place_id, "previous_stage": live["stage"].clone()});
+                            // Requested while the session was still in the source
+                            // server; only without that answer is it asked now.
+                            let outcome = match crate::session_control::take_teleport_outcome() {
+                                Some(outcome) => outcome,
+                                None => crate::join_coordinator::request_teleport_until_ready(
+                                    &mut session, &request, user_id, &cancellation).map_err(safe_session_error),
+                            };
+                            match outcome
+                            {
+                                Ok(JoinOutcome::Ready { allocation: next, attempts }) => {
+                                    hop["followed"] = json!(true);
+                                    hop["allocation_attempts"] = json!(attempts);
+                                    hop["job_id"] = json!(next.game_id);
+                                    let asset_session = session.fork().map_err(safe_session_error)?;
+                                    let config = base_config.clone().map(|config| config.with_animation_backend(
+                                        std::sync::Arc::new(crate::animation_assets::AnimationAssetBackend::authenticated(
+                                            crate::engine_services::local_text::default_content_root(), asset_session.with_asset_place(next.place_id)))));
+                                    let resolver = crate::join_coordinator::TeleportResolver::spawn(
+                                        session.fork().map_err(safe_session_error)?, user_id, cancellation.clone());
+                                    let previous = std::mem::replace(&mut live,
+                                        crate::live_session::run_with_options(&next, left, config, physics)?);
+                                    drop(resolver);
+                                    hop["previous_session_ok"] = previous["ok"].clone();
+                                    hops.push(hop);
+                                }
+                                Ok(other) => {
+                                    hop["followed"] = json!(false);
+                                    hop["outcome"] = json!(format!("{other:?}").chars().take(300).collect::<String>());
+                                    hops.push(hop);
+                                    break;
+                                }
+                                Err(error) => {
+                                    hop["followed"] = json!(false);
+                                    hop["error"] = json!(error);
+                                    hops.push(hop);
+                                    break;
+                                }
+                            }
+                        }
+                        if !hops.is_empty() {
+                            ready["teleports"] = json!(hops);
+                        }
                         ready["ok"] = live["ok"].clone();
                         ready["stage"] = live["stage"].clone();
                         ready["game_authentication_attempted"] =

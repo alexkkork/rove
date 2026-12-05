@@ -665,6 +665,83 @@ pub fn request_until_ready(
     )
 }
 
+/// Join the destination of a server-initiated teleport, retrying only
+/// explicit pending answers like `request_until_ready`. A reserved server's
+/// access code goes to /v1/join-reserved-game; a plain place teleport joins
+/// the place with `isTeleport` set.
+pub fn request_teleport_until_ready(
+    session: &mut RobloxSession,
+    request: &crate::session_control::TeleportRequest,
+    authenticated_user_id: u64,
+    cancellation: &CancellationToken,
+) -> Result<JoinOutcome, SessionError> {
+    if cancellation.is_cancelled() {
+        return Ok(JoinOutcome::Cancelled { attempts: 0 });
+    }
+    if authenticated_user_id == 0 || authenticated_user_id > MAX_SAFE_ID {
+        return Err(SessionError::new("Authenticated account id is invalid"));
+    }
+    let attempt_id = new_join_attempt_id()?;
+    run_policy(
+        cancellation,
+        |_| match request.access_code() {
+            Some(code) => crate::allocation::request_reserved_teleport_allocation(
+                session, request.place_id, code, request.teleport_token(), &attempt_id, authenticated_user_id),
+            None => {
+                let target = JoinTarget { place_id: request.place_id, is_playable: true,
+                    selection: Selection::UserSelectedPlace, job_id: None };
+                request_allocation(session, &target, None, &attempt_id, authenticated_user_id)
+            }
+        },
+        sleep_cancellable,
+    )
+}
+
+/// Requests the destination of a server teleport while the session is still
+/// in the source server (see `session_control::teleport_step`).
+/// Dropping it stops the watch.
+pub struct TeleportResolver {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TeleportResolver {
+    pub fn spawn(mut session: RobloxSession, user_id: u64, cancellation: CancellationToken) -> Self {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watching = stop.clone();
+        let _ = crate::session_control::take_teleport_outcome();
+        crate::session_control::set_teleport_resolver(true);
+        let thread = std::thread::spawn(move || {
+            let mut answered = false;
+            while !watching.load(std::sync::atomic::Ordering::SeqCst) {
+                match crate::session_control::peek_teleport() {
+                    Some(request) if !answered => {
+                        let outcome = request_teleport_until_ready(&mut session, &request, user_id, &cancellation)
+                            .map_err(|error| error.to_string());
+                        crate::session_control::set_teleport_outcome(outcome);
+                        answered = true;
+                    }
+                    // A refused teleport was cleared: watch for the next one.
+                    None => answered = false,
+                    Some(_) => {}
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        Self { stop, thread: Some(thread) }
+    }
+}
+
+impl Drop for TeleportResolver {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        crate::session_control::set_teleport_resolver(false);
+    }
+}
+
 fn validate_target(
     target: &JoinTarget,
     invite: Option<&PrivateInvite>,

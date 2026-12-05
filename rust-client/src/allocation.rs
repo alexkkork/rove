@@ -179,6 +179,11 @@ impl RobloxSession {
     pub fn new(cookie: &str) -> Result<Self, SessionError> {
         Self::with_transport(cookie, Box::new(UreqTransport::new()))
     }
+    /// A second session for the same account with its own connection pool
+    /// (one for asset delivery while this one keeps joining, after a teleport).
+    pub fn fork(&self) -> Result<Self, SessionError> {
+        Self::new(self.cookie.expose())
+    }
     fn with_transport(
         cookie: &str,
         transport: Box<dyn HttpTransport>,
@@ -624,6 +629,58 @@ pub fn request_allocation(
         Some(&payload),
         true,
     )?;
+    allocation_from_reply(reply, target, invite, expected_user_id)
+}
+
+/// A server-initiated teleport into a reserved server, requested the way the
+/// Roblox client does (GameJoinUtil::initiateTeleportToReservedServer):
+/// POST /v1/join-reserved-game with the place, `isTeleport` true, the
+/// server's `reservedServerAccessCode` as `accessCode`, the server's
+/// `teleportToken` when it sent one, and the attempt id.
+pub fn request_reserved_teleport_allocation(
+    session: &mut RobloxSession,
+    place_id: u64,
+    access_code: &str,
+    teleport_token: Option<&str>,
+    attempt_id: &str,
+    expected_user_id: u64,
+) -> Result<AllocationResult, SessionError> {
+    if place_id == 0 || place_id > 9_007_199_254_740_991 {
+        return Err(SessionError::new("Teleport place id is invalid"));
+    }
+    if attempt_id.len() != 36 || !canonical_uuid(attempt_id) {
+        return Err(SessionError::new("Invalid join attempt identifier"));
+    }
+    if !canonical_uuid(access_code) {
+        return Err(SessionError::new("Teleport access code has an unsupported format"));
+    }
+    let mut payload = json!({"placeId":place_id,"isTeleport":true,"accessCode":access_code,
+        "isImmersiveAdsTeleport":false,"gameJoinAttemptId":attempt_id});
+    if let Some(token) = teleport_token {
+        payload["teleportToken"] = json!(token);
+    }
+    let reply = session.request(
+        "gamejoin.roblox.com",
+        "/v1/join-reserved-game",
+        "POST",
+        Some(&payload),
+        true,
+    )?;
+    let target = JoinTarget {
+        place_id,
+        is_playable: true,
+        selection: Selection::UserSelectedPlace,
+        job_id: None,
+    };
+    allocation_from_reply(reply, &target, None, expected_user_id)
+}
+
+fn allocation_from_reply(
+    reply: HttpReply,
+    target: &JoinTarget,
+    invite: Option<&PrivateInvite>,
+    expected_user_id: u64,
+) -> Result<AllocationResult, SessionError> {
     if reply.challenge_present {
         return Ok(AllocationResult::Challenge {
             http_status: reply.http_status,
@@ -1170,6 +1227,36 @@ mod tests {
             assert!(!debug.contains(secret));
         }
         assert!(test_issued_allocation().game_login_packets(None).is_err());
+    }
+
+    #[test]
+    fn reserved_teleport_joins_like_the_roblox_client() {
+        // GameJoinUtil::initiateTeleportToReservedServer: placeId, isTeleport,
+        // the reserved server's access code, the server's teleportToken.
+        let (mut session, mock) = mock_session(vec![wire(200, None, false, &ready_body(555).to_string())]);
+        let result = request_reserved_teleport_allocation(
+            &mut session,
+            555,
+            "11111111-2222-4333-8444-555555555555",
+            Some("token.value.sig"),
+            "00000000-0000-4000-8000-000000000001",
+            42,
+        )
+        .unwrap();
+        assert!(matches!(result, AllocationResult::Ready(ref issued) if issued.place_id == 555));
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!((requests[0].0.as_str(), requests[0].1.as_str(), requests[0].2.as_str()),
+            ("gamejoin.roblox.com", "POST", "/v1/join-reserved-game"));
+        let body: Value = serde_json::from_slice(mock.bodies.lock().unwrap()[0].as_ref().unwrap()).unwrap();
+        assert_eq!(body, json!({"placeId":555,"isTeleport":true,"accessCode":"11111111-2222-4333-8444-555555555555",
+            "isImmersiveAdsTeleport":false,"teleportToken":"token.value.sig",
+            "gameJoinAttemptId":"00000000-0000-4000-8000-000000000001"}));
+        drop(requests);
+        // A malformed access code never leaves the process.
+        let (mut session, mock) = mock_session(vec![]);
+        assert!(request_reserved_teleport_allocation(&mut session, 555, "not a code", None,
+            "00000000-0000-4000-8000-000000000001", 42).is_err());
+        assert!(mock.requests.lock().unwrap().is_empty());
     }
 
     #[test]

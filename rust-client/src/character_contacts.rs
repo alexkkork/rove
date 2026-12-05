@@ -23,9 +23,9 @@ pub(crate) struct CharacterPart {
     pub pose: PosedPrimitive,
 }
 
-type Frame = ([f64; 3], [f64; 9]);
+pub(crate) type Frame = ([f64; 3], [f64; 9]);
 
-fn mul(a: &Frame, b: &Frame) -> Frame {
+pub(crate) fn mul(a: &Frame, b: &Frame) -> Frame {
     let (p, r) = a;
     let rot = std::array::from_fn(|i| {
         let (row, col) = (i / 3, i % 3);
@@ -35,14 +35,14 @@ fn mul(a: &Frame, b: &Frame) -> Frame {
     (pos, rot)
 }
 
-fn inverse(a: &Frame) -> Frame {
+pub(crate) fn inverse(a: &Frame) -> Frame {
     let r = &a.1;
     let rt = [r[0], r[3], r[6], r[1], r[4], r[7], r[2], r[5], r[8]];
     let pos = std::array::from_fn(|i| -(0..3).map(|k| rt[i * 3 + k] * a.0[k]).sum::<f64>());
     (pos, rt)
 }
 
-fn parse_frame(value: &Value) -> Option<Frame> {
+pub(crate) fn parse_frame(value: &Value) -> Option<Frame> {
     let frame = value.get("$cframe").unwrap_or(value);
     let pos = frame.get("position")?.as_array()?;
     if pos.len() != 3 {
@@ -55,7 +55,7 @@ fn parse_frame(value: &Value) -> Option<Frame> {
     Some((position, received_rotation(frame)?))
 }
 
-fn received_frame(view: &WorldView, id: &str) -> Option<Frame> {
+pub(crate) fn received_frame(view: &WorldView, id: &str) -> Option<Frame> {
     ["CFrame", "ReplicationPV"]
         .into_iter()
         .find_map(|key| parse_frame(&view.get_property(id, key)?))

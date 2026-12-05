@@ -227,7 +227,8 @@ impl Simulation {
         c.active.retain(|(a, b), (ga, gb)| {
             current.get(a.as_str()) == Some(ga)
                 && generation(b) == Some(*gb)
-                && scene::field(view, b, "Anchored") == Some(json!(true))
+                && (scene::field(view, b, "Anchored") == Some(json!(true))
+                    || view.class_name(b).is_some_and(scene::is_seat))
                 && scene::field(view, b, "CanTouch") == Some(json!(true))
         });
         let root = parts[0].pose.position;
@@ -541,7 +542,9 @@ impl Simulation {
                 "parts":self.character.parts,"begins":self.character.begins,"ends":self.character.ends,
                 "packets":self.character.packets,"active":self.character.active.len(),
                 "listeners":self.character.listeners,"listener_scans":self.listeners.scans,"listener_builds":self.listeners.builds,
-                "skipped":self.character.skipped,"samples":self.character.samples},
+                "skipped":self.character.skipped,"samples":self.character.samples,
+                "listener_items":self.listeners.items().iter().take(32).map(|v|json!({"id":v.id,"supported":v.supported,
+                    "center":v.bounds.map(|b|b.center),"half_size":v.bounds.map(|b|b.half_size)})).collect::<Vec<_>>()},
             "contact_samples":self.contact_samples,
             "listener_samples":self.scene.listeners.iter().take(8).map(|v|json!({"id":v.id,"supported":v.supported,"bounds":v.bounds.map(|b|json!({"position":b.center,"half_size":b.half_size,"rotation":b.rotation}))})).collect::<Vec<_>>(),
             "native_solver_parity":false,"server_acceptance_confirmed":false})
@@ -644,6 +647,38 @@ mod scene_cache_tests {
         assert_eq!(sim.report(false)["character_contacts"]["begins"], 2);
         assert_eq!(sim.report(false)["character_contacts"]["ends"], 1);
         assert_eq!(sim.report(false)["character_contacts"]["active"], 0);
+    }
+
+    #[test]
+    fn a_seat_is_touched_without_a_script_listening_and_a_disabled_one_is_not() {
+        // A car's VehicleSeat (welded, unanchored, no TouchTransmitter, and
+        // CanTouch and Disabled left at their defaults): the server seats a
+        // character whose touch with it the client reports.
+        let store = created(json!([
+            {"id":"1:1","class_name":"Workspace","received_creation_complete":true,"properties":{}},
+            {"id":"1:8","class_name":"VehicleSeat","parent":"1:1","received_creation_complete":true,
+             "properties":{"Anchored":false,"Size":{"$vector3":[2,1,2]},
+                "CFrame":{"$cframe":{"position":[0,1,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}},
+            {"id":"1:9","class_name":"Seat","parent":"1:1","received_creation_complete":true,
+             "properties":{"Anchored":true,"CanTouch":true,"Disabled":true,"Size":{"$vector3":[2,1,2]},
+                "CFrame":{"$cframe":{"position":[10,1,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}},
+            {"id":"2:5","class_name":"Part","parent":"1:1","properties":{"Size":{"$vector3":[2,2,1]}}}
+        ]));
+        let parents = HashMap::from([("Part".into(), "BasePart".into()), ("Seat".into(), "Part".into()),
+            ("VehicleSeat".into(), "BasePart".into())]);
+        let root = |x: f64| crate::character_contacts::CharacterPart {
+            id: "2:5".into(), generation: 4,
+            pose: PosedPrimitive {position:[x,2.2,0.],rotation:[1.,0.,0.,0.,1.,0.,0.,0.,1.],size:[2.,2.,1.],shape:1},
+        };
+        let mut sim = Simulation::default();
+        let view = store.view();
+        let began = sim.character_contacts(&view, &parents, "1:1", &[root(0.)], 1.).unwrap();
+        assert_eq!(began, rove_client_core::replication_out::contact_batch(&[((2,5),(1,8),true)]).unwrap());
+        // Staying on it keeps the touch (the seat is unanchored, still a listener).
+        assert_eq!(sim.character_contacts(&view, &parents, "1:1", &[root(0.)], 2.), None);
+        // The disabled seat seats no one, so its touch isn't reported.
+        assert_eq!(sim.character_contacts(&view, &parents, "1:1", &[root(10.)], 3.).unwrap(),
+            rove_client_core::replication_out::contact_batch(&[((2,5),(1,8),false)]).unwrap());
     }
 
     #[test]

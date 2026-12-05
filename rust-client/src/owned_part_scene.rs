@@ -44,6 +44,9 @@ pub(crate) fn field(view: &WorldView, id: &str, name: &str) -> Option<Value> {
     if class == "Workspace" && name == "TouchesUseCollisionGroups" {
         return Some(json!(false));
     }
+    // A Seat or VehicleSeat is a Part with a few more fields: the Part's
+    // defaults (CanTouch true, ...) hold for the fields the server left out.
+    let class = if is_seat(class) && name != "Size" { "Part" } else { class };
     constructors()["classes"][class]["properties"][name]
         .get("value")
         .cloned()
@@ -359,8 +362,13 @@ impl Item {
 /// admission as `Scene::build`.
 fn listener_item(view: &WorldView, parents: &HashMap<String, String>, id: &str) -> Option<Item> {
     let node = view.read_only_node(id)?;
+    // A Seat or VehicleSeat is touch-interested without a script: touching
+    // one is how a character sits (the server seats it), welded into an
+    // unanchored vehicle or not. A disabled seat seats no one.
+    let seat = is_seat(node.class_name());
     if !isa(node.class_name(), "BasePart", parents)
-        || field(view, id, "Anchored") != Some(json!(true))
+        || (!seat && field(view, id, "Anchored") != Some(json!(true)))
+        || (seat && field(view, id, "Disabled") == Some(json!(true)))
         || field(view, id, "CanTouch") != Some(json!(true))
     {
         return None;
@@ -376,6 +384,10 @@ fn listener_item(view: &WorldView, parents: &HashMap<String, String>, id: &str) 
     })
 }
 
+pub(crate) fn is_seat(class: &str) -> bool {
+    matches!(class, "Seat" | "VehicleSeat")
+}
+
 const INDEX_PENDING_LIMIT: usize = 16384;
 const INDEX_REFRESH_SECONDS: f64 = 1.0;
 
@@ -388,6 +400,8 @@ pub(crate) struct ListenerIndex {
     scanned: bool,
     /// TouchTransmitter id -> the part it listens on.
     transmitters: HashMap<Arc<str>, Arc<str>>,
+    /// Seats and VehicleSeats (touch-interested without a script).
+    seats: HashSet<Arc<str>>,
     created: Vec<String>,
     /// Ids whose touch-relevant fields changed since the items were built.
     changed: bool,
@@ -399,6 +413,10 @@ pub(crate) struct ListenerIndex {
 }
 
 impl ListenerIndex {
+    /// The current listeners (as last built), for the report.
+    pub fn items(&self) -> &[Item] {
+        &self.items
+    }
     pub fn observe(&mut self, rows: &[Value]) {
         for action in rows {
             match action["kind"].as_str() {
@@ -447,11 +465,14 @@ impl ListenerIndex {
         let mut dirty = self.changed;
         if !self.scanned {
             self.transmitters.clear();
+            self.seats.clear();
             view.for_each_node(|n| {
                 if n.class_name() == "TouchTransmitter" {
                     if let ReadOnlyField::Value(p) = n.parent() {
                         self.transmitters.insert(n.shared_id(), shared_node_id(view, p));
                     }
+                } else if is_seat(n.class_name()) {
+                    self.seats.insert(n.shared_id());
                 }
             });
             self.created.clear();
@@ -460,9 +481,14 @@ impl ListenerIndex {
             dirty = true;
         }
         for id in std::mem::take(&mut self.created) {
-            if let Some(n) = view.read_only_node(&id).filter(|n| n.class_name() == "TouchTransmitter") {
-                if let ReadOnlyField::Value(p) = n.parent() {
-                    self.transmitters.insert(n.shared_id(), shared_node_id(view, p));
+            if let Some(n) = view.read_only_node(&id) {
+                if n.class_name() == "TouchTransmitter" {
+                    if let ReadOnlyField::Value(p) = n.parent() {
+                        self.transmitters.insert(n.shared_id(), shared_node_id(view, p));
+                        dirty = true;
+                    }
+                } else if is_seat(n.class_name()) {
+                    self.seats.insert(n.shared_id());
                     dirty = true;
                 }
             }
@@ -477,7 +503,8 @@ impl ListenerIndex {
                     }
                 }
             }
-            self.listener_ids = self.transmitters.values().cloned().collect();
+            self.seats.retain(|id| view.class_name(id).is_some_and(is_seat));
+            self.listener_ids = self.transmitters.values().cloned().chain(self.seats.iter().cloned()).collect();
             self.items = self
                 .listener_ids
                 .iter()

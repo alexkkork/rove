@@ -2593,6 +2593,57 @@ mod wave9_teleport_mover_tests {
     }
 
     #[test]
+    fn r6_root_write_with_head_primary_part_queues_a_pivot() {
+        // weird strict dad's lobby characters: R6, Model.PrimaryPart = Head,
+        // the HumanoidRootPart owned by this client and the limbs by the server.
+        let part = |id: &str, name: &str, y: f64, size: [f64; 3], owner: u64| json!({"id": id, "class_name": "Part", "name": name, "parent": "lchar", "properties": {
+            "Anchored": false, "Size": {"$vector3": size}, "NetworkOwnerV3": owner,
+            "CFrame": {"$cframe": {"position": [97.65, y, 111.77], "rotation_id": 2}}}});
+        let motor = |id: &str, name: &str, parent: &str, p0: &str, p1: &str, c0: f64, c1: f64| json!({"id": id, "class_name": "Motor6D", "name": name, "parent": parent, "properties": {
+            "Enabled": true, "Part0": {"$ref": p0}, "Part1": {"$ref": p1},
+            "C0": {"$cframe": {"position": [0, c0, 0], "rotation_id": 2}},
+            "C1": {"$cframe": {"position": [0, c1, 0], "rotation_id": 2}}}});
+        let snapshot = json!({
+            "version": 1, "sequence": 10, "local_player": "lp",
+            "services": {"Workspace": "ws", "Players": "players"},
+            "nodes": [
+                {"id": "game", "class_name": "DataModel", "name": "game"},
+                {"id": "ws", "class_name": "Workspace", "name": "Workspace", "parent": "game", "properties": {"Gravity": 196.2}},
+                {"id": "players", "class_name": "Players", "name": "Players", "parent": "game"},
+                {"id": "lp", "class_name": "Player", "name": "LocalPlayer", "parent": "players", "properties": {"Character": {"$ref": "lchar"}}},
+                {"id": "lchar", "class_name": "Model", "name": "LocalPlayer", "parent": "ws", "properties": {"PrimaryPart": {"$ref": "head"}}},
+                {"id": "lhum", "class_name": "Humanoid", "name": "Humanoid", "parent": "lchar", "properties": {"Health": 100, "MaxHealth": 100, "HipHeight": 0, "RigType": 0}},
+                part("hrp", "HumanoidRootPart", 5.51, [2., 2., 1.], 571),
+                part("torso", "Torso", 5.51, [2., 2., 1.], 2),
+                part("head", "Head", 7.01, [2., 1., 1.], 2),
+                part("lleg", "Left Leg", 3.51, [1., 2., 1.], 2),
+                motor("rootj", "RootJoint", "hrp", "hrp", "torso", 0., 0.),
+                motor("neck", "Neck", "torso", "torso", "head", 1., -0.5),
+                motor("lhip", "Left Hip", "torso", "torso", "lleg", -1., 1.)
+            ]
+        });
+        let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+        let lua = Lua::new();
+        signals::install(&lua, &world).unwrap();
+        world::install(&lua, &world).unwrap();
+        numeric::install(&lua).unwrap();
+        enums::install(&lua).unwrap();
+        cframe::install(&lua).unwrap();
+        install(&lua, &world).unwrap();
+        lua.load(r#"
+            local root = game:GetService("Players").LocalPlayer.Character.HumanoidRootPart
+            local before = root.Position
+            root.CFrame = root.CFrame + Vector3.new(0, 15, 0)
+            assert((root.Position - before - Vector3.new(0, 15, 0)).Magnitude < 1e-3, tostring(root.Position))
+        "#).exec().unwrap();
+        let w = world.borrow();
+        let intents = w.effects["movement_intents"].as_array().unwrap();
+        assert_eq!(intents.len(), 1, "{intents:?}");
+        assert_eq!(intents[0]["kind"], "PivotTo");
+        assert_eq!(intents[0]["root_id"], "hrp");
+    }
+
+    #[test]
     fn hrp_position_rotated_shorthands_drift_and_bring_other_player_work_seamlessly() {
         let (lua, world) = rich_runtime();
 
@@ -2836,3 +2887,4 @@ mod roblox_orthonormalize_tests {
         assert_eq!(roblox_orthonormalize(mirror), mirror);
     }
 }
+

@@ -1100,6 +1100,12 @@ struct ReceivedWorld {
     dirty_remote_physics_poses: BTreeMap<String, crate::live_runtime::RemotePhysicsPoseUpdate>,
     remote_physics_poses_forwarded: u64,
     received_touch_packets: u64,
+    /// Server-to-client events by `Class.Event` (bounded), for diagnostics.
+    received_events: BTreeMap<String, u64>,
+    /// The place the server's last `Player.OnTeleport(RequestedFromServer, ..)`
+    /// for the local player named, and the teleport it then asked for.
+    teleport_place: Option<u64>,
+    teleport_requested: Option<Value>,
     received_touch_transitions: u64,
     received_cluster_packets: u64,
     received_cluster_bytes: u64,
@@ -1213,6 +1219,9 @@ impl ReceivedWorld {
             dirty_remote_physics_poses: BTreeMap::new(),
             remote_physics_poses_forwarded: 0,
             received_touch_packets: 0,
+            received_events: BTreeMap::new(),
+            teleport_place: None,
+            teleport_requested: None,
             received_touch_transitions: 0,
             received_cluster_packets: 0,
             received_cluster_bytes: 0,
@@ -2531,6 +2540,34 @@ impl ReceivedWorld {
         self.validated_pings.extend(pings);
         self.own_character_children
             .observe(record.world_sequence, record.world_delta.lifecycle_actions());
+        if !record.events.is_empty() {
+            let view = self.core.world_view();
+            let local_player = self.local_player().ok().flatten();
+            for event in &record.events {
+                let id = event["key"].as_str().unwrap_or_default();
+                let name = event["name"].as_str().unwrap_or_default();
+                // A server-initiated teleport of this client (TeleportState
+                // RequestedFromServer = 0). The server fires these on every
+                // player; only the local player's are ours.
+                if local_player.as_deref() == Some(id) && event["arguments"][0].as_u64() == Some(0) {
+                    if name == "OnTeleport" {
+                        self.teleport_place = event["arguments"][1].as_u64().filter(|p| *p > 0);
+                    } else if name == "OnTeleportInternal" && !crate::session_control::teleport_pending() {
+                        if let Some(request) = crate::session_control::TeleportRequest::from_info(
+                            self.teleport_place.unwrap_or(0), &event["arguments"][1])
+                        {
+                            self.teleport_requested = Some(request.summary());
+                            crate::session_control::request_teleport(request);
+                        }
+                    }
+                }
+                let class = view.as_ref().and_then(|v| v.class_name(id)).unwrap_or("?");
+                let key = format!("{class}.{name}");
+                if self.received_events.len() < 64 || self.received_events.contains_key(&key) {
+                    *self.received_events.entry(key.clone()).or_default() += 1;
+                }
+            }
+        }
         self.prediction.observe_replication(record);
         self.owned_parts.observe_replication(record);
         Ok(())
@@ -2676,6 +2713,19 @@ impl ReceivedWorld {
             "unconsumed_receipts":{"remote_events":self.events,"streaming_regions":self.regions,
                 "property_acknowledgements":self.property_acks.report()["pending"],"metadata":self.metadata}});
         report["character_contacts_dropped"] = json!(self.character_contacts_dropped);
+        // The own root as received: which part, its owner and pose fields.
+        if let (Ok(Some(player)), Some(view)) = (self.local_player(), self.core.world_view()) {
+            let character = locate_character(&view, &player);
+            let root = character.as_deref().and_then(|c| locate_character_root(&view, c, None, None));
+            report["own_root"] = json!(root.as_deref().and_then(|root| view.read_only_node(root)).map(|node| json!({
+                "id": node.id(), "class": node.class_name(), "owner": node.property_f64("NetworkOwnerV3"),
+                "cframe": node.property("CFrame").map(|v| v.to_string().chars().take(200).collect::<String>()),
+                "cframe_rev": node.metadata_u64("property_revisions", "CFrame"),
+                "pv": node.property("ReplicationPV").map(|v| v.to_string().chars().take(200).collect::<String>()),
+                "pv_rev": node.metadata_u64("property_revisions", "ReplicationPV"),
+                "anchored": node.property("Anchored"), "character": character,
+            })));
+        }
         report["input_packets_built"] = json!(self.input_packets_built);
         report["input_server_step_rate"] = json!(self.input_clock.snapshot().map(|clock| clock.rate()));
         let (count, low, high, last) = self.isr_step_vs_clock;
@@ -2713,6 +2763,8 @@ impl ReceivedWorld {
         report["join_milestones_unix_ms"] = json!(self.milestones);
         report["world_packet_reject_reasons"] = json!(self.rejected_packet_reasons);
         report["received_touch_packets"] = json!(self.received_touch_packets);
+        report["received_events"] = json!(self.received_events);
+        report["teleport_requested"] = json!(self.teleport_requested);
         report["received_touch_transitions"] = json!(self.received_touch_transitions);
         report["touch_requests_rejected"] = json!(self.touch_requests_rejected);
         report["last_touch_request_rejection"] = json!(self.last_touch_request_rejection);
@@ -3092,6 +3144,12 @@ fn locate_character_root(
             return Some(root);
         }
     }
+    // The HumanoidRootPart before Model.PrimaryPart, as in `live_physics`: a
+    // PrimaryPart set to another part (the Head, in weird strict dad's lobby)
+    // is not the part the server hands this client.
+    if child_hrp.is_some() {
+        return child_hrp;
+    }
     if let Some(primary) = view
         .get_property(character_id, "PrimaryPart")
         .and_then(|v| v["$ref"].as_str().map(str::to_owned))
@@ -3099,7 +3157,7 @@ fn locate_character_root(
     {
         return Some(primary);
     }
-    child_hrp.or(child_torso).or(child_upper_torso)
+    child_torso.or(child_upper_torso)
 }
 
 /// Resolve the local player's character, falling back to a Workspace model
@@ -4138,6 +4196,9 @@ pub fn run_with_options(
             }
         }
     }
+    // A teleport left over from an earlier session in this process is stale.
+    let _ = crate::session_control::take_teleport();
+    crate::session_control::set_character_physics(physics_enabled);
     // Seed any encryption material the join carried before the first fetch.
     seed_asset_keys(issued);
     // game:HttpGet sends the join's session headers, as a real client does.
@@ -4238,6 +4299,9 @@ pub fn run_with_options(
         let mut unreliable_channels_received=BTreeMap::<String,u64>::new();
         let mut last_received=accepted_at; let mut duration_reached=false;
         let mut user_left=false;
+        let mut teleporting=false;
+        let mut teleport_seen: Option<Instant>=None;
+        let mut teleport_failures: Vec<String>=Vec::new();
         let mut kicked: Option<String>=None;
         let mut dashboard_at=Instant::now();
         let mut data_rates=crate::live_runtime::DataRateMeter::default();
@@ -4306,6 +4370,25 @@ pub fn run_with_options(
                             }
                         }
                         if let Some(message)=crate::session_control::take_kick() { kicked=Some(message); user_left=true; return Ok(()); }
+                        // The game server teleports this client: the caller joins
+                        // the destination (`session_control::take_teleport`).
+                        if crate::session_control::teleport_pending() {
+                            // Stay in this server while the destination's join is
+                            // being requested, as a Roblox client does (bounded),
+                            // and keep playing here when it is refused.
+                            let since=*teleport_seen.get_or_insert_with(Instant::now);
+                            match crate::session_control::teleport_step() {
+                                crate::session_control::TeleportStep::Leave => { teleporting=true; return Ok(()); }
+                                crate::session_control::TeleportStep::Stay(why) => {
+                                    teleport_seen=None;
+                                    if teleport_failures.len()<8 { teleport_failures.push(why); }
+                                }
+                                crate::session_control::TeleportStep::Wait if since.elapsed()>Duration::from_secs(60) => {
+                                    teleporting=true; return Ok(());
+                                }
+                                crate::session_control::TeleportStep::Wait => {}
+                            }
+                        }
                         if let Some(runtime)=&runtime_rtt {
                             let stats=connection.quic_connection().stats();
                             if let Some((receive,send))=data_rates.sample(Instant::now(),stats.udp_rx.bytes,stats.udp_tx.bytes) {
@@ -4719,7 +4802,7 @@ pub fn run_with_options(
         );
         let _=tokio::time::timeout(Duration::from_millis(500),endpoint.wait_idle()).await;
         let stats=socket.stats();
-        let completed=(duration_reached || user_left) && session_result.is_ok() && report["ok"]==true;
+        let completed=(duration_reached || user_left || teleporting) && session_result.is_ok() && report["ok"]==true;
         report["ok"]=json!(completed);
         if let Err(error)=session_result {
             report["transport_error"]=json!(error);
@@ -4770,13 +4853,14 @@ pub fn run_with_options(
         if physics_output.lock().is_ok() {
             report["owned_part_physics"]["queue_policy"]=json!("bounded_ordered_physical_batches");
         }
-        report["stage"]=json!(if user_left {"user_left"} else if completed {"receive_duration_complete"} else {"receive_session_ended"});
+        report["stage"]=json!(if user_left {"user_left"} else if teleporting {"teleport_requested"} else if completed {"receive_duration_complete"} else {"receive_session_ended"});
         report["stopped_by_user"]=json!(user_left && kicked.is_none());
         if let Some(message)=&kicked {
             report["stage"]=json!("kicked_by_script");
             report["kick_message"]=json!(format!("You were kicked from this experience: {message}"));
         }
         report["stayed_open_for_requested_duration"]=json!(duration_reached);
+        if !teleport_failures.is_empty() { report["teleports_refused"]=json!(teleport_failures); }
         report["requested_seconds"]=json!(seconds); report["connected_seconds"]=json!(connected_seconds);
         report["elapsed_seconds"]=json!(started.elapsed().as_secs_f64());report["application_messages_received"]=json!(received);
         report["last_application_message_age_seconds"]=json!(last_received.elapsed().as_secs_f64());

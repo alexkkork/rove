@@ -1158,6 +1158,10 @@ pub fn process_delta_events(
                 }
                 signals::fire(lua, ctx, id, name, values)?;
             }
+        } else if matches!(class.as_str(), "Seat" | "VehicleSeat")
+            && matches!(name, "RemoteCreateSeatWeld" | "RemoteDestroySeatWeld")
+        {
+            super::seats::receive(lua, ctx, id, name == "RemoteCreateSeatWeld")?;
         } else if class == "Animator" && name == "OnCombinedUpdate" {
             // Another client's animation track, relayed by the server.
             super::playback::receive_combined_update(lua, ctx, id, args)?;
