@@ -11,11 +11,16 @@ const N = 7;
 
 export type Stage = string;
 type Rgb = [number, number, number];
-export type Tone = "violet" | "ok" | "bad";
+export type Tone = "violet" | "accent" | "ok" | "bad" | "warn" | "dim";
+export type MatrixTone = Tone;
+export type MatrixPattern = string;
 const TONES: Record<Tone, { off: Rgb; on: Rgb; peak: Rgb }> = {
   violet: { off: [58, 31, 12], on: [255, 150, 40], peak: [255, 216, 120] },
   ok: { off: [16, 46, 28], on: [70, 222, 128], peak: [200, 255, 220] },
   bad: { off: [58, 20, 16], on: [255, 84, 70], peak: [255, 190, 175] },
+  accent: { off: [58, 31, 12], on: [255, 150, 40], peak: [255, 216, 120] },
+  warn: { off: [58, 44, 10], on: [255, 194, 74], peak: [255, 236, 180] },
+  dim: { off: [30, 29, 27], on: [110, 108, 102], peak: [180, 176, 168] },
 };
 
 const reduce = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -75,7 +80,8 @@ function loop(now: number) {
 }
 function wake() { if (!raf) raf = requestAnimationFrame(loop); }
 
-export function DotMatrix({ stage, tone = "violet", progress = 0, size = 56, className }: { stage: Stage; tone?: Tone; progress?: number; size?: number; className?: string }) {
+export function DotMatrix({ stage: stageProp, pattern, tone = "violet", progress = 0, size = 56, className }: { stage?: Stage; pattern?: Stage; tone?: Tone; progress?: number; size?: number; className?: string }) {
+  const stage = stageProp ?? pattern ?? "idle";
   const ref = useRef<HTMLCanvasElement>(null);
   const m = useRef<Matrix | null>(null);
   const pad = Math.round(size * 0.22);
@@ -97,4 +103,31 @@ export function DotMatrix({ stage, tone = "violet", progress = 0, size = 56, cla
     if (reduce) requestAnimationFrame((now) => m.current?.frame(now));
   }, [progress]);
   return <canvas ref={ref} className={className} aria-hidden="true" style={{ display: "block", flex: "none" }} />;
+}
+
+/** Text with a highlight sweeping through it, for something in progress. */
+export function Shimmer({ children, on = true, className }: { children: string; on?: boolean; className?: string }) {
+  return (
+    <span className={`shimmer ${on ? "on" : ""} ${className ?? ""}`}>
+      <span className="shimmer-glow" aria-hidden="true">{children}</span>
+      <span className="shimmer-text">{children}</span>
+    </span>
+  );
+}
+
+const SETTLED = new Set(["joined", "error", "idle", "off"]);
+/** The big black capsule: a dot matrix and a word. */
+export function MatrixPill({ pattern, tone = "accent", label, progress, size = "md" }: {
+  pattern: MatrixPattern;
+  tone?: MatrixTone;
+  label: string;
+  progress?: number;
+  size?: "md" | "lg";
+}) {
+  return (
+    <span className={`mpill ${size} tone-${tone}`} role="status">
+      <DotMatrix pattern={pattern} tone={tone} size={size === "lg" ? 48 : 22} progress={progress} />
+      <Shimmer on={!SETTLED.has(pattern)}>{label}</Shimmer>
+    </span>
+  );
 }

@@ -76,6 +76,7 @@ const CODE = pic(["", " #   # ", "#  #  #", "   #   ", "#  #  #", " #   # ", ""]
 
 // ---------- the library ----------
 export const PATTERNS: Record<string, Pattern> = {
+  off: () => 0,
   // --- states ---
   idle(x, y, t) {
     const d = Math.abs(x - C) + Math.abs(y - C);
@@ -391,7 +392,7 @@ export const PATTERNS: Record<string, Pattern> = {
 };
 
 export const ANIMATIONS = Object.keys(PATTERNS);
-const LIBRARY = ANIMATIONS.filter((n) => !["idle", "thinking", "joined", "error", "replicating", "sandbox"].includes(n));
+const LIBRARY = ANIMATIONS.filter((n) => !["off", "loading", "idle", "thinking", "joined", "error", "replicating", "sandbox"].includes(n));
 
 /** Every skill: its animation and the label shown while it runs. */
 export const SKILLS: Record<string, { anim: string; label: string }> = {
@@ -497,3 +498,6 @@ export function skillAnim(name: string): { anim: string; label: string } {
   const words = name.replace(/[_-]+/g, " ").trim();
   return { anim: LIBRARY[h % LIBRARY.length], label: words ? words[0].toUpperCase() + words.slice(1) : "Working" };
 }
+
+PATTERNS.loading = PATTERNS.diamond;
+ANIMATIONS.push("loading");

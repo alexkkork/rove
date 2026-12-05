@@ -318,7 +318,11 @@ export const useStore = create<State>((set, get) => ({
 
 export function applyAppearance(settings: Settings) {
   const root = document.documentElement;
-  root.dataset.accent = settings.appearance.accent === "lavender" ? "" : settings.appearance.accent;
+  // Amber is the stylesheet's own accent; the others override it. "lavender"
+  // was the default before the amber redesign and is what most saved settings
+  // still hold, so it means the default too.
+  const accent = settings.appearance.accent;
+  root.dataset.accent = accent === "amber" || accent === "lavender" ? "" : accent;
   root.dataset.motion = settings.appearance.reduced_motion ? "reduced" : "";
   root.dataset.grain = settings.appearance.grain ? "on" : "";
   setEffectsEnabled(settings.appearance.sounds !== false);

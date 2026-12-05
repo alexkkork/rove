@@ -18,8 +18,7 @@ const SECTIONS: { id: Section; label: string; icon: IconName }[] = [
   { id: "about", label: "About", icon: "eye" },
 ];
 const ACCENTS: { id: Accent; color: string }[] = [
-  { id: "lavender", color: "#ff9d2e" }, { id: "teal", color: "#85d5cb" }, { id: "rose", color: "#f6a5c0" },
-  { id: "amber", color: "#eec98f" }, { id: "ice", color: "#a9c8ff" },
+  { id: "amber", color: "#ff9d2e" }, { id: "teal", color: "#85d5cb" }, { id: "rose", color: "#f6a5c0" }, { id: "ice", color: "#a9c8ff" },
 ];
 
 export function Settings() {
@@ -97,7 +96,7 @@ export function Settings() {
               <Row title="Accent" desc="Used for highlights, charts and the R.">
                 <div className="row" style={{ gap: 10 }}>
                   {ACCENTS.map((c) => (
-                    <button key={c.id} className={`swatch big ${a.accent === c.id ? "on" : ""}`} style={{ background: c.color }} title={c.id}
+                    <button key={c.id} className={`swatch big ${(a.accent === "lavender" ? "amber" : a.accent) === c.id ? "on" : ""}`} style={{ background: c.color }} title={c.id}
                       onClick={() => save({ appearance: { accent: c.id } })} />
                   ))}
                 </div>

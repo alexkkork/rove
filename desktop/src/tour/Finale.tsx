@@ -134,8 +134,8 @@ export function Finale({ onDone }: { onDone: () => void }) {
 export function PixelStar({ size = 64 }: { size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 16 16" shapeRendering="crispEdges" aria-hidden className="pixel-star">
-      <path d="M7 0h2v4h1v2h2v1h4v2h-4v1h-2v2H9v4H7v-4H6v-2H4V9H0V7h4V6h2V4h1z" fill="#aa72ff" />
-      <path d="M7 3h2v3h1v1h3v2h-3v1H9v3H7v-3H6V9H3V7h3V6h1z" fill="#d9c2ff" />
+      <path d="M7 0h2v4h1v2h2v1h4v2h-4v1h-2v2H9v4H7v-4H6v-2H4V9H0V7h4V6h2V4h1z" fill="#ffbd72" />
+      <path d="M7 3h2v3h1v1h3v2h-3v1H9v3H7v-3H6V9H3V7h3V6h1z" fill="#fce6c5" />
       <path d="M7 6h2v1h1v2H9v1H7V9H6V7h1z" fill="#fff" />
     </svg>
   );

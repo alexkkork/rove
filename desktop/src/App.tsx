@@ -1,6 +1,7 @@
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect } from "react";
 import { Cursor } from "./components/Cursor";
+import { MatrixPill } from "./components/DotMatrix";
 import { Palette } from "./components/Palette";
 import { inApp, inWeb } from "./lib/ipc";
 import { DiscordWelcome } from "./components/DiscordWelcome";
@@ -34,6 +35,20 @@ export function App() {
   useEffect(() => {
     void init();
   }, [init]);
+
+  // A link can open a page: play.rove.wtf/#ai opens Rove AI, #monitor the monitor, and so on.
+  useEffect(() => {
+    const open = () => {
+      const name = decodeURIComponent(location.hash.slice(1));
+      if (name in PAGES) {
+        go(name as keyof typeof PAGES);
+        history.replaceState(null, "", location.pathname + location.search);
+      }
+    };
+    open();
+    addEventListener("hashchange", open);
+    return () => removeEventListener("hashchange", open);
+  }, [go]);
 
   // Rove lists the Roblox accounts that use it on rove.wtf (headshot and
   // name only) to stop abuse of the shared wizard.
@@ -93,8 +108,8 @@ export function App() {
 
 function Boot() {
   return (
-    <div className="page" style={{ display: "grid", placeItems: "center", minHeight: "70vh" }}>
-      <span className="label">starting rove…</span>
+    <div className="page boot">
+      <MatrixPill pattern="thinking" label="Starting" size="lg" />
     </div>
   );
 }

@@ -257,10 +257,9 @@ function Explain() {
 // ---------- setup: make it yours ----------
 
 const ACCENTS: { id: Accent; color: string; say: string }[] = [
-  { id: "lavender", color: "#bca0ff", say: "**Lavender.** A classic. Matches my robe." },
+  { id: "amber", color: "#ff9d2e", say: "**Amber**, warm like a torch in a dungeon." },
   { id: "teal", color: "#85d5cb", say: "**Teal.** Calm and sharp." },
   { id: "rose", color: "#f6a5c0", say: "**Rose!** Bold. I like it." },
-  { id: "amber", color: "#eec98f", say: "**Amber**, warm like a torch in a dungeon." },
   { id: "ice", color: "#a9c8ff", say: "**Ice.** Very cool. Literally." },
 ];
 
@@ -282,7 +281,7 @@ function Setup() {
           <span className="label">colour</span>
           <div className="ts-orbs">
             {ACCENTS.map((c) => (
-              <button key={c.id} className={`ts-orb ${a.accent === c.id ? "on" : ""}`} style={{ ["--orb" as string]: c.color }} title={c.id}
+              <button key={c.id} className={`ts-orb ${(a.accent === "lavender" ? "amber" : a.accent) === c.id ? "on" : ""}`} style={{ ["--orb" as string]: c.color }} title={c.id}
                 onClick={() => { playSfx("select"); void save({ appearance: { accent: c.id } }); setSay(c.say); setVoice(`setup.${c.id}` as VoiceId); }}>
                 <i />
               </button>

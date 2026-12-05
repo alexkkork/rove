@@ -1,6 +1,7 @@
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useId, type ReactNode } from "react";
 import { initials, tint } from "../lib/format";
+import { DotMatrix, Shimmer, type MatrixPattern, type MatrixTone } from "./DotMatrix";
 import { Icon } from "./Icon";
 
 export function Switch({ on, onChange, label }: { on: boolean; onChange: (v: boolean) => void; label?: string }) {
@@ -118,10 +119,26 @@ const STATUS: Record<string, [string, string]> = {
   error: ["bad", "error"],
 };
 
-export function StatusDot({ status }: { status: string }) {
-  const [cls] = STATUS[status] ?? ["", status];
-  const pulsing = ["starting", "signing in", "joining", "connecting", "loading", "rejoining", "leaving"].includes(status);
-  return <span className={`dot ${cls} ${pulsing ? "pulse" : ""}`} />;
+// What the dot matrix shows for each client status: a different animation for
+// each step of a join, a check once it is in, an X when it failed.
+const MATRIX: Record<string, [MatrixPattern, MatrixTone]> = {
+  starting: ["thinking", "accent"],
+  "signing in": ["searching", "accent"],
+  joining: ["locating", "accent"],
+  connecting: ["connecting", "accent"],
+  loading: ["loading", "accent"],
+  "in game": ["joined", "ok"],
+  sandbox: ["joined", "ok"],
+  leaving: ["thinking", "warn"],
+  rejoining: ["searching", "warn"],
+  ended: ["off", "dim"],
+  error: ["error", "bad"],
+};
+const MOVING = new Set(["starting", "signing in", "joining", "connecting", "loading", "rejoining", "leaving"]);
+
+export function StatusDot({ status, size = 14 }: { status: string; size?: number }) {
+  const [pattern, tone] = MATRIX[status] ?? ["idle", "dim"];
+  return <DotMatrix pattern={pattern} tone={tone} size={size} />;
 }
 
 export function StatusPill({ status }: { status: string }) {
@@ -130,7 +147,7 @@ export function StatusPill({ status }: { status: string }) {
   return (
     <span className={`pill ${tone}`}>
       <StatusDot status={status} />
-      {label}
+      <Shimmer on={MOVING.has(status)}>{label}</Shimmer>
     </span>
   );
 }
@@ -141,7 +158,7 @@ export function Empty({ icon, title, children, action }: { icon?: Parameters<typ
       <div>
         {icon && (
           <div style={{ display: "grid", placeItems: "center", marginBottom: 16 }}>
-            <span style={{ width: 44, height: 44, borderRadius: 12, display: "grid", placeItems: "center", background: "var(--bg-3)", border: "1px solid var(--line-strong)", color: "var(--muted)" }}>
+            <span style={{ width: 48, height: 48, borderRadius: "50%", display: "grid", placeItems: "center", background: "var(--well)", border: "1px solid var(--line-strong)", color: "var(--muted)" }}>
               <Icon name={icon} size={20} />
             </span>
           </div>
