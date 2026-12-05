@@ -25,7 +25,10 @@ if (inApp) {
 }
 
 // Back from Discord: take the sign-in out of the address before anything renders.
-(await import("./lib/discord")).finishDiscord();
+const discord = await import("./lib/discord");
+discord.finishDiscord();
+// From the Discord bot's "Link your account" button.
+discord.linkFromBot();
 
 // play.rove.wtf/reports (and /play/reports on the private site): the owner's
 // reports page instead of the app.

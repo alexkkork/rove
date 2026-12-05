@@ -74,6 +74,25 @@ async function post(path: string, body: unknown, sid?: string): Promise<Response
   });
 }
 
+/** The Discord sign-in this browser keeps (lib/discord.ts), if any. */
+function discordSignIn(): string {
+  const saved = load<{ token?: unknown } | null>("rove:discord", null);
+  return typeof saved?.token === "string" ? saved.token : "";
+}
+
+/** Lets Rove's Discord bot control this session for the Discord account
+ *  signed in here (only that account, and only this session). Called when a
+ *  session starts and when the person signs in or out of Discord. */
+export async function webLinkDiscord(on = true, token = discordSignIn()): Promise<void> {
+  const sid = session;
+  if (!sid || !token) return;
+  try {
+    await post("/api/rpc/discord_link", { token, on }, sid);
+  } catch {
+    /* the bot just can't reach this session until the next try */
+  }
+}
+
 /** A fresh server session, with this browser's saved accounts put back. */
 async function startSession(): Promise<string> {
   starting ??= (async () => {
@@ -101,6 +120,7 @@ async function startSession(): Promise<string> {
         const back = (await r?.json().catch(() => null)) as Reply | null;
         if (back?.ok) store(COOKIES_KEY, null);
       }
+      void webLinkDiscord();
       return sid;
     }
     if (cookies.length) {
@@ -115,6 +135,7 @@ async function startSession(): Promise<string> {
         store(COOKIES_KEY, keep);
       }
     }
+    void webLinkDiscord();
     return sid;
   })().finally(() => {
     starting = null;
