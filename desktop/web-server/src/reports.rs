@@ -522,6 +522,30 @@ impl Reports {
         Ok(json!({"id": id}))
     }
 
+    /// The signed-in owner sets where a ticket stands (the reports page's
+    /// seen, being fixed, fixed, closed and "asked them"). The sender sees
+    /// the new state; Claude's note for the owner stays as it was. Setting
+    /// any state also marks the sender's messages so far as read.
+    pub fn set_state(&self, id: &str, state: &str) -> Result<Value, String> {
+        if !matches!(state, "new" | "seen" | "working" | "fixed" | "wontfix" | "question") {
+            return Err("Unknown status".into());
+        }
+        let (_, path) = self.find(id).ok_or("Unknown report")?;
+        let _guard = self.files.lock().unwrap();
+        let mut status = read_status(&path);
+        status["state"] = json!(state);
+        status["at"] = json!(now_ms());
+        status["by"] = json!("owner");
+        if let Some(map) = status.as_object_mut() {
+            map.remove("by_name");
+        }
+        let target = status_path(&path);
+        let tmp = target.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(&status).map_err(|e| e.to_string())?).map_err(|_| "Couldn't save the status".to_owned())?;
+        std::fs::rename(&tmp, &target).map_err(|_| "Couldn't save the status".to_owned())?;
+        Ok(json!({"id": id, "state": state}))
+    }
+
     /// Every report, newest first, with its status, messages and trust.
     pub fn list(&self) -> Value {
         let mut all = Vec::new();
@@ -643,6 +667,28 @@ mod tests {
         r.delete(&id).unwrap();
         assert!(dir.join("deleted").join(format!("{id}.thread.jsonl")).exists());
         assert_eq!(r.tickets(ip(), &json!([{"id": id, "key": key}]), "").unwrap()[0]["gone"], true);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_owner_sets_where_a_ticket_stands_and_claudes_note_stays() {
+        let (r, dir) = reports();
+        let sent = r.submit(ip(), false, &json!({"text": "it broke", "priority": "low"})).unwrap();
+        let (id, key) = (sent["id"].as_str().unwrap().to_owned(), sent["key"].as_str().unwrap().to_owned());
+        let (_, path) = r.find(&id).unwrap();
+        std::fs::write(status_path(&path), br#"{"state":"seen","note":"look at the joins","at":1}"#).unwrap();
+        r.ticket_message(ip(), &id, &key, "", "any news?").unwrap();
+        assert_eq!(row(&r.list(), &id)["needs_reply"], true);
+        std::thread::sleep(Duration::from_millis(2));
+        r.set_state(&id, "fixed").unwrap();
+        let listed = row(&r.list(), &id);
+        assert_eq!(listed["status"]["state"], "fixed");
+        assert_eq!(listed["status"]["note"], "look at the joins");
+        assert_eq!(listed["status"]["by"], "owner");
+        assert_eq!(listed["needs_reply"], false, "setting a state marks the messages so far as read");
+        assert_eq!(r.tickets(ip(), &json!([{"id": id, "key": key}]), "").unwrap()[0]["state"], "fixed");
+        assert!(r.set_state(&id, "done").is_err());
+        assert!(r.set_state("nope", "fixed").is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 

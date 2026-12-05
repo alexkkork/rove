@@ -1,19 +1,19 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import {
-  buildReportContext, looksLikeCookie, recentErrors, sendReport, ticketMessage, ticketPriority, useReport, useTickets, watchTickets, TICKET_OPEN,
+  ago, buildReportContext, looksLikeCookie, recentErrors, sendReport, splitTopic, ticketMessage, ticketPriority, useReport, useTickets, watchTickets, TICKET_OPEN,
   type Priority, type Ticket,
 } from "../lib/report";
 import { useDiscord } from "../lib/discord";
 import { useStore } from "../lib/store";
-import { Modal, Segmented } from "./Controls";
+import { Modal, Segmented, Switch } from "./Controls";
 import { Icon } from "./Icon";
 
 const inWebPage = typeof window !== "undefined" && !("__TAURI_INTERNALS__" in window);
 
-const PRIORITIES: { value: Priority; label: string; hint: string }[] = [
-  { value: "low", label: "low", hint: "No rush. It gets fixed when there's time." },
-  { value: "medium", label: "medium", hint: "It gets in my way. Looked at soon." },
-  { value: "high", label: "high", hint: "I can't use Rove. Looked at first." },
+export const PRIORITIES: { value: Priority; label: string; hint: string }[] = [
+  { value: "low", label: "Low", hint: "No rush" },
+  { value: "medium", label: "Medium", hint: "It gets in my way" },
+  { value: "high", label: "High", hint: "I can't use Rove" },
 ];
 
 const STATES: Record<string, { label: string; tone: string }> = {
@@ -25,12 +25,71 @@ const STATES: Record<string, { label: string; tone: string }> = {
   question: { label: "Rove asked you something", tone: "ask" },
 };
 
-function ago(at: number): string {
-  const s = Math.max(0, Math.round((Date.now() - at) / 1000));
-  if (s < 60) return "just now";
-  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
-  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
-  return new Date(at).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+/** How urgent a report is: three choices, each with what it means. */
+export function Urgency({ value, onChange, compact = false }: { value: Priority; onChange: (p: Priority) => void; compact?: boolean }) {
+  return (
+    <div className={`urg ${compact ? "compact" : ""}`} role="radiogroup" aria-label="How urgent is it?">
+      {PRIORITIES.map((p) => (
+        <button key={p.value} type="button" role="radio" aria-checked={value === p.value} className={`urg-opt ${p.value} ${value === p.value ? "on" : ""}`}
+          onClick={() => onChange(p.value)}>
+          <span className="urg-led" />
+          <span className="urg-text"><b>{p.label}</b><span>{p.hint}</span></span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** A message box for a conversation: grows as you type, Enter sends,
+ *  Shift+Enter starts a new line. */
+export function ChatBox({ value, onChange, onSend, busy, placeholder, label, boxRef, max = 220, foot }: {
+  value: string;
+  onChange: (v: string) => void;
+  onSend: () => void;
+  busy: boolean;
+  placeholder: string;
+  label: string;
+  boxRef?: RefObject<HTMLTextAreaElement | null>;
+  max?: number;
+  foot?: ReactNode;
+}) {
+  const own = useRef<HTMLTextAreaElement>(null);
+  const ref = boxRef ?? own;
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = "0px";
+    el.style.height = `${Math.min(max, el.scrollHeight)}px`;
+  }, [value, max]);
+  const ready = !!value.trim() && !busy;
+  return (
+    <div className={`chatbox ${busy ? "busy" : ""}`}>
+      <div className="chatbox-row">
+        <textarea ref={ref} rows={1} value={value} placeholder={placeholder} aria-label={label} onChange={(e) => onChange(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); if (ready) onSend(); }
+          }} />
+        <button type="button" className="chatbox-send" disabled={!ready} onClick={onSend} aria-label={busy ? "Sending" : "Send"} title="Send (Enter)">
+          <Icon name="send" size={17} />
+        </button>
+      </div>
+      <div className={`chatbox-foot ${foot ? "" : "bare"}`}>
+        {foot ?? <span />}
+        <span className="chatbox-keys"><kbd>Enter</kbd> to send · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line</span>
+      </div>
+    </div>
+  );
+}
+
+/** Where a ticket stands, as four lights: sent, seen, being fixed, fixed. */
+function Progress({ state }: { state: string }) {
+  if (state === "wontfix") return <div className="tk-progress closed"><span className="on">sent</span><span className="on">closed</span></div>;
+  const step = { new: 0, seen: 1, question: 1, working: 2, fixed: 3 }[state] ?? 0;
+  return (
+    <div className={`tk-progress ${state === "fixed" ? "done" : ""}`} aria-label={`Status: ${STATES[state]?.label ?? state}`}>
+      {["sent", "seen", "being fixed", "fixed"].map((l, i) => <span key={l} className={i <= step ? (i === step ? "on now" : "on") : ""}>{l}</span>)}
+    </div>
+  );
 }
 
 /** One of the sender's own reports, as a conversation: the report itself,
@@ -41,16 +100,17 @@ export function TicketCard({ t, open, fresh, onToggle }: { t: Ticket; open: bool
   const [busy, setBusy] = useState(false);
   const st = STATES[t.state] ?? { label: t.state, tone: "idle" };
   const end = useRef<HTMLDivElement>(null);
-  const box = useRef<HTMLTextAreaElement>(null);
+  const { topic, body } = splitTopic(t.text);
+  // A message arriving while the conversation is open scrolls it into view;
+  // opening one (or the page opening it for a new reply) leaves the page where it is.
+  const seenLength = useRef(t.thread.length);
+  const opening = useRef(false);
   useEffect(() => {
-    if (open) end.current?.scrollIntoView({ block: "nearest" });
+    if (open && (opening.current || t.thread.length > seenLength.current)) end.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    opening.current = false;
+    seenLength.current = t.thread.length;
   }, [open, t.thread.length]);
-  useEffect(() => {
-    const el = box.current;
-    if (!el) return;
-    el.style.height = "0px";
-    el.style.height = `${Math.min(180, Math.max(48, el.scrollHeight))}px`;
-  }, [text, open]);
+  const toggle = () => { opening.current = !open; onToggle(); };
   const run = async (what: () => Promise<void>, failed: string) => {
     setBusy(true);
     try {
@@ -63,59 +123,59 @@ export function TicketCard({ t, open, fresh, onToggle }: { t: Ticket; open: bool
   };
   const send = () => run(async () => { await ticketMessage(t.id, text.trim()); setText(""); }, "The message wasn't sent");
   const last = t.thread.at(-1);
-  const waitingOnYou = last?.from === "rove" || t.state === "question";
+  const waitingOnYou = TICKET_OPEN(t) && (t.state === "question" || last?.from === "rove");
   return (
-    <div className={`tk-card tone-${st.tone} ${open ? "open" : ""}`}>
-      <button className="tk-top" onClick={onToggle} aria-expanded={open}>
-        <span className={`rp-state tone-${st.tone}`}><i />{st.label}</span>
-        <span className={`rp-prio ${t.priority}`}>{t.priority.toUpperCase()}</span>
+    <article className={`tk-card tone-${st.tone} ${open ? "open" : ""} ${fresh ? "fresh" : ""}`}>
+      <button className="tk-top" onClick={toggle} aria-expanded={open}>
+        <span className={`tk-state tone-${st.tone}`}><i />{st.label}</span>
+        {t.priority !== "low" && <span className={`tk-prio ${t.priority}`}>{t.priority}</span>}
         {fresh && <span className="tk-new">new reply</span>}
         <span className="rp-spacer" />
-        <span className="rp-when">{ago(last?.at ?? t.at)}</span>
+        <span className="tk-when">{ago(last?.at ?? t.at)}</span>
+        <Icon name="chevronDown" size={15} className="tk-chev" />
       </button>
       {!open && (
-        <button className="tk-preview" onClick={onToggle}>
-          <span className="tk-preview-text">{t.text || "No description; errors and details attached."}</span>
+        <button className="tk-preview" onClick={toggle} tabIndex={-1}>
+          <span className="tk-title">{topic && <em>{topic}</em>}{body || "No description; errors and details attached."}</span>
           {last && (
-            <span className={`tk-preview-last ${last.from}`}>
-              <span className="tk-clamp"><b>{last.from === "rove" ? "Rove" : "You"}:</b> {last.text}</span>
+            <span className={`tk-last ${last.from}`}>
+              <b>{last.from === "rove" ? "Rove" : "You"}</b>
+              <span>{last.text}</span>
             </span>
           )}
-          {waitingOnYou && TICKET_OPEN(t) && <span className="tk-preview-cta">reply →</span>}
+          {waitingOnYou && <span className="tk-cta">Reply <Icon name="arrowRight" size={13} /></span>}
         </button>
       )}
       {open && (
         <div className="tk-body">
+          <Progress state={t.state} />
           <div className="tk-thread">
             <div className="tk-msg you first">
-              <span className="tk-who">your report · {ago(t.at)}</span>
-              {t.text || "No description; errors and details attached."}
+              <span className="tk-who">Your report · {ago(t.at)}</span>
+              {topic && <span className="tk-topic">{topic}</span>}
+              {body || "No description; errors and details attached."}
             </div>
             {t.thread.map((m, i) => (
               <div key={i} className={`tk-msg ${m.from}`}>
-                <span className="tk-who">{m.from === "rove" ? "Rove" : "you"} · {ago(m.at)}</span>
+                <span className="tk-who">{m.from === "rove" ? <><i className="tk-mark" />Rove</> : "You"} · {ago(m.at)}</span>
                 {m.text}
               </div>
             ))}
             {t.thread.length === 0 && (
-              <div className="tk-hint">{TICKET_OPEN(t) ? "Rove replies here. Add anything that helps: what you clicked, which game, what you expected." : "This one is closed. Write below if it's still happening."}</div>
+              <p className="tk-hint">{TICKET_OPEN(t) ? "Rove answers here. Add anything that helps: what you clicked, which game, what you expected." : "This one is closed. Write below if it's still happening."}</p>
             )}
-            <div ref={end} />
           </div>
-          <div className="tk-reply">
-            <textarea ref={box} className="textarea" value={text} placeholder={waitingOnYou ? "Reply to Rove…" : "Add a message for Rove…"} onChange={(e) => setText(e.target.value)}
-              onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); if (text.trim() && !busy) void send(); } }} />
-            <button className="btn primary" disabled={busy || !text.trim()} onClick={send}><Icon name="upload" size={14} /> {busy ? "sending…" : "send"}</button>
-          </div>
-          <div className="tk-urgency">
-            <span className="faint">How urgent is it?</span>
-            <Segmented<Priority> value={t.priority} options={PRIORITIES.map((p) => ({ value: p.value, label: p.label }))}
+          <ChatBox value={text} onChange={setText} onSend={() => void send()} busy={busy} label="Your message to Rove"
+            placeholder={waitingOnYou ? "Reply to Rove…" : TICKET_OPEN(t) ? "Add something for Rove…" : "Still happening? Tell Rove…"} />
+          <div className="tk-foot" ref={end}>
+            <span className="faint">Urgency</span>
+            <Segmented<Priority> value={t.priority} options={PRIORITIES.map((p) => ({ value: p.value, label: p.label.toLowerCase() }))}
               onChange={(p) => { if (p !== t.priority && !busy) void run(() => ticketPriority(t.id, p), "The priority wasn't changed"); }} />
-            <span className="faint tk-id mono">Enter to send · Shift+Enter for a new line · #{t.id.slice(-8)}</span>
+            <span className="tk-id mono" title={t.id}>#{t.id.slice(-8)}</span>
           </div>
         </div>
       )}
-    </div>
+    </article>
   );
 }
 
@@ -129,8 +189,7 @@ function DiscordRow() {
     return (
       <div className="tk-discord in">
         <Icon name="discord" size={15} />
-        <span>signed in as <b>{user.name}</b></span>
-        <span className="rp-spacer" />
+        <span>Signed in as <b>{user.name}</b>. Your reports follow you to any device.</span>
         <button className="btn sm ghost" onClick={signOut}>sign out</button>
       </div>
     );
@@ -140,7 +199,6 @@ function DiscordRow() {
       <div className="tk-discord wait">
         <Icon name="discord" size={15} />
         <span>Finish in your browser. It should show the code <b className="mono">{code}</b>.</span>
-        <span className="rp-spacer" />
         <button className="btn sm ghost" onClick={cancel}>cancel</button>
       </div>
     );
@@ -148,9 +206,8 @@ function DiscordRow() {
   return (
     <div className={`tk-discord ${required ? "need" : ""}`}>
       <Icon name="discord" size={15} />
-      <span>{error || (required ? "Sign in with Discord to send a report." : "Sign in to see your reports on any device. Optional.")}</span>
-      <span className="rp-spacer" />
-      <button className="btn sm discord" onClick={() => void signIn()}>sign in with Discord</button>
+      <span>{error || (required ? "Sign in with Discord to send a report." : "Sign in with Discord to see your reports on any device. Optional.")}</span>
+      <button className="btn sm discord" onClick={() => void signIn()}>sign in</button>
     </div>
   );
 }
@@ -169,6 +226,7 @@ export function ReportDialog() {
   const cookie = looksLikeCookie(text);
   const [priority, setPriority] = useState<Priority>("low");
   const [include, setInclude] = useState(true);
+  const [showSent, setShowSent] = useState(false);
   const [sending, setSending] = useState(false);
   const [expanded, setExpanded] = useState<string | null>(null);
   // Replies that were new when the list was opened keep their badge until it closes.
@@ -178,7 +236,7 @@ export function ReportDialog() {
   useEffect(() => { watchTickets(); }, []);
   useEffect(() => { if (open) void discord.load(); }, [open]);
   useEffect(() => {
-    if (open) { setText(prefill ? `It said: ${prefill}\n\n` : ""); setPriority("low"); }
+    if (open) { setText(prefill ? `It said: ${prefill}\n\n` : ""); setPriority("low"); setShowSent(false); }
   }, [open, prefill]);
   useEffect(() => {
     if (!open || tab !== "mine") return;
@@ -198,7 +256,9 @@ export function ReportDialog() {
     }
   }, [open, tab, unread]);
 
+  const canSend = !sending && !mustSignIn && !cookie && (!!text.trim() || (include && errors.length > 0));
   const send = async () => {
+    if (!canSend) return;
     setSending(true);
     try {
       const id = await sendReport(text.trim(), include ? errors : [], include ? buildReportContext() : { page, url: location.href }, priority);
@@ -213,18 +273,24 @@ export function ReportDialog() {
     }
   };
   const openCount = tickets.filter(TICKET_OPEN).length;
+  const attached = [
+    errors.length ? `${errors.length} recent error${errors.length === 1 ? "" : "s"}` : "no errors",
+    `${instances.length} client${instances.length === 1 ? "" : "s"}`,
+    "console logs",
+    "settings and browser",
+  ];
   return (
-    <Modal open={open} onClose={hide} width={tab === "mine" ? 880 : 640} title={tab === "mine" ? "Your reports" : "Report a problem"}
+    <Modal open={open} onClose={hide} width={tab === "mine" ? 760 : 620} title={tab === "mine" ? "Your reports" : "Report a problem"}
       subtitle={tab === "new"
-        ? "Say what you were doing and what went wrong. You can follow it, add to it and change how urgent it is afterwards."
-        : discord.user ? "Your reports: where each one stands, and replies from Rove." : "Your reports from this device: where each one stands, and replies from Rove."}
+        ? "Say what you were doing and what went wrong. You can follow it and add to it afterwards."
+        : `${discord.user ? "Every report you sent" : "Reports sent from this device"}: where each one stands, and Rove's replies.`}
       footer={tab === "new" ? (
         <>
-          {inWebPage && <a className="btn ghost tk-page-link" href="./report" target="_blank" rel="noreferrer">open the report page <Icon name="arrowUpRight" size={13} /></a>}
+          {inWebPage && <a className="btn ghost tk-page-link" href="./report" target="_blank" rel="noreferrer">report page <Icon name="arrowUpRight" size={13} /></a>}
           <button className="btn" onClick={hide}>cancel</button>
-          <button className="btn primary" disabled={sending || mustSignIn || cookie || (!text.trim() && !(include && errors.length))} onClick={send}
-            title={mustSignIn ? "Sign in with Discord first" : cookie ? "Take the cookie out first" : undefined}>
-            <Icon name="upload" size={14} /> {sending ? "sending…" : "send report"}
+          <button className="btn primary" disabled={!canSend} onClick={() => void send()}
+            title={mustSignIn ? "Sign in with Discord first" : cookie ? "Take the cookie out first" : "Send (Ctrl+Enter)"}>
+            <Icon name="send" size={14} /> {sending ? "sending…" : "send report"}
           </button>
         </>
       ) : (
@@ -237,39 +303,53 @@ export function ReportDialog() {
         <Segmented<"new" | "mine"> value={tab} onChange={setTab}
           options={[
             { value: "new", label: "new report" },
-            { value: "mine", label: <>your reports{tickets.length ? ` · ${openCount || tickets.length}` : ""}{unread.length > 0 && <i className="tk-dot" />}</> },
+            { value: "mine", label: <>your reports{tickets.length ? <span className="tk-count">{openCount || tickets.length}</span> : null}{unread.length > 0 && <i className="tk-dot" />}</> },
           ]} />
       </div>
       <DiscordRow />
       {tab === "new" ? (
-        <>
-          <textarea className="textarea" rows={6} value={text} onChange={(e) => setText(e.target.value)} autoFocus
-            placeholder="e.g. I pressed run in Execute and the client stopped with …" />
-          {cookie && <p className="bug-warn"><Icon name="shield" size={14} /> That looks like a Roblox sign-in cookie. Take it out before sending: anyone who has it can use your account.</p>}
-          <div className="tk-urgency">
-            <span className="faint">How urgent is it?</span>
-            <Segmented<Priority> value={priority} onChange={setPriority} options={PRIORITIES.map((p) => ({ value: p.value, label: p.label }))} />
-            <span className="faint tk-urgency-hint">{PRIORITIES.find((p) => p.value === priority)!.hint}</span>
-          </div>
-          <label className="row" style={{ gap: 8, fontSize: 13, cursor: "pointer" }}>
-            <input type="checkbox" checked={include} onChange={(e) => setInclude(e.target.checked)} />
-            include details: the last {errors.length} error{errors.length === 1 ? "" : "s"}, your {instances.length} client{instances.length === 1 ? "" : "s"} (game, server id, status), every client's console log, settings and browser
+        <div className="rd-form">
+          <label className="rd-field">
+            <span className="rd-label">What happened?</span>
+            <textarea className="textarea rd-text" rows={6} value={text} onChange={(e) => setText(e.target.value)} autoFocus
+              placeholder="e.g. I pressed run in Execute and the client stopped with “attempt to call a nil value”."
+              onKeyDown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); void send(); } }} />
           </label>
-          {include && errors.length > 0 && (
-            <div className="report-errors mono">
-              {errors.slice(0, 12).map((e, i) => (
-                <div key={i}><span className="faint">{e.source}</span> {e.text}</div>
-              ))}
-              {errors.length > 12 && <div className="faint">…and {errors.length - 12} more</div>}
+          {cookie && <p className="bug-warn"><Icon name="shield" size={14} /> That looks like a Roblox sign-in cookie. Take it out before sending: anyone who has it can use your account.</p>}
+          <div className="rd-field">
+            <span className="rd-label">How urgent is it?</span>
+            <Urgency value={priority} onChange={setPriority} />
+          </div>
+          <div className={`rd-attach ${include ? "on" : ""}`}>
+            <div className="rd-attach-row">
+              <Switch on={include} onChange={setInclude} label="Attach details" />
+              <div className="rd-attach-text">
+                <b>Attach details</b>
+                <span>{include ? attached.join(" · ") : "Only your text is sent."}</span>
+              </div>
+              {include && errors.length > 0 && (
+                <button className="btn sm ghost" onClick={() => setShowSent(!showSent)} aria-expanded={showSent}>{showSent ? "hide errors" : "see errors"}</button>
+              )}
             </div>
-          )}
-        </>
+            {include && showSent && errors.length > 0 && (
+              <div className="report-errors mono">
+                {errors.slice(0, 12).map((e, i) => (
+                  <div key={i}><span className="faint">{e.source}</span> {e.text}</div>
+                ))}
+                {errors.length > 12 && <div className="faint">…and {errors.length - 12} more</div>}
+              </div>
+            )}
+          </div>
+          <p className="rd-keys faint"><span className="keys"><kbd>Ctrl</kbd>+<kbd>Enter</kbd> sends. </span>Never paste a cookie or password.</p>
+        </div>
       ) : (
         <div className="tk-list">
           {!loaded && tickets.length === 0 ? <div className="tk-empty">Loading…</div>
             : tickets.length === 0 ? (
               <div className="tk-empty">
-                {error ? `Couldn't load your reports: ${error}` : "Nothing here yet. When you send a report it shows up here, with its status and any replies."}
+                <b>{error ? "Couldn't load your reports" : "No reports yet"}</b>
+                <span>{error || "When you send one it shows up here, with where it stands and Rove's replies."}</span>
+                {!error && <button className="btn sm" onClick={() => setTab("new")}><Icon name="plus" size={13} /> report a problem</button>}
               </div>
             ) : tickets.map((t) => (
               <TicketCard key={t.id} t={t} open={expanded === t.id} fresh={freshIds.includes(t.id)} onToggle={() => setExpanded(expanded === t.id ? null : t.id)} />

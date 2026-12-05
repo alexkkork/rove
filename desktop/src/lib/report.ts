@@ -38,6 +38,23 @@ export function looksLikeCookie(text: string): boolean {
   return /_\|WARNING:-DO-NOT-SHARE-THIS|\.ROBLOSECURITY\s*[=:]/i.test(text);
 }
 
+/** Reports from play.rove.wtf/report start with what they are about, e.g.
+ *  "[joining a game · Blox Fruits] …": that part is shown as a label. */
+export function splitTopic(text: string): { topic: string; body: string } {
+  const m = /^\[([^\]\n]{1,160})\]\s*/.exec(text);
+  return m ? { topic: m[1], body: text.slice(m[0].length) } : { topic: "", body: text };
+}
+
+/** "just now", "5 min ago", "3 h ago", then a date. */
+export function ago(at: number): string {
+  const s = Math.max(0, Math.round((Date.now() - at) / 1000));
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  if (s < 7 * 86400) return `${Math.floor(s / 86400)} d ago`;
+  return new Date(at).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
 export type Priority = "low" | "medium" | "high";
 export interface TicketMessage { at: number; from: "you" | "rove"; text: string }
 /** One of this browser's own reports, as Rove's server shows it to its sender. */

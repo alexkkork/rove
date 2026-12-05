@@ -1064,6 +1064,18 @@ async fn reports_delete(AxState(app): AxState<Arc<App>>, headers: HeaderMap, Jso
     }
 }
 
+/// POST /api/reports/status {id, state} (signed in): seen, working, fixed,
+/// wontfix, question or new. The sender sees it; Claude's note stays.
+async fn reports_status(AxState(app): AxState<Arc<App>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !app.reports.token_ok(reports_token(&headers)) {
+        return fail(StatusCode::UNAUTHORIZED, "signed-out");
+    }
+    match app.reports.set_state(body["id"].as_str().unwrap_or(""), body["state"].as_str().unwrap_or("")) {
+        Ok(v) => ok(v),
+        Err(e) => fail(StatusCode::BAD_REQUEST, e),
+    }
+}
+
 /// GET /api/reports/list: every report and its status (signed in).
 async fn reports_list(AxState(app): AxState<Arc<App>>, headers: HeaderMap) -> Response {
     if !app.reports.token_ok(reports_token(&headers)) {
@@ -2391,6 +2403,7 @@ async fn main() {
         .route("/api/reports/priority", post(reports_priority))
         .route("/api/reports/delete", post(reports_delete))
         .route("/api/reports/reply", post(reports_reply))
+        .route("/api/reports/status", post(reports_status))
         .route("/api/reports/login-discord", post(reports_login_discord))
         .route("/api/reports/settings", get(reports_settings_get).post(reports_settings_post))
         .route("/api/discord/config", get(discord_config).post(discord_config))

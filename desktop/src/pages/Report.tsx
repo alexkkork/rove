@@ -3,11 +3,10 @@
 // on the same page: its status, Rove's replies, a box to add more.
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
-import { Segmented } from "../components/Controls";
 import { Cursor } from "../components/Cursor";
 import { DiagnosticsCard, draftFromDiagnostics, trimForReport, type Diagnostics } from "../components/Diagnostics";
 import { Icon } from "../components/Icon";
-import { TicketCard } from "../components/ReportDialog";
+import { TicketCard, Urgency } from "../components/ReportDialog";
 import { Toasts } from "../components/Toasts";
 import { useDiscord } from "../lib/discord";
 import { buildReportContext, looksLikeCookie, sendReport, useTickets, TICKET_OPEN, type Priority } from "../lib/report";
@@ -27,12 +26,6 @@ const KINDS: { value: Kind; label: string; icon: Parameters<typeof Icon>[0]["nam
     example: "e.g. the run button on the docs examples does nothing on my phone." },
   { value: "idea", label: "an idea", icon: "sparkles", game: false, ask: "What would make Rove better for you?",
     example: "e.g. it would help if I could start the same script in every client with one click." },
-];
-
-const PRIORITIES: { value: Priority; label: string; hint: string }[] = [
-  { value: "low", label: "low", hint: "No rush." },
-  { value: "medium", label: "medium", hint: "It gets in my way." },
-  { value: "high", label: "high", hint: "I can't use Rove at all." },
 ];
 
 const rise = (i: number) => ({
@@ -87,6 +80,7 @@ export function Report() {
   const [sent, setSent] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [fresh, setFresh] = useState<string[]>([]);
+  const [bannerSeen, setBannerSeen] = useState(false);
   const [diag, setDiag] = useState<Diagnostics | null>(null);
   const loadDiag = (d: Diagnostics) => {
     setDiag(d);
@@ -143,6 +137,11 @@ export function Report() {
 
         <div className="bug-grid">
           <section className="bug-main">
+            {fresh.length > 0 && !bannerSeen && (
+              <a className="bug-unread" href="#mine" onClick={(e) => { e.preventDefault(); setBannerSeen(true); document.getElementById("mine")?.scrollIntoView({ behavior: "smooth", block: "start" }); }}>
+                <i className="tk-dot" /> Rove replied to your report <Icon name="arrowRight" size={13} />
+              </a>
+            )}
             <motion.div {...rise(1)}>
               <h1>report a bug<span className="accent">.</span></h1>
               <p className="bug-lead">Say what broke. It becomes a ticket you can follow right here: where it stands, replies from Rove, and a box to add more.</p>
@@ -188,7 +187,7 @@ export function Report() {
                       )}
                       <textarea id="bug-text" ref={box} className="textarea" rows={7} value={text} maxLength={30000} placeholder={about.example} autoFocus
                         onChange={(e) => setText(e.target.value)}
-                        onKeyDown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && ready && !sending) void send(); }} />
+                        onKeyDown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); if (ready && !sending) void send(); } }} />
                       {cookie ? (
                         <p className="bug-warn"><Icon name="shield" size={14} /> That looks like a Roblox sign-in cookie. Take it out before sending: anyone who has it can use your account.</p>
                       ) : (
@@ -200,21 +199,18 @@ export function Report() {
                   <motion.div className="bug-field" {...rise(4)}>
                     <span className="bug-step">3</span>
                     <div>
-                      <label>How urgent is it?</label>
-                      <div className="bug-urgency">
-                        <Segmented<Priority> value={priority} onChange={setPriority} options={PRIORITIES.map((p) => ({ value: p.value, label: p.label }))} />
-                        <span className="faint">{PRIORITIES.find((p) => p.value === priority)!.hint} You can change it later.</span>
-                      </div>
+                      <label>How urgent is it? <span className="bug-label-note">You can change it later.</span></label>
+                      <Urgency value={priority} onChange={setPriority} />
                     </div>
                   </motion.div>
 
                   <motion.div {...rise(5)}><DiscordChoice /></motion.div>
 
                   <motion.div className="bug-send" {...rise(6)}>
-                    <span className="faint">Sent with it: your browser and screen size{diag ? ", your computer's details" : ""}{discord.user ? ", your Discord name" : ""}. Nothing else.</span>
+                    <span className="faint">Sent with it: your browser and screen size{diag ? ", your computer's details" : ""}{discord.user ? ", your Discord name" : ""}. Nothing else. <span className="bug-keys"><kbd>Ctrl</kbd>+<kbd>Enter</kbd> sends.</span></span>
                     <button className="btn primary lg" disabled={!ready || sending} onClick={() => void send()}
                       title={mustSignIn ? "Sign in with Discord first" : text.trim().length < 10 ? "Write a little more first" : undefined}>
-                      <Icon name="upload" size={15} /> {sending ? "sending…" : "send report"}
+                      <Icon name="send" size={15} /> {sending ? "sending…" : "send report"}
                     </button>
                   </motion.div>
                   {error && <p className="rp-error">{error}</p>}
@@ -223,10 +219,10 @@ export function Report() {
             </AnimatePresence>
           </section>
 
-          <motion.aside className="bug-side" {...rise(3)}>
+          <motion.aside className="bug-side" id="mine" {...rise(3)}>
             <div className="bug-side-head">
               <span>your reports</span>
-              {tickets.length > 0 && <span className="faint">{open} open · {tickets.length - open} closed</span>}
+              {tickets.length > 0 && <span className="bug-side-count">{open} open · {tickets.length - open} closed</span>}
             </div>
             {tickets.length === 0 ? (
               <div className="bug-how">
