@@ -17,6 +17,7 @@ mod owner;
 mod owner_check;
 mod owner_rpc;
 mod reports;
+mod bot;
 #[path = "../../src-tauri/src/instances.rs"]
 mod instances;
 #[path = "../../src-tauri/src/library.rs"]
@@ -353,6 +354,8 @@ struct App {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     created: Mutex<HashMap<IpAddr, Vec<Instant>>>,
     reports: reports::Reports,
+    /// The Discord bot's own state (bot.rs), beside the reports.
+    bot: bot::Bot,
     /// Per-client-IP limit on /api/roblox/public (cache hits are free).
     public_limit: PublicLimit,
     /// Owner mode: the vault, and the one session every tab shares.
@@ -821,6 +824,7 @@ async fn reports_settings_get(AxState(app): AxState<Arc<App>>, headers: HeaderMa
     }
     let mut view = app.reports.settings_view(&discord_callback(&headers));
     view["can_edit"] = json!(app.reports.password_token_ok(reports_token(&headers)));
+    bot_view(&app, &mut view);
     ok(view)
 }
 
@@ -858,8 +862,31 @@ async fn reports_bot(AxState(app): AxState<Arc<App>>, headers: HeaderMap, Json(b
             let mut view = app.reports.settings_view(&discord_callback(&headers));
             view["can_edit"] = json!(true);
             view["notes"] = json!(notes);
+            bot_view(&app, &mut view);
             ok(view)
         }
+        Err(e) => fail(StatusCode::OK, e),
+    }
+}
+
+/// What the reports page shows about the bot beyond its token: the features
+/// and their switches, the gateway, and counts (never who).
+fn bot_view(app: &App, view: &mut Value) {
+    view["bot"]["features"] = app.bot.features().json();
+    view["bot"]["feature_names"] = json!(bot::FEATURE_NAMES.iter().map(|(k, l)| json!({"key": k, "label": l})).collect::<Vec<_>>());
+    view["bot"]["gateway"] = app.bot.gateway.lock().unwrap()["state"].clone();
+    view["bot"]["linked"] = json!(app.bot.all("links").len());
+    view["bot"]["schedules"] = json!(app.bot.all("schedules").len());
+}
+
+/// POST /api/reports/bot/features {name, on} (signed in: the password or a
+/// Discord admin): switches one of the bot's features for everyone.
+async fn reports_bot_features(AxState(app): AxState<Arc<App>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !app.reports.token_ok(reports_token(&headers)) {
+        return fail(StatusCode::UNAUTHORIZED, "signed-out");
+    }
+    match app.bot.set_feature(body["name"].as_str().unwrap_or(""), body["on"] == true) {
+        Ok(f) => ok(f.json()),
         Err(e) => fail(StatusCode::OK, e),
     }
 }
@@ -872,19 +899,7 @@ async fn discord_interactions(AxState(app): AxState<Arc<App>>, headers: HeaderMa
     match app.reports.interaction(header("x-signature-ed25519"), header("x-signature-timestamp"), &body) {
         None => (StatusCode::UNAUTHORIZED, "invalid request signature").into_response(),
         Some(reports::bot::Outcome::Reply(value)) => Json(value).into_response(),
-        Some(reports::bot::Outcome::Status) => {
-            // The same numbers as /api/status: this copy's clients and, during
-            // a rolling deploy, the older copies' too.
-            let mut clients = app.total_clients();
-            for peer in app.cfg.peers.iter() {
-                if let Ok(r) = reqwest::Client::new().get(format!("{peer}/api/status?own=1")).timeout(Duration::from_millis(900)).send().await {
-                    if let Ok(v) = r.json::<Value>().await {
-                        clients += v["data"]["clients"].as_u64().unwrap_or(0) as usize;
-                    }
-                }
-            }
-            Json(reports::bot::status_reply(clients, app.cfg.max_clients)).into_response()
-        }
+        Some(reports::bot::Outcome::Bot(i, user)) => Json(bot::commands::handle(&app, i, user).await).into_response(),
         Some(reports::bot::Outcome::Run(run)) => {
             // Like the examples on the site: sandboxes for show never take the
             // last slots, which are kept for people running real clients.
@@ -1181,7 +1196,12 @@ async fn rpc(
     if session.owner.is_none() && !allowed {
         return fail(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
     }
-    session.touch();
+    // The bot's alerts watcher reads the client list without counting as a
+    // visit, so watching never keeps an abandoned session alive.
+    let quiet = cmd == "instances_list" && headers.get("x-rove-quiet").is_some();
+    if !quiet {
+        session.touch();
+    }
     let _ = util::private_dir(&session.dir);
     let args = snake_keys(body.map(|b| b.0).unwrap_or(Value::Null));
     let result = dispatch(&app, &session, &cmd, args).await;
@@ -1627,6 +1647,9 @@ async fn run(app: &Arc<App>, s: &Arc<Session>, cmd: &str, args: Value) -> Res<Va
             };
             s.workspace.write(&path, &bytes)
         }
+        // The web app, signed in with Discord, lets that account control
+        // this session from Discord (bot.rs).
+        "discord_link" => bot::link_rpc(app, s, &args),
         "folder_make" => s.workspace.mkdir(&arg::<String>(&args, "path")?),
         "file_rename" => s.workspace.rename(&arg::<String>(&args, "from")?, &arg::<String>(&args, "to")?),
         "file_delete" => s.workspace.delete(&arg::<String>(&args, "path")?),
@@ -2331,6 +2354,8 @@ async fn main() {
         );
         Arc::new(v)
     });
+    let reports = reports::Reports::from_env();
+    let bot = bot::Bot::new(reports.dir());
     let app = Arc::new(App {
         owner,
         owner_session: Mutex::new(None),
@@ -2338,7 +2363,8 @@ async fn main() {
         rbx: Arc::new(Rbx::for_server()),
         sessions: Mutex::new(HashMap::new()),
         created: Mutex::new(HashMap::new()),
-        reports: reports::Reports::from_env(),
+        reports,
+        bot,
         cache: Mutex::new(HashMap::new()),
         pending: tokio::sync::Mutex::new(HashMap::new()),
         public_limit: PublicLimit::new(env_num("ROVE_ROBLOX_PUBLIC_RPM", 100)),
@@ -2355,6 +2381,19 @@ async fn main() {
             bot.reports.bot_tick().await;
         }
     });
+
+    // Alerts, scheduled tasks and server status cards (leader only), and the
+    // gateway connection that brings mentions and DMs (leader only).
+    let watcher = app.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(15));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            bot::watch::tick(&watcher).await;
+        }
+    });
+    tokio::spawn(bot::gateway::run(app.clone()));
 
     let reaper = app.clone();
     tokio::spawn(async move {
@@ -2401,6 +2440,7 @@ async fn main() {
         .route("/api/discord/me", post(discord_me))
         .route("/api/discord/interactions", post(discord_interactions))
         .route("/api/reports/bot", post(reports_bot))
+        .route("/api/reports/bot/features", post(reports_bot_features))
         .route("/api/tickets", post(tickets_get))
         .route("/api/ticket/message", post(ticket_message))
         .route("/api/ticket/priority", post(ticket_priority))

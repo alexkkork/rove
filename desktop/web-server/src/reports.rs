@@ -191,6 +191,48 @@ impl Reports {
         }
     }
 
+    /// The reports folder (the bot keeps its own state in `bot/` inside it,
+    /// shared by every running copy like the rest of this folder).
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// A Reports in `dir`, for tests elsewhere in the crate.
+    #[cfg(test)]
+    pub fn for_tests(dir: &Path) -> Self {
+        for queue in QUEUES {
+            let _ = std::fs::create_dir_all(dir.join(queue));
+        }
+        Self {
+            dir: dir.to_path_buf(),
+            password_sha256: Some(hex(&Sha256::digest(b"pw"))),
+            secret: [7; 32],
+            sends: Mutex::default(),
+            failures: Mutex::default(),
+            messages: Mutex::default(),
+            changes: Mutex::default(),
+            reads: Mutex::default(),
+            logins: Mutex::default(),
+            runs: Mutex::default(),
+            files: Mutex::default(),
+            discord_key: OnceLock::new(),
+            pending: Mutex::default(),
+            by_discord: Mutex::default(),
+        }
+    }
+
+    /// Sets a bot up as if the owner had pasted a token, for tests.
+    #[cfg(test)]
+    pub fn set_test_bot(&self, token: &str, app_id: &str, public_key: &str, admins: &[&str]) {
+        let mut s = self.settings();
+        s.bot_token = token.into();
+        s.bot_app_id = app_id.into();
+        s.bot_public_key = public_key.into();
+        s.bot_name = "Rove".into();
+        s.admin_ids = admins.iter().map(|a| a.to_string()).collect();
+        self.settings_write(&s).unwrap();
+    }
+
     fn token_for(&self, expires: u64) -> String {
         let mac = Sha256::digest([&self.secret[..], expires.to_string().as_bytes()].concat());
         format!("{expires}.{}", hex(&mac))
@@ -402,6 +444,25 @@ impl Reports {
             "state_at": status["at"],
             "thread": thread,
         })
+    }
+
+    /// Where a ticket stands, without its text or who wrote it: for the
+    /// status card a server's reports channel shows (bot_watch.rs).
+    pub fn public_state(&self, id: &str) -> Option<Value> {
+        let (queue, path) = self.find(id)?;
+        let mut report = read_json(&path)?;
+        normalize(&mut report, queue);
+        let status = read_status(&path);
+        let kind = match report["context"]["kind"].as_str() {
+            Some("join") => Some("joining a game"),
+            Some("script") => Some("a script"),
+            Some("crash") => Some("a crash or freeze"),
+            Some("account") => Some("accounts"),
+            Some("site") => Some("the site or app"),
+            Some("idea") => Some("an idea"),
+            _ => None,
+        };
+        Some(json!({"id": id, "state": status["state"].as_str().unwrap_or("new"), "priority": report["priority"], "kind": kind}))
     }
 
     /// The tickets a browser holds keys for: `[{id, key}, ...]`. Unknown ids
@@ -738,7 +799,7 @@ mod tests {
         assert!(r.settings().enabled());
 
         let token = r.discord_session(&user("111111111111111111", "ana"), "web");
-        assert_eq!(r.discord_me(&token).unwrap(), json!({"id": "111111111111111111", "name": "ana", "avatar": ""}));
+        assert_eq!(r.discord_me(&token).unwrap(), json!({"id": "111111111111111111", "name": "ana", "avatar": "", "via": "web"}));
         // Changed, cut short, or signed with another purpose: refused.
         let (body, mac) = token.split_once('.').unwrap();
         assert!(r.discord_user(&format!("{body}x.{mac}")).is_none());
@@ -905,7 +966,7 @@ mod tests {
         let signature = hex(key.sign(format!("1700000000{body}").as_bytes()).as_ref());
         match r.interaction(&signature, "1700000000", body.as_bytes()) {
             Some(bot::Outcome::Reply(value)) => value,
-            Some(bot::Outcome::Status) => json!("status"),
+            Some(bot::Outcome::Bot(i, user)) => json!({"bot": i["data"]["name"].as_str().or(i["data"]["custom_id"].as_str()).unwrap_or(""), "user": user.id}),
             Some(bot::Outcome::Run(run)) => json!({"run": run.code, "share": run.share, "update": run.update, "ack": run.ack()}),
             None => json!("refused"),
         }
@@ -956,7 +1017,12 @@ mod tests {
         // Other bots are not people.
         let reply = call(&r, &key, json!({"type": 2, "user": {"id": "323456789012345678", "username": "x", "bot": true}, "data": {"name": "tickets"}}));
         assert!(reply["data"]["content"].as_str().unwrap().contains("only works for people"));
-        assert_eq!(call(&r, &key, command(&from("323456789012345678", "Ana"), "status", json!([]))), json!("status"));
+        // Everything that isn't about reports goes to the bot, with who asked.
+        assert_eq!(call(&r, &key, command(&from("323456789012345678", "Ana"), "status", json!([]))), json!({"bot": "status", "user": "323456789012345678"}));
+        assert_eq!(call(&r, &key, command(&from("323456789012345678", "Ana"), "ask", json!([]))), json!({"bot": "ask", "user": "323456789012345678"}));
+        assert_eq!(call(&r, &key, press(&from("323456789012345678", "Ana"), "ai:stop:abc", json!([])))["bot"], "ai:stop:abc");
+        // A run in your own client is the bot's too; a plain sandbox run stays here.
+        assert_eq!(call(&r, &key, command(&from("323456789012345678", "Ana"), "run", json!([{"name": "client", "value": "3"}, {"name": "code", "value": "print(1)"}])))["bot"], "run");
         let _ = std::fs::remove_dir_all(dir);
     }
 
