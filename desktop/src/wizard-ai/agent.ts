@@ -2,6 +2,7 @@
 // the actions themselves run here, in the app, after the permission mode
 // says they may.
 import { create } from "zustand";
+import { discordToken } from "../lib/discord";
 import { inApp, inWeb } from "../lib/ipc";
 import { useStore } from "../lib/store";
 import { deleteChat as dropChat, loadChat, newChatId, saveChat } from "./history";
@@ -110,12 +111,12 @@ export const useWizard = create<State>((set, get) => {
 
   async function step(signal: AbortSignal): Promise<{ content: Block[]; stop_reason: string; stop_details?: any } | { error: string }> {
     const userId = currentUserId();
-    if (!userId) return { error: "Add a Roblox account on the Accounts page first. The wizard works for people signed in to Rove." };
+    if (!userId) return { error: "Sign in with Discord, or add a Roblox account on the Accounts page, to use Rove AI." };
     // Remembered notes travel only here, as their own field; rove.wtf shows them to Claude as the user's notes.
     const memory = memoryForRequest();
     let r: Response;
     try {
-      r = await fetch(`${API}?action=ask`, { method: "POST", signal, headers: { "content-type": "application/json" }, body: JSON.stringify({ userId, messages, ...(memory.length ? { memory } : {}) }) });
+      r = await fetch(`${API}?action=ask`, { method: "POST", signal, headers: { "content-type": "application/json" }, body: JSON.stringify({ ...(typeof userId === "number" ? { userId } : { discord: discordToken() }), messages, ...(memory.length ? { memory } : {}) }) });
     } catch (e) {
       if (signal.aborted) return { error: "Stopped." };
       return { error: "Couldn't reach rove.wtf. Check your connection and try again." };

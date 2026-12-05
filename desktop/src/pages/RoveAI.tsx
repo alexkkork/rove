@@ -4,6 +4,7 @@
 // its own animation (components/skillAnims.ts). A join keeps going on the
 // side panel through finding a server, connecting and replicating.
 import { AnimatePresence, motion } from "motion/react";
+import { useDiscord } from "../lib/discord";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { DotMatrix } from "../components/DotMatrix";
 import { Icon } from "../components/Icon";
@@ -57,11 +58,13 @@ export function RoveAI() {
   const scroll = useRef<HTMLDivElement>(null);
   useNow(250);
   const now = Date.now();
-  const noAccount = !accounts.length;
+  const discord = useDiscord();
+  const noAccount = !accounts.length && !discord.user;
   // replies already in the conversation when the page opens show at once
   useState(() => { for (const it of useWizard.getState().items) if (it.kind === "text") streamed.add(it.id); return 0; });
 
-  useEffect(() => { void w.loadConfig(); void registerAccounts(); }, [accounts.length]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { void w.loadConfig(); void registerAccounts(); }, [accounts.length]);
+  useEffect(() => { void discord.load(); }, []); // eslint-disable-line react-hooks/exhaustive-deps // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (matchMedia("(pointer: fine)").matches) box.current?.focus(); }, []);
   useEffect(() => {
     const el = scroll.current;
@@ -87,7 +90,7 @@ export function RoveAI() {
   // what the matrix shows
   const running = [...w.items].reverse().find((i): i is ToolItem => i.kind === "tool" && (i.status === "running" || i.status === "approval" || i.status === "waiting"));
   const last = w.items.at(-1);
-  let pill: JoinState = IDLE, pillText: string | undefined, detail = noAccount ? "Add a Roblox account to start" : "Waiting for you";
+  let pill: JoinState = IDLE, pillText: string | undefined, detail = noAccount ? "Sign in with Discord to start" : "Waiting for you";
   if (running) {
     const s = skillAnim(running.name);
     pill = running.status === "approval" ? { stage: "pulse", tone: "violet", label: "Needs your OK", progress: 0 } : { stage: s.anim, tone: "violet", label: s.label, progress: 0 };
@@ -144,7 +147,12 @@ export function RoveAI() {
                   </button>
                 ))}
               </div>
-              {noAccount && <button type="button" className="ai-btn primary" onClick={() => go("accounts")}><Icon name="users" size={14} /> Add a Roblox account</button>}
+              {noAccount && (
+                <div className="ai-signin">
+                  {discord.enabled && <button type="button" className="ai-btn primary" onClick={() => void discord.signIn()}><Icon name="discord" size={14} /> Sign in with Discord</button>}
+                  <button type="button" className="ai-btn" onClick={() => go("accounts")}><Icon name="users" size={14} /> or add a Roblox account</button>
+                </div>
+              )}
               {w.enabled === false && <p className="ai-warn">Rove AI is resting right now. Try again later.</p>}
             </div>
           ) : (
@@ -173,7 +181,7 @@ export function RoveAI() {
         <footer className="ai-compose">
           <div className={`ai-box ${w.busy ? "busy" : ""}`}>
             <textarea ref={box} rows={1} value={text} onChange={(e) => setText(e.target.value)} onKeyDown={onKey}
-              placeholder={noAccount ? "Add a Roblox account to use Rove AI" : "Ask Rove to join a game, run a script, find a server…"} aria-label="Message Rove AI" disabled={noAccount} />
+              placeholder={noAccount ? "Sign in with Discord or add a Roblox account to use Rove AI" : "Ask Rove to join a game, run a script, find a server…"} aria-label="Message Rove AI" disabled={noAccount} />
             {w.busy ? (
               <button type="button" className="ai-send stop" onClick={() => w.stop()} aria-label="Stop"><svg width="11" height="11" viewBox="0 0 12 12"><rect width="12" height="12" rx="2.5" fill="currentColor" /></svg></button>
             ) : (

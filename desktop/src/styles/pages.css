@@ -1094,3 +1094,5 @@ button.px-friend:hover:not(:disabled) { background: var(--bg-3); }
   .client-metrics { grid-template-columns: repeat(3, auto); }
   .island .island-mem, .island .sep { display: none; }
 }
+
+.ai-signin { display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; }

@@ -5,6 +5,7 @@
 // requests to rove.wtf, as a separate `memory` field the server shows Claude
 // as user-written notes.
 import { create } from "zustand";
+import { useDiscord } from "../lib/discord";
 import { looksLikeCookie } from "../lib/report";
 import { useStore } from "../lib/store";
 
@@ -13,12 +14,18 @@ export const MAX_FACT_CHARS = 200;
 export type Fact = { id: string; text: string; at: number };
 
 const ID = /^m\d{1,6}$/;
-const key = (uid: number) => `rove:ai-memory:${uid}`;
+const key = (uid: Uid) => `rove:ai-memory:${uid}`;
 
-/** The Roblox user Rove AI works for: the first signed-in account (the one rove.wtf knows). */
-export function currentUserId(): number | null {
+/** Who Rove AI works for: a Roblox user id, or "d" plus a Discord id. */
+export type Uid = number | string;
+
+/** The first signed-in Roblox account (the one rove.wtf knows), else the Discord sign-in. */
+export function currentUserId(): Uid | null {
   const s = useStore.getState();
-  return s.accounts.find((a) => a.status !== "expired")?.user_id ?? s.accounts[0]?.user_id ?? null;
+  const roblox = s.accounts.find((a) => a.status !== "expired")?.user_id ?? s.accounts[0]?.user_id ?? null;
+  if (roblox) return roblox;
+  const discord = useDiscord.getState().user?.id;
+  return discord ? `d${discord}` : null;
 }
 
 /** One line of plain text, at most MAX_FACT_CHARS characters. */
@@ -36,7 +43,7 @@ export function secretIn(text: string): string | null {
   return null;
 }
 
-function load(uid: number | null): Fact[] {
+function load(uid: Uid | null): Fact[] {
   if (uid == null) return [];
   try {
     const raw = JSON.parse(localStorage.getItem(key(uid)) ?? "[]");
@@ -56,7 +63,7 @@ function load(uid: number | null): Fact[] {
   }
 }
 
-function save(uid: number, facts: Fact[]) {
+function save(uid: Uid, facts: Fact[]) {
   try {
     if (facts.length) localStorage.setItem(key(uid), JSON.stringify(facts));
     else localStorage.removeItem(key(uid));
@@ -66,7 +73,7 @@ function save(uid: number, facts: Fact[]) {
 }
 
 type MemoryState = {
-  uid: number | null;
+  uid: Uid | null;
   facts: Fact[];
   /** Reads the notes of the current user (call when the accounts may have changed). */
   sync: () => Fact[];
@@ -92,7 +99,7 @@ export const useMemory = create<MemoryState>((set, get) => {
     },
     add: (raw) => {
       const { uid } = current();
-      if (uid == null) throw new Error("Memory needs a Roblox account in Rove first.");
+      if (uid == null) throw new Error("Memory needs a Roblox account in Rove or a Discord sign-in.");
       const facts = load(uid);
       const text = cleanFact(raw);
       if (Array.from(text).length < 3) throw new Error("That note is empty.");

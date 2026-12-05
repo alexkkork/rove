@@ -4,14 +4,15 @@
 // continued. The newest MAX_CHATS are kept; long tool results are shortened
 // when saved so the whole history stays well inside the browser's storage.
 import { create } from "zustand";
+import type { Uid } from "./memory";
 import type { Item, Msg } from "./agent";
 
 export const MAX_CHATS = 30;
 export type ChatMeta = { id: string; title: string; created: number; updated: number; steps: number };
 type ChatBody = { v: 1; items: Item[]; messages: Msg[] };
 
-const indexKey = (uid: number) => `rove:ai-chats:${uid}`;
-const bodyKey = (uid: number, id: string) => `rove:ai-chat:${uid}:${id}`;
+const indexKey = (uid: Uid) => `rove:ai-chats:${uid}`;
+const bodyKey = (uid: Uid, id: string) => `rove:ai-chat:${uid}:${id}`;
 const CHAT_ID = /^c[a-z0-9]{6,24}$/;
 /** Per saved chat; a chat over this is shortened harder. */
 const CHAT_BUDGET = 350_000;
@@ -22,7 +23,7 @@ const bump = () => useHistory.setState((s) => ({ version: s.version + 1 }));
 
 export const newChatId = () => `c${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 
-export function listChats(uid: number | null): ChatMeta[] {
+export function listChats(uid: Uid | null): ChatMeta[] {
   if (uid == null) return [];
   try {
     const raw = JSON.parse(localStorage.getItem(indexKey(uid)) ?? "[]");
@@ -60,12 +61,12 @@ function titleOf(items: Item[]): string {
   return text ? (text.length > 80 ? `${text.slice(0, 79)}…` : text) : "Untitled chat";
 }
 
-function writeIndex(uid: number, list: ChatMeta[]) {
+function writeIndex(uid: Uid, list: ChatMeta[]) {
   localStorage.setItem(indexKey(uid), JSON.stringify(list));
 }
 
 /** Drops the oldest chats beyond keep (never the one named). */
-function prune(uid: number, list: ChatMeta[], keep: number, except: string): ChatMeta[] {
+function prune(uid: Uid, list: ChatMeta[], keep: number, except: string): ChatMeta[] {
   const sorted = [...list].sort((a, b) => b.updated - a.updated);
   const kept: ChatMeta[] = [];
   for (const c of sorted) {
@@ -78,7 +79,7 @@ function prune(uid: number, list: ChatMeta[], keep: number, except: string): Cha
 }
 
 /** Saves a chat (creating or updating it). Returns false when storage refused it even after making room. */
-export function saveChat(uid: number | null, id: string, items: Item[], messages: Msg[]): boolean {
+export function saveChat(uid: Uid | null, id: string, items: Item[], messages: Msg[]): boolean {
   if (uid == null || !CHAT_ID.test(id) || !items.some((i) => i.kind === "user")) return false;
   let body = JSON.stringify(compact(items, messages, 6000));
   for (const max of [2000, 600, 200]) {
@@ -109,7 +110,7 @@ export function saveChat(uid: number | null, id: string, items: Item[], messages
 }
 
 /** A saved chat, made safe to continue: unfinished steps are marked stopped and the conversation ends on a whole turn. */
-export function loadChat(uid: number | null, id: string): { items: Item[]; messages: Msg[] } | null {
+export function loadChat(uid: Uid | null, id: string): { items: Item[]; messages: Msg[] } | null {
   if (uid == null || !CHAT_ID.test(id)) return null;
   let body: ChatBody;
   try {
@@ -135,7 +136,7 @@ export function loadChat(uid: number | null, id: string): { items: Item[]; messa
   return { items, messages };
 }
 
-export function deleteChat(uid: number | null, id: string) {
+export function deleteChat(uid: Uid | null, id: string) {
   if (uid == null) return;
   try {
     localStorage.removeItem(bodyKey(uid, id));
