@@ -56,6 +56,8 @@ export function RoveAI() {
   useNow(250);
   const now = Date.now();
   const noAccount = !accounts.length;
+  // replies already in the conversation when the page opens show at once
+  useState(() => { for (const it of useWizard.getState().items) if (it.kind === "text") streamed.add(it.id); return 0; });
 
   useEffect(() => { void w.loadConfig(); void registerAccounts(); }, [accounts.length]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (matchMedia("(pointer: fine)").matches) box.current?.focus(); }, []);
@@ -146,7 +148,7 @@ export function RoveAI() {
                       <span className="ai-reply-mark"><DotMatrix stage={ti === turns.length - 1 && w.busy ? pill.stage : "idle"} size={14} /></span>
                       <div className="ai-reply-body">
                         {t.blocks.map((b) =>
-                          b.kind === "text" ? <div key={b.id} className="ai-md">{rich(b.text)}</div>
+                          b.kind === "text" ? <StreamText key={b.id} id={b.id} text={b.text} />
                             : b.kind === "steps" ? <Steps key={b.id} steps={b.steps} onDecide={w.decide} />
                             : <div key={b.id} className={`ai-inline ${b.kind}`}><Icon name={b.kind === "error" ? "x" : "dot"} size={12} /> {b.text}</div>)}
                         {ti === turns.length - 1 && w.busy && !running && <div className="ai-typing"><i /><i /><i /></div>}
@@ -310,27 +312,77 @@ function Step({ s, onDecide }: { s: ToolItem; onDecide: (id: number, ok: boolean
   );
 }
 
-/** Paragraphs, lists, `code`, ```blocks``` and **bold** in replies. */
-function rich(text: string): ReactNode {
+// Replies stream in: words appear one after another with a short fade, at a
+// pace that finishes even a long answer in about two seconds. A reply that
+// was already on screen (or came before the page opened) shows at once.
+const streamed = new Set<number>();
+
+function StreamText({ id, text }: { id: number; text: string }) {
+  const instant = streamed.has(id) || id < 0 || matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const [n, setN] = useState(instant ? text.length : 0);
+  useEffect(() => {
+    if (instant) { streamed.add(id); return; }
+    let raf = 0, last = performance.now(), shown = 0;
+    const cps = Math.min(900, Math.max(110, text.length / 1.8));
+    const tick = (now: number) => {
+      shown = Math.min(text.length, shown + ((now - last) / 1000) * cps);
+      last = now;
+      // stop on a word boundary so half-words never show
+      let cut = Math.floor(shown);
+      while (cut < text.length && !/\s/.test(text[cut])) cut++;
+      setN(cut);
+      if (cut < text.length) raf = requestAnimationFrame(tick);
+      else streamed.add(id);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => { cancelAnimationFrame(raf); streamed.add(id); };
+  }, [id]); // eslint-disable-line react-hooks/exhaustive-deps
+  const done = n >= text.length;
+  return <div className={`ai-md ${done ? "" : "streaming"}`}>{rich(text.slice(0, n), !done)}</div>;
+}
+
+/** Paragraphs, lists, `code`, ```blocks```, **bold** and *italics* in replies. */
+function rich(text: string, anim = false): ReactNode {
   const out: ReactNode[] = [];
+  let off = 0;
   const parts = text.split(/```(?:\w+)?\n?([\s\S]*?)```/g);
   parts.forEach((part, i) => {
-    if (i % 2 === 1) { out.push(<pre key={i} className="ai-code">{part.replace(/\n$/, "")}</pre>); return; }
+    if (i % 2 === 1) { out.push(<pre key={`c${i}`} className="ai-code">{part.replace(/\n$/, "")}</pre>); off += part.length + 6; return; }
     const lines = part.split("\n");
-    let list: string[] = [];
-    const flush = (k: string) => { if (list.length) { out.push(<ul key={k}>{list.map((l, j) => <li key={j}>{inline(l)}</li>)}</ul>); list = []; } };
+    let list: { text: string; at: number }[] = [];
+    const flush = (k: string) => { if (list.length) { out.push(<ul key={k}>{list.map((l, j) => <li key={j}>{inline(l.text, anim, l.at)}</li>)}</ul>); list = []; } };
     lines.forEach((line, j) => {
-      const m = /^\s*(?:[-*•]|\d+\.)\s+(.*)$/.exec(line);
-      if (m) { list.push(m[1]); return; }
+      const at = off;
+      off += line.length + 1;
+      const m = /^(\s*(?:[-*•]|\d+\.)\s+)(.*)$/.exec(line);
+      if (m) { list.push({ text: m[2], at: at + m[1].length }); return; }
       flush(`${i}-${j}-l`);
-      if (line.trim()) out.push(<p key={`${i}-${j}`}>{inline(line)}</p>);
+      const h = /^(#{1,3}\s+)(.*)$/.exec(line);
+      if (h) { out.push(<p key={`${i}-${j}`} className="ai-h"><b>{inline(h[2], anim, at + h[1].length)}</b></p>); return; }
+      if (line.trim()) out.push(<p key={`${i}-${j}`}>{inline(line, anim, at)}</p>);
     });
     flush(`${i}-end`);
   });
   return out;
 }
-function inline(line: string): ReactNode[] {
-  return line.split(/(`[^`]+`|\*\*[^*]+\*\*)/g).map((p, k) =>
-    p.length > 2 && p.startsWith("`") && p.endsWith("`") ? <code key={k}>{p.slice(1, -1)}</code>
-      : p.length > 4 && p.startsWith("**") && p.endsWith("**") ? <b key={k}>{p.slice(2, -2)}</b> : p);
+function inline(line: string, anim: boolean, base: number): ReactNode[] {
+  let pos = base;
+  return line.split(/(`[^`]+`|\*\*[^*]+\*\*|\*[^*\s][^*]*\*)/g).map((p) => {
+    const at = pos;
+    pos += p.length;
+    if (p.length > 2 && p.startsWith("`") && p.endsWith("`")) return <code key={at} className={anim ? "ai-w" : undefined}>{p.slice(1, -1)}</code>;
+    if (p.length > 4 && p.startsWith("**") && p.endsWith("**")) return <b key={at}>{words(p.slice(2, -2), anim, at + 2)}</b>;
+    if (p.length > 2 && (p.startsWith("*") && p.endsWith("*"))) return <i key={at}>{words(p.slice(1, -1), anim, at + 1)}</i>;
+    return <span key={at}>{words(p, anim, at)}</span>;
+  });
+}
+/** While streaming, each word is its own element keyed by where it sits in the reply, so only new words fade in. */
+function words(s: string, anim: boolean, base: number): ReactNode {
+  if (!anim) return s;
+  let pos = base;
+  return s.split(/(\s+)/).map((w) => {
+    const at = pos;
+    pos += w.length;
+    return !w || /^\s+$/.test(w) ? w : <span key={at} className="ai-w">{w}</span>;
+  });
 }

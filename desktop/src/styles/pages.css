@@ -725,3 +725,9 @@ button.px-friend:hover:not(:disabled) { background: var(--bg-3); }
 @media (max-width: 640px) { .ai { padding: 10px; } .ai-starters { grid-template-columns: 1fr; } .ai-head-actions { width: 100%; justify-content: space-between; } .ai-user > div { max-width: 92%; } }
 @media (max-width: 520px) { .jp-lg { transform: scale(.74); margin: -12px 0; } .jp-error { animation: none; } }
 @media (prefers-reduced-motion: reduce) { .jp-txt, .jp-glow, .jp-joined::after, .jp-error, .ai-typing i { animation: none; } .jp-txt { background: none; color: #e6dcff; } .jp-glow { -webkit-mask: none; mask: none; opacity: .3; } }
+.ai-w { animation: ai-w .42s cubic-bezier(.16, 1, .3, 1) both; }
+@keyframes ai-w { from { opacity: 0; filter: blur(5px); } }
+.ai-md.streaming > :last-child::after { content: ""; display: inline-block; width: 7px; height: 1.05em; margin-left: 3px; vertical-align: -2px; border-radius: 2px; background: var(--ai-acc, #a874ff); animation: ai-caret .9s steps(2) infinite; }
+@keyframes ai-caret { 50% { opacity: 0; } }
+.ai-h { font-size: 15.5px; margin-top: 4px !important; }
+@media (prefers-reduced-motion: reduce) { .ai-w { animation: none; } .ai-md.streaming > :last-child::after { animation: none; } }
