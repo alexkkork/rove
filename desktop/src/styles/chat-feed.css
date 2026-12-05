@@ -1,0 +1,32 @@
+/* The kept in-game chat on the Monitor page: black card, amber names for
+   this client's own lines, mono timestamps. */
+.chat-feed { padding: 18px 18px 12px; }
+.chat-feed-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; margin-bottom: 12px; flex-wrap: wrap; }
+.chat-feed-title { font: 600 15px/1.2 var(--font); color: var(--text); letter-spacing: 0.01em; }
+.chat-feed-sub { font: 12px/1.4 var(--font); color: var(--faint); margin-top: 3px; }
+.chat-feed-pick {
+  max-width: 100%; min-width: 0; padding: 7px 10px; border-radius: 999px; border: 1px solid var(--line);
+  background: var(--well); color: var(--text); font: 12.5px var(--font);
+}
+.chat-feed-pick:focus { outline: none; border-color: var(--amber); }
+.chat-feed-list {
+  height: 320px; overflow-y: auto; border-radius: 12px; background: var(--well); border: 1px solid var(--line);
+  padding: 8px 10px; display: flex; flex-direction: column; gap: 2px;
+}
+.chat-feed-empty { margin: auto; color: var(--faint); font: 12.5px/1.5 var(--font); text-align: center; max-width: 340px; }
+.chat-line { display: grid; grid-template-columns: 44px minmax(0, max-content) minmax(0, 1fr); gap: 8px; padding: 3px 4px; border-radius: 6px; font: 13px/1.45 var(--font); }
+.chat-line:hover { background: var(--bg-2); }
+.chat-time { font: 11px/1.9 var(--mono); color: var(--faint); }
+.chat-who { color: var(--muted); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 180px; }
+.chat-text { color: var(--text); overflow-wrap: anywhere; }
+.chat-line.mine .chat-who { color: var(--amber); }
+.chat-line.system .chat-who, .chat-line.system .chat-text { color: var(--faint); font-style: italic; }
+.chat-status { color: var(--faint); font-style: normal; font-size: 11px; }
+.chat-feed-sep { text-align: center; font: 10.5px var(--mono); color: var(--faint); letter-spacing: 0.06em; text-transform: uppercase; margin: 8px 0 4px; }
+@media (max-width: 600px) {
+  .chat-feed { padding: 14px 12px 10px; }
+  .chat-feed-list { height: 60vh; }
+  .chat-line { grid-template-columns: 38px minmax(0, 1fr); }
+  .chat-line .chat-text { grid-column: 1 / -1; padding-left: 46px; margin-top: -2px; }
+  .chat-feed-pick { font-size: 16px; width: 100%; }
+}

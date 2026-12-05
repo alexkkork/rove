@@ -128,12 +128,15 @@ local function entryOf(m)
 end
 
 local function read()
-	local limit = math.clamp(tonumber(ARGS.limit) or 30, 1, 200)
+	local limit = math.clamp(tonumber(ARGS.limit) or 30, 1, 300)
 	local result = { chat_system = chatSystem(), me = me and me.Name or nil }
 	local entries
+	local since = tonumber(ARGS.since_minutes) and os.time() - tonumber(ARGS.since_minutes) * 60 or nil
 	if typeof(getchatlog) == "function" then
-		entries = getchatlog(200)
-		result.source = "history"
+		-- Rove keeps every account's chat per place on disk (the last 2,000
+		-- messages); older builds keep this session only and ignore options.
+		entries = getchatlog(2000, { since = since, place_id = tonumber(ARGS.place_id), all_places = ARGS.all_places == true })
+		result.source = "kept history"
 	else
 		local wait = math.clamp(tonumber(ARGS.listen_seconds) or 6, 1, 15)
 		entries = {}
@@ -170,6 +173,7 @@ local function read()
 	for _, e in entries do
 		local text = plain(e.text)
 		local ok = not (e.kind == "sent" and delivered[e.message_id])
+			and (not since or (tonumber(e.time) or 0) >= since)
 			and (not needle or string.find(string.lower(text), needle, 1, true) ~= nil)
 			and (not who or string.lower(tostring(e.from or "")) == who or string.lower(tostring(e.display_name or "")) == who)
 			and (ARGS.include_own ~= false or e.from ~= (me and me.Name))
@@ -183,6 +187,8 @@ local function read()
 				status = e.status ~= "Success" and e.status or nil,
 				kind = e.kind ~= "received" and e.kind or nil,
 				mine = me and e.from == me.Name or nil,
+				place_id = (ARGS.all_places == true or ARGS.place_id) and e.place_id or nil,
+				earlier_server = (e.job_id and e.job_id ~= game.JobId) or nil,
 			})
 		end
 	end

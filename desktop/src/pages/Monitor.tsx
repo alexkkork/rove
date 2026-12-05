@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { AreaChart, Sparkline, type Series } from "../components/Charts";
+import { ChatFeed } from "../components/ChatFeed";
 import { Empty, Segmented, StatusPill } from "../components/Controls";
 import { Icon } from "../components/Icon";
 import { duration, mb, tagColor } from "../lib/format";
@@ -97,6 +98,7 @@ export function Monitor() {
           </div>
         </>
       )}
+      <ChatFeed />
     </div>
   );
 }

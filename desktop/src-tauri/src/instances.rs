@@ -354,6 +354,9 @@ pub struct Manager {
     /// Folder backing writefile/readfile for this manager's clients
     /// (ROVE_WORKSPACE_DIR), sandboxes included.
     workspace: Mutex<Option<PathBuf>>,
+    /// Folder where clients keep the in-game chat they see, per account and
+    /// place (ROVE_CHAT_HISTORY_DIR; read back by chat_history.rs).
+    chat_history: Mutex<Option<PathBuf>>,
     /// (user identifier, fingerprint/HWID) for the UNC `request` headers.
     /// A None lets the client derive that value from this machine's ID.
     identity: Mutex<(Option<String>, Option<String>)>,
@@ -407,6 +410,7 @@ impl Manager {
             autoexec_enabled: AtomicBool::new(true),
             shutting_down: AtomicBool::new(false),
             workspace: Mutex::new(None),
+            chat_history: Mutex::new(None),
             identity: Mutex::new((None, None)),
             clipboard_to_app: AtomicBool::new(false),
             clipboard_also_system: AtomicBool::new(false),
@@ -513,6 +517,11 @@ impl Manager {
         *self.workspace.lock().unwrap() = dir;
     }
 
+    /// Clients started from now on keep their chat history in this folder.
+    pub fn set_chat_history(&self, dir: Option<PathBuf>) {
+        *self.chat_history.lock().unwrap() = dir;
+    }
+
     fn start_process(self: &Arc<Self>, id: u32) -> Result<(), String> {
         let mut inner = self.inner.lock().unwrap();
         let worker = self.worker.clone();
@@ -527,6 +536,10 @@ impl Manager {
         command.env_remove("ROVE_WORKSPACE_DIR");
         if let Some(dir) = self.workspace.lock().unwrap().as_ref() {
             command.env("ROVE_WORKSPACE_DIR", dir);
+        }
+        command.env_remove("ROVE_CHAT_HISTORY_DIR");
+        if let Some(dir) = self.chat_history.lock().unwrap().as_ref() {
+            command.env("ROVE_CHAT_HISTORY_DIR", dir);
         }
         command.env_remove("ROVE_USER_IDENTIFIER").env_remove("ROVE_FINGERPRINT").env_remove("ROVE_CLIPBOARD_TO_HOST");
         if self.clipboard_to_app.load(Ordering::Relaxed) {
