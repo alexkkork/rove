@@ -18,7 +18,7 @@ const SECTIONS: { id: Section; label: string; icon: IconName }[] = [
   { id: "about", label: "About", icon: "eye" },
 ];
 const ACCENTS: { id: Accent; color: string }[] = [
-  { id: "lavender", color: "#bca0ff" }, { id: "teal", color: "#85d5cb" }, { id: "rose", color: "#f6a5c0" },
+  { id: "lavender", color: "#ff9d2e" }, { id: "teal", color: "#85d5cb" }, { id: "rose", color: "#f6a5c0" },
   { id: "amber", color: "#eec98f" }, { id: "ice", color: "#a9c8ff" },
 ];
 

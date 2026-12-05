@@ -52,7 +52,7 @@ export function ParticleR({ size = 320, interactive = true, className }: { size?
     canvas.width = size * dpr;
     canvas.height = size * dpr;
     const pts = sample();
-    const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#bca0ff";
+    const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#ff9d2e";
     const hex = accent.replace("#", "");
     const base = [parseInt(hex.slice(0, 2), 16), parseInt(hex.slice(2, 4), 16), parseInt(hex.slice(4, 6), 16)];
     const reduced = document.documentElement.dataset.motion === "reduced" || matchMedia("(prefers-reduced-motion: reduce)").matches;

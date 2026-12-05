@@ -2,7 +2,7 @@
 // while it looks for the game, a scan bar while Roblox finds a server, two
 // endpoints trading packets while it connects, the world filling in bottom-up
 // while it replicates (driven by real progress), code rain while scripts start,
-// a check when it is in, a cross when it failed. Purple, like Rove.
+// a check when it is in, a cross when it failed. Amber LEDs, like rove.wtf.
 // One animation loop drives every matrix on the page.
 import { useEffect, useRef } from "react";
 import { PATTERNS } from "./skillAnims";
@@ -13,9 +13,9 @@ export type Stage = string;
 type Rgb = [number, number, number];
 export type Tone = "violet" | "ok" | "bad";
 const TONES: Record<Tone, { off: Rgb; on: Rgb; peak: Rgb }> = {
-  violet: { off: [34, 22, 66], on: [158, 112, 255], peak: [226, 208, 255] },
-  ok: { off: [30, 22, 64], on: [186, 150, 255], peak: [246, 238, 255] },
-  bad: { off: [58, 20, 30], on: [255, 84, 110], peak: [255, 196, 206] },
+  violet: { off: [58, 31, 12], on: [255, 150, 40], peak: [255, 216, 120] },
+  ok: { off: [16, 46, 28], on: [70, 222, 128], peak: [200, 255, 220] },
+  bad: { off: [58, 20, 16], on: [255, 84, 70], peak: [255, 190, 175] },
 };
 
 const reduce = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;

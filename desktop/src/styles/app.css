@@ -1,15 +1,15 @@
-/* Rove desktop. Palette, type and components follow rove.wtf (the "aurora"
-   theme from Rove's own terminal app). */
+/* Rove desktop. Palette follows rove.wtf: a charcoal page with a dot grid, black
+   capsules and one amber LED colour; green and red only mean pass and fail. */
 @font-face { font-family: Rove; src: url("../assets/fonts/rove-sans.woff2") format("woff2"); font-weight: 100 900; font-display: block; }
 @font-face { font-family: RoveCode; src: url("../assets/fonts/rove-code.woff2") format("woff2"); font-weight: 100 900; font-display: block; }
 
 :root {
   color-scheme: dark;
-  --bg: #0e0e16; --bg-2: #161620; --bg-3: #1c1b27; --raised: #292338; --well: #0a0a11;
-  --text: #f2eff7; --muted: #9b96ad; --faint: #6c687d;
-  --accent: #bca0ff; --accent-2: #8d72e0; --ink: #13101d;
-  --teal: #85d5cb; --green: #a3d7b0; --red: #f394a8; --amber: #e8c391;
-  --line: #f2eff712; --line-2: #f2eff71c; --line-strong: #34313f;
+  --bg: #1a1a19; --bg-2: #090909; --bg-3: #151514; --raised: #262523; --well: #030303;
+  --text: #f1ede6; --muted: #a29e97; --faint: #6f6c66;
+  --accent: #ff9d2e; --accent-2: #d97a12; --ink: #170b00; --hot: #fff3e2;
+  --teal: #7fd6c8; --green: #46de80; --red: #ff5f52; --amber: #ffc24a;
+  --line: #ffffff0f; --line-2: #ffffff17; --line-strong: #2e2d2a; --line-hover: #4a4844;
   --font: Rove, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --mono: RoveCode, ui-monospace, Menlo, monospace;
   --ease: cubic-bezier(.76, 0, .24, 1);
@@ -19,7 +19,7 @@
 }
 :root[data-accent="teal"]  { --accent: #85d5cb; --accent-2: #4fb3a6; }
 :root[data-accent="rose"]  { --accent: #f6a5c0; --accent-2: #d96b8f; }
-:root[data-accent="amber"] { --accent: #eec98f; --accent-2: #c99a52; }
+:root[data-accent="amber"] { --accent: #ffc24a; --accent-2: #d99a1e; }
 :root[data-accent="ice"]   { --accent: #a9c8ff; --accent-2: #6e98e0; }
 
 * { box-sizing: border-box; }
@@ -328,3 +328,6 @@ html:not([data-os="mac"]) .topbar { padding-left: 16px; }
   display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
 }
 .clip-row .meta { font-family: var(--mono); font-size: 11px; color: var(--faint); margin-top: 3px; }
+
+/* rove-dot-grid: the faint dot grid behind every page, as on rove.wtf */
+.app { background: radial-gradient(circle at 1px 1px, rgba(255,255,255,.055) 1px, transparent 1.6px) 0 0 / 16px 16px, var(--bg); }
