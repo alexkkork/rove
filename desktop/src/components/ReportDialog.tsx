@@ -33,16 +33,24 @@ function ago(at: number): string {
   return new Date(at).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
-/** One of the sender's own reports: status, how urgent, the conversation. */
+/** One of the sender's own reports, as a conversation: the report itself,
+ *  Rove's replies and yours, with a reply box at the bottom. */
 export function TicketCard({ t, open, fresh, onToggle }: { t: Ticket; open: boolean; fresh: boolean; onToggle: () => void }) {
   const toast = useStore((s) => s.toast);
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const st = STATES[t.state] ?? { label: t.state, tone: "idle" };
   const end = useRef<HTMLDivElement>(null);
+  const box = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
     if (open) end.current?.scrollIntoView({ block: "nearest" });
   }, [open, t.thread.length]);
+  useEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    el.style.height = "0px";
+    el.style.height = `${Math.min(180, Math.max(48, el.scrollHeight))}px`;
+  }, [text, open]);
   const run = async (what: () => Promise<void>, failed: string) => {
     setBusy(true);
     try {
@@ -54,6 +62,8 @@ export function TicketCard({ t, open, fresh, onToggle }: { t: Ticket; open: bool
     }
   };
   const send = () => run(async () => { await ticketMessage(t.id, text.trim()); setText(""); }, "The message wasn't sent");
+  const last = t.thread.at(-1);
+  const waitingOnYou = last?.from === "rove" || t.state === "question";
   return (
     <div className={`tk-card tone-${st.tone} ${open ? "open" : ""}`}>
       <button className="tk-top" onClick={onToggle} aria-expanded={open}>
@@ -61,35 +71,47 @@ export function TicketCard({ t, open, fresh, onToggle }: { t: Ticket; open: bool
         <span className={`rp-prio ${t.priority}`}>{t.priority.toUpperCase()}</span>
         {fresh && <span className="tk-new">new reply</span>}
         <span className="rp-spacer" />
-        <span className="rp-when">{ago(t.at)}</span>
+        <span className="rp-when">{ago(last?.at ?? t.at)}</span>
       </button>
-      <div className={`tk-text ${t.text ? "" : "faint"}`} onClick={onToggle}>{t.text || "No description; errors and details attached."}</div>
+      {!open && (
+        <button className="tk-preview" onClick={onToggle}>
+          <span className="tk-preview-text">{t.text || "No description; errors and details attached."}</span>
+          {last && (
+            <span className={`tk-preview-last ${last.from}`}>
+              <span className="tk-clamp"><b>{last.from === "rove" ? "Rove" : "You"}:</b> {last.text}</span>
+            </span>
+          )}
+          {waitingOnYou && TICKET_OPEN(t) && <span className="tk-preview-cta">reply →</span>}
+        </button>
+      )}
       {open && (
         <div className="tk-body">
-          {t.thread.length > 0 && (
-            <div className="tk-thread">
-              {t.thread.map((m, i) => (
-                <div key={i} className={`tk-msg ${m.from}`}>
-                  <span className="tk-who">{m.from === "rove" ? "Rove" : "you"} · {ago(m.at)}</span>
-                  {m.text}
-                </div>
-              ))}
-              <div ref={end} />
+          <div className="tk-thread">
+            <div className="tk-msg you first">
+              <span className="tk-who">your report · {ago(t.at)}</span>
+              {t.text || "No description; errors and details attached."}
             </div>
-          )}
-          {t.thread.length === 0 && (
-            <div className="tk-hint">{TICKET_OPEN(t) ? "Replies show up here. Add anything that helps: what you clicked, which game, what you expected." : "This one is closed. Write below if it's still happening."}</div>
-          )}
+            {t.thread.map((m, i) => (
+              <div key={i} className={`tk-msg ${m.from}`}>
+                <span className="tk-who">{m.from === "rove" ? "Rove" : "you"} · {ago(m.at)}</span>
+                {m.text}
+              </div>
+            ))}
+            {t.thread.length === 0 && (
+              <div className="tk-hint">{TICKET_OPEN(t) ? "Rove replies here. Add anything that helps: what you clicked, which game, what you expected." : "This one is closed. Write below if it's still happening."}</div>
+            )}
+            <div ref={end} />
+          </div>
           <div className="tk-reply">
-            <textarea className="textarea" rows={2} value={text} placeholder="Add a message…" onChange={(e) => setText(e.target.value)}
-              onKeyDown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && text.trim() && !busy) void send(); }} />
-            <button className="btn sm primary" disabled={busy || !text.trim()} onClick={send}>send</button>
+            <textarea ref={box} className="textarea" value={text} placeholder={waitingOnYou ? "Reply to Rove…" : "Add a message for Rove…"} onChange={(e) => setText(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); if (text.trim() && !busy) void send(); } }} />
+            <button className="btn primary" disabled={busy || !text.trim()} onClick={send}><Icon name="upload" size={14} /> {busy ? "sending…" : "send"}</button>
           </div>
           <div className="tk-urgency">
             <span className="faint">How urgent is it?</span>
             <Segmented<Priority> value={t.priority} options={PRIORITIES.map((p) => ({ value: p.value, label: p.label }))}
               onChange={(p) => { if (p !== t.priority && !busy) void run(() => ticketPriority(t.id, p), "The priority wasn't changed"); }} />
-            <span className="faint tk-id mono">#{t.id.slice(-8)}</span>
+            <span className="faint tk-id mono">Enter to send · Shift+Enter for a new line · #{t.id.slice(-8)}</span>
           </div>
         </div>
       )}
@@ -192,7 +214,7 @@ export function ReportDialog() {
   };
   const openCount = tickets.filter(TICKET_OPEN).length;
   return (
-    <Modal open={open} onClose={hide} width={600} title="Report a problem"
+    <Modal open={open} onClose={hide} width={tab === "mine" ? 880 : 640} title={tab === "mine" ? "Your reports" : "Report a problem"}
       subtitle={tab === "new"
         ? "Say what you were doing and what went wrong. You can follow it, add to it and change how urgent it is afterwards."
         : discord.user ? "Your reports: where each one stands, and replies from Rove." : "Your reports from this device: where each one stands, and replies from Rove."}

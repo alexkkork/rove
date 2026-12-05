@@ -1096,3 +1096,25 @@ button.px-friend:hover:not(:disabled) { background: var(--bg-3); }
 }
 
 .ai-signin { display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; }
+
+/* ---------- your reports: a conversation per report ---------- */
+.tk-list { max-height: min(70vh, 760px); gap: 10px; }
+.tk-card { padding: 14px 16px 14px 18px; gap: 10px; }
+.tk-top .rp-when { font-size: 12px; }
+.tk-top > svg { color: var(--faint); }
+.tk-preview { display: grid; gap: 6px; text-align: left; width: 100%; background: none; border: 0; padding: 0; color: inherit; cursor: pointer; font: inherit; }
+.tk-preview-text { font-size: 14px; line-height: 1.5; color: var(--text); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; white-space: pre-wrap; }
+.tk-preview-last { font-size: 13.5px; line-height: 1.5; color: var(--muted); display: block; padding: 8px 12px; border-radius: 10px; background: var(--bg-2); border: 1px solid var(--line); }
+.tk-preview-last.rove { border-color: color-mix(in srgb, var(--accent) 30%, var(--line)); }
+.tk-preview-last.rove b { color: var(--accent); }
+.tk-preview-cta { justify-self: start; font-size: 12.5px; font-weight: 600; color: var(--accent); }
+.tk-thread { max-height: min(46vh, 460px); gap: 10px; padding: 4px 2px; }
+.tk-msg { font-size: 14.5px; line-height: 1.55; padding: 10px 14px; max-width: 84%; white-space: pre-wrap; word-break: break-word; }
+.tk-msg.first { opacity: .92; }
+.tk-who { font-size: 11.5px; margin-bottom: 2px; }
+.tk-reply { grid-template-columns: 1fr auto; gap: 10px; align-items: end; padding: 10px; border-radius: 12px; background: var(--well); border: 1px solid var(--line-2); }
+.tk-reply:focus-within { border-color: color-mix(in srgb, var(--accent) 55%, var(--line-2)); }
+.tk-reply .textarea { font-size: 15px; line-height: 1.5; resize: none; border: 0; background: none; padding: 6px 4px; min-height: 48px; box-shadow: none; outline: 0; }
+.tk-reply .btn { height: 40px; }
+@media (max-width: 1100px) { .tk-msg { max-width: 92%; } .tk-thread { max-height: 52vh; } .tk-id { margin-left: 0; width: 100%; } }
+.tk-clamp { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
