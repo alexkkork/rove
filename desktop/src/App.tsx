@@ -1,6 +1,7 @@
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect } from "react";
 import { Cursor } from "./components/Cursor";
+import { MatrixPill } from "./components/DotMatrix";
 import { Palette } from "./components/Palette";
 import { inApp, inWeb } from "./lib/ipc";
 import { ReportDialog } from "./components/ReportDialog";
@@ -92,8 +93,8 @@ export function App() {
 
 function Boot() {
   return (
-    <div className="page" style={{ display: "grid", placeItems: "center", minHeight: "70vh" }}>
-      <span className="label">starting rove…</span>
+    <div className="page boot">
+      <MatrixPill pattern="thinking" label="Starting" size="lg" />
     </div>
   );
 }

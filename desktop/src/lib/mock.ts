@@ -354,7 +354,7 @@ function ref(g: GameCard) {
 let settings: any = {
   launch: { lightweight: false, physics: true, lua_memory_mib: 64, minutes: 60, stagger_seconds: 6, auto_rejoin: true, endless: true, server_mode: "same" },
   execution: { autoexec: true, clear_on_run: false },
-  appearance: { accent: params.get("accent") ?? "lavender", cursor: true, grain: true, reduced_motion: false, sounds: true },
+  appearance: { accent: params.get("accent") ?? "amber", cursor: true, grain: true, reduced_motion: false, sounds: true },
   onboarding: { completed: params.get("tour") !== "on", skipped: false },
 };
 function mockSettings(patch?: any) {

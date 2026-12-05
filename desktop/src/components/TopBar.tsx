@@ -5,6 +5,7 @@ import { bytes, mb } from "../lib/format";
 import { accountLabel, live, useStore } from "../lib/store";
 import type { Page } from "../lib/types";
 import { Avatar, StatusDot } from "./Controls";
+import { DotMatrix, Shimmer } from "./DotMatrix";
 import { Icon } from "./Icon";
 import { useWizard } from "../wizard-ai/agent";
 import { call, inApp, inWeb } from "../lib/ipc";
@@ -163,12 +164,10 @@ function Island() {
         <AnimatePresence mode="popLayout" initial={false}>
           {batch && !batch.done ? (
             <motion.span key="batch" className="island-batch" initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }}>
-              <span className="dot busy pulse" />
-              <span>
-                launching <b>{batch.launched}</b>/{batch.total}
-              </span>
-              <span className="island-bar">
-                <i style={{ width: `${(batch.launched / Math.max(1, batch.total)) * 100}%` }} />
+              <DotMatrix pattern="replicating" size={18} progress={batch.launched / Math.max(1, batch.total)} />
+              <span className="row" style={{ gap: 6 }}>
+                <Shimmer>launching</Shimmer>
+                <span><b>{batch.launched}</b>/{batch.total}</span>
               </span>
               {batch.current && <span className="faint ellipsis" style={{ maxWidth: 110 }}>{batch.current}</span>}
               <button
@@ -184,7 +183,7 @@ function Island() {
             </motion.span>
           ) : running.length ? (
             <motion.span key="live" className="row" style={{ gap: 10 }} initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }}>
-              <span className={`dot ${inGame ? "live" : "busy pulse"}`} />
+              <DotMatrix pattern={inGame ? "joined" : "thinking"} tone={inGame ? "ok" : "accent"} size={18} />
               <span>
                 <b>{running.length}</b> {running.length === 1 ? "client" : "clients"}
               </span>
@@ -195,7 +194,7 @@ function Island() {
             </motion.span>
           ) : (
             <motion.span key="idle" className="row" style={{ gap: 9 }} initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }}>
-              <span className="dot" />
+              <DotMatrix pattern="idle" size={18} />
               <span>no clients running</span>
             </motion.span>
           )}

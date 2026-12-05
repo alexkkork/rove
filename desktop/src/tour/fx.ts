@@ -3,7 +3,7 @@
 // scaled up without smoothing so they match the wizard's pixel art; glows are
 // drawn smooth on top.
 const PX = 3;
-const COLORS = ["#ffffff", "#f1e8ff", "#d9c2ff", "#c092ff", "#aa72ff", "#8a55e6"];
+const COLORS = ["#ffffff", "#fef6e9", "#fce6c5", "#ffcc92", "#ffbd72", "#f1a34a"];
 
 interface Particle {
   x: number;
@@ -211,7 +211,7 @@ export class ShotFx {
       r.a -= 0.022;
       if (r.a <= 0) return false;
       lctx.globalAlpha = r.a;
-      lctx.fillStyle = r.v > 14 ? "#ffffff" : "#c092ff";
+      lctx.fillStyle = r.v > 14 ? "#ffffff" : "#ffcc92";
       const n = Math.min(520, Math.ceil((2 * Math.PI * r.r) / PX));
       for (let i = 0; i < n; i++) {
         const a = (i / n) * Math.PI * 2;
@@ -227,7 +227,7 @@ export class ShotFx {
       if (k >= 1) return false;
       const grow = Math.min(1, k * 5);
       lctx.globalAlpha = 1 - k;
-      lctx.fillStyle = k < 0.2 ? "#ffffff" : "#d9c2ff";
+      lctx.fillStyle = k < 0.2 ? "#ffffff" : "#fce6c5";
       const upto = Math.max(1, Math.floor((c.pts.length - 1) * grow));
       for (let i = 0; i < upto; i++) this.line(c.pts[i], c.pts[i + 1]);
       return true;
@@ -257,10 +257,10 @@ export class ShotFx {
     const cx = Math.round(x / PX);
     const cy = Math.round(y / PX);
     l.globalAlpha = alpha;
-    l.fillStyle = "#aa72ff";
+    l.fillStyle = "#ffbd72";
     l.fillRect(cx - u * 4, cy - u / 2, u * 9, u);
     l.fillRect(cx - u / 2, cy - u * 4, u, u * 9);
-    l.fillStyle = "#d9c2ff";
+    l.fillStyle = "#fce6c5";
     l.fillRect(cx - u * 2.5, cy - u, u * 6, u * 2);
     l.fillRect(cx - u, cy - u * 2.5, u * 2, u * 6);
     l.fillStyle = "#ffffff";

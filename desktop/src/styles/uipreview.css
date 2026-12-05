@@ -7,7 +7,7 @@
 .uip-picker {
   width: auto; min-width: 0; max-width: 420px; height: 36px; padding: 0 32px 0 12px; font-size: 13px;
   appearance: none; -webkit-appearance: none; cursor: pointer; text-overflow: ellipsis;
-  background: var(--well) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 20 20' fill='none' stroke='%239b96ad' stroke-width='2'%3E%3Cpath d='m5 8 5 5 5-5'/%3E%3C/svg%3E") no-repeat right 12px center;
+  background: var(--well) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 20 20' fill='none' stroke='%23a29e97' stroke-width='2'%3E%3Cpath d='m5 8 5 5 5-5'/%3E%3C/svg%3E") no-repeat right 12px center;
 }
 .uip-picker:focus { border-color: color-mix(in srgb, var(--accent) 55%, var(--line-strong)); }
 
@@ -30,9 +30,9 @@
 }
 .uip-veil {
   position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none;
-  font-family: var(--mono); font-size: 12px; color: #9b96ad; text-align: center; padding: 24px;
+  font-family: var(--mono); font-size: 12px; color: var(--muted); text-align: center; padding: 24px;
 }
-.uip-veil span { padding: 7px 12px; border-radius: 8px; background: #0e0e16cc; border: 1px solid #ffffff14; }
+.uip-veil span { padding: 7px 12px; border-radius: 999px; background: #060606cc; border: 1px solid #ffffff14; }
 
 .uip-status {
   display: flex; align-items: center; gap: 10px; min-height: 22px; padding: 0 4px;

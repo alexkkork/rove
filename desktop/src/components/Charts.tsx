@@ -80,19 +80,19 @@ export function AreaChart({ series, height = 220, windowMs = 120_000, stacked = 
     g.textBaseline = "middle";
     for (let i = 0; i <= 4; i++) {
       const y = padT + (h * i) / 4;
-      g.strokeStyle = "rgba(242,239,247,0.06)";
+      g.strokeStyle = "rgba(255,255,255,0.06)";
       g.lineWidth = 1;
       g.beginPath();
       g.moveTo(padL, Math.round(y) + 0.5);
       g.lineTo(padL + w, Math.round(y) + 0.5);
       g.stroke();
-      g.fillStyle = "#6c687d";
+      g.fillStyle = "#6f6c66";
       g.textAlign = "left";
       g.fillText(`${mb(top * (1 - i / 4), 0)} MB`, padL + w + 10, y);
     }
     for (let i = 0; i <= 4; i++) {
       const t = (windowMs * (4 - i)) / 4;
-      g.fillStyle = "#6c687d";
+      g.fillStyle = "#6f6c66";
       g.textAlign = i === 0 ? "left" : i === 4 ? "right" : "center";
       const text = t === 0 ? "now" : t >= 120_000 ? `-${Math.round(t / 60_000)} min` : `-${Math.round(t / 1000)} s`;
       g.fillText(text, padL + (w * i) / 4, height - 9);
@@ -125,7 +125,7 @@ export function AreaChart({ series, height = 220, windowMs = 120_000, stacked = 
       g.stroke();
     }
     if (hover != null && hover >= padL && hover <= padL + w) {
-      g.strokeStyle = "rgba(242,239,247,0.25)";
+      g.strokeStyle = "rgba(255,243,226,0.3)";
       g.setLineDash([3, 4]);
       g.beginPath();
       g.moveTo(hover + 0.5, padT);

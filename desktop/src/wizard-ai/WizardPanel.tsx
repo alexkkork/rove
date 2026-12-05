@@ -1,5 +1,6 @@
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { DotMatrix, MatrixPill } from "../components/DotMatrix";
 import { Icon } from "../components/Icon";
 import { WizardSprite, parseRich, type Pose } from "../tour/Wizard";
 import { MODES, useWizard, type Item } from "./agent";
@@ -51,7 +52,7 @@ function ToolCard({ item }: { item: Extract<Item, { kind: "tool" }> }) {
   return (
     <motion.div layout className={`wz-tool ${item.status} risk-${item.risk}`} initial={{ opacity: 0, y: 6, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }} transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}>
       <button className="wz-tool-head" onClick={() => setOpen(!open)} aria-expanded={open}>
-        <span className="wz-tool-icon">{item.status === "running" ? <span className="wz-spin" /> : <Icon name={icon} size={13} />}</span>
+        <span className="wz-tool-icon">{item.status === "running" ? <DotMatrix pattern="searching" size={14} /> : <Icon name={icon} size={13} />}</span>
         <span className="wz-tool-label">{item.label}</span>
         <span className="wz-tool-state">{item.status === "approval" ? "needs your OK" : item.status === "denied" ? "skipped" : item.status === "failed" ? "failed" : item.status === "running" ? "working" : item.status === "done" ? "done" : ""}</span>
         <Icon name={open ? "chevronDown" : "chevronRight"} size={12} />
@@ -204,7 +205,7 @@ export function WizardPanel() {
                   ),
                 )}
                 {busy && !items.some((i) => i.kind === "tool" && (i.status === "approval" || i.status === "running")) && (
-                  <div className="wz-thinking"><i /><i /><i /><span>casting…</span></div>
+                  <div className="wz-thinking"><MatrixPill pattern="thinking" label="Casting" /></div>
                 )}
               </div>
 

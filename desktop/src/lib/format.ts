@@ -47,7 +47,7 @@ export function shortJob(job: string | null | undefined): string {
 }
 
 // Stable per-client colours for console tags and chart lines.
-const TAG_COLORS = ["#bca0ff", "#85d5cb", "#e8c391", "#f394a8", "#a3d7b0", "#9ec5ff", "#d7b4f3", "#f0a77c"];
+const TAG_COLORS = ["#ff9d2e", "#85d5cb", "#e8c391", "#f394a8", "#a3d7b0", "#9ec5ff", "#d7b4f3", "#bca0ff"];
 export function tagColor(id: number): string {
   return TAG_COLORS[(id - 1) % TAG_COLORS.length];
 }
@@ -66,5 +66,5 @@ export function tint(seed: string | number): string {
   let h = 0;
   const s = String(seed);
   for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
-  return `hsl(${255 + (h % 70) - 35} 60% 76%)`;
+  return `hsl(${32 + (h % 44) - 22} 85% 66%)`;
 }
