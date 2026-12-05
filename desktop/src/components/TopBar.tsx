@@ -13,6 +13,7 @@ import { WizardSprite } from "../tour/Wizard";
 
 export const NAV: { page: Page; label: string; key: string }[] = [
   { page: "home", label: "home", key: "1" },
+  { page: "ai", label: "rove ai", key: "0" },
   { page: "accounts", label: "accounts", key: "2" },
   { page: "play", label: "play", key: "3" },
   { page: "servers", label: "servers", key: "4" },

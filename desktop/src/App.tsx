@@ -14,6 +14,7 @@ import { Files } from "./pages/Files";
 import { Home } from "./pages/Home";
 import { Monitor } from "./pages/Monitor";
 import { Play } from "./pages/Play";
+import { RoveAI } from "./pages/RoveAI";
 import { Servers } from "./pages/Servers";
 import { Settings } from "./pages/Settings";
 import { UiPreview } from "./pages/UiPreview";
@@ -22,7 +23,7 @@ import { registerAccounts } from "./wizard-ai/agent";
 import { WizardPanel } from "./wizard-ai/WizardPanel";
 import { modKey } from "./lib/platform";
 
-const PAGES = { home: Home, accounts: Accounts, play: Play, servers: Servers, execute: Execute, files: Files, monitor: Monitor, uipreview: UiPreview, settings: Settings };
+const PAGES = { ai: RoveAI, home: Home, accounts: Accounts, play: Play, servers: Servers, execute: Execute, files: Files, monitor: Monitor, uipreview: UiPreview, settings: Settings };
 
 export function App() {
   const page = useStore((s) => s.page);

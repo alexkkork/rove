@@ -591,3 +591,68 @@ button.px-friend:hover:not(:disabled) { background: var(--bg-3); }
 .dg-fine a { color: var(--muted); }
 .dg-drop { display: flex; align-items: center; justify-content: center; gap: 8px; height: 44px; border-radius: 10px; border: 1px solid var(--line-2); background: var(--bg-2); color: var(--muted); font-size: 13px; transition: color .18s, border-color .18s; }
 .dg-drop:hover { color: var(--text); border-color: var(--line-strong); }
+
+/* ---------- join dots: what a client is doing while it joins ---------- */
+.jp { --jp-hot: #f1e8ff; --jp-dim: #9d8fc4; --jp-glow: #a874ff; display: inline-flex; align-items: center; gap: 12px; position: relative; border-radius: 999px; background: #07040f; padding: 6px 16px 6px 10px; box-shadow: inset 0 1px 0 rgba(255,255,255,.06), inset 0 0 0 1px rgba(168,116,255,.16), 0 14px 30px -16px rgba(40,10,90,.7); color: var(--jp-dim); }
+.jp-md { gap: 14px; padding: 8px 20px 8px 12px; }
+.jp-lg { gap: 22px; height: 104px; padding: 0 42px 0 30px; box-shadow: inset 0 1px 0 rgba(255,255,255,.06), inset 0 0 0 1px rgba(168,116,255,.2), 0 26px 50px -20px rgba(30,6,70,.85), 0 2px 6px rgba(0,0,0,.4); }
+.jp-label { position: relative; display: inline-grid; white-space: nowrap; font: 500 13px/18px var(--sans, system-ui); letter-spacing: -.005em; }
+.jp-md .jp-label { font-size: 18px; line-height: 24px; }
+.jp-lg .jp-label { font-size: 40px; line-height: 48px; letter-spacing: -.012em; }
+.jp-word { grid-area: 1 / 1; position: relative; display: inline-block; }
+.jp-txt { position: relative; display: block; color: transparent; background: linear-gradient(100deg, var(--jp-dim) 0 36%, var(--jp-hot) 50%, var(--jp-dim) 64% 100%) 100% 0 / 300% 100%; -webkit-background-clip: text; background-clip: text; animation: jp-sweep 2.2s linear infinite; }
+.jp-glow { position: absolute; inset: -14px; padding: 14px; color: var(--jp-glow); filter: blur(9px); opacity: .85; pointer-events: none; -webkit-mask: linear-gradient(100deg, transparent 0 38%, #000 50%, transparent 62% 100%) 100% 0 / 300% 100%; mask: linear-gradient(100deg, transparent 0 38%, #000 50%, transparent 62% 100%) 100% 0 / 300% 100%; animation: jp-sweep-mask 2.2s linear infinite; }
+@keyframes jp-sweep { to { background-position: 0 0; } }
+@keyframes jp-sweep-mask { to { -webkit-mask-position: 0 0; mask-position: 0 0; } }
+.jp-word.still .jp-txt { animation: none; background: none; color: var(--jp-dim); }
+.jp-word.still .jp-glow { animation: none; -webkit-mask: none; mask: none; opacity: 0; }
+.jp-word.ok .jp-txt { color: #f3ecff; }
+.jp-word.ok .jp-glow { color: #c39bff; opacity: .45; }
+.jp-word.bad .jp-txt { color: #ffd9df; }
+.jp-word.bad .jp-glow { color: #ff5470; opacity: .45; }
+.jp-pct { font-size: 11px; color: #b9a6ee; font-variant-numeric: tabular-nums; margin-left: -2px; }
+.jp-joined::after { content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none; animation: jp-ring .9s ease-out; }
+.jp-error { animation: jp-shake .42s; }
+@keyframes jp-ring { 0% { box-shadow: 0 0 0 0 rgba(168,116,255,.55); } 100% { box-shadow: 0 0 0 26px rgba(168,116,255,0); } }
+@keyframes jp-shake { 20% { transform: translateX(-7px); } 40% { transform: translateX(6px); } 60% { transform: translateX(-4px); } 80% { transform: translateX(2px); } }
+.client-join { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; padding: 6px 0 2px; }
+.client-join-sub { font-size: 11.5px; color: var(--muted); }
+.client-metrics[hidden] { display: none !important; }
+
+/* ---------- rove ai ---------- */
+.rai { position: relative; min-height: calc(100dvh - 140px); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 26px; padding: 28px 16px 40px; }
+.rai::before { content: ""; position: absolute; inset: -40px 0 0; pointer-events: none; z-index: -1; background: radial-gradient(circle at 1px 1px, rgba(168,116,255,.16) 1px, transparent 1.6px) 0 0 / 16px 16px; -webkit-mask: radial-gradient(ellipse at center, #000 20%, transparent 72%); mask: radial-gradient(ellipse at center, #000 20%, transparent 72%); }
+.rai-brand { display: flex; align-items: center; gap: 8px; font: 600 14px var(--sans, system-ui); letter-spacing: -.01em; color: var(--muted); }
+.rai-brand span { font: 500 10px var(--mono); letter-spacing: .12em; text-transform: uppercase; color: #b48cff; padding: 3px 6px 2px; border-radius: 5px; box-shadow: inset 0 0 0 1px rgba(168,116,255,.45); }
+.rai-trace { list-style: none; margin: 0; padding: 0; width: 100%; max-width: 480px; min-height: 212px; display: flex; flex-direction: column; gap: 2px; font: 12.5px/1 var(--mono); }
+.rai-trace li { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; align-items: center; gap: 10px; height: 30px; padding: 0 10px; border-radius: 9px; }
+.rai-trace .dot { justify-self: center; width: 6px; height: 6px; border-radius: 2px; background: #a874ff; box-shadow: 0 0 8px #a874ff; animation: rai-blink .9s ease-in-out infinite; }
+@keyframes rai-blink { 50% { opacity: .35; } }
+.rai-trace .call { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rai-trace .res { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; display: flex; align-items: center; gap: 6px; }
+.rai-trace .done .dot { background: color-mix(in srgb, var(--muted) 60%, transparent); box-shadow: none; animation: none; }
+.rai-trace .done .call { color: var(--muted); }
+.rai-trace .fail .dot { background: #ff5470; box-shadow: 0 0 8px #ff5470; animation: none; }
+.rai-trace .fail .res, .rai-trace .fail .call { color: #ff8da0; }
+.rai-trace .hint { color: var(--muted); }
+.rai-trace .hint .dot { visibility: hidden; }
+.rai-trace .final { height: 46px; margin-top: 6px; padding-right: 6px; background: #07040f; box-shadow: inset 0 0 0 1px rgba(168,116,255,.3); }
+.rai-trace .final .dot { background: #c39bff; box-shadow: 0 0 9px #c39bff; animation: none; }
+.rai-trace .final .call { color: #f3ecff; font: 500 14px var(--sans, system-ui); }
+.rai-trace .final .res { color: #b9a6ee; }
+.rai-act { font: 500 12px var(--sans, system-ui); color: #f3ecff; cursor: pointer; background: #1c1430; border: 0; border-radius: 7px; padding: 7px 11px; }
+.rai-act:hover { background: #2a1f48; }
+.rai-composer { width: 100%; max-width: 480px; height: 54px; display: flex; align-items: center; gap: 8px; padding: 0 9px 0 22px; border-radius: 999px; background: #07040f; box-shadow: inset 0 0 0 1px rgba(255,255,255,.08), 0 16px 32px -16px rgba(20,4,50,.75); transition: box-shadow .2s; }
+.rai-composer:focus-within { box-shadow: inset 0 0 0 1px rgba(168,116,255,.6), 0 0 0 4px rgba(168,116,255,.12), 0 16px 32px -16px rgba(20,4,50,.75); }
+.rai-composer input { flex: 1; min-width: 0; background: none; border: 0; outline: 0; color: #f1e8ff; font: 16px var(--sans, system-ui); caret-color: #b48cff; }
+.rai-composer input::placeholder { color: #776a99; }
+.rai-go { flex: none; width: 36px; height: 36px; border: 0; border-radius: 50%; cursor: pointer; display: grid; place-items: center; background: #1c1430; color: #8f80b8; transition: background .2s, color .2s, transform .15s; }
+.rai-go:active { transform: scale(.92); }
+.rai-composer.has-text .rai-go, .rai-composer.busy .rai-go { background: #a874ff; color: #12041f; }
+.rai-chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: -10px; max-width: 520px; }
+.rai-chips button { font: 12px var(--mono); color: var(--muted); cursor: pointer; background: none; border: 0; border-radius: 999px; padding: 7px 12px; box-shadow: inset 0 0 0 1px var(--line-strong); transition: color .2s, box-shadow .2s; }
+.rai-chips button:hover { color: var(--text); box-shadow: inset 0 0 0 1px rgba(168,116,255,.55); }
+.rai-note { margin: -8px 0 0; font: 12px var(--sans, system-ui); color: var(--muted); text-align: center; }
+.rai-link { background: none; border: 0; color: #b48cff; cursor: pointer; font: inherit; display: inline-flex; align-items: center; gap: 4px; }
+@media (max-width: 520px) { .jp-lg { transform: scale(.74); margin: -12px 0; } .jp-error { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .jp-txt, .jp-glow, .rai-trace .dot, .jp-joined::after, .jp-error { animation: none; } .jp-txt { background: none; color: #e6dcff; } .jp-glow { -webkit-mask: none; mask: none; opacity: .3; } }
