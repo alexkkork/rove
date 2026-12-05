@@ -1,4 +1,5 @@
-// Rove AI's past chats, kept in this device's localStorage per Roblox user:
+// Rove AI's past chats, kept in this device's localStorage per person (their
+// Discord sign-in; see memory.ts currentUserId):
 // a small index (title, times) and one entry per chat with what the page
 // shows (items) and what Claude saw (messages), so a chat can be reopened and
 // continued. The newest MAX_CHATS are kept; long tool results are shortened
@@ -142,5 +143,26 @@ export function deleteChat(uid: Uid | null, id: string) {
     localStorage.removeItem(bodyKey(uid, id));
     writeIndex(uid, listChats(uid).filter((c) => c.id !== id));
   } catch { /* storage unavailable */ }
+  bump();
+}
+
+/** Moves the chats kept under one id (an old Roblox account) to another (the Discord sign-in);
+ *  the newest MAX_CHATS of both are kept. */
+export function adoptChats(from: Uid, to: Uid) {
+  const theirs = listChats(from);
+  if (!theirs.length) return;
+  const mine = listChats(to);
+  const have = new Set(mine.map((c) => c.id));
+  const list = [...mine];
+  for (const c of theirs) {
+    if (have.has(c.id)) continue;
+    const body = localStorage.getItem(bodyKey(from, c.id));
+    if (!body) continue;
+    localStorage.setItem(bodyKey(to, c.id), body);
+    list.push(c);
+  }
+  writeIndex(to, prune(to, list, MAX_CHATS, ""));
+  for (const c of theirs) localStorage.removeItem(bodyKey(from, c.id));
+  localStorage.removeItem(indexKey(from));
   bump();
 }

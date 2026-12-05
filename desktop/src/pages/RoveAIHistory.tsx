@@ -14,6 +14,7 @@ import { ago } from "../lib/format";
 import { useStore } from "../lib/store";
 import { useWizard } from "../wizard-ai/agent";
 import { listChats, MAX_CHATS, useHistory } from "../wizard-ai/history";
+import { useDiscord } from "../lib/discord";
 import { currentUserId, MAX_FACT_CHARS, MAX_FACTS, useMemory } from "../wizard-ai/memory";
 
 type Tab = "chats" | "memory";
@@ -41,7 +42,8 @@ export function RoveAIHistory() {
 function Drawer({ tab, setTab, onClose }: { tab: Tab; setTab: (t: Tab) => void; onClose: () => void }) {
   const panel = useRef<HTMLDivElement>(null);
   const accounts = useStore((s) => s.accounts);
-  const uid = useMemo(() => currentUserId(), [accounts]); // eslint-disable-line react-hooks/exhaustive-deps
+  const discordId = useDiscord((d) => d.user?.id ?? "");
+  const uid = useMemo(() => currentUserId(), [accounts, discordId]); // eslint-disable-line react-hooks/exhaustive-deps
   const version = useHistory((s) => s.version);
   const chats = useMemo(() => listChats(uid), [uid, version]);
   const facts = useMemory((s) => s.facts);

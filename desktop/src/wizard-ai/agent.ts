@@ -115,7 +115,7 @@ export const useWizard = create<State>((set, get) => {
 
   async function step(signal: AbortSignal): Promise<{ content: Block[]; stop_reason: string; stop_details?: any } | { error: string }> {
     const userId = currentUserId();
-    if (!userId) return { error: "Sign in with Discord, or add a Roblox account on the Accounts page, to use Rove AI." };
+    if (!userId) return { error: "Sign in with Discord to use Rove AI." };
     // Remembered notes travel only here, as their own field; rove.wtf shows them to Claude as the user's notes.
     const memory = memoryForRequest();
     let r: Response;

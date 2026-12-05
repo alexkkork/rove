@@ -845,3 +845,4 @@ button.px-friend:hover:not(:disabled) { background: var(--bg-3); }
 
 .ai-signin { display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; }
 
+.ai-signin-note { flex-basis: 100%; text-align: center; color: var(--muted); font-size: 12.5px; }

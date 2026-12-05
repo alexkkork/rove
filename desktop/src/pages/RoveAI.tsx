@@ -59,7 +59,9 @@ export function RoveAI() {
   useNow(250);
   const now = Date.now();
   const discord = useDiscord();
-  const noAccount = !accounts.length && !discord.user;
+  // Rove AI is yours through Discord (chats and notes follow you on every Roblox account);
+  // only a Rove without Discord sign-in falls back to a Roblox account.
+  const noAccount = discord.enabled ? !discord.user : !accounts.length && !discord.user;
   // replies already in the conversation when the page opens show at once
   useState(() => { for (const it of useWizard.getState().items) if (it.kind === "text") streamed.add(it.id); return 0; });
 
@@ -149,8 +151,14 @@ export function RoveAI() {
               </div>
               {noAccount && (
                 <div className="ai-signin">
-                  {discord.enabled && <button type="button" className="ai-btn primary" onClick={() => void discord.signIn()}><Icon name="discord" size={14} /> Sign in with Discord</button>}
-                  <button type="button" className="ai-btn" onClick={() => go("accounts")}><Icon name="users" size={14} /> or add a Roblox account</button>
+                  {discord.enabled ? (
+                    <>
+                      <button type="button" className="ai-btn primary" onClick={() => void discord.signIn()}><Icon name="discord" size={14} /> Sign in with Discord</button>
+                      <small className="ai-signin-note">Rove AI goes with your Discord: the same chats and notes whichever Roblox account you play on.</small>
+                    </>
+                  ) : (
+                    <button type="button" className="ai-btn" onClick={() => go("accounts")}><Icon name="users" size={14} /> Add a Roblox account</button>
+                  )}
                 </div>
               )}
               {w.enabled === false && <p className="ai-warn">Rove AI is resting right now. Try again later.</p>}

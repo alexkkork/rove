@@ -1,13 +1,16 @@
 // Rove AI's memory: short notes about the user that it keeps across chats
 // (their main account, favourite games, settings they like, anything they
 // asked it to remember). They are stored in this device's localStorage, one
-// list per Roblox user id, and go nowhere except inside Rove AI's own
+// list per person: their Discord sign-in (so chats and notes follow them
+// whichever Roblox account they use), or a Roblox user id only where
+// Discord sign-in isn't set up. They go nowhere except inside Rove AI's own
 // requests to rove.wtf, as a separate `memory` field the server shows Claude
 // as user-written notes.
 import { create } from "zustand";
 import { useDiscord } from "../lib/discord";
 import { looksLikeCookie } from "../lib/report";
 import { useStore } from "../lib/store";
+import { adoptChats } from "./history";
 
 export const MAX_FACTS = 40;
 export const MAX_FACT_CHARS = 200;
@@ -16,16 +19,52 @@ export type Fact = { id: string; text: string; at: number };
 const ID = /^m\d{1,6}$/;
 const key = (uid: Uid) => `rove:ai-memory:${uid}`;
 
-/** Who Rove AI works for: a Roblox user id, or "d" plus a Discord id. */
+/** Who Rove AI works for: "d" plus a Discord id, or (only without Discord sign-in) a Roblox user id. */
 export type Uid = number | string;
 
-/** The first signed-in Roblox account (the one rove.wtf knows), else the Discord sign-in. */
+/** Rove AI belongs to the Discord sign-in, never to a Roblox account's cookie: the same chats
+ *  and notes whichever Roblox accounts are in Rove. Only where this server has no Discord
+ *  sign-in at all does it fall back to the first Roblox account. */
 export function currentUserId(): Uid | null {
+  const discord = useDiscord.getState();
+  if (discord.user?.id) {
+    const uid = `d${discord.user.id}`;
+    adoptRobloxHistory(uid);
+    return uid;
+  }
+  if (discord.enabled) return null;
   const s = useStore.getState();
-  const roblox = s.accounts.find((a) => a.status !== "expired")?.user_id ?? s.accounts[0]?.user_id ?? null;
-  if (roblox) return roblox;
-  const discord = useDiscord.getState().user?.id;
-  return discord ? `d${discord}` : null;
+  return s.accounts.find((a) => a.status !== "expired")?.user_id ?? s.accounts[0]?.user_id ?? null;
+}
+
+/** Chats and notes this device kept under a Roblox account before Rove AI moved to Discord
+ *  are moved over once, so nothing is lost. */
+function adoptRobloxHistory(uid: string) {
+  try {
+    const done = `rove:ai-adopted:${uid}`;
+    if (localStorage.getItem(done)) return;
+    const ids = new Set<string>();
+    for (let i = 0; i < localStorage.length; i++) {
+      const m = /^rove:ai-(?:chats|memory):(\d+)$/.exec(localStorage.key(i) ?? "");
+      if (m) ids.add(m[1]);
+    }
+    for (const rid of ids) {
+      adoptChats(rid, uid);
+      const mine = load(uid);
+      const theirs = load(Number(rid));
+      const seen = new Set(mine.map((f) => f.text.toLowerCase()));
+      let next = 1 + Math.max(0, ...mine.map((f) => Number(f.id.slice(1))));
+      for (const f of theirs) {
+        if (mine.length >= MAX_FACTS || seen.has(f.text.toLowerCase())) continue;
+        mine.push({ id: `m${next++}`, text: f.text, at: f.at });
+        seen.add(f.text.toLowerCase());
+      }
+      if (mine.length) save(uid, mine);
+    }
+    localStorage.setItem(done, String(Date.now()));
+  } catch {
+    // storage full or unavailable: try again next time
+  }
 }
 
 /** One line of plain text, at most MAX_FACT_CHARS characters. */
@@ -99,7 +138,7 @@ export const useMemory = create<MemoryState>((set, get) => {
     },
     add: (raw) => {
       const { uid } = current();
-      if (uid == null) throw new Error("Memory needs a Roblox account in Rove or a Discord sign-in.");
+      if (uid == null) throw new Error("Memory needs you signed in with Discord.");
       const facts = load(uid);
       const text = cleanFact(raw);
       if (Array.from(text).length < 3) throw new Error("That note is empty.");
