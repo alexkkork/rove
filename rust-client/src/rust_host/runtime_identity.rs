@@ -11,6 +11,12 @@ pub(super) fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
     super::closures::set_cname(lua, &identify, "identifyexecutor")?;
     globals.set("identifyexecutor", identify.clone())?;
     globals.set("getexecutorname", identify)?;
+    // The hardware identifier executors expose; the same value request()
+    // sends in its Rove-Fingerprint header (a SHA-256 digest, nothing raw).
+    let hwid = lua.create_function(|_, ()| Ok(crate::executor_identity::fingerprint()))?;
+    super::closures::mark_executor_closure(lua, &hwid)?;
+    super::closures::set_cname(lua, &hwid, "gethwid")?;
+    globals.set("gethwid", hwid)?;
     let world = Rc::downgrade(world);
     let gethui = lua.create_function(move |lua, ()| {
         let world = world
@@ -112,6 +118,18 @@ mod tests {
             .eval()
             .unwrap();
         assert!(ok);
+    }
+
+    #[test]
+    fn gethwid_is_the_fingerprint_request_sends() {
+        let (lua, _world) = setup();
+        let (hwid, native): (String, bool) = lua
+            .load("return gethwid(), iscclosure(gethwid) and isexecutorclosure(gethwid)")
+            .eval()
+            .unwrap();
+        assert_eq!(hwid, crate::executor_identity::fingerprint());
+        assert!(native);
+        assert!(!hwid.is_empty());
     }
 
     #[test]

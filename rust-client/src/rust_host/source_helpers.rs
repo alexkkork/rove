@@ -3428,7 +3428,24 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
     let metatable = lua.create_table()?;
     metatable.set("__index", globals.clone())?;
     metatable.set("__newindex", globals.clone())?;
-    let next: Function = globals.get("next")?;
+    // Iterating the executor environment skips Rove's own helpers
+    // (__rove_*, __game_http_*): no real executor's getgenv() lists them, and a
+    // script that walks getgenv() would see names no executor has.
+    let next: Function = lua
+        .load(
+            r#"
+            local next, type, sub = next, type, string.sub
+            return function(t, k)
+                local v
+                repeat
+                    k, v = next(t, k)
+                until k == nil or type(k) ~= "string" or (sub(k, 1, 7) ~= "__rove_" and sub(k, 1, 12) ~= "__game_http_")
+                return k, v
+            end
+            "#,
+        )
+        .set_name("=[C]")
+        .eval()?;
     let iter_globals = globals.clone();
     metatable.set(
         "__iter",

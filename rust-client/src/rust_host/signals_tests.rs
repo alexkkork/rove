@@ -742,11 +742,10 @@ fn signal_and_replication_globals_are_executor_closures_and_excluded_from_getren
             assert(isourclosure(fn), name .. " failed isourclosure")
         end
 
-        -- Inner C closures wrapped by normalize_executor_lua_errors must also be marked.
-        local fire_inner = debug.getupvalue(firesignal, 1)
-        local conn_inner = debug.getupvalue(getconnections, 1)
-        assert(type(fire_inner) == "function" and iscclosure(fire_inner) and isexecutorclosure(fire_inner))
-        assert(type(conn_inner) == "function" and iscclosure(conn_inner) and isexecutorclosure(conn_inner))
+        -- All four are native, as on a real executor (firesignal and
+        -- getconnections are installed as named C closures).
+        assert(iscclosure(firesignal) and iscclosure(getconnections))
+        assert(debug.info(firesignal, "s") == "[C]" and debug.info(getconnections, "s") == "[C]")
         assert(iscclosure(replicatesignal) and iscclosure(cansignalreplicate))
 
         -- RBXScriptSignal methods remain ordinary engine closures.
@@ -765,7 +764,6 @@ fn signal_and_replication_globals_are_executor_closures_and_excluded_from_getren
         for _, fn in ipairs(non_exec_fns) do
             assert(fn ~= firesignal and fn ~= getconnections)
             assert(fn ~= replicatesignal and fn ~= cansignalreplicate)
-            assert(fn ~= fire_inner and fn ~= conn_inner)
         end
 
         -- cansignalreplicate behavior across live/inherited/missing/corrupt/local/destroyed/non-signal inputs.

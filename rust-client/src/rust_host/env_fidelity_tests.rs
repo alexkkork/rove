@@ -407,3 +407,36 @@ fn enum_types_have_no_name_member() {
         assert(not ok and msg == 'Name is not a valid member of "Enum.KeyCode"', tostring(msg))
     "#);
 }
+
+#[test]
+fn executor_web_and_signal_functions_are_native_like_a_real_executor() {
+    // On a real executor request, http_request, HttpGet, getconnections ...
+    // are C functions. Rove wrote them in Luau, so iscclosure said false and
+    // debug.info named "local-host-io": what a hooked or replaced request
+    // looks like. sUNC only sends its results with request() when request
+    // looks genuine.
+    let (lua, _ctx, sched) = setup();
+    run(&lua, &sched, r#"
+        local names = {"request", "http_request", "HttpGet", "httpget", "HttpPost", "httppost",
+            "getconnections", "firesignal", "fireproximityprompt", "decompile", "saveinstance",
+            "rconsoleinput", "consoleinput"}
+        for _, name in names do
+            local f = getgenv()[name]
+            assert(type(f) == "function", name)
+            assert(iscclosure(f) and not islclosure(f), name .. " is not native")
+            assert(debug.info(f, "s") == "[C]", name .. " " .. debug.info(f, "s"))
+            assert(isexecutorclosure(f), name .. " is not an executor closure")
+        end
+        assert(request == http_request and request == http.request, "one request function")
+        assert(HttpGet == httpget and HttpGet == http.HttpGet and HttpPost == httppost)
+        assert(debug.info(request, "n") == "request", debug.info(request, "n"))
+        assert(iscclosure(game.HttpGet) and debug.info(game.HttpGet, "s") == "[C]")
+        local ok, err = pcall(request, "not a table")
+        assert(not ok and tostring(err):find("request options required", 1, true), tostring(err))
+        for k in getgenv() do
+            assert(type(k) ~= "string" or not (k:sub(1, 7) == "__rove_" or k:sub(1, 12) == "__game_http_"), "internal helper listed: " .. tostring(k))
+        end
+        local ok2, err2 = pcall(function() return game:HttpGet(5) end)
+        assert(not ok2 and tostring(err2):find("HttpGet URL must be text", 1, true), tostring(err2))
+    "#);
+}
