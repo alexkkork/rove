@@ -19,6 +19,7 @@ pub mod connection_probe;
 mod decompiler;
 pub mod executor_identity;
 pub mod session_control;
+pub mod net_inspector;
 pub mod engine_attributes;
 // Only the legacy C++ host installs callback tables. The Rust host calls the
 // shared engine operations directly and must not link those old entry points.

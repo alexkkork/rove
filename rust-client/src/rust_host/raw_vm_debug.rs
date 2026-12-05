@@ -1188,6 +1188,15 @@ fn thread_script(lua: &Lua, thread: Thread) -> mlua::Result<Value> {
     }
 }
 
+/// The instance id of the running thread's `script` (getcallingscript), for
+/// the network inspector's remote spy; None when the thread has no script
+/// instance (Rove's own executor).
+pub(crate) fn calling_script_id(lua: &Lua) -> Option<String> {
+    let thread = current_thread(lua).ok()?;
+    let script = thread_script(lua, thread).ok()?;
+    crate::rust_host::world::instance_id(&script)
+}
+
 fn all_threads(lua: &Lua) -> mlua::Result<Table> {
     unsafe {
         lua.exec_raw((), |state| {

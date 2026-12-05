@@ -104,6 +104,10 @@ struct EncodedRpcPacket {
     channel: u8,
     kind: RpcOutboundKind,
     payload: Vec<u8>,
+    /// What the network inspector and the hold queue count it as.
+    category: crate::net_inspector::Category,
+    /// The inspector's summary, made only while its log is on.
+    summary: Option<String>,
 }
 
 enum Effect {
@@ -153,6 +157,107 @@ enum Effect {
         tick: u64,
     },
     Failed(&'static str),
+}
+
+/// An outgoing message the packet controls hold back (`net_inspector`),
+/// complete with the sequence number it was given, so releasing it sends the
+/// same bytes it would have sent then.
+#[derive(Debug, PartialEq, Eq)]
+enum HeldOut {
+    Reliable { application: u8, channel: u32, payload: Vec<u8> },
+    Datagram { wire: u32, sequence: u64, payload: Vec<u8> },
+    /// Owned-part ISR, registered for delivery receipts when it is sent.
+    Tracked { wire: u32, sequence: u64, payload: Vec<u8>, step: u32 },
+    /// An unreliable remote event, sent through the ping writer's channel.
+    Unreliable { payload: Vec<u8> },
+}
+
+impl HeldOut {
+    fn size(&self) -> usize {
+        match self {
+            Self::Reliable { payload, .. }
+            | Self::Datagram { payload, .. }
+            | Self::Tracked { payload, .. }
+            | Self::Unreliable { payload } => payload.len(),
+        }
+    }
+    fn reliable(&self) -> bool {
+        matches!(self, Self::Reliable { .. })
+    }
+}
+
+async fn send_held(
+    item: HeldOut,
+    sender: &ReliableSender,
+    connection: &Connection,
+    delivery: &rove_client_core::transport::delivery::DatagramDelivery,
+    ping_writer: &mut PingWriter,
+) -> Result<(), &'static str> {
+    match item {
+        HeldOut::Reliable { application, channel, payload } => sender
+            .send(application, channel, &payload)
+            .await
+            .map_err(|_| "held-message-send-failed"),
+        HeldOut::Datagram { wire, sequence, payload } => {
+            send_unreliable(connection, wire, sequence, &payload).map_err(|_| "held-datagram-send-failed")
+        }
+        HeldOut::Tracked { wire, sequence, payload, step } => {
+            rove_client_core::transport::delivery::send_tracked(connection, delivery, wire, sequence, &payload, step)
+        }
+        HeldOut::Unreliable { payload } => ping_writer.send_unreliable(sender, connection, &payload).await,
+    }
+}
+
+/// What the send loop does with one controllable outgoing message: drop it
+/// (frozen or blocked; before it gets a sequence number), queue it behind
+/// a hold, or send it now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Plan {
+    Block,
+    Hold,
+    Send,
+}
+
+fn outbound_plan(
+    category: crate::net_inspector::Category,
+    queue: &crate::net_inspector::HoldQueue<HeldOut>,
+) -> Plan {
+    if crate::net_inspector::blocks(category) {
+        Plan::Block
+    } else if crate::net_inspector::must_hold(category, queue) {
+        Plan::Hold
+    } else {
+        Plan::Send
+    }
+}
+
+/// Queue a held message; anything the queue's limits push out goes back to
+/// the caller to send now (see `HoldQueue::push`).
+fn hold_message(queue: &mut crate::net_inspector::HoldQueue<HeldOut>, item: HeldOut) -> Vec<HeldOut> {
+    let size = item.size();
+    let reliable = item.reliable();
+    let (release, dropped) = queue.push(Instant::now(), size, reliable, item);
+    crate::net_inspector::note_held(1);
+    crate::net_inspector::note_dropped(dropped.len() as u64);
+    crate::net_inspector::set_hold_queue(queue.len(), queue.bytes());
+    release
+}
+
+/// Record one outgoing message in the network inspector.
+fn record_out(
+    payload: &[u8],
+    category: crate::net_inspector::Category,
+    action: Option<crate::net_inspector::Action>,
+    summary: impl FnOnce() -> String,
+) {
+    crate::net_inspector::packet(
+        crate::net_inspector::Dir::Out,
+        crate::net_inspector::payload_id(payload),
+        category,
+        payload.len(),
+        action,
+        || (summary(), Vec::new()),
+    );
 }
 
 #[derive(Debug)]
@@ -1010,6 +1115,8 @@ struct ReceivedWorld {
     control_frames_received: u64,
     handled_auxiliary_packets: BTreeMap<&'static str, u64>,
     unhandled_game_packets: BTreeMap<u8, u64>,
+    /// What the network inspector shows for the packet being handled.
+    net_note: Option<NetNote>,
 }
 impl ReceivedWorld {
     fn new(user_id: u64) -> Result<Self, &'static str> {
@@ -1121,6 +1228,7 @@ impl ReceivedWorld {
             control_frames_received: 0,
             handled_auxiliary_packets: BTreeMap::new(),
             unhandled_game_packets: BTreeMap::new(),
+            net_note: None,
         })
     }
     #[allow(dead_code)]
@@ -1269,6 +1377,17 @@ impl ReceivedWorld {
             }
             (_, 129 | 151 | 131 | 161) => self.ingest_received_payload(payload),
             (_, 133 | 231) => {
+                // Other players' and the server's part poses: skipped when
+                // ignored (nothing here is acknowledged or answered).
+                if crate::net_inspector::ignores(crate::net_inspector::Ignore::OtherPhysics) {
+                    crate::net_inspector::note_ignored(1);
+                    let mut note = NetNote::new(crate::net_inspector::Category::Physics, || {
+                        ("Physics/movement update (ignored)".into(), Vec::new())
+                    });
+                    note.action = Some(crate::net_inspector::Action::Ignored);
+                    self.net_note = Some(note);
+                    return Ok(vec![]);
+                }
                 self.observe_physics_packet(payload, remote_ts_ms);
                 Ok(vec![])
             }
@@ -1339,6 +1458,16 @@ impl ReceivedWorld {
         let Some(view) = self.core.world_view() else {
             return;
         };
+        self.net_note = Some(NetNote::new(crate::net_inspector::Category::Physics, || {
+            let resolve = |id: &str| view.contains(id).then(|| crate::net_inspector::instance_path(&view, id));
+            let items: Vec<String> = decoded.roots.iter().take(crate::net_inspector::MAX_ITEMS).map(|root| {
+                let id = format!("{}:{}", root.guid.0, root.guid.1);
+                let position = crate::net_inspector::format_value(&json!({"$vector3": root.position}), &resolve, false);
+                format!("{} at {position}", resolve(&id).unwrap_or_else(|| format!("<{id}>")))
+            }).collect();
+            let n = decoded.roots.len();
+            (format!("Physics/movement update ({n} part{})", if n == 1 { "" } else { "s" }), if n > 1 { items } else { Vec::new() })
+        }));
         let local_scope = self.core.scope();
         let parents_ref = (!self.rpc_class_parents.is_empty()).then_some(&self.rpc_class_parents);
         let (own_char, own_root) = self
@@ -1501,6 +1630,16 @@ impl ReceivedWorld {
         self.stage_timings.entry("vm_capacity").or_default().observe(stage);
         let stage = Instant::now();
         let previous = self.engine.as_ref().and_then(|_| self.core.world_view());
+        // The inspector names removed instances from the world before this packet.
+        let before = (crate::net_inspector::log_on() && payload.first() == Some(&131))
+            .then(|| previous.clone().or_else(|| self.core.world_view()))
+            .flatten();
+        if payload.first() == Some(&161) {
+            let step = payload.get(1..5).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            self.net_note = Some(NetNote::new(crate::net_inspector::Category::Physics, || {
+                (format!("Instance state (server physics) step {}", step.unwrap_or(0)), Vec::new())
+            }));
+        }
         let accepted = if payload.first() == Some(&161) {
             // The ISR packet's timestamp is the server step its poses are for.
             let label = payload.get(1..5).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
@@ -1601,6 +1740,20 @@ impl ReceivedWorld {
             .filter(|entry| entry.sequence == sequence)
             .ok_or("world-receipt-order-invalid")?;
         self.observe(&entry.value)?;
+        let mut note = inbound_note(&entry.value, &self.core, before.as_ref());
+        if payload.first() == Some(&161) {
+            // Instance state: the server's physics for the parts it simulates.
+            note.category = crate::net_inspector::Category::Physics;
+            if let Some((headline, items)) = note.text.as_mut() {
+                let step = payload.get(1..5).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                let parts = entry.value.world_delta.lifecycle_actions().map_or(0, |a| a.len());
+                if items.is_empty() && parts == 1 {
+                    items.push(headline.clone());
+                }
+                *headline = format!("Server physics state, step {step} ({parts} part{})", if parts == 1 { "" } else { "s" });
+            }
+        }
+        self.net_note = Some(note);
         self.simulation_clock.advance(local_clock_word)?;
         let schema = self.core.schema().ok_or("world-schema-unavailable")?;
         let view = self.core.world_view().ok_or("world-view-unavailable")?;
@@ -1687,6 +1840,27 @@ impl ReceivedWorld {
         self.remote_server_results_received += results.len() as u64;
         self.remote_server_errors_received +=
             results.iter().filter(|result| !result.ok).count() as u64;
+        if crate::net_inspector::spy_on() {
+            let resolve = |id: &str| view.contains(id).then(|| crate::net_inspector::instance_path(&view, id));
+            for result in &results {
+                let args = if result.ok {
+                    result.values.iter().flatten()
+                        .map(|v| crate::net_inspector::format_value(v, &resolve, true)).collect()
+                } else {
+                    vec![result.error.clone().unwrap_or_else(|| "RemoteFunction failed".into())]
+                };
+                crate::net_inspector::remote_call(crate::net_inspector::RemoteCall {
+                    dir: crate::net_inspector::Dir::In,
+                    kind: if result.ok { "Return" } else { "Error" },
+                    class: "RemoteFunction".into(),
+                    path: crate::net_inspector::instance_path(&view, &result.node),
+                    args,
+                    script: None,
+                    request_id: Some(result.request_id),
+                    blocked: false,
+                });
+            }
+        }
         if let Some(engine) = self.engine.as_mut() {
             engine
                 .queue_remote_server_results(
@@ -1914,6 +2088,7 @@ impl ReceivedWorld {
     }
 
     fn flush_rpc_outbound(&mut self) -> Result<(), &'static str> {
+        use crate::net_inspector::{self as net, Category, Dir, RemoteCall};
         if self.rpc.is_none() {
             return Ok(());
         }
@@ -1931,8 +2106,29 @@ impl ReceivedWorld {
         let schema = self.core.schema().ok_or("world-schema-unavailable")?;
         let view = self.core.world_view().ok_or("world-view-unavailable")?;
         let rpc = self.rpc.as_mut().ok_or("remote-session-missing")?;
+        // The network inspector: the spy and the log format text only while
+        // they are on; blocks are checked for every request (two atomic loads).
+        let spy = net::spy_on();
+        let log = net::log_on();
+        let path_of = |id: &str| net::instance_path(&view, id);
+        let resolve = |id: &str| view.contains(id).then(|| net::instance_path(&view, id));
+        let args_text = |values: &[Value]| -> Vec<String> {
+            values.iter().map(|v| net::format_value(v, &resolve, true)).collect()
+        };
+        let script_of = |event: &Value| match event.get("script") {
+            Some(Value::String(id)) => Some(if view.contains(id) { path_of(id) } else { "a script Rove made".to_owned() }),
+            Some(Value::Null) => Some("executor".to_owned()),
+            _ => None,
+        };
+        // Summaries of the requests this flush queues into the RPC session;
+        // they become the summary of the packets drained below.
+        let mut queued_notes: Vec<String> = Vec::new();
+        let mut queued_chat = 0usize;
+        let mut queued_requests = 0usize;
         if let Some(engine) = self.engine.as_mut() {
             for reply in engine.take_remote_client_replies() {
+                // Never blocked: the server keeps InvokeClient calls pending
+                // until they are answered.
                 rpc.queue_client_reply(scope, client_reply_from_value(&reply)?)
                     .map_err(|_| "remote-reply-rejected")?;
                 if reply["ok"] == true {
@@ -1940,6 +2136,18 @@ impl ReceivedWorld {
                 } else {
                     self.remote_client_callback_errors += 1;
                     self.last_client_callback_error = reply["error"].as_str().map(|s|s.chars().take(256).collect());
+                }
+                if spy {
+                    if let Some(node) = reply["node"].as_str() {
+                        let args = match reply["values"].as_array() {
+                            Some(values) if reply["ok"] == true => args_text(values),
+                            _ => vec![format!("error: {}", reply["error"].as_str().unwrap_or("?"))],
+                        };
+                        net::remote_call(RemoteCall {
+                            dir: Dir::Out, kind: "Reply", class: "RemoteFunction".into(), path: path_of(node), args,
+                            script: None, request_id: reply["request_id"].as_u64(), blocked: false,
+                        });
+                    }
                 }
             }
             let mut contacts = Vec::new();
@@ -1951,6 +2159,10 @@ impl ReceivedWorld {
                         .map_err(|_| "remote-class-metadata-invalid")?;
                 }
                 if let Some(touch) = event.get("touch") {
+                    if net::blocks(Category::Touches) {
+                        net::note_blocked(1);
+                        continue;
+                    }
                     // A touch the server wouldn't accept from this client is
                     // dropped (and counted), never a reason to end the session.
                     match touch_request(touch, &view, scope, local_owner, &self.rpc_class_parents) {
@@ -1965,6 +2177,13 @@ impl ReceivedWorld {
                     // whose Humanoid already left, or that this server's schema
                     // lacks, is dropped like the engine would.
                     let Some(node) = event.get("node").and_then(Value::as_str) else { continue };
+                    // Part of the character's movement: frozen or blocked
+                    // with it (before its version is taken, so the next one
+                    // sent still follows the last one the server saw).
+                    if net::blocks(Category::Movement) {
+                        net::note_blocked(1);
+                        continue;
+                    }
                     let version = self.client_property_versions.take(node, property);
                     let Ok(payload) = rove_client_core::client_properties::encode_change(
                         schema, &view, node, property, &event["value"], version,
@@ -1972,13 +2191,22 @@ impl ReceivedWorld {
                         continue;
                     };
                     self.client_properties_sent += 1;
+                    let summary = log.then(|| format!("Property {}.{property} ← {}", path_of(node),
+                        net::format_value(&event["value"], &resolve, false)));
                     self.ready_rpc_outbound.push(EncodedRpcPacket {
                         channel: 1,
                         kind: RpcOutboundKind::ServerEvent,
                         payload,
+                        category: Category::Movement,
+                        summary,
                     });
                 } else if event.get("event").is_some() {
                     let signal = reflected_signal_from_value(&event)?;
+                    let category = reflected_signal_category(&view, &signal.node, &signal.name);
+                    if net::blocks(category) {
+                        net::note_blocked(1);
+                        continue;
+                    }
                     let encoded =
                         encode_reflected_signal(schema, &view, &signal, &self.rpc_class_parents);
                     // Engine-raised updates (animation tracks) whose Instance left
@@ -1987,37 +2215,100 @@ impl ReceivedWorld {
                         Err(_) if event["best_effort"] == true => continue,
                         other => other.map_err(|_| "remote-signal-encode-failed")?,
                     };
+                    let summary = log.then(|| {
+                        let args = args_text(&signal.arguments).join(", ");
+                        format!("Event {}.{} fired: {{{args}}}", path_of(&signal.node), signal.name)
+                    });
                     self.ready_rpc_outbound.push(EncodedRpcPacket {
                         channel: 1,
                         kind: RpcOutboundKind::ServerEvent,
                         payload,
+                        category,
+                        summary,
                     });
                 } else {
+                    // FireServer on a RemoteEvent or UnreliableRemoteEvent.
+                    let node = event["node"].as_str().unwrap_or("");
+                    let needs_path = spy || log || net::remote_blocks_set();
+                    let path = if needs_path { path_of(node) } else { String::new() };
+                    let category = if is_chat_remote(&path) { Category::Chat } else { Category::Remotes };
+                    let blocked = net::blocks(category) || net::remote_blocked(&path);
+                    let arguments = event["arguments"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                    if spy {
+                        net::remote_call(RemoteCall {
+                            dir: Dir::Out, kind: "FireServer",
+                            class: view.class_name(node).unwrap_or("RemoteEvent").to_owned(),
+                            path: path.clone(), args: args_text(arguments), script: script_of(&event),
+                            request_id: None, blocked,
+                        });
+                    }
+                    if blocked {
+                        net::note_blocked(1);
+                        continue;
+                    }
                     rpc.queue_server_event(scope, server_event_from_value(&event, &view)?)
                         .map_err(|_| "remote-event-rejected")?;
+                    queued_requests += 1;
+                    queued_chat += usize::from(category == Category::Chat);
+                    if log {
+                        queued_notes.push(format!("RemoteEvent {path} fired: {{{}}}", args_text(arguments).join(", ")));
+                    }
                 }
             }
             if !contacts.is_empty() {
                 let payload =
                     contact_batch(&contacts).map_err(|_| "touch-request-encode-failed")?;
+                let summary = log.then(|| format!("Touch requests ({})", contacts.len()));
                 self.ready_rpc_outbound.push(EncodedRpcPacket {
                     channel: 7,
                     kind: RpcOutboundKind::TouchContact,
                     payload,
+                    category: Category::Touches,
+                    summary,
                 });
             }
             let active = engine
                 .active_remote_server_requests()
                 .map_err(|_| "remote-state-unavailable")?;
+            let mut refused = Vec::new();
             for call in engine
                 .take_remote_server_calls()
                 .map_err(|_| "remote-state-unavailable")?
             {
                 let request_id = call["request_id"].as_u64();
                 if request_id.is_some_and(|id| active.contains(&id)) {
+                    let node = call["node"].as_str().unwrap_or("");
+                    let needs_path = spy || log || net::remote_blocks_set();
+                    let path = if needs_path { path_of(node) } else { String::new() };
+                    let blocked = net::blocks(Category::Remotes) || net::remote_blocked(&path);
+                    let arguments = call["arguments"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                    if spy {
+                        net::remote_call(RemoteCall {
+                            dir: Dir::Out, kind: "InvokeServer", class: "RemoteFunction".into(),
+                            path: path.clone(), args: args_text(arguments), script: script_of(&call),
+                            request_id, blocked,
+                        });
+                    }
+                    if blocked {
+                        // Finish the call now with an error rather than leave
+                        // its script waiting for an answer that can't come.
+                        net::note_blocked(1);
+                        refused.push(json!({"node": node, "request_id": request_id, "ok": false,
+                            "error": "InvokeServer was blocked by Rove's network controls"}));
+                        continue;
+                    }
                     rpc.queue_server_call(scope, server_call_from_value(&call)?)
                         .map_err(|_| "remote-call-rejected")?;
+                    queued_requests += 1;
+                    if log {
+                        queued_notes.push(format!("RemoteFunction {path} invoked: {{{}}}", args_text(arguments).join(", ")));
+                    }
                 }
+            }
+            if !refused.is_empty() {
+                engine
+                    .queue_remote_server_results(refused)
+                    .map_err(|_| "remote-result-queue-rejected")?;
             }
         }
         let mut transport = EncodedRpcOutbound::default();
@@ -2030,10 +2321,26 @@ impl ReceivedWorld {
             16,
         )
         .map_err(|_| "remote-reply-encode-failed")?;
+        // Requests and replies drained together: all chat if only chat was queued.
+        if queued_requests > 0 && queued_chat == queued_requests {
+            for packet in &mut transport.payloads {
+                if packet.kind == RpcOutboundKind::ServerEvent {
+                    packet.category = Category::Chat;
+                }
+            }
+        }
+        if log && !queued_notes.is_empty() {
+            if let Some(first) = transport
+                .payloads
+                .iter_mut()
+                .find(|p| matches!(p.kind, RpcOutboundKind::ServerEvent | RpcOutboundKind::ServerCall))
+            {
+                first.summary = Some(net::headline(&queued_notes, queued_notes.len()));
+            }
+        }
         self.ready_rpc_outbound.append(&mut transport.payloads);
         Ok(())
     }
-
     fn observe(&mut self, record: &SessionRecord) -> Result<(), &'static str> {
         if record.pings.len() > crate::ping_responder::MAX_PING_ITEMS {
             return Err("committed-ping-batch-limit");
@@ -2467,10 +2774,16 @@ impl RpcTransport for EncodedRpcOutbound {
         payload: &[u8],
         kind: RpcOutboundKind,
     ) -> Result<(), String> {
+        let category = match kind {
+            RpcOutboundKind::TouchContact => crate::net_inspector::Category::Touches,
+            _ => crate::net_inspector::Category::Remotes,
+        };
         self.payloads.push(EncodedRpcPacket {
             channel,
             kind,
             payload: payload.to_vec(),
+            category,
+            summary: None,
         });
         Ok(())
     }
@@ -2597,6 +2910,28 @@ fn reflected_signal_from_value(value: &Value) -> Result<ReflectedSignal, &'stati
         argument_types,
         arguments,
     })
+}
+
+/// What the network inspector and controls count a reflected client event
+/// as: Animator track updates are animation, chat services' signals are
+/// chat, the rest (tools, purchases, GUI input) is never blocked.
+fn reflected_signal_category(
+    view: &rove_client_core::world::WorldView,
+    node: &str,
+    event: &str,
+) -> crate::net_inspector::Category {
+    use crate::net_inspector::Category;
+    match view.class_name(node) {
+        _ if event == "OnCombinedUpdate" => Category::Animation,
+        Some("Animator") => Category::Animation,
+        Some("Chat" | "TextChatService" | "TextChannel" | "TextSource" | "TextChatCommand") => Category::Chat,
+        _ => Category::Other,
+    }
+}
+
+/// The legacy chat's send remote (DefaultChatSystemChatEvents.SayMessageRequest).
+fn is_chat_remote(path: &str) -> bool {
+    path.ends_with(".SayMessageRequest")
 }
 
 fn server_event_from_value(
@@ -3256,6 +3591,7 @@ fn worker(
             let payload = &message.payload;
             let kind = payload.first().copied().ok_or("empty-game-packet")?;
             let mut program = false;
+            world.net_note = None;
             let replies = match (message.application, message.channel, kind) {
                 (4, 1, 155) => {
                     program_requests += 1;
@@ -3266,6 +3602,16 @@ fn worker(
                 }
                 _ => world.route_packet(message.application, message.channel, payload)?,
             };
+            {
+                let id = crate::net_inspector::payload_id(payload);
+                let note = world.net_note.take();
+                let category = note.as_ref().map_or_else(|| inbound_category(message.application, id), |n| n.category);
+                let action = note.as_ref().and_then(|n| n.action);
+                crate::net_inspector::packet(crate::net_inspector::Dir::In, id, category, payload.len(), action, || {
+                    note.and_then(|n| n.text)
+                        .unwrap_or_else(|| (inbound_summary(message.application, message.channel, id), Vec::new()))
+                });
+            }
             if !world.validated_pings.is_empty() {
                 let permit = reply_budget
                     .clone()
@@ -3362,6 +3708,220 @@ fn worker(
     });
     report["packets_discarded_after_stop"] = json!(discarded);
     report
+}
+
+/// What the network inspector shows for one received packet: its category
+/// (always) and, while the log is on, its summary and item lines.
+struct NetNote {
+    category: crate::net_inspector::Category,
+    action: Option<crate::net_inspector::Action>,
+    text: Option<(String, Vec<String>)>,
+}
+
+impl NetNote {
+    fn new(category: crate::net_inspector::Category, describe: impl FnOnce() -> (String, Vec<String>)) -> Self {
+        Self { category, action: None, text: crate::net_inspector::log_on().then(describe) }
+    }
+}
+
+/// The category a received message has when nothing more is known.
+fn inbound_category(application: u8, id: u8) -> crate::net_inspector::Category {
+    use crate::net_inspector::Category;
+    if application != 4 {
+        return Category::Connection;
+    }
+    match id {
+        129 | 130 | 131 | 141 | 147 | 151 | 165 | 181 => Category::Replication,
+        133 | 161 | 231 => Category::Physics,
+        134 | 189 => Category::Touches,
+        135..=140 => Category::Chat,
+        14..=16 | 21 | 22 | 27 | 132 | 142..=146 | 152 | 155 | 162..=164 | 176 | 203..=207 | 250 => Category::Connection,
+        _ => Category::Other,
+    }
+}
+
+fn inbound_summary(application: u8, channel: u32, id: u8) -> String {
+    match (application, id) {
+        (0, _) => "Channel control".into(),
+        (6, _) => format!("Time sync (channel {channel})"),
+        (_, 129) => "Globals: top-level services and this client's scope".into(),
+        (_, 147) => "Server feature flags".into(),
+        (_, 151) => "Network schema".into(),
+        (_, 141) => "Terrain cluster".into(),
+        (_, 132 | 176) => "Replication marker".into(),
+        (_, 134 | 189) => "Touch transitions".into(),
+        (_, 146) => "Place ID verification".into(),
+        (_, 155) => "Signed program challenge".into(),
+        (_, 21 | 22 | 142 | 152 | 250) => "Disconnect or kick".into(),
+        (_, 133 | 231) => "Physics/movement update".into(),
+        (_, id) => crate::net_inspector::packet_name(id).into(),
+    }
+}
+
+/// The inspector's note and the spy's calls for one committed replication
+/// packet. Counts and category cost a few length checks; text is only made
+/// while the log or the spy is on.
+fn inbound_note(
+    record: &SessionRecord,
+    core: &SessionCore,
+    before: Option<&rove_client_core::world::WorldView>,
+) -> NetNote {
+    use crate::net_inspector::{self as net, Category, Dir, RemoteCall};
+    let actions = record.world_delta.lifecycle_actions().unwrap_or(&[]);
+    let changes = actions.iter().filter(|a| a["kind"] != "event").count();
+    let events = &record.events;
+    let is_remote = |name: &str| {
+        matches!(name, "OnClientEvent" | "RemoteOnInvokeClient" | "RemoteOnInvokeSuccess" | "RemoteOnInvokeError")
+    };
+    let mut category = if changes == 0 && !events.is_empty() {
+        if events.iter().all(|e| e["name"].as_str().is_some_and(is_remote)) {
+            Category::Remotes
+        } else if events.iter().all(|e| e["name"] == "OnCombinedUpdate") {
+            Category::Animation
+        } else {
+            Category::Replication
+        }
+    } else if changes == 0 && events.is_empty() && !record.pings.is_empty() {
+        Category::Connection
+    } else {
+        Category::Replication
+    };
+    // A packet of only animation-slot property sets (other players' tracks).
+    if changes > 0 && events.is_empty() && changes <= 64 && actions.iter().all(|a| {
+        a["kind"] == "set"
+            && a["fields"].as_object().is_some_and(|f| f.keys().all(|k| k.starts_with("AnimationId") || k.starts_with("AnimTrack")))
+    }) {
+        category = Category::Animation;
+    }
+    let log = net::log_on();
+    let spy = net::spy_on();
+    if !log && !spy {
+        return NetNote { category, action: None, text: None };
+    }
+    let Some(view) = core.world_view() else {
+        return NetNote { category, action: None, text: None };
+    };
+    let resolve = |id: &str| view.contains(id).then(|| net::instance_path(&view, id));
+    let path_of = |id: &str| {
+        if view.contains(id) {
+            net::instance_path(&view, id)
+        } else if let Some(old) = before.filter(|b| b.contains(id)) {
+            net::instance_path(old, id)
+        } else {
+            format!("<{id}>")
+        }
+    };
+    let args = |values: &[Value]| -> Vec<String> { values.iter().map(|v| net::format_value(v, &resolve, true)).collect() };
+    let mut items: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    for event in events {
+        let key = event["key"].as_str().unwrap_or("");
+        let name = event["name"].as_str().unwrap_or("?");
+        let arguments = event["arguments"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let class = view.class_name(key).unwrap_or("RemoteEvent");
+        total += 1;
+        match name {
+            "OnClientEvent" => {
+                let path = path_of(key);
+                let shown = args(arguments);
+                if spy {
+                    net::remote_call(RemoteCall { dir: Dir::In, kind: "OnClientEvent", class: class.to_owned(),
+                        path: path.clone(), args: shown.clone(), script: None, request_id: None, blocked: false });
+                }
+                if log && items.len() < net::MAX_ITEMS {
+                    items.push(format!("{class} {path} fired: {{{}}}", shown.join(", ")));
+                }
+            }
+            "RemoteOnInvokeClient" => {
+                let path = path_of(key);
+                let request = arguments.first().and_then(Value::as_u64);
+                let tuple = arguments.get(1).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+                let shown = args(tuple);
+                if spy {
+                    net::remote_call(RemoteCall { dir: Dir::In, kind: "OnClientInvoke", class: "RemoteFunction".into(),
+                        path: path.clone(), args: shown.clone(), script: None, request_id: request, blocked: false });
+                }
+                if log && items.len() < net::MAX_ITEMS {
+                    items.push(format!("RemoteFunction {path} invoked by the server: {{{}}}", shown.join(", ")));
+                }
+            }
+            "RemoteOnInvokeSuccess" | "RemoteOnInvokeError" if log && items.len() < net::MAX_ITEMS => {
+                let verb = if name == "RemoteOnInvokeSuccess" { "returned" } else { "failed" };
+                let tuple = arguments.get(1).map(|v| match v.as_array() {
+                    Some(values) => args(values).join(", "),
+                    None => net::format_value(v, &resolve, false),
+                }).unwrap_or_default();
+                items.push(format!("RemoteFunction {} {verb}: {{{tuple}}}", path_of(key)));
+            }
+            _ if log && items.len() < net::MAX_ITEMS => {
+                items.push(format!("Event {}.{name}: {{{}}}", path_of(key), args(arguments).join(", ")));
+            }
+            _ => {}
+        }
+    }
+    if log {
+        for action in actions {
+            let kind = action["kind"].as_str().unwrap_or("");
+            if kind == "event" {
+                continue;
+            }
+            total += 1;
+            if items.len() >= net::MAX_ITEMS {
+                continue;
+            }
+            let id = action["id"].as_str().or_else(|| action["node"]["id"].as_str()).unwrap_or("");
+            match kind {
+                "create" => {
+                    let class = action["node"]["class_name"].as_str().unwrap_or("Instance");
+                    items.push(format!("Instance added {} ({class})", path_of(id)));
+                }
+                "remove" => items.push(format!("Instance removed {}", path_of(id))),
+                "set" => {
+                    let Some(fields) = action["fields"].as_object() else { continue };
+                    let path = path_of(id);
+                    for (property, value) in fields.iter().take(2) {
+                        let shown = match property.as_str() {
+                            "Parent" => value.get("$ref").and_then(Value::as_str).map_or_else(|| "nil".into(), &path_of),
+                            _ => net::format_value(value, &resolve, false),
+                        };
+                        items.push(format!("Property {path}.{property} ← {shown}"));
+                    }
+                }
+                other => items.push(format!("{other} {}", path_of(id))),
+            }
+        }
+        for tag in &record.tags {
+            total += 1;
+            items.push(match tag {
+                12 => "ReplicatedFirst finished replicating".into(),
+                13 => "Initial world complete (join data done)".into(),
+                tag => format!("Replication tag {tag}"),
+            });
+        }
+        if !record.regions.is_empty() {
+            total += 1;
+            items.push(format!("Streaming regions ({})", record.regions.len()));
+        }
+        if !record.pings.is_empty() {
+            total += 1;
+            items.push(format!("Ping ({})", record.pings.len()));
+        }
+        if total == 0 && !record.metadata.is_empty() {
+            total += 1;
+            let kinds: Vec<&str> = record.metadata.iter().filter_map(|m| m["kind"].as_str()).take(4).collect();
+            items.push(format!("Replication metadata: {}", kinds.join(", ")));
+        }
+    }
+    let text = log.then(|| {
+        let headline = if total == 0 {
+            "Replication (empty)".to_owned()
+        } else {
+            net::headline(&items, total)
+        };
+        let detail = if items.len() > 1 || total > items.len() { items } else { Vec::new() };
+        (headline, detail)
+    });
+    NetNote { category, action: None, text }
 }
 
 /// A frame carrying the server's disconnect reason (kick, disconnection
@@ -3701,7 +4261,10 @@ pub fn run_with_options(
         let mut physics_contacts_sent=0u64;
         let mut character_contacts_sent=0u64;
         let mut physics_stale_frames=0u64;
+        // Outgoing messages the packet controls hold back (net_inspector).
+        let mut held_out=crate::net_inspector::HoldQueue::<HeldOut>::default();
         let session_result=async {
+            crate::net_inspector::session_connected();
             clock.initialize_replicator().map_err(|_| "wire-clock-init-failed")?;
             for app in [0,4,6] { sender.send(app,CONTROL_CHANNEL,&[0,0]).await.map_err(|_| "control-open-failed")?; }
             sender.open(6,1).await.map_err(|_| "clock-channel-open-failed")?;
@@ -3709,7 +4272,10 @@ pub fn run_with_options(
                 sender.send(6,CONTROL_CHANNEL,&control_open(6,channel,wire).map_err(|_| "clock-channel-invalid")?).await.map_err(|_| "clock-channel-send-failed")?;
             }
             sync.start(&clock).map_err(|_| "clock-probe-start-failed")?;
-            for packet in packets { sender.send(4,1,&packet).await.map_err(|_| "login-send-failed")?; login_sent+=1; }
+            for packet in packets {
+                sender.send(4,1,&packet).await.map_err(|_| "login-send-failed")?; login_sent+=1;
+                record_out(&packet,crate::net_inspector::Category::Connection,None,|| format!("Login packet {login_sent}"));
+            }
             let deadline=tokio::time::sleep_until((accepted_at+Duration::from_secs(seconds)).into()); tokio::pin!(deadline);
             // The tick also sends the newest character frame, so with physics on it runs
             // about twice per frame interval (frames are produced at `physics_hz`).
@@ -3726,6 +4292,18 @@ pub fn run_with_options(
                         if Instant::now()>=ram_sample_at {
                             ram_sample_at=Instant::now()+Duration::from_millis(250);
                             ram_budget.sample_process();
+                            crate::net_inspector::tick();
+                        }
+                        // Held traffic that is due (all of it once the hold ends),
+                        // oldest first, before anything new this tick.
+                        if !held_out.is_empty() {
+                            let due=held_out.due(Instant::now(),crate::net_inspector::hold_policy());
+                            if !due.is_empty() {
+                                let count=due.len() as u64;
+                                for item in due { send_held(item,&sender,&connection,&delivery,&mut ping_writer).await?; }
+                                crate::net_inspector::note_released(count);
+                                crate::net_inspector::set_hold_queue(held_out.len(),held_out.bytes());
+                            }
                         }
                         if let Some(message)=crate::session_control::take_kick() { kicked=Some(message); user_left=true; return Ok(()); }
                         if let Some(runtime)=&runtime_rtt {
@@ -3770,6 +4348,13 @@ pub fn run_with_options(
                         if let Some((frame,produced_at))=physics_frame {
                             if produced_at.elapsed()>Duration::from_millis(250) {
                                 physics_stale_frames+=1;
+                            } else if outbound_plan(crate::net_inspector::Category::Movement,&held_out)==Plan::Block {
+                                // Frozen or blocked: the local simulation goes on, but
+                                // no frame is encoded, so no sequence number is used.
+                                crate::net_inspector::note_blocked(1);
+                                crate::net_inspector::packet(crate::net_inspector::Dir::Out,133,crate::net_inspector::Category::Movement,0,
+                                    Some(crate::net_inspector::Action::Blocked),|| (format!("Character movement update at {} (not sent)",
+                                        crate::net_inspector::format_value(&json!({"$vector3":frame.position}),&|_| None,false)),Vec::new()));
                             } else {
                                 physics_sequence=physics_sequence.checked_add(1).ok_or("physics-sequence-overflow")?;
                                 let payload=physics_sender::encode_root_frame_with_state(frame.binding.root_part_id,
@@ -3786,20 +4371,47 @@ pub fn run_with_options(
                                     physics_announced=true;
                                 }
                                 physics_send_attempts+=1;
-                                send_unreliable(&connection,physics_sender::WIRE_ID,physics_sequence,&payload)
-                                    .map_err(|_| "physics-send-failed")?;
+                                let category=crate::net_inspector::Category::Movement;
+                                let held=outbound_plan(category,&held_out)==Plan::Hold;
+                                record_out(&payload,category,held.then_some(crate::net_inspector::Action::Held),|| format!("Character movement update at {}",
+                                    crate::net_inspector::format_value(&json!({"$vector3":frame.position}),&|_| None,false)));
+                                if held {
+                                    for item in hold_message(&mut held_out,HeldOut::Datagram{wire:physics_sender::WIRE_ID,sequence:physics_sequence,payload}) {
+                                        send_held(item,&sender,&connection,&delivery,&mut ping_writer).await?;
+                                    }
+                                } else {
+                                    send_unreliable(&connection,physics_sender::WIRE_ID,physics_sequence,&payload)
+                                        .map_err(|_| "physics-send-failed")?;
+                                }
                                 physics_send_returns+=1;
                             }
                         }
                         // After the frame that put the character there, as the
                         // real client orders a step's pose before its contacts.
                         for payload in character_contacts {
-                            sender.send(4,7,&payload).await.map_err(|_|"character-contact-send-failed")?;
+                            let category=crate::net_inspector::Category::Movement;
+                            let plan=outbound_plan(category,&held_out);
+                            if plan==Plan::Block {
+                                crate::net_inspector::note_blocked(1);
+                                record_out(&payload,category,Some(crate::net_inspector::Action::Blocked),|| "Character touch transitions (not sent)".into());
+                                continue;
+                            }
+                            let held=plan==Plan::Hold;
+                            record_out(&payload,category,held.then_some(crate::net_inspector::Action::Held),|| "Character touch transitions".into());
+                            if held {
+                                for item in hold_message(&mut held_out,HeldOut::Reliable{application:4,channel:7,payload}) {
+                                    send_held(item,&sender,&connection,&delivery,&mut ping_writer).await?;
+                                }
+                            } else {
+                                sender.send(4,7,&payload).await.map_err(|_|"character-contact-send-failed")?;
+                            }
                             character_contacts_sent+=1;
                         }
                         if let Some(packet)=sync.due(&clock).map_err(|_| "time-sync-clock-failed")? {
                             sync_sequence+=1;
                             send_unreliable(&connection,4,sync_sequence,&packet).map_err(|_| "time-sync-send-failed")?;
+                            crate::net_inspector::packet(crate::net_inspector::Dir::Out,crate::net_inspector::payload_id(&packet),
+                                crate::net_inspector::Category::Connection,packet.len(),None,|| ("Time sync probe".into(),Vec::new()));
                         }
                     }
                     result=readers.join_next(), if !readers.is_empty() => {
@@ -3813,10 +4425,12 @@ pub fn run_with_options(
                         }
                         Effect::Reply { payload,program,.. } => {
                             sender.send(4,1,&payload).await.map_err(|_| "application-reply-send-failed")?;
+                            record_out(&payload,crate::net_inspector::Category::Connection,None,|| if program {"Signed program reply".into()} else {"Replication marker reply".into()});
                             if program {sent_programs+=1;} else {sent_markers+=1;}
                         }
                         Effect::PropertyAck { prepared,.. } => {
                             let written=sender.send(4,1,prepared.payload()).await.is_ok();
+                            record_out(prepared.payload(),crate::net_inspector::Category::Replication,None,|| "Property acknowledgement".into());
                             property_acks.commit(prepared.id(),written).map_err(|_| "property-acknowledgement-accounting-invalid")?;
                             if !written {return Err("property-acknowledgement-send-failed");}
                         }
@@ -3838,17 +4452,37 @@ pub fn run_with_options(
                                     .map_err(|_| "input-channel-announcement-failed")?;
                                 input_announced=true;
                             }
-                            input_sequence=input_sequence.checked_add(1).ok_or("input-sequence-overflow")?;
-                            send_unreliable(&connection,crate::input_sender::WIRE_ID,input_sequence,&payload)
-                                .map_err(|_| "input-send-failed")?;
-                            input_packets_sent+=1;
+                            let category=crate::net_inspector::Category::Movement;
+                            let plan=outbound_plan(category,&held_out);
+                            if plan==Plan::Block {
+                                // Stamped like every tick (the prediction's input history
+                                // stays whole); only the send is skipped, before a
+                                // sequence number is used.
+                                crate::net_inspector::note_blocked(1);
+                                record_out(&payload,category,Some(crate::net_inspector::Action::Blocked),|| "Input frame (not sent)".into());
+                            } else {
+                                input_sequence=input_sequence.checked_add(1).ok_or("input-sequence-overflow")?;
+                                let held=plan==Plan::Hold;
+                                record_out(&payload,category,held.then_some(crate::net_inspector::Action::Held),|| format!("Input frame ({} frames)",frames.len()));
+                                if held {
+                                    for item in hold_message(&mut held_out,HeldOut::Datagram{wire:crate::input_sender::WIRE_ID,sequence:input_sequence,payload}) {
+                                        send_held(item,&sender,&connection,&delivery,&mut ping_writer).await?;
+                                    }
+                                } else {
+                                    send_unreliable(&connection,crate::input_sender::WIRE_ID,input_sequence,&payload)
+                                        .map_err(|_| "input-send-failed")?;
+                                }
+                                input_packets_sent+=1;
+                            }
                             }
                         }
                         Effect::Focus { payload } => {
                             sender.send(4,1,&payload).await.map_err(|_| "focus-send-failed")?;
+                            record_out(&payload,crate::net_inspector::Category::Replication,None,|| "Replication focus".into());
                         }
                         Effect::StreamingReady { payload,.. } => {
                             sender.send(4,1,&payload).await.map_err(|_| "streaming-resume-send-failed")?;
+                            record_out(&payload,crate::net_inspector::Category::Replication,None,|| "Streaming resume".into());
                             streaming_ready_sent+=1;
                         }
                         Effect::OwnedParts {records,step,remote_step,contacts,prepared_at,..} => {
@@ -3869,7 +4503,14 @@ pub fn run_with_options(
                             // decodes cleanly; the server acks motion via
                             // received_property_changes / position updates.
                             let _ = send_owned_parts;
-                            for batch in records.chunks(8) {
+                            let category=crate::net_inspector::Category::Physics;
+                            let blocked=crate::net_inspector::blocks(category);
+                            if blocked && (!records.is_empty() || !contacts.is_empty()) {
+                                crate::net_inspector::note_blocked(1);
+                                crate::net_inspector::packet(crate::net_inspector::Dir::Out,161,category,0,Some(crate::net_inspector::Action::Blocked),
+                                    || (format!("Owned-part physics ({} parts, not sent)",records.len()),Vec::new()));
+                            }
+                            for batch in records.chunks(8).filter(|_| !blocked) {
                                 let payload=crate::isr_sender::packet_with_offset(step,batch,offset)?;
                                 if !owned_part_announced {
                                     let announcement=control_open(crate::isr_sender::APPLICATION,crate::isr_sender::CHANNEL,crate::isr_sender::WIRE_ID)
@@ -3879,12 +4520,28 @@ pub fn run_with_options(
                                     owned_part_announced=true;
                                 }
                                 let sequence=owned_part_packets_sent.checked_add(1).ok_or("isr-sequence-overflow")?;
-                                rove_client_core::transport::delivery::send_tracked(&connection,&delivery,
-                                    crate::isr_sender::WIRE_ID,sequence,&payload,step)?;
+                                let held=crate::net_inspector::must_hold(category,&held_out);
+                                record_out(&payload,category,held.then_some(crate::net_inspector::Action::Held),|| format!("Owned-part physics ({} parts)",batch.len()));
+                                if held {
+                                    for item in hold_message(&mut held_out,HeldOut::Tracked{wire:crate::isr_sender::WIRE_ID,sequence,payload,step}) {
+                                        send_held(item,&sender,&connection,&delivery,&mut ping_writer).await?;
+                                    }
+                                } else {
+                                    rove_client_core::transport::delivery::send_tracked(&connection,&delivery,
+                                        crate::isr_sender::WIRE_ID,sequence,&payload,step)?;
+                                }
                                 owned_part_packets_sent=sequence;owned_part_records_sent+=batch.len() as u64;
                             }
-                            for payload in contacts {
-                                sender.send(4,7,&payload).await.map_err(|_|"physics-contact-send-failed")?;
+                            for payload in contacts.into_iter().filter(|_| !blocked) {
+                                let held=crate::net_inspector::must_hold(category,&held_out);
+                                record_out(&payload,category,held.then_some(crate::net_inspector::Action::Held),|| "Owned-part touch transitions".into());
+                                if held {
+                                    for item in hold_message(&mut held_out,HeldOut::Reliable{application:4,channel:7,payload}) {
+                                        send_held(item,&sender,&connection,&delivery,&mut ping_writer).await?;
+                                    }
+                                } else {
+                                    sender.send(4,7,&payload).await.map_err(|_|"physics-contact-send-failed")?;
+                                }
                                 physics_contacts_sent+=1;
                             }
                         }
@@ -3892,10 +4549,33 @@ pub fn run_with_options(
                             callback_outcomes=outcomes;
                             pending_rpc_report=pending_report;
                             for packet in payloads {
-                                match packet.channel {
-                                    1 | 7 => sender.send(4,u32::from(packet.channel),&packet.payload).await.map_err(|_| "remote-rpc-send-failed")?,
-                                    3 => ping_writer.send_unreliable(&sender,&connection,&packet.payload).await?,
+                                // Blocks were applied on the world thread before these
+                                // were encoded; here they can only be held.
+                                let held=crate::net_inspector::must_hold(packet.category,&held_out);
+                                {
+                                    let kind=packet.kind; let category=packet.category; let summary=packet.summary.clone();
+                                    record_out(&packet.payload,category,held.then_some(crate::net_inspector::Action::Held),|| summary.unwrap_or_else(|| match kind {
+                                        RpcOutboundKind::ClientReply => "RemoteFunction reply".into(),
+                                        RpcOutboundKind::ServerEvent => "Client event".into(),
+                                        RpcOutboundKind::ServerCall => "RemoteFunction call".into(),
+                                        RpcOutboundKind::TouchContact => "Touch requests".into(),
+                                    }));
+                                }
+                                let item=match packet.channel {
+                                    1 | 7 => HeldOut::Reliable{application:4,channel:u32::from(packet.channel),payload:packet.payload},
+                                    3 => HeldOut::Unreliable{payload:packet.payload},
                                     _ => return Err("remote-rpc-channel-invalid"),
+                                };
+                                if held {
+                                    for item in hold_message(&mut held_out,item) {
+                                        send_held(item,&sender,&connection,&delivery,&mut ping_writer).await?;
+                                    }
+                                } else {
+                                    match item {
+                                        HeldOut::Reliable{channel,payload,..} => sender.send(4,channel,&payload).await.map_err(|_| "remote-rpc-send-failed")?,
+                                        HeldOut::Unreliable{payload} => ping_writer.send_unreliable(&sender,&connection,&payload).await?,
+                                        _ => return Err("remote-rpc-channel-invalid"),
+                                    }
                                 }
                                 match packet.kind {
                                     RpcOutboundKind::ClientReply => remote_client_replies_sent+=1,
@@ -3919,6 +4599,12 @@ pub fn run_with_options(
                             ping_telemetry.observe_packet(4,&message.payload[17..]);
                         }
                         received+=1;last_received=Instant::now();
+                        if message.channel==CONTROL_CHANNEL || matches!(message.application,0|6) {
+                            let (app,channel)=(message.application,message.channel);
+                            crate::net_inspector::packet(crate::net_inspector::Dir::In,crate::net_inspector::payload_id(&message.payload),
+                                crate::net_inspector::Category::Connection,message.payload.len(),None,
+                                || (if channel==CONTROL_CHANNEL {"Channel control".into()} else {inbound_summary(app,channel,0)},Vec::new()));
+                        }
                         if message.channel==CONTROL_CHANNEL {
                             if message.payload.first()==Some(&2) {
                                 let (app,channel,wire)=parse_control_open(&message.payload).map_err(|_| "channel-announcement-rejected")?;
@@ -3954,6 +4640,11 @@ pub fn run_with_options(
                             ping_telemetry.observe_packet(4,&datagram.payload[17..]);
                         }
                         received+=1;last_received=Instant::now();
+                        if matches!(app,0|6) {
+                            crate::net_inspector::packet(crate::net_inspector::Dir::In,crate::net_inspector::payload_id(&datagram.payload),
+                                crate::net_inspector::Category::Connection,datagram.payload.len(),None,
+                                || (inbound_summary(app,channel,0),Vec::new()));
+                        }
                         if app==6 {
                             *time_sync_channel_frames.entry(channel).or_default()+=1;
                             if matches!(channel,1..=3)
@@ -3972,6 +4663,7 @@ pub fn run_with_options(
                 }
             }
         }.await;
+        crate::net_inspector::session_ended();
         let connected_seconds=accepted_at.elapsed().as_secs_f64();
         // A stream read can wake just before the connection-close future.
         // Capture that actual reason before our own shutdown masks it.
@@ -5075,14 +5767,227 @@ mod runtime_tests {
         assert!(world.simulation_clock.step>=72 && world.simulation_clock.step<1000);
     }
 
+    /// The remote fixture's world: Players, a Player (user 42), a
+    /// RemoteFunction, a RemoteEvent, an UnreliableRemoteEvent, a
+    /// ProximityPrompt and two Parts, with `source` running as the client.
+    fn remote_fixture_world(source: &str) -> ReceivedWorld {
+        let mut world = ReceivedWorld::with_core(
+            SessionCore::with_schema(remote_fixture_schema(), 8, 65536).unwrap(),
+            42,
+        )
+        .unwrap();
+        world.engine = Some(
+            LiveRuntime::new(RuntimeConfig::owned_fixture(source), "net-controls-test".into()).unwrap(),
+        );
+        world.ingest(&[129, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        world.ingest(&fixture_create(2, 1, &42f64.to_le_bytes(), 1)).unwrap();
+        for (id, class) in [(3u8, 2u8), (4, 3), (5, 4), (6, 5)] {
+            world.ingest(&[131, 2, 1, id, 0, 0, 0, class, 0, 255, 255, 1, 1, 0, 0, 0, 0]).unwrap();
+        }
+        world.ingest(&fixture_create(7, 6, &1f64.to_le_bytes(), 1)).unwrap();
+        world.ingest(&fixture_create(8, 6, &1f64.to_le_bytes(), 1)).unwrap();
+        world.ingest(&[131, 16, 13, 0, 0, 0, 0]).unwrap();
+        world
+    }
+
+    /// The server calls the client's RemoteFunction (InvokeClient) with `x`.
+    fn invoke_client(world: &mut ReceivedWorld, request: u8, x: f64) {
+        let mut packet = vec![131, 7, 1, 3, 0, 0, 0, 0, 0, request, 1, 12];
+        packet.extend(x.to_le_bytes());
+        packet.push(0);
+        world.ingest(&packet).unwrap();
+    }
+
+    fn flush_until(world: &mut ReceivedWorld, done: impl Fn(&ReceivedWorld) -> bool) {
+        for _ in 0..200 {
+            world.flush_rpc_outbound().unwrap();
+            if done(world) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("the fixture did not produce the expected traffic");
+    }
+
     #[test]
-    fn remote_callback_reply_is_encoded_after_an_idle_poll() {
+    fn blocked_remote_calls_never_reach_the_rpc_session_and_replies_still_go() {
+        use crate::net_inspector as net;
+        net::reset_for_test();
+        net::handle("set", &json!({"spy": true, "log": true})).unwrap();
+        net::handle("control", &json!({"block": {"remotes": true, "touches": true}})).unwrap();
+        let mut world = remote_fixture_world(
+            "local p=game:GetService('Players'); local r=p:FindFirstChildWhichIsA('RemoteFunction'); \
+             task.spawn(function() shared.res=table.pack(pcall(function() return r:InvokeServer(5) end)) end); \
+             r.OnClientInvoke=function(x) task.wait(.005); if x==42 then local v=shared.res; if v then return v[1],v[2] end; return 'pending' end; if x==7 then p:FindFirstChildWhichIsA('RemoteEvent'):FireServer('again') end; return x+1 end; \
+             p:FindFirstChildWhichIsA('RemoteEvent'):FireServer('hello',2); p:FindFirstChildWhichIsA('UnreliableRemoteEvent'):FireServer(true); \
+             local parts={}; for _,c in p:GetChildren() do if c:IsA('Part') then table.insert(parts,c) end end; firetouchinterest(parts[1],parts[2],false); \
+             return true",
+        );
+        // The server's InvokeClient is answered even though remotes are blocked.
+        invoke_client(&mut world, 82, 2.0);
+        flush_until(&mut world, |w| w.ready_rpc_outbound.iter().any(|p| p.kind == RpcOutboundKind::ClientReply));
+        for _ in 0..20 {
+            world.flush_rpc_outbound().unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let kinds: Vec<_> = world.ready_rpc_outbound.iter().map(|p| p.kind).collect();
+        assert!(!kinds.contains(&RpcOutboundKind::ServerCall), "{kinds:?}");
+        assert!(!kinds.contains(&RpcOutboundKind::TouchContact), "{kinds:?}");
+        assert!(
+            !world.ready_rpc_outbound.iter().any(|p| p.kind == RpcOutboundKind::ServerEvent && matches!(p.payload.get(3), Some(4 | 5))),
+            "blocked FireServer calls must not be encoded"
+        );
+        // The blocked InvokeServer never entered the RPC session, and its
+        // script got an error at once instead of waiting forever.
+        assert_eq!(world.rpc.as_ref().unwrap().pending_len(), 0);
+        world.ready_rpc_outbound.clear();
+        invoke_client(&mut world, 86, 42.0);
+        flush_until(&mut world, |w| w.ready_rpc_outbound.iter().any(|p| p.kind == RpcOutboundKind::ClientReply));
+        let reply = world.ready_rpc_outbound.iter().find(|p| p.kind == RpcOutboundKind::ClientReply).unwrap();
+        let text = String::from_utf8_lossy(&reply.payload);
+        assert!(text.contains("blocked by Rove's network controls"), "{text}");
+        // The spy saw every call, marked blocked, and the server's calls.
+        let spy = net::handle("spy", &json!({})).unwrap();
+        let calls = spy["calls"].as_array().unwrap();
+        let find = |kind: &str| calls.iter().filter(|c| c["kind"] == kind).collect::<Vec<_>>();
+        assert_eq!(find("FireServer").len(), 2);
+        assert!(find("FireServer").iter().all(|c| c["blocked"] == true && c["dir"] == "out"));
+        assert_eq!(find("FireServer")[0]["args"], json!(["\"hello\"", "2"]));
+        assert_eq!(find("FireServer")[0]["script"], "executor");
+        assert_eq!(find("InvokeServer")[0]["blocked"], true);
+        assert_eq!(find("InvokeServer")[0]["args"], json!(["5"]));
+        assert!(find("OnClientInvoke").len() >= 2);
+        assert!(find("Reply").len() >= 2);
+        let controls = net::controls();
+        assert!(controls["counters"]["blocked"].as_u64().unwrap() >= 4, "{controls}");
+
+        // Unblocked, the same calls go out again.
+        net::handle("control", &json!({"reset": true})).unwrap();
+        world.ready_rpc_outbound.clear();
+        net::handle("set", &json!({"log": true})).unwrap();
+        invoke_client(&mut world, 90, 7.0);
+        flush_until(&mut world, |w| w.ready_rpc_outbound.iter().any(|p| p.kind == RpcOutboundKind::ServerEvent && p.payload.get(3) == Some(&4)));
+        let sent = world.ready_rpc_outbound.iter().find(|p| p.payload.get(3) == Some(&4)).unwrap();
+        assert_eq!(sent.category, net::Category::Remotes);
+        assert!(sent.summary.as_deref().is_some_and(|s| s.starts_with("RemoteEvent ") && s.contains("\"again\"")), "{:?}", sent.summary);
+        net::reset_for_test();
+    }
+
+    #[test]
+    fn freeze_and_hold_keep_movement_sequences_contiguous_and_connection_traffic_flowing() {
+        use crate::net_inspector as net;
+        net::reset_for_test();
+        let mut queue = net::HoldQueue::<HeldOut>::default();
+        let mut wire = Vec::new();
+        let mut keepalive = 0;
+        let mut sequence = 0u64;
+        let mut frozen_sends = 0;
+        for tick in 0..240u32 {
+            match tick {
+                40 => { net::handle("control", &json!({"freeze": true})).unwrap(); }
+                80 => { net::handle("control", &json!({"freeze": false})).unwrap(); }
+                120 => { net::handle("control", &json!({"hold_seconds": 0.06})).unwrap(); }
+                170 => { net::handle("control", &json!({"delay_ms": 15})).unwrap(); }
+                200 => { net::handle("control", &json!({"delay_ms": 0})).unwrap(); }
+                _ => {}
+            }
+            // The send loop's order: what is due first, then this tick's traffic.
+            if !queue.is_empty() {
+                wire.extend(queue.due(Instant::now(), net::hold_policy()));
+            }
+            // Keepalive, acks and login are never blocked or held.
+            for category in [net::Category::Connection, net::Category::Replication] {
+                assert_eq!(outbound_plan(category, &queue), Plan::Send);
+            }
+            keepalive += 1;
+            match outbound_plan(net::Category::Movement, &queue) {
+                Plan::Block => {}
+                plan => {
+                    if (40..80).contains(&tick) {
+                        frozen_sends += 1;
+                    }
+                    sequence += 1;
+                    let item = HeldOut::Datagram { wire: physics_sender::WIRE_ID, sequence, payload: sequence.to_le_bytes().to_vec() };
+                    if plan == Plan::Hold {
+                        wire.extend(hold_message(&mut queue, item));
+                    } else {
+                        wire.push(item);
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        net::handle("control", &json!({"reset": true})).unwrap();
+        wire.extend(queue.due(Instant::now(), net::hold_policy()));
+        assert!(queue.is_empty());
+        assert_eq!(frozen_sends, 0, "nothing moves while frozen");
+        assert_eq!(keepalive, 240);
+        // Every frame that was given a sequence number went out once, in order.
+        let sent: Vec<u64> = wire.iter().map(|item| match item {
+            HeldOut::Datagram { sequence, payload, .. } => {
+                assert_eq!(payload, &sequence.to_le_bytes().to_vec());
+                *sequence
+            }
+            other => panic!("{other:?}"),
+        }).collect();
+        assert_eq!(sent, (1..=sequence).collect::<Vec<_>>());
+        assert_eq!(sequence, 240 - 40);
+        let counters = net::controls()["counters"].clone();
+        assert!(counters["held"].as_u64().unwrap() > 20, "{counters}");
+        assert_eq!(counters["dropped"], 0);
+        net::reset_for_test();
+    }
+
+    #[test]
+    fn inbound_notes_name_instances_and_categories() {
+        use crate::net_inspector as net;
+        net::reset_for_test();
+        let mut world = ack_world();
+        world.ingest(&[129, 0, 0, 0, 0, 0, 0, 0, 1, 0]).unwrap();
+        let create = |id: u32| {
+            let mut create = vec![131, 2, 1];
+            create.extend(id.to_le_bytes());
+            create.extend(0u16.to_le_bytes());
+            create.push(0);
+            create.extend(1.0f32.to_le_bytes());
+            create.extend(2.0f32.to_le_bytes());
+            create.extend(3.0f32.to_le_bytes());
+            create.push(2);
+            create.extend([255, 255, 0, 0]);
+            create
+        };
+        world.net_note = None;
+        world.ingest(&create(30)).unwrap();
+        let note = world.net_note.take().unwrap();
+        assert_eq!(note.category, net::Category::Replication);
+        assert!(note.text.is_none(), "no text while the log is off");
+        net::handle("set", &json!({"log": true})).unwrap();
+        world.ingest(&create(31)).unwrap();
+        let (headline, _) = world.net_note.take().unwrap().text.unwrap();
+        assert!(headline.starts_with("Instance added ") && headline.ends_with("(Part)"), "{headline}");
+        world.ingest(&cframe_set(31, false)).unwrap();
+        let (headline, _) = world.net_note.take().unwrap().text.unwrap();
+        assert!(headline.starts_with("Property ") && headline.contains(".CFrame ← CFrame("), "{headline}");
+        assert_eq!(inbound_category(4, 133), net::Category::Physics);
+        assert_eq!(inbound_category(4, 155), net::Category::Connection);
+        assert_eq!(inbound_category(6, 0), net::Category::Connection);
+        // Ignoring other players' physics skips the work, not the packet.
+        net::handle("control", &json!({"ignore": {"other_physics": true}})).unwrap();
+        world.net_note = None;
+        assert_eq!(world.route_packet(4, 2, &[133, 0]).unwrap(), Vec::<Vec<u8>>::new());
+        let note = world.net_note.take().unwrap();
+        assert_eq!(note.action, Some(net::Action::Ignored));
+        assert_eq!(world.received_physics_packets, 0);
+        net::reset_for_test();
+    }
+
+    fn remote_fixture_schema() -> rove_client_core::schema::Schema {
         use rove_client_core::schema::{ClassDesc, EventArgument, EventDesc, PropertyDesc, Schema};
         let argument = |type_id| EventArgument {
             type_id,
             enum_id: 0,
         };
-        let schema = Schema {
+        Schema {
             version: 3,
             flags: 0,
             enums: vec![],
@@ -5211,7 +6116,12 @@ mod runtime_tests {
             lr_types: vec![],
             parent_property_id: 1,
             decoded_bytes: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn remote_callback_reply_is_encoded_after_an_idle_poll() {
+        let schema = remote_fixture_schema();
         let mut world =
             ReceivedWorld::with_core(SessionCore::with_schema(schema, 8, 65536).unwrap(), 42)
                 .unwrap();
@@ -5283,6 +6193,8 @@ mod runtime_tests {
                 channel: 1,
                 kind: RpcOutboundKind::ClientReply,
                 payload: expected,
+                category: crate::net_inspector::Category::Remotes,
+                summary: None,
             }]
         );
         let reliable = world
@@ -5395,6 +6307,8 @@ mod runtime_tests {
                 channel: 1,
                 kind: RpcOutboundKind::ClientReply,
                 payload: expected,
+                category: crate::net_inspector::Category::Remotes,
+                summary: None,
             }]
         );
         assert_eq!(world.rpc.as_ref().unwrap().pending_len(), 0);
@@ -5494,6 +6408,8 @@ mod runtime_tests {
                 channel: 1,
                 kind: RpcOutboundKind::ClientReply,
                 payload: expected,
+                category: crate::net_inspector::Category::Remotes,
+                summary: None,
             }]
         );
         assert_eq!(world.summary()["remote_server_results_received"], 2);
@@ -5521,6 +6437,8 @@ mod runtime_tests {
                 channel: 1,
                 kind: RpcOutboundKind::ClientReply,
                 payload: expected,
+                category: crate::net_inspector::Category::Remotes,
+                summary: None,
             }]
         );
         assert_eq!(world.rpc.as_ref().unwrap().pending_len(), 0);
@@ -5552,6 +6470,8 @@ mod runtime_tests {
                 channel: 1,
                 kind: RpcOutboundKind::ClientReply,
                 payload: expected,
+                category: crate::net_inspector::Category::Remotes,
+                summary: None,
             }]
         );
         let report = world.finish_engine().unwrap();

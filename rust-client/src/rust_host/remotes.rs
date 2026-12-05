@@ -785,7 +785,11 @@ fn fire_server(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::R
     if queued >= MAX_EVENT_QUEUE_ROWS {
         return Err(error("RemoteEvent argument or queue limit exceeded"));
     }
-    let event = json!({"node":id,"arguments":encode_args(lua, ctx, &args)?});
+    let mut event = json!({"node":id,"arguments":encode_args(lua, ctx, &args)?});
+    // The remote spy shows the calling script (null: Rove's own executor).
+    if crate::net_inspector::spy_on() {
+        event["script"] = json!(super::closures::raw_vm_debug::calling_script_id(lua));
+    }
     let size = json_encoded_len(&event);
     // The whole queue is measured for the first rows and then every 32nd
     // call, so a long burst stays linear; the byte cap is approximate by at
@@ -833,7 +837,10 @@ fn invoke_server(
         );
         (request, thread)
     };
-    let call = json!({"node":id,"request_id":request_id,"arguments":encoded});
+    let mut call = json!({"node":id,"request_id":request_id,"arguments":encoded});
+    if crate::net_inspector::spy_on() {
+        call["script"] = json!(super::closures::raw_vm_debug::calling_script_id(lua));
+    }
     let size = json_encoded_len(&call);
     if size > MAX_ROW_BYTES
         || effect_bytes(ctx, "remote_server_calls").saturating_add(size) > MAX_QUEUE_BYTES

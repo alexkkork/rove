@@ -310,6 +310,10 @@ fn received_track(
 
 /// Mirror another client's relayed update onto its character's Animator.
 pub(super) fn receive(lua: &Lua, ctx: &WorldRef, animator: &str, args: &[Json]) -> mlua::Result<()> {
+    if crate::net_inspector::ignores(crate::net_inspector::Ignore::OtherAnimation) {
+        crate::net_inspector::note_ignored(1);
+        return Ok(());
+    }
     let Some((content, u)) = parse(args) else { return Ok(()) };
     if content.is_empty() || content.len() > 1024 || animator_is_local_character(ctx, animator) {
         return Ok(());
