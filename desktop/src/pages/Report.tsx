@@ -6,9 +6,10 @@ import { useEffect, useRef, useState } from "react";
 import { Cursor } from "../components/Cursor";
 import { DiagnosticsCard, draftFromDiagnostics, trimForReport, type Diagnostics } from "../components/Diagnostics";
 import { Icon } from "../components/Icon";
-import { TicketCard, Urgency } from "../components/ReportDialog";
+import { TicketInbox, TicketRow, Urgency } from "../components/ReportDialog";
 import { Toasts } from "../components/Toasts";
 import { useDiscord } from "../lib/discord";
+import { useMedia } from "../lib/hooks";
 import { buildReportContext, looksLikeCookie, sendReport, useTickets, TICKET_OPEN, type Priority } from "../lib/report";
 
 type Kind = "join" | "script" | "crash" | "account" | "site" | "idea";
@@ -78,9 +79,19 @@ export function Report() {
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
   const [sent, setSent] = useState<string | null>(null);
-  const [expanded, setExpanded] = useState<string | null>(null);
+  const [selected, setSelected] = useState<string | null>(null);
   const [fresh, setFresh] = useState<string[]>([]);
-  const [bannerSeen, setBannerSeen] = useState(false);
+  const [tab, setTabState] = useState<"new" | "mine">(() => (location.hash === "#mine" ? "mine" : "new"));
+  const [visitedMine, setVisitedMine] = useState(tab === "mine");
+  const narrow = useMedia("(max-width: 899px)");
+  const page = useRef<HTMLDivElement>(null);
+  const setTab = (t: "new" | "mine", id?: string) => {
+    setTabState(t);
+    if (t === "mine") setVisitedMine(true);
+    if (id !== undefined) setSelected(id);
+    history.replaceState(null, "", t === "mine" ? "#mine" : location.pathname + location.search);
+    page.current?.scrollTo({ top: 0 });
+  };
   const [diag, setDiag] = useState<Diagnostics | null>(null);
   const loadDiag = (d: Diagnostics) => {
     setDiag(d);
@@ -105,7 +116,7 @@ export function Report() {
   useEffect(() => {
     if (!unread.length) return;
     setFresh((ids) => [...new Set([...ids, ...unread])]);
-    setExpanded((id) => id ?? unread[0]);
+    if (tab === "mine") setVisitedMine(true); else setVisitedMine(false);
     markSeen();
   }, [unread]);
 
@@ -117,7 +128,7 @@ export function Report() {
     try {
       const head = `[${about.label}${about.game && game.trim() ? ` · ${game.trim()}` : ""}]`;
       const id = await sendReport(`${head} ${text.trim()}`, [], { ...buildReportContext(), from: "report page", kind, game: about.game ? game.trim() : "", ...(diag ? { diagnostics: trimForReport(diag) } : {}) }, priority);
-      setSent(id); setExpanded(id); setText(""); setGame(""); setPriority("low"); setDiag(null);
+      setSent(id); setSelected(id); setText(""); setGame(""); setPriority("low"); setDiag(null);
       void refresh();
     } catch (e) {
       setError(String((e as Error).message ?? e));
@@ -126,21 +137,37 @@ export function Report() {
     }
   };
   const open = tickets.filter(TICKET_OPEN).length;
+  const newReply = fresh.length > 0 && !visitedMine;
+  const inReport = tab === "mine" && narrow && !!selected;
+  // The form's side shows the latest few; the "your reports" tab has them all.
+  const recent = [...tickets].sort((a, b) => Number(fresh.includes(b.id)) - Number(fresh.includes(a.id)) || Math.max(b.at, b.thread.at(-1)?.at ?? 0) - Math.max(a.at, a.thread.at(-1)?.at ?? 0)).slice(0, 4);
 
   return (
-    <div className="rp-page bug-page">
+    <div className={`rp-page bug-page ${tab === "mine" ? "on-mine" : ""} ${inReport ? "in-report" : ""}`} ref={page}>
       <div className="bug-wrap">
         <motion.header className="bug-top" {...rise(0)}>
           <a className="rp-brand" href="./"><span className="rp-dot" /> rove</a>
-          <a className="btn sm ghost" href="./">open Rove <Icon name="arrowRight" size={13} /></a>
+          <nav className="bug-tabs" role="tablist" aria-label="Report page">
+            <button role="tab" aria-selected={tab === "new"} className={`bug-tab ${tab === "new" ? "on" : ""}`} onClick={() => setTab("new")}>report a bug</button>
+            <button role="tab" aria-selected={tab === "mine"} className={`bug-tab ${tab === "mine" ? "on" : ""}`} onClick={() => setTab("mine")}>
+              your reports{tickets.length ? <span className="tk-count">{open || tickets.length}</span> : null}{newReply && <i className="tk-dot" />}
+            </button>
+          </nav>
+          <a className="btn sm ghost bug-open" href="./">open Rove <Icon name="arrowRight" size={13} /></a>
         </motion.header>
 
+        {tab === "mine" ? (
+          <section className="bug-inbox">
+            <TicketInbox tickets={tickets} unread={fresh} loaded={loaded} error={listError} selected={selected} onSelect={setSelected}
+              onNew={() => setTab("new")} />
+          </section>
+        ) : (
         <div className="bug-grid">
           <section className="bug-main">
-            {fresh.length > 0 && !bannerSeen && (
-              <a className="bug-unread" href="#mine" onClick={(e) => { e.preventDefault(); setBannerSeen(true); document.getElementById("mine")?.scrollIntoView({ behavior: "smooth", block: "start" }); }}>
+            {newReply && (
+              <button className="bug-unread" onClick={() => setTab("mine", fresh[0])}>
                 <i className="tk-dot" /> Rove replied to your report <Icon name="arrowRight" size={13} />
-              </a>
+              </button>
             )}
             <motion.div {...rise(1)}>
               <h1>report a bug<span className="accent">.</span></h1>
@@ -158,7 +185,7 @@ export function Report() {
                   <p>Your ticket is <b className="mono">#{sent.slice(-8)}</b>. Replies show up on this page{discord.user ? ", on any device where you sign in with Discord" : ", in this browser"}.</p>
                   <div className="bug-sent-actions">
                     <button className="btn" onClick={() => { setSent(null); setTimeout(() => box.current?.focus(), 250); }}><Icon name="plus" size={14} /> report something else</button>
-                    <a className="btn primary" href="./">back to Rove</a>
+                    <button className="btn primary" onClick={() => setTab("mine", sent)}>follow it <Icon name="arrowRight" size={14} /></button>
                   </div>
                 </motion.div>
               ) : (
@@ -230,7 +257,7 @@ export function Report() {
                   <>
                     <p>Nothing here yet. After you send one:</p>
                     <ol>
-                      <li><b>It's a ticket.</b> It shows up here with a status: waiting, seen, being fixed, fixed.</li>
+                      <li><b>It's a ticket.</b> It shows up under “your reports” with a status: waiting, seen, being fixed, fixed.</li>
                       <li><b>Rove answers here.</b> A question, or what was fixed. Reply in the same place.</li>
                       <li><b>You stay in charge.</b> Add details or change how urgent it is any time.</li>
                     </ol>
@@ -238,12 +265,13 @@ export function Report() {
                 )}
               </div>
             ) : (
-              <div className="bug-list">
-                {tickets.map((t) => (
-                  <TicketCard key={t.id} t={t} open={expanded === t.id} fresh={fresh.includes(t.id)} onToggle={() => setExpanded(expanded === t.id ? null : t.id)} />
-                ))}
-                {listError && <span className="faint" style={{ fontSize: 12 }}>Couldn't refresh just now: {listError}</span>}
-              </div>
+              <>
+                <div className="bug-list ib-list">
+                  {recent.map((t) => <TicketRow key={t.id} t={t} on={false} unread={fresh.includes(t.id) && !visitedMine} onPick={() => setTab("mine", t.id)} />)}
+                  {listError && <span className="faint" style={{ fontSize: 12 }}>Couldn't refresh just now: {listError}</span>}
+                </div>
+                <button className="btn sm bug-all" onClick={() => setTab("mine")}>all your reports <Icon name="arrowRight" size={13} /></button>
+              </>
             )}
             {discord.bot && (
               <a className="bug-bot" href={discord.bot} target="_blank" rel="noreferrer">
@@ -254,6 +282,7 @@ export function Report() {
             )}
           </motion.aside>
         </div>
+        )}
       </div>
       <Toasts />
       {typeof matchMedia !== "undefined" && matchMedia("(pointer: fine)").matches && <Cursor />}

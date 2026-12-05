@@ -58,7 +58,7 @@ export function Range({ value, min, max, step = 1, onChange }: { value: number; 
   );
 }
 
-export function Modal({ open, onClose, title, subtitle, children, footer, width }: {
+export function Modal({ open, onClose, title, subtitle, children, footer, width, className }: {
   open: boolean;
   onClose: () => void;
   title: ReactNode;
@@ -66,6 +66,8 @@ export function Modal({ open, onClose, title, subtitle, children, footer, width 
   children: ReactNode;
   footer?: ReactNode;
   width?: number;
+  /** Extra class on the panel, e.g. for a tall layout. */
+  className?: string;
 }) {
   useEffect(() => {
     if (!open) return;
@@ -78,7 +80,7 @@ export function Modal({ open, onClose, title, subtitle, children, footer, width 
       {open && (
         <motion.div className="scrim" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.2 }}
           onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-          <motion.div className="modal" style={width ? { width: `min(${width}px, 100%)` } : undefined}
+          <motion.div className={`modal ${className ?? ""}`} style={width ? { width: `min(${width}px, 100%)` } : undefined}
             initial={{ opacity: 0, y: 18, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 10, scale: 0.98 }}
             transition={{ type: "spring", stiffness: 420, damping: 34 }}>
             <div className="modal-head">
