@@ -1073,7 +1073,17 @@ async fn reports_list(AxState(app): AxState<Arc<App>>, headers: HeaderMap) -> Re
 }
 
 async fn status(AxState(app): AxState<Arc<App>>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let sessions = app.sessions.lock().unwrap().len();
+    // How many visitors (networks) have clients running and the most one has:
+    // counts only, never who they are, where from or what they play.
+    let (sessions, mut people, mut most) = {
+        let all = app.sessions.lock().unwrap();
+        let mut per: HashMap<IpAddr, usize> = HashMap::new();
+        for s in all.values() {
+            let n = s.active_clients();
+            if n > 0 { *per.entry(s.ip).or_default() += n; }
+        }
+        (all.len(), per.len(), per.values().copied().max().unwrap_or(0))
+    };
     let (mut clients, mut sessions) = (app.total_clients(), sessions);
     // During a rolling deploy, count the older versions' visitors too
     // (only theirs: `own` keeps them from adding their own peers again).
@@ -1082,10 +1092,13 @@ async fn status(AxState(app): AxState<Arc<App>>, Query(q): Query<HashMap<String,
             if let Ok(v) = r.json::<Value>().await {
                 clients += v["data"]["clients"].as_u64().unwrap_or(0) as usize;
                 sessions += v["data"]["sessions"].as_u64().unwrap_or(0) as usize;
+                people += v["data"]["people"].as_u64().unwrap_or(0) as usize;
+                most = most.max(v["data"]["most_clients_one_person"].as_u64().unwrap_or(0) as usize);
             }
         }
     }
-    ok(json!({"clients": clients, "max_clients": app.cfg.max_clients, "sessions": sessions}))
+    ok(json!({"clients": clients, "max_clients": app.cfg.max_clients, "sessions": sessions,
+        "people": people, "most_clients_one_person": most}))
 }
 
 const MAX_HOPS: u32 = 2;
