@@ -24,9 +24,26 @@
 use super::*;
 use base64::Engine;
 
-/// Discord itself; a test points this at a stand-in.
+/// Discord itself; ROVE_DISCORD_BASE points a test run at a stand-in.
 pub(crate) fn discord_base() -> String {
+    #[cfg(test)]
+    if let Some(base) = TEST_BASE.with(|b| b.borrow().clone()) {
+        return base;
+    }
     std::env::var("ROVE_DISCORD_BASE").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "https://discord.com".to_owned())
+}
+
+// Unit tests point only their own thread at their own stand-in (a
+// `#[tokio::test]` runs every task it spawns on its thread), so tests running
+// side by side never see each other's Discord.
+#[cfg(test)]
+thread_local! {
+    static TEST_BASE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_base(base: Option<String>) {
+    TEST_BASE.with(|b| *b.borrow_mut() = base);
 }
 
 const SESSION_DAYS: u64 = 30;

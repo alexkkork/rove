@@ -776,7 +776,9 @@ async fn fetch_attachment(f: &Value) -> Res<String> {
     let url = f["url"].as_str().unwrap_or("");
     let parsed = url::Url::parse(url).map_err(|_| "That isn't a file Discord sent.".to_owned())?;
     let host = parsed.host_str().unwrap_or("");
-    let stand_in = url.starts_with(&reports::discord::discord_base()) && std::env::var("ROVE_DISCORD_BASE").is_ok();
+    // A stand-in Discord (tests) serves its files from its own address.
+    let base = reports::discord::discord_base();
+    let stand_in = base != "https://discord.com" && url.starts_with(&base);
     if !(parsed.scheme() == "https" && matches!(host, "cdn.discordapp.com" | "media.discordapp.net")) && !stand_in {
         return Err("That isn't a file Discord sent.".into());
     }

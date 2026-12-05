@@ -811,100 +811,118 @@ async fn the_join_command_follows_its_clients_until_they_are_in() {
 
 // ---------- Discord's side: a stand-in Discord ----------
 
-static GATEWAY: Mutex<String> = Mutex::new(String::new());
-
+/// A stand-in Discord of this test's own: a server on its own thread that
+/// records every call. While the guard lives, this test's thread (and every
+/// task its runtime spawns) talks to it instead of Discord.
 #[derive(Default)]
 struct StandIn {
     requests: Mutex<Vec<(String, String, Value)>>,
     limited: Mutex<HashMap<String, u32>>,
+    gateway: Mutex<String>,
 }
 
-fn stand_in() -> &'static Arc<StandIn> {
-    static SERVER: std::sync::OnceLock<Arc<StandIn>> = std::sync::OnceLock::new();
-    SERVER.get_or_init(|| {
-        let state = Arc::new(StandIn::default());
-        let shared = state.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-            rt.block_on(async move {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                tx.send(listener.local_addr().unwrap().port()).unwrap();
-                let app = Router::new().fallback(move |method: Method, uri: axum::http::Uri, body: axum::body::Bytes| {
-                    let state = shared.clone();
-                    async move {
-                        let path = uri.path().to_owned();
-                        let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                        state.requests.lock().unwrap().push((method.to_string(), path.clone(), body));
-                        // /rate/<n>/...: rate-limited n times first.
-                        if let Some(rest) = path.strip_prefix("/api/v10/rate/") {
-                            let n: u32 = rest.split('/').next().unwrap().parse().unwrap();
-                            let mut limited = state.limited.lock().unwrap();
-                            let count = limited.entry(path.clone()).or_default();
-                            if *count < n {
-                                *count += 1;
-                                return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"retry_after": 0.05, "global": false}))).into_response();
-                            }
-                            return Json(json!({"ok": true})).into_response();
+struct Discord {
+    state: Arc<StandIn>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Drop for Discord {
+    fn drop(&mut self) {
+        reports::discord::set_test_base(None);
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+}
+
+impl Discord {
+    fn sent_to(&self, prefix: &str) -> Vec<(String, String, Value)> {
+        self.state.requests.lock().unwrap().iter().filter(|(_, p, _)| p.starts_with(prefix)).cloned().collect()
+    }
+}
+
+fn stand_in() -> Discord {
+    let state = Arc::new(StandIn::default());
+    let shared = state.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tx.send(listener.local_addr().unwrap().port()).unwrap();
+            let app = Router::new().fallback(move |method: Method, uri: axum::http::Uri, body: axum::body::Bytes| {
+                let state = shared.clone();
+                async move {
+                    let path = uri.path().to_owned();
+                    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    state.requests.lock().unwrap().push((method.to_string(), path.clone(), body));
+                    // /rate/<n>/...: rate-limited n times first.
+                    if let Some(rest) = path.strip_prefix("/api/v10/rate/") {
+                        let n: u32 = rest.split('/').next().unwrap().parse().unwrap();
+                        let mut limited = state.limited.lock().unwrap();
+                        let count = limited.entry(path.clone()).or_default();
+                        if *count < n {
+                            *count += 1;
+                            return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"retry_after": 0.05, "global": false}))).into_response();
                         }
-                        if path.contains("/webhooks/") && path.contains("/gone") && path.ends_with("@original") {
-                            return (StatusCode::NOT_FOUND, Json(json!({"code": 10015}))).into_response();
-                        }
-                        if path.contains("/webhooks/") && path.contains("/expired") {
-                            return (StatusCode::UNAUTHORIZED, Json(json!({"code": 50027}))).into_response();
-                        }
-                        if path.starts_with("/api/v10/channels/403") {
-                            return (StatusCode::FORBIDDEN, Json(json!({"code": 50001}))).into_response();
-                        }
-                        if path == "/api/v10/gateway/bot" {
-                            return Json(json!({"url": GATEWAY.lock().unwrap().clone()})).into_response();
-                        }
-                        if path == "/api/v10/users/@me/channels" {
-                            return Json(json!({"id": "555555555555555555"})).into_response();
-                        }
-                        Json(json!({"id": "777777777777777777"})).into_response()
+                        return Json(json!({"ok": true})).into_response();
                     }
-                });
-                axum::serve(listener, app).await.unwrap();
+                    if path.contains("/webhooks/") && path.contains("/gone") && path.ends_with("@original") {
+                        return (StatusCode::NOT_FOUND, Json(json!({"code": 10015}))).into_response();
+                    }
+                    if path.contains("/webhooks/") && path.contains("/expired") {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({"code": 50027}))).into_response();
+                    }
+                    if path.starts_with("/api/v10/channels/403") {
+                        return (StatusCode::FORBIDDEN, Json(json!({"code": 50001}))).into_response();
+                    }
+                    if path == "/api/v10/gateway/bot" {
+                        return Json(json!({"url": state.gateway.lock().unwrap().clone()})).into_response();
+                    }
+                    if path == "/api/v10/users/@me/channels" {
+                        return Json(json!({"id": "555555555555555555"})).into_response();
+                    }
+                    Json(json!({"id": "777777777777777777"})).into_response()
+                }
             });
+            let _ = axum::serve(listener, app).with_graceful_shutdown(async move {
+                let _ = stopped.await;
+            }).await;
         });
-        let port = rx.recv().unwrap();
-        std::env::set_var("ROVE_DISCORD_BASE", format!("http://127.0.0.1:{port}"));
-        state
-    })
-}
-
-fn sent_to(prefix: &str) -> Vec<(String, String, Value)> {
-    stand_in().requests.lock().unwrap().iter().filter(|(_, p, _)| p.starts_with(prefix)).cloned().collect()
+    });
+    let port = rx.recv().unwrap();
+    reports::discord::set_test_base(Some(format!("http://127.0.0.1:{port}")));
+    Discord { state, stop: Some(stop) }
 }
 
 #[tokio::test]
 async fn rate_limits_are_waited_out_and_then_the_call_goes_through() {
-    stand_in();
+    let d = stand_in();
     let started = Instant::now();
     let ok = rest::call(Some("tok"), reqwest::Method::POST, "/rate/2/a", Some(&json!({"x": 1}))).await.unwrap();
     assert_eq!(ok["ok"], true);
     assert!(started.elapsed() >= Duration::from_millis(100));
-    assert_eq!(sent_to("/api/v10/rate/2/a").len(), 3);
+    assert_eq!(d.sent_to("/api/v10/rate/2/a").len(), 3);
     // Limited more than four times: given up, with the status.
     assert_eq!(rest::call(Some("tok"), reqwest::Method::POST, "/rate/9/b", None).await.unwrap_err().0, 429);
 }
 
 #[tokio::test]
 async fn answers_move_on_when_the_interaction_token_is_gone_or_expired() {
-    stand_in();
+    let d = stand_in();
     let channel = "111111111111111112".to_owned();
     // The reply was deleted: a follow-up on the same token, then edits of that follow-up.
     let out = ui::DiscordOut::new("bot-token-bot-token-bot", ANA, None, false, Target::Interaction { app_id: APP_ID.into(), token: "gone1".into(), created: Instant::now(), channel: Some(channel.clone()) });
     out.show(json!({"content": "one"})).await.unwrap();
     out.show(json!({"content": "two"})).await.unwrap();
-    let posts = sent_to(&format!("/api/v10/webhooks/{APP_ID}/gone1"));
+    let posts = d.sent_to(&format!("/api/v10/webhooks/{APP_ID}/gone1"));
     assert_eq!(posts.iter().map(|(m, p, _)| format!("{m} {}", p.rsplit('/').next().unwrap())).collect::<Vec<_>>(), vec!["PATCH @original", "POST gone1", "PATCH 777777777777777777"]);
     // Expired (or older than 14 minutes): the bot's own message in the channel, then edits of it.
     let out = ui::DiscordOut::new("bot-token-bot-token-bot", ANA, None, false, Target::Interaction { app_id: APP_ID.into(), token: "expired1".into(), created: Instant::now(), channel: Some(channel.clone()) });
     out.show(json!({"content": "late answer"})).await.unwrap();
     out.show(json!({"content": "later"})).await.unwrap();
-    let mine = sent_to(&format!("/api/v10/channels/{channel}/messages"));
+    let mine = d.sent_to(&format!("/api/v10/channels/{channel}/messages"));
     assert_eq!(mine.len(), 2);
     assert_eq!(mine[0].0, "POST");
     assert_eq!(mine[1].1, format!("/api/v10/channels/{channel}/messages/777777777777777777"));
@@ -913,16 +931,16 @@ async fn answers_move_on_when_the_interaction_token_is_gone_or_expired() {
     let old = Instant::now() - Duration::from_secs(15 * 60);
     let private = ui::DiscordOut::new("bot-token-bot-token-bot", ANA, None, true, Target::Interaction { app_id: APP_ID.into(), token: "fine".into(), created: old, channel: Some("111111111111111113".into()) });
     private.show(json!({"content": "secret-ish"})).await.unwrap();
-    assert!(sent_to("/api/v10/channels/111111111111111113").is_empty());
-    assert!(sent_to("/api/v10/channels/555555555555555555/messages").iter().any(|(_, _, b)| b["content"] == "secret-ish"));
+    assert!(d.sent_to("/api/v10/channels/111111111111111113").is_empty());
+    assert!(d.sent_to("/api/v10/channels/555555555555555555/messages").iter().any(|(_, _, b)| b["content"] == "secret-ish"));
     // The bot can't write in the channel (installed to the person only): a DM too.
     let blocked = ui::DiscordOut::new("bot-token-bot-token-bot", ANA, None, false, Target::Message { channel: "403000000000000000".into(), id: None, reply_to: None });
     blocked.show(json!({"content": "via dm"})).await.unwrap();
-    assert!(sent_to("/api/v10/channels/555555555555555555/messages").iter().any(|(_, _, b)| b["content"] == "via dm"));
+    assert!(d.sent_to("/api/v10/channels/555555555555555555/messages").iter().any(|(_, _, b)| b["content"] == "via dm"));
     // Everything shown was cleaned and pings nobody.
     let tok = ui::DiscordOut::new("bot-token-bot-token-bot", ANA, None, false, Target::Message { channel: "111111111111111114".into(), id: None, reply_to: Some("1".into()) });
     tok.show(json!({"content": "token bot-token-bot-token-bot at /home/rove/x"})).await.unwrap();
-    let (_, _, body) = sent_to("/api/v10/channels/111111111111111114/messages").remove(0);
+    let (_, _, body) = d.sent_to("/api/v10/channels/111111111111111114/messages").remove(0);
     assert_eq!(body["content"], "token [hidden] at [path]");
     assert_eq!(body["allowed_mentions"], json!({"parse": []}));
     assert_eq!(body["message_reference"]["message_id"], "1");
@@ -930,19 +948,19 @@ async fn answers_move_on_when_the_interaction_token_is_gone_or_expired() {
 
 #[tokio::test]
 async fn ask_answers_through_the_interaction_with_a_link_card_when_unlinked() {
-    stand_in();
+    let d = stand_in();
     let app = test_app();
     let mut i = command(BEN, "ask", json!([{"name": "prompt", "value": "join greenville"}]));
     i["token"] = json!("asktoken1");
     let ack = handle(&app, i).await;
     assert_eq!(ack, json!({"type": 5, "data": {"flags": 64}}), "deferred, private by default");
     for _ in 0..50 {
-        if !sent_to(&format!("/api/v10/webhooks/{APP_ID}/asktoken1")).is_empty() {
+        if !d.sent_to(&format!("/api/v10/webhooks/{APP_ID}/asktoken1")).is_empty() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let edits = sent_to(&format!("/api/v10/webhooks/{APP_ID}/asktoken1/messages/@original"));
+    let edits = d.sent_to(&format!("/api/v10/webhooks/{APP_ID}/asktoken1/messages/@original"));
     assert!(edits[0].2.to_string().contains("Link your Rove first"));
 }
 
@@ -952,12 +970,12 @@ async fn ask_answers_through_the_interaction_with_a_link_card_when_unlinked() {
 async fn the_gateway_identifies_answers_mentions_welcomes_new_servers_and_resumes() {
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::{protocol::frame::coding::CloseCode, protocol::CloseFrame, Message as Ws};
-    stand_in();
+    let d = stand_in();
     let bot_id = "999999999999999998";
     let (old_guild, new_guild, welcome_channel, dm_channel) = ("111111111111111121", "111111111111111122", "111111111111111123", "111111111111111124");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://127.0.0.1:{}", listener.local_addr().unwrap().port());
-    *GATEWAY.lock().unwrap() = url.clone();
+    *d.state.gateway.lock().unwrap() = url.clone();
     let hellos: Arc<Mutex<Vec<Value>>> = Arc::default();
     let seen = hellos.clone();
     let resume_url = url.clone();
@@ -1009,11 +1027,12 @@ async fn the_gateway_identifies_answers_mentions_welcomes_new_servers_and_resume
     });
     let app = test_app();
     let running = tokio::spawn(gateway::run(app.clone()));
+    let discord = &d;
     let wait_for = |what: &str| {
         let what = what.to_owned();
         async move {
             for _ in 0..100 {
-                if !sent_to(&what).is_empty() {
+                if !discord.sent_to(&what).is_empty() {
                     return true;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1024,7 +1043,7 @@ async fn the_gateway_identifies_answers_mentions_welcomes_new_servers_and_resume
     assert!(wait_for(&format!("/api/v10/channels/{dm_channel}/messages")).await, "answered the DM");
     assert!(wait_for(&format!("/api/v10/channels/{welcome_channel}/messages")).await, "welcomed the new server");
     for _ in 0..100 {
-        if hellos.lock().unwrap().iter().any(|h| h["op"] == 6) && sent_to(&format!("/api/v10/channels/{dm_channel}/messages")).len() >= 2 {
+        if hellos.lock().unwrap().iter().any(|h| h["op"] == 6) && d.sent_to(&format!("/api/v10/channels/{dm_channel}/messages")).len() >= 2 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1039,15 +1058,15 @@ async fn the_gateway_identifies_answers_mentions_welcomes_new_servers_and_resume
     let resume = hellos.iter().find(|h| h["op"] == 6).expect("resumed");
     assert_eq!((resume["d"]["session_id"].as_str(), resume["d"]["seq"].as_u64()), (Some("sess1"), Some(5)));
     // The DM: help, as a reply; the repeat was not answered twice; "new chat" reset.
-    let replies = sent_to(&format!("/api/v10/channels/{dm_channel}/messages"));
+    let replies = d.sent_to(&format!("/api/v10/channels/{dm_channel}/messages"));
     assert_eq!(replies.len(), 2, "{replies:?}");
     assert_eq!(replies[0].2["message_reference"]["message_id"], "111111111111111125");
     assert!(replies[0].2["embeds"][0]["title"].as_str().unwrap().contains("Rove AI"));
     assert_eq!(replies[1].2["content"], "New chat. Ask away.");
     // Only the new server was welcomed, once; the old one's channel heard nothing.
-    assert!(sent_to(&format!("/api/v10/channels/{welcome_channel}/messages"))[0].2.to_string().contains("Thanks for adding Rove"));
-    assert!(sent_to("/api/v10/channels/111111111111111129").is_empty());
-    assert!(sent_to("/api/v10/channels/111111111111111127").is_empty(), "a message without a mention is ignored");
+    assert!(d.sent_to(&format!("/api/v10/channels/{welcome_channel}/messages"))[0].2.to_string().contains("Thanks for adding Rove"));
+    assert!(d.sent_to("/api/v10/channels/111111111111111129").is_empty());
+    assert!(d.sent_to("/api/v10/channels/111111111111111127").is_empty(), "a message without a mention is ignored");
     assert_eq!(app.bot.guild(new_guild)["welcomed"], true);
     assert_eq!(app.bot.gateway.lock().unwrap()["state"], "ready");
 }
@@ -1056,18 +1075,18 @@ async fn the_gateway_identifies_answers_mentions_welcomes_new_servers_and_resume
 
 #[tokio::test]
 async fn alerts_go_by_dm_or_to_the_servers_alerts_channel() {
-    stand_in();
+    let d = stand_in();
     let app = test_app();
     let (guild, channel) = ("111111111111111141", "111111111111111142");
     app.bot.set_guild(guild, &json!({"alerts_channel": channel})).unwrap();
     // By DM (the default): no mention, nothing pings.
     watch::alert(&app, BEN, message_for_test("dm alert")).await;
-    let dm = sent_to("/api/v10/channels/555555555555555555/messages");
+    let dm = d.sent_to("/api/v10/channels/555555555555555555/messages");
     assert!(dm.iter().any(|(_, _, b)| b["embeds"][0]["title"] == "dm alert" && b["allowed_mentions"] == json!({"parse": []})));
     // In the server's channel when chosen: mentioning only that person.
     app.bot.set_user_settings(ANA, &json!({"alerts": true, "where": "server", "guild": guild})).unwrap();
     watch::alert(&app, ANA, message_for_test("server alert")).await;
-    let posted = sent_to(&format!("/api/v10/channels/{channel}/messages"));
+    let posted = d.sent_to(&format!("/api/v10/channels/{channel}/messages"));
     assert_eq!(posted[0].2["content"], format!("<@{ANA}>"));
     assert_eq!(posted[0].2["allowed_mentions"], json!({"users": [ANA]}));
 }
@@ -1078,7 +1097,7 @@ fn message_for_test(title: &str) -> Value {
 
 #[tokio::test]
 async fn due_schedules_run_once_and_say_why_they_could_not() {
-    stand_in();
+    let _discord = stand_in();
     let app = test_app();
     let now = util::now_ms();
     app.bot.write("schedules", "s1", &json!({"id": "s1", "user": "111111111111111151", "task": "rejoin_dead", "every": 1800, "next": now - 1000, "runs": 0})).unwrap();
@@ -1105,7 +1124,7 @@ async fn due_schedules_run_once_and_say_why_they_could_not() {
 
 #[tokio::test]
 async fn a_report_filed_in_a_server_gets_a_status_card_that_follows_it() {
-    stand_in();
+    let d = stand_in();
     let app = test_app();
     let (guild, channel) = ("111111111111111161", "111111111111111162");
     app.bot.set_guild(guild, &json!({"reports_channel": channel})).unwrap();
@@ -1113,7 +1132,7 @@ async fn a_report_filed_in_a_server_gets_a_status_card_that_follows_it() {
     let id = sent["id"].as_str().unwrap().to_owned();
     queue_guild_card(app.reports.dir(), guild, &id, ANA);
     watch::tick(&app).await;
-    let posted = sent_to(&format!("/api/v10/channels/{channel}/messages"));
+    let posted = d.sent_to(&format!("/api/v10/channels/{channel}/messages"));
     assert_eq!(posted.len(), 1);
     let card = posted[0].2.to_string();
     assert!(card.contains("waiting") && card.contains("a script"));
@@ -1121,11 +1140,11 @@ async fn a_report_filed_in_a_server_gets_a_status_card_that_follows_it() {
     // Rove starts working on it: the card follows.
     std::fs::write(app.reports.dir().join("low").join(format!("{id}.status.json")), json!({"state": "working", "at": 1}).to_string()).unwrap();
     watch::tick(&app).await;
-    let edits = sent_to(&format!("/api/v10/channels/{channel}/messages/777777777777777777"));
+    let edits = d.sent_to(&format!("/api/v10/channels/{channel}/messages/777777777777777777"));
     assert_eq!(edits.len(), 1);
     assert!(edits[0].2.to_string().contains("being fixed"));
     watch::tick(&app).await;
-    assert_eq!(sent_to(&format!("/api/v10/channels/{channel}/messages/777777777777777777")).len(), 1, "edited only when it changes");
+    assert_eq!(d.sent_to(&format!("/api/v10/channels/{channel}/messages/777777777777777777")).len(), 1, "edited only when it changes");
 }
 
 // ---------- cards ----------

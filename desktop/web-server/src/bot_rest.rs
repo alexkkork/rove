@@ -10,11 +10,21 @@ use super::*;
 /// The longest single wait for a rate limit before giving up on a call.
 const MAX_WAIT: Duration = Duration::from_secs(20);
 
+/// One client (and connection pool) for the server's life. Tests each run
+/// their own runtime, and a pooled connection dies with the runtime that
+/// opened it, so there every call gets a fresh client.
+#[cfg(not(test))]
 fn client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| reqwest::Client::builder().timeout(Duration::from_secs(20)).build().unwrap_or_default())
 }
 
+#[cfg(test)]
+fn client() -> reqwest::Client {
+    reqwest::Client::builder().timeout(Duration::from_secs(20)).build().unwrap_or_default()
+}
+
+#[cfg(not(test))]
 use std::sync::OnceLock;
 
 /// `path` starts with "/" and goes after `/api/v10`. `Err((status, text))`;
