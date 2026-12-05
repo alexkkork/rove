@@ -4,6 +4,7 @@ use mlua::Lua;
 use std::rc::Rc;
 
 pub(super) fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
+    install_pointer_encoding(lua)?;
     let globals = lua.globals();
     let identify = lua.create_function(|_, ()| Ok((crate::EXECUTOR_NAME, crate::EXECUTOR_VERSION)))?;
     super::closures::mark_executor_closure(lua, &identify)?;
@@ -23,6 +24,34 @@ pub(super) fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
     Ok(())
 }
 
+/// Roblox's Luau shows pointers in `tostring` ("table: 0x…", functions,
+/// threads, userdata, buffers) through `lua_encodepointer`, keyed per VM
+/// with `lua_setpointerencodekey`: a four-round Feistel permutation of the
+/// address (its client calls it for every value it prints; a real server
+/// prints "table: 0xe4d39807927ecd51", and two tables made one after the
+/// other have unrelated numbers). Without a key the permutation is the
+/// identity, so Rove printed raw heap addresses ("table: 0x000005d5565691b0",
+/// each new table 48 bytes below the last). sUNC reads two fresh tables'
+/// addresses and sends what it measures with its result handshake; the game
+/// server refuses a client whose tables print as consecutive addresses.
+/// A fresh random key per VM, as on Roblox, keeps every value's text stable
+/// and distinct while hiding the addresses.
+fn install_pointer_encoding(lua: &Lua) -> mlua::Result<()> {
+    let mut seed = [0u8; 32];
+    rove_client_core::entropy::fill(&mut seed)
+        .map_err(|_| mlua::Error::RuntimeError("pointer encoding could not read host entropy".into()))?;
+    let word = |i: usize| u64::from_le_bytes(seed[i * 8..i * 8 + 8].try_into().expect("eight bytes"));
+    let (a, b, c, d) = (word(0), word(1), word(2), word(3));
+    // Luau treats (1, 0, 0, 0) and (0, 1, 0, 0) as "no encoding"; 256 random
+    // bits never land there, but never install an identity key either.
+    let (a, b) = if c == 0 && d == 0 && ((a == 1 && b == 0) || (a == 0 && b == 1)) { (a ^ 2, b) } else { (a, b) };
+    unsafe {
+        lua.exec_raw::<()>((), |state| {
+            mlua::ffi::lua_setpointerencodekey(state, a, b, c, d);
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -36,6 +65,70 @@ mod tests {
         let lua = Lua::new();
         super::super::install_bindings(&lua, &world).unwrap();
         (lua, world)
+    }
+
+    #[test]
+    fn tostring_hides_heap_addresses_like_roblox() {
+        // A Roblox server prints `tostring({})` as "table: 0x" and sixteen
+        // hex digits of an encoded address (ground truth: oc-luau, 5 Dec 2026,
+        // "table: 0xe4d39807927ecd51"); consecutive tables are not 48 bytes
+        // apart there, as raw Luau heap addresses are.
+        let (lua, _world) = setup();
+        let ok: bool = lua
+            .load(
+                r#"
+            local function hex(v)
+                local s = tostring(v)
+                local digits = s:match("^%a+: 0x(%x+)$")
+                assert(digits and #digits == 16 and digits == digits:lower(), s)
+                return digits
+            end
+            local values = {}
+            for i = 1, 16 do values[i] = {} end
+            values[17] = function() end
+            values[18] = coroutine.create(print)
+            values[19] = newproxy()
+            values[20] = buffer.create(4)
+            local seen, high = {}, 0
+            for i, v in values do
+                local digits = hex(v)
+                assert(hex(v) == digits, "stable text")
+                assert(not seen[digits], "distinct text")
+                seen[digits] = true
+                if tonumber(digits:sub(1, 8), 16) ~= 0 then high += 1 end
+            end
+            -- Raw addresses on this host are below 2^47: their top 32 bits
+            -- are small, the same for neighbours, and neighbours differ by
+            -- the allocator's block size.
+            local same_stride = 0
+            for i = 2, 16 do
+                local a = tonumber(hex(values[i - 1]):sub(9), 16)
+                local b = tonumber(hex(values[i]):sub(9), 16)
+                if math.abs(a - b) <= 4096 then same_stride += 1 end
+            end
+            return high >= 15 and same_stride <= 2
+        "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(ok);
+    }
+
+    #[test]
+    fn each_runtime_gets_its_own_pointer_key() {
+        let (one, _w1) = setup();
+        let (two, _w2) = setup();
+        let encode = |lua: &Lua| unsafe {
+            lua.exec_raw::<String>((), |state| {
+                let value = mlua::ffi::lua_encodepointer(state, 0x0000_1234_5678_9ab0) as u64;
+                let text = format!("{value:016x}");
+                mlua::ffi::lua_pushlstring(state, text.as_ptr().cast(), text.len());
+            })
+            .unwrap()
+        };
+        let (a, b) = (encode(&one), encode(&two));
+        assert_ne!(a, "0000123456789ab0");
+        assert_ne!(a, b);
     }
 
     #[test]
