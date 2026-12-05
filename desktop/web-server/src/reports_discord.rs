@@ -25,7 +25,7 @@ use super::*;
 use base64::Engine;
 
 /// Discord itself; a test points this at a stand-in.
-pub(super) fn discord_base() -> String {
+pub(crate) fn discord_base() -> String {
     std::env::var("ROVE_DISCORD_BASE").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "https://discord.com".to_owned())
 }
 
@@ -84,7 +84,7 @@ fn unb64(text: &str) -> Option<Vec<u8>> {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(text).ok()
 }
 
-pub(super) fn snowflake(text: &str) -> bool {
+pub(crate) fn snowflake(text: &str) -> bool {
     (15..=22).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit())
 }
 
@@ -380,7 +380,9 @@ impl Reports {
     /// The signed-in person, for the app to show ("signed in as ...").
     pub fn discord_me(&self, token: &str) -> Result<Value, String> {
         let user = self.discord_user(token).ok_or("signed-out")?;
-        Ok(json!({"id": user["id"], "name": user["name"], "avatar": user["avatar"]}))
+        // `via` lets rove.wtf tell the bot's own requests (one Discord
+        // account each) from a browser's.
+        Ok(json!({"id": user["id"], "name": user["name"], "avatar": user["avatar"], "via": user["via"]}))
     }
 
     /// Reports-page sign-in with Discord: only for the admin ids, and only

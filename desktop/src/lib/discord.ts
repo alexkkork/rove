@@ -160,11 +160,37 @@ export const useDiscord = create<{
     set({ code: "" });
   },
   signOut: () => {
+    linkBot(false, get().token);
     save(null);
     set({ token: "", user: null });
     signedIn();
   },
 }));
+
+/** Rove on the web: Rove's Discord bot may control this session for the
+ *  signed-in account (see webLinkDiscord). */
+function linkBot(on: boolean, token: string) {
+  if (inDesktopApp || import.meta.env.VITE_ROVE_WEB !== "1" || !token) return;
+  void import("./web").then((web) => web.webLinkDiscord(on, token)).catch(() => undefined);
+}
+
+/** The bot's "Link your account" button opens `/?link=discord`: sign in
+ *  with Discord (which links this session), or, already signed in, link now. */
+export function linkFromBot(): void {
+  if (typeof window === "undefined") return;
+  const params = new URLSearchParams(location.search);
+  if (params.get("link") !== "discord") return;
+  params.delete("link");
+  const rest = params.toString();
+  history.replaceState(null, "", location.pathname + (rest ? `?${rest}` : "") + location.hash);
+  const { token, signIn } = useDiscord.getState();
+  if (token) {
+    linkBot(true, token);
+    try { sessionStorage.setItem(JUST_KEY, "1"); } catch { /* no toast then */ }
+  } else {
+    void signIn();
+  }
+}
 
 const listeners = new Set<() => void>();
 /** Runs `fn` whenever someone signs in or out (their reports list changes). */
@@ -197,6 +223,7 @@ export function finishDiscord(): void {
       save({ token, user });
       try { sessionStorage.setItem(JUST_KEY, "1"); } catch { /* no welcome toast then */ }
       useDiscord.setState({ token, user });
+      linkBot(true, token);
       signedIn();
     })
     .catch(() => undefined);

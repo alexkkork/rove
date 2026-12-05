@@ -29,7 +29,7 @@ futures = "0.3"
 url = "2"
 sha2 = "0.10"
 # Client side of the WebSocket relay to the previous rove-web (rolling deploys).
-tokio-tungstenite = "0.24"
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 # Checks Discord's signature on the bot's calls (Ed25519). Already in the tree through rustls.
 ring = "0.17"
 rusqlite = { version = "0.32", features = ["bundled"] }

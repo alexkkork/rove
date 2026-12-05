@@ -25,15 +25,15 @@
 //!
 //! Who a call is from comes from Discord's signed body, so a ticket made here
 //! is tied to that account exactly as one made after signing in on the site.
-use super::discord::{discord_base, snowflake, DiscordUser, Settings};
+use super::discord::{snowflake, DiscordUser, Settings};
 use super::*;
 
 const EPHEMERAL: u64 = 64;
-const ACCENT: u32 = 0xBCA0FF;
-const GREEN: u32 = 0x6FD9A0;
+const ACCENT: u32 = crate::bot::AMBER;
+const GREEN: u32 = crate::bot::GREEN;
 const AMBER: u32 = 0xE8B86B;
-const RED: u32 = 0xF0717A;
-const GREY: u32 = 0x8B879B;
+const RED: u32 = crate::bot::RED;
+const GREY: u32 = crate::bot::GREY;
 /// Messages the bot sends on its own in one pass.
 const MAX_SENDS: usize = 8;
 const KINDS: [(&str, &str); 6] = [
@@ -53,7 +53,13 @@ fn site() -> String {
 /// The link that adds the bot to a server: it may read and write in the
 /// channels it is given, nothing more.
 pub fn invite_url(app_id: &str) -> String {
-    format!("https://discord.com/oauth2/authorize?client_id={app_id}&scope=bot%20applications.commands&permissions=19456")
+    format!("https://discord.com/oauth2/authorize?client_id={app_id}&scope=bot%20applications.commands&permissions={}", crate::bot::INVITE_PERMISSIONS)
+}
+
+/// The link that adds the bot's commands to someone's own account, so they
+/// work in any server and in DMs without the bot being a member.
+pub fn user_install_url(app_id: &str) -> String {
+    format!("https://discord.com/oauth2/authorize?client_id={app_id}&integration_type=1&scope=applications.commands")
 }
 
 /// The owner's view of the bot. The token is never sent back.
@@ -63,6 +69,7 @@ pub fn view(s: &Settings) -> Value {
         "name": s.bot_name,
         "app_id": s.bot_app_id,
         "invite": if s.bot_enabled() { invite_url(&s.bot_app_id) } else { String::new() },
+        "user_install": if s.bot_enabled() { user_install_url(&s.bot_app_id) } else { String::new() },
         "endpoint_set": s.bot_endpoint_set,
         "feed_channel": s.feed_channel,
     })
@@ -89,42 +96,21 @@ pub fn signature_ok(public_key: &str, signature: &str, timestamp: &str, body: &[
 }
 
 /// The slash commands, usable in servers, in direct messages and (where the
-/// application allows installing to an account) anywhere.
+/// application allows installing to an account) anywhere. The list lives
+/// with the rest of the bot (bot_commands.rs).
 pub fn commands(everywhere: bool) -> Value {
-    let kinds: Vec<Value> = KINDS.iter().map(|(value, name)| json!({"name": name, "value": value})).collect();
-    let mut list = json!([
-        {"name": "report", "description": "Tell Rove what broke. It becomes a ticket you can follow here.", "options": [
-            {"type": 3, "name": "about", "description": "What is it about?", "choices": kinds},
-            {"type": 3, "name": "urgency", "description": "How urgent is it? Low unless you say otherwise.", "choices": [
-                {"name": "low: no rush", "value": "low"},
-                {"name": "medium: it gets in my way", "value": "medium"},
-                {"name": "high: I can't use Rove at all", "value": "high"},
-            ]},
-        ]},
-        {"name": "tickets", "description": "Your reports: where each one stands, and Rove's replies."},
-        {"name": "run", "description": "Run Luau in a fresh Rove sandbox and see what it prints.", "options": [
-            {"type": 3, "name": "code", "description": "The code. Leave this out to get a bigger box to type in.", "max_length": 3000},
-            {"type": 5, "name": "share", "description": "Show the result to everyone here. Only you see it otherwise."},
-        ]},
-        {"name": "status", "description": "Is Rove up, and how busy is it right now?"},
-        {"name": "rove", "description": "What Rove is and where everything lives."},
-    ]);
-    if everywhere {
-        for command in list.as_array_mut().into_iter().flatten() {
-            command["integration_types"] = json!([0, 1]);
-            command["contexts"] = json!([0, 1, 2]);
-        }
-    }
-    list
+    crate::bot::commands::list(everywhere)
 }
 
 /// What to answer a call with.
 pub enum Outcome {
     Reply(Value),
-    /// `/status`: the caller knows the numbers; see `status_reply`.
-    Status,
     /// `/run`: the caller runs the code and reports with `run_finish`.
     Run(Run),
+    /// Everything else the bot does (Rove AI, clients, alerts, settings,
+    /// schedules, help, setup, admin): handled by `crate::bot`, which needs
+    /// the running server. The signature was checked; the caller is a person.
+    Bot(Value, DiscordUser),
 }
 
 /// Code to run in a sandbox for someone on Discord.
@@ -219,8 +205,8 @@ pub fn run_card(run: &Run, lines: &[(String, String)], failed: Option<&str>, too
 
 /// Puts a run's result where its "the answer is coming" was.
 pub async fn run_finish(run: &Run, message: &Value) {
-    let url = format!("{}/api/v10/webhooks/{}/{}/messages/@original", discord_base(), run.app_id, run.token);
-    let _ = reqwest::Client::new().patch(url).header("user-agent", "DiscordBot (https://rove.wtf, 1)").json(message).timeout(Duration::from_secs(15)).send().await;
+    let path = format!("/webhooks/{}/{}/messages/@original", run.app_id, run.token);
+    let _ = crate::bot::rest::call(None, reqwest::Method::PATCH, &path, Some(message)).await;
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -430,43 +416,9 @@ fn feed_card(r: &Value, heading: &str) -> Value {
     })
 }
 
-/// The answer to `/status`.
-pub fn status_reply(clients: usize, max: usize) -> Value {
-    let busy = if clients >= max { "Rove is up, and full right now: every client slot is in use." } else { "Rove is up." };
-    say(false, json!({
-        "embeds": [{
-            "title": busy,
-            "description": format!("**{clients}** of **{max}** clients are running on the web version right now."),
-            "color": if clients >= max { AMBER } else { GREEN },
-        }],
-        "components": [{"type": 1, "components": [link("Open Rove", site()), link("Report a bug", format!("{}/report", site()))]}],
-    }))
-}
-
-fn about_reply() -> Value {
-    say(false, json!({
-        "embeds": [{
-            "title": "Rove",
-            "description": "Rove joins Roblox games without the Roblox app and runs your scripts there. It works in the browser and as a desktop app.",
-            "color": ACCENT,
-            "fields": [
-                {"name": "/report", "value": "Tell Rove what broke. It becomes a ticket, and you get a message here when Rove answers."},
-                {"name": "/tickets", "value": "Your reports: where each one stands, Rove's replies, and a button to add more."},
-                {"name": "/run", "value": "Run Luau in a fresh Rove sandbox and see what it prints."},
-                {"name": "/status", "value": "Whether Rove is up and how busy it is."},
-            ],
-        }],
-        "components": [{"type": 1, "components": [
-            link("Open Rove", site()),
-            link("Docs", "https://docs.rove.wtf".to_owned()),
-            link("Report on the web", format!("{}/report", site())),
-        ]}],
-    }))
-}
-
 /// Who a call is from. Discord puts the account under `member` in a server
 /// and at the top level elsewhere.
-fn caller(i: &Value) -> Option<DiscordUser> {
+pub(crate) fn caller(i: &Value) -> Option<DiscordUser> {
     let user = if i["member"]["user"].is_object() { &i["member"]["user"] } else { &i["user"] };
     let id = user["id"].as_str().filter(|id| snowflake(id))?;
     if user["bot"] == true {
@@ -479,7 +431,7 @@ fn caller(i: &Value) -> Option<DiscordUser> {
 /// The limits elsewhere count per IP address. A Discord account gets an
 /// address of its own (in a range nothing real uses), so each account has
 /// its own allowance and none can use up another's.
-fn address_of(id: &str) -> IpAddr {
+pub(crate) fn address_of(id: &str) -> IpAddr {
     let hash = Sha256::digest(format!("rove-discord-account:{id}").as_bytes());
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&hash[..16]);
@@ -520,6 +472,24 @@ impl Reports {
         }
         let Some(user) = caller(&i) else { return Some(Outcome::Reply(note("That only works for people."))) };
         let custom = i["data"]["custom_id"].as_str().unwrap_or("");
+        // What the reports code answers itself; the rest is the bot's.
+        let ours = match i["type"].as_u64() {
+            Some(2) => match i["data"]["name"].as_str().unwrap_or("") {
+                "report" | "tickets" => true,
+                // A plain sandbox run stays here; a run in your own client,
+                // from a file or of a saved script is the bot's.
+                "run" => !i["data"]["options"].as_array().into_iter().flatten().any(|o| matches!(o["name"].as_str(), Some("client" | "file" | "saved"))),
+                _ => false,
+            },
+            Some(3 | 5) => ["tk:", "ad:", "run:", "rp:"].iter().any(|p| custom.starts_with(p)),
+            _ => false,
+        };
+        if !ours {
+            return Some(Outcome::Bot(i, user));
+        }
+        if !crate::bot::features_of(&self.dir).sandbox_run && i["data"]["name"] == "run" {
+            return Some(Outcome::Reply(note("Sandbox runs are switched off right now.")));
+        }
         Some(match i["type"].as_u64() {
             Some(2) if i["data"]["name"] == "run" => {
                 let option = |name: &str| i["data"]["options"].as_array().into_iter().flatten().find(|o| o["name"] == name).map(|o| &o["value"]);
@@ -589,8 +559,6 @@ impl Reports {
                 )
             }
             "tickets" => self.list_reply(user, false),
-            "status" => return Outcome::Status,
-            "rove" => about_reply(),
             _ => note("Rove doesn't know that command yet."),
         })
     }
@@ -707,7 +675,14 @@ impl Reports {
                     "context": {"from": "discord bot", "kind": kind, "game": game},
                 });
                 match self.submit(address_of(&user.id), false, &body) {
-                    Ok(sent) => self.ticket_reply(user, sent["id"].as_str().unwrap_or(""), false, "Sent. Thanks. Rove will message you here when there's an answer, and **/tickets** shows it any time."),
+                    Ok(sent) => {
+                        // A server that set a reports channel (/setup) gets a
+                        // status card for it; the leader posts it.
+                        if let Some(guild) = i["guild_id"].as_str().filter(|g| snowflake(g)) {
+                            crate::bot::queue_guild_card(&self.dir, guild, sent["id"].as_str().unwrap_or(""), &user.id);
+                        }
+                        self.ticket_reply(user, sent["id"].as_str().unwrap_or(""), false, "Sent. Thanks. Rove will message you here when there's an answer, and **/tickets** shows it any time.")
+                    }
                     Err(e) => note(e),
                 }
             }
@@ -774,7 +749,7 @@ impl Reports {
     }
 
     /// True in the one running copy that should send the bot's own messages.
-    fn bot_leader(&self) -> bool {
+    pub(crate) fn bot_leader(&self) -> bool {
         let mine = *STARTED.get_or_init(now_ms);
         let path = self.dir.join("bot-leader.json");
         let now = now_ms();
@@ -979,22 +954,7 @@ impl Reports {
 }
 
 /// One call to Discord as the bot. `Err((status, text))`; status 0 means
-/// Discord couldn't be reached.
+/// Discord couldn't be reached. Rate limits are waited out (bot_rest.rs).
 async fn api(token: &str, method: reqwest::Method, path: &str, body: Option<&Value>) -> Result<Value, (u16, String)> {
-    let mut request = reqwest::Client::new()
-        .request(method, format!("{}/api/v10{path}", discord_base()))
-        .header("authorization", format!("Bot {token}"))
-        .header("user-agent", "DiscordBot (https://rove.wtf, 1)")
-        .timeout(Duration::from_secs(15));
-    if let Some(body) = body {
-        request = request.json(body);
-    }
-    let reply = request.send().await.map_err(|_| (0, String::new()))?;
-    let status = reply.status().as_u16();
-    let text = reply.text().await.unwrap_or_default();
-    if (200..300).contains(&status) {
-        Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
-    } else {
-        Err((status, text.chars().take(300).collect()))
-    }
+    crate::bot::rest::call(Some(token), method, path, body).await
 }
