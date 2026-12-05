@@ -114,7 +114,7 @@ async function press(key: string, label: string, opts: KeyboardEventInit = {}, t
 }
 
 /** Let the wizard finish typing, then give a viewer time to read the line. */
-async function read(scope = ".td-say, .ts-bubble p, .tf-bubble", min = 1100, max = 3400) {
+async function read(scope = ".td-say, .ts-bubble p, .tf-line", min = 1100, max = 3400) {
   await wait(250);
   await until("the wizard to finish talking", () => !document.querySelector(".td-caret"), 15000).catch(() => {});
   const text = document.querySelector(scope)?.textContent ?? "";

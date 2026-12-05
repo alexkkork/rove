@@ -2,22 +2,24 @@ import { useEffect, useState } from "react";
 import sheet from "../assets/wizard/sprites@2x.png";
 import still from "../assets/wizard/still@2x.png";
 
-// The Rove wizard sprite sheet: 4 columns × 3 rows of 256×320 cells, two
-// frames per pose with the kit's own timings (atlas.json).
-const POSES = {
+// The tour's shared pieces: the guide's poses, its typewriter and the tiny
+// markup in its lines. (The guide itself is drawn by Guide.tsx.)
+export type Pose = "idle" | "talking" | "pointing" | "working" | "success" | "error";
+
+export function reducedMotion(): boolean {
+  return document.documentElement.dataset.motion === "reduced" || matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+// The old pixel wizard sprite sheet (4 x 3 cells of 256 x 320, two frames per
+// pose). The tour no longer uses it; the unused wizard-ai/WizardPanel still does.
+const POSES: Record<Pose, { frames: number[]; ms: number[] }> = {
   idle: { frames: [0, 1], ms: [2200, 140] },
   talking: { frames: [2, 3], ms: [180, 220] },
   pointing: { frames: [4, 5], ms: [650, 650] },
   working: { frames: [6, 7], ms: [350, 350] },
   success: { frames: [8, 9], ms: [1100, 180] },
   error: { frames: [10, 11], ms: [1200, 180] },
-} as const;
-
-export type Pose = keyof typeof POSES;
-
-export function reducedMotion(): boolean {
-  return document.documentElement.dataset.motion === "reduced" || matchMedia("(prefers-reduced-motion: reduce)").matches;
-}
+};
 
 export function WizardSprite({ pose, scale = 1, className, flip = false }: { pose: Pose; scale?: number; className?: string; flip?: boolean }) {
   const [index, setIndex] = useState(0);
@@ -42,13 +44,7 @@ export function WizardSprite({ pose, scale = 1, className, flip = false }: { pos
   const frame = POSES[pose].frames[index];
   const style: React.CSSProperties = reduced && pose === "idle"
     ? { width: w, height: h, backgroundImage: `url(${still})`, backgroundSize: "contain" }
-    : {
-        width: w,
-        height: h,
-        backgroundImage: `url(${sheet})`,
-        backgroundSize: `${w * 4}px ${h * 3}px`,
-        backgroundPosition: `-${(frame % 4) * w}px -${Math.floor(frame / 4) * h}px`,
-      };
+    : { width: w, height: h, backgroundImage: `url(${sheet})`, backgroundSize: `${w * 4}px ${h * 3}px`, backgroundPosition: `-${(frame % 4) * w}px -${Math.floor(frame / 4) * h}px` };
   return <div className={`wiz-sprite ${flip ? "flip" : ""} ${className ?? ""}`} style={style} role="img" aria-label="The Rove wizard" />;
 }
 

@@ -8,11 +8,13 @@ import { AccentPicker, Coach, MusicToggle, VoiceToggle } from "./Coach";
 import { music, playSfx } from "../lib/sound";
 import type { VoiceId } from "./lines";
 import { hush, say as speak } from "./voice";
-import { Finale, PixelStar } from "./Finale";
+import { Finale } from "./Finale";
 import { unlockAudio } from "./sfx";
 import { savedProgress, useTour, type Stage, type Track } from "./state";
 import { stepsFor } from "./steps";
-import { Rich, useTyped, WizardSprite, type Pose } from "./Wizard";
+import { Rich, useTyped, type Pose } from "./Wizard";
+import { adapt, GuideMark, touchUI } from "./Guide";
+import { DotMatrix, MatrixPill } from "../components/DotMatrix";
 
 let offered = false;
 
@@ -70,20 +72,22 @@ export function Tour() {
     <>
       <AnimatePresence>
         {fullscreen && (
-          <motion.div key="stage" className="tour-stage" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0, transition: { duration: 0.45 } }}>
+          <motion.div key="stage" className="tour-stage" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0, transition: { duration: 0.35 } }}>
             <div className="ts-drag" data-tauri-drag-region />
-            <RuneCircle />
-            <Motes />
-            <AnimatePresence mode="wait">
-              <motion.div key={stage} className="ts-scene" initial={{ opacity: 0, y: 16 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -12 }} transition={{ duration: 0.4, ease: [0.16, 1, 0.3, 1] }}>
-                {stage === "welcome" && <Welcome onSkip={skip} />}
-                {stage === "explain" && <Explain />}
-                {stage === "setup" && <Setup />}
-                {stage === "path" && <PathChoice />}
-              </motion.div>
-            </AnimatePresence>
-            <Progress stage={stage} />
-            <div className="ts-voice"><AccentPicker /><MusicToggle className="iconbtn" /><VoiceToggle className="iconbtn" /></div>
+            <div className="ts-top">
+              <Progress stage={stage} />
+              <div className="ts-voice"><AccentPicker /><MusicToggle className="iconbtn" /><VoiceToggle className="iconbtn" /></div>
+            </div>
+            <div className="ts-scroll">
+              <AnimatePresence mode="wait">
+                <motion.div key={stage} className="ts-scene" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }} transition={{ duration: 0.32, ease: [0.16, 1, 0.3, 1] }}>
+                  {stage === "welcome" && <Welcome onSkip={skip} />}
+                  {stage === "explain" && <Explain />}
+                  {stage === "setup" && <Setup />}
+                  {stage === "path" && <PathChoice />}
+                </motion.div>
+              </AnimatePresence>
+            </div>
           </motion.div>
         )}
       </AnimatePresence>
@@ -95,66 +99,41 @@ export function Tour() {
 
 // ---------- shared pieces ----------
 
+const STAGE_NAMES: Partial<Record<Stage, string>> = { welcome: "welcome", explain: "how it works", setup: "make it yours", path: "first steps" };
+
+/** Four LEDs: where you are in the setup. */
 function Progress({ stage }: { stage: Stage }) {
   const order: Stage[] = ["welcome", "explain", "setup", "path"];
   const at = order.indexOf(stage);
   return (
-    <div className="ts-progress" aria-hidden>
-      {order.map((s, i) => <span key={s} className={i < at ? "done" : i === at ? "on" : ""} />)}
+    <div className="ts-progress" aria-label={`Step ${at + 1} of ${order.length}: ${STAGE_NAMES[stage]}`}>
+      <span className="ts-leds" aria-hidden>{order.map((s, i) => <i key={s} className={i < at ? "done" : i === at ? "on" : ""} />)}</span>
+      <span className="ts-stage-name mono">{STAGE_NAMES[stage]}</span>
+      <span className="ts-stage-n mono">{at + 1}/{order.length}</span>
     </div>
   );
 }
 
-function Speaker({ pose, text, voice, now = false, scale = 1.9, children }: {
-  pose?: Pose; text: string; voice?: VoiceId; now?: boolean; scale?: number; children?: ReactNode;
+function Speaker({ pose, text, voice, now = false, children, className }: {
+  pose?: Pose; text: string; voice?: VoiceId; now?: boolean; children?: ReactNode; className?: string;
 }) {
-  const typed = useTyped(text);
+  const line = adapt(text);
+  const typed = useTyped(line);
   // `now`: this screen was opened on purpose, so its line replaces the last one.
   useEffect(() => {
     if (voice) speak(voice, { now });
   }, [voice]); // eslint-disable-line react-hooks/exhaustive-deps
   const shown: Pose = !typed.done ? "talking" : pose ?? "idle";
   return (
-    <div className="ts-speaker">
-      <div className="ts-wizard">
-        <WizardSprite pose={shown} scale={scale} />
-        <div className="ts-platform" />
-      </div>
+    <div className={`ts-speaker ${className ?? ""}`}>
       <div className="ts-bubble" onClick={typed.finish}>
-        <span className="ts-name label">rove wizard</span>
-        <p><Rich text={text} count={typed.count} />{!typed.done && <span className="td-caret" />}</p>
+        <div className="ts-who">
+          <GuideMark pose={shown} size={40} />
+          <span className="ts-name">rove wizard</span>
+        </div>
+        <p><Rich text={line} count={typed.count} />{!typed.done && <span className="td-caret" />}</p>
         {children}
       </div>
-    </div>
-  );
-}
-
-function RuneCircle() {
-  const glyphs = "ᚱᛟᚹᛖ✦ᛚᚢᚨᚢ✦ᚲᛚᛁᛖᚾᛏ✦";
-  return (
-    <svg className="ts-runes" viewBox="0 0 600 600" aria-hidden>
-      <circle cx="300" cy="300" r="290" fill="none" stroke="currentColor" strokeWidth="1" strokeDasharray="2 8" />
-      <circle cx="300" cy="300" r="250" fill="none" stroke="currentColor" strokeWidth="1.2" />
-      <circle cx="300" cy="300" r="214" fill="none" stroke="currentColor" strokeWidth=".8" strokeDasharray="12 6" />
-      {[...glyphs].map((g, i, all) => {
-        const a = (i / all.length) * Math.PI * 2;
-        return <text key={i} x={300 + Math.cos(a) * 232} y={300 + Math.sin(a) * 232} fontSize="20" textAnchor="middle" dominantBaseline="central" fill="currentColor" transform={`rotate(${(a * 180) / Math.PI + 90} ${300 + Math.cos(a) * 232} ${300 + Math.sin(a) * 232})`}>{g}</text>;
-      })}
-      <polygon points="300,60 508,420 92,420" fill="none" stroke="currentColor" strokeWidth=".8" />
-      <polygon points="300,540 92,180 508,180" fill="none" stroke="currentColor" strokeWidth=".8" />
-    </svg>
-  );
-}
-
-function Motes() {
-  const motes = useRef(Array.from({ length: 16 }, () => ({
-    left: Math.random() * 100, delay: -Math.random() * 14, dur: 9 + Math.random() * 10, size: 2 + Math.round(Math.random() * 3), drift: (Math.random() - 0.5) * 60,
-  })));
-  return (
-    <div className="ts-motes" aria-hidden>
-      {motes.current.map((m, i) => (
-        <i key={i} style={{ left: `${m.left}%`, width: m.size, height: m.size, animationDelay: `${m.delay}s`, animationDuration: `${m.dur}s`, ["--drift" as string]: `${m.drift}px` }} />
-      ))}
     </div>
   );
 }
@@ -167,10 +146,14 @@ function Welcome({ onSkip }: { onSkip: () => void }) {
   const steps = saved ? stepsFor(saved.track) : [];
   return (
     <div className="ts-welcome">
-      <Speaker pose="idle" scale={2.1} voice="welcome" now text={"Hi! I'm the **Rove wizard**. Rove plays Roblox without the Roblox app: each client is tiny, and you can run Luau in all of them at once.\n\nWant me to set you up? It takes about two minutes, and you'll do every step yourself."}>
+      <div className="ts-hero">
+        <MatrixPill pattern="talk" label="Setting up Rove" size="lg" />
+        <h1 className="ts-title">Welcome to Rove<span className="accent">.</span></h1>
+      </div>
+      <Speaker pose="idle" voice="welcome" now text={"Hi! I'm the **Rove wizard**. Rove plays Roblox without the Roblox app: each client is tiny, and you can run Luau in all of them at once.\n\nWant me to set you up? It takes about two minutes, and you'll do every step yourself."}>
         <div className="ts-actions">
           <button className="btn primary lg ts-go" onClick={() => setTour({ stage: "explain" })}>
-            let's go
+            let's go <Icon name="arrowRight" size={14} />
           </button>
           {saved && saved.step < steps.length && (
             <button className="btn lg" onClick={() => setTour({ stage: "coach", track: saved.track, step: saved.step, facts: saved.facts, minimized: false })}>
@@ -179,7 +162,7 @@ function Welcome({ onSkip }: { onSkip: () => void }) {
           )}
           <button className="btn ghost lg" onClick={onSkip}>skip the tour</button>
         </div>
-        <div className="ts-fine mono">≈ 2 min · you can replay it from Settings any time</div>
+        <div className="ts-fine mono">≈ 2 min · replay it from Settings any time</div>
       </Speaker>
     </div>
   );
@@ -187,11 +170,11 @@ function Welcome({ onSkip }: { onSkip: () => void }) {
 
 // ---------- how Rove works: four runes to flip ----------
 
-const RUNES: { icon: IconName; title: string; text: string; say: string }[] = [
-  { icon: "users", title: "accounts", text: "Your Roblox sign-ins, locked in an encrypted vault. Add as many alts as you like.", say: "**Accounts** hold your sign-ins. They're encrypted, and the key lives in your Mac's Keychain." },
-  { icon: "play", title: "play", text: "Join any game with one account or twenty. Pick servers, follow friends, paste private links.", say: "**Play** sends your accounts into games, one at a time or all at once." },
-  { icon: "code", title: "execute", text: "Write Luau once, run it in every client at the same time, and read the output live.", say: "**Execute** is my favourite. Write a script once and it runs in every client you pick." },
-  { icon: "activity", title: "monitor", text: "Every client is its own process. See exactly how much memory and CPU each one uses.", say: "**Monitor** shows what every client costs. Spoiler: not much." },
+const RUNES: { icon: IconName; pattern: string; title: string; text: string; say: string }[] = [
+  { icon: "users", pattern: "lock", title: "accounts", text: "Your Roblox sign-ins, locked in an encrypted vault. Add as many alts as you like.", say: "**Accounts** hold your sign-ins. They're encrypted, and the key lives in your Mac's Keychain." },
+  { icon: "play", pattern: "walk", title: "play", text: "Join any game with one account or twenty. Pick servers, follow friends, paste private links.", say: "**Play** sends your accounts into games, one at a time or all at once." },
+  { icon: "code", pattern: "code", title: "execute", text: "Write Luau once, run it in every client at the same time, and read the output live.", say: "**Execute** is my favourite. Write a script once and it runs in every client you pick." },
+  { icon: "activity", pattern: "pulse", title: "monitor", text: "Every client is its own process. See exactly how much memory and CPU each one uses.", say: "**Monitor** shows what every client costs. Spoiler: not much." },
 ];
 
 function Explain() {
@@ -216,36 +199,37 @@ function Explain() {
               if (on) return;
               playSfx("flip");
               setOpen([...open, i]);
-            }} aria-pressed={on}>
+            }} aria-pressed={on} aria-label={on ? r.title : `Reveal ${["I", "II", "III", "IV"][i]}`}>
+              <span className="ts-rune-top">
+                <span className="ts-rune-mx"><DotMatrix pattern={on ? r.pattern : "idle"} tone={on ? "accent" : "dim"} size={26} /></span>
+                <span className="ts-rune-n mono">{["I", "II", "III", "IV"][i]}</span>
+              </span>
               {/* One face at a time: the back turns away to edge-on, then the
                   front turns in. No 3D back faces, so text never shows mirrored. */}
               <AnimatePresence mode="wait" initial={false}>
                 {on ? (
-                  <motion.div key="front" className="ts-rune-face front" initial={{ rotateY: -90 }} animate={{ rotateY: 0 }}
-                    transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}>
-                    <span className="ts-rune-num mono">{["I", "II", "III", "IV"][i]}</span>
+                  <motion.span key="front" className="ts-rune-face front" initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}>
                     <b>{r.title}</b>
-                    <p>{r.text}</p>
-                  </motion.div>
+                    <span className="ts-rune-text">{r.text}</span>
+                  </motion.span>
                 ) : (
-                  <motion.div key="back" className="ts-rune-face back" exit={{ rotateY: 90 }} transition={{ duration: 0.16, ease: [0.4, 0, 1, 1] }}>
-                    <span className="ts-rune-n mono">{["I", "II", "III", "IV"][i]}</span>
-                    <PixelStar size={34} />
-                    <span className="ts-rune-hint mono">click</span>
-                  </motion.div>
+                  <motion.span key="back" className="ts-rune-face back" exit={{ opacity: 0, y: -4 }} transition={{ duration: 0.14 }}>
+                    <span className="ts-rune-hint mono">{touchUI() ? "tap" : "click"} to reveal</span>
+                  </motion.span>
                 )}
               </AnimatePresence>
             </button>
           );
         })}
-        <div className="ts-rune-line"><i style={{ width: `${(open.length / RUNES.length) * 100}%` }} /></div>
       </div>
-      <Speaker key={say} pose={all ? "success" : last === undefined ? "pointing" : "idle"} scale={1.2} text={say}
+      <div className="ts-rune-line" aria-hidden><i style={{ width: `${(open.length / RUNES.length) * 100}%` }} /></div>
+      <Speaker key={say} pose={all ? "success" : last === undefined ? "pointing" : "idle"} text={say}
         voice={all ? "explain.done" : last === undefined ? "explain.intro" : (`explain.${RUNES[last].title}` as VoiceId)}
         now={last === undefined}>
         <div className="ts-actions">
           <button className="btn primary" disabled={!all} onClick={() => setTour({ stage: "setup" })}>
-            got it
+            got it <Icon name="arrowRight" size={13} />
           </button>
           {!all && <button className="link-btn" onClick={() => setOpen([0, 1, 2, 3])}>reveal all</button>}
         </div>
@@ -275,15 +259,15 @@ function Setup() {
   const feather = l.lightweight && !l.physics;
   return (
     <div className="ts-setup">
-      <Speaker pose="pointing" scale={1.5} text={say} voice={voice} now={voice === "setup.intro"} />
+      <Speaker pose="pointing" text={say} voice={voice} now={voice === "setup.intro"} />
       <div className="ts-panel">
         <div className="ts-field">
           <span className="label">colour</span>
           <div className="ts-orbs">
             {ACCENTS.map((c) => (
-              <button key={c.id} className={`ts-orb ${(a.accent === "lavender" ? "amber" : a.accent) === c.id ? "on" : ""}`} style={{ ["--orb" as string]: c.color }} title={c.id}
+              <button key={c.id} className={`ts-orb ${(a.accent === "lavender" ? "amber" : a.accent) === c.id ? "on" : ""}`} style={{ ["--orb" as string]: c.color }} title={c.id} aria-label={c.id}
                 onClick={() => { playSfx("select"); void save({ appearance: { accent: c.id } }); setSay(c.say); setVoice(`setup.${c.id}` as VoiceId); }}>
-                <i />
+                <i /><span>{c.id}</span>
               </button>
             ))}
           </div>
@@ -309,7 +293,7 @@ function Setup() {
         </div>
         <div className="ts-actions end">
           <button className="btn ghost" onClick={() => setTour({ stage: "explain" })}>back</button>
-          <button className="btn primary" onClick={() => setTour({ stage: "path" })}>continue</button>
+          <button className="btn primary" onClick={() => setTour({ stage: "path" })}>continue <Icon name="arrowRight" size={13} /></button>
         </div>
       </div>
     </div>
@@ -328,32 +312,32 @@ function PathChoice() {
   };
   return (
     <div className="ts-path">
-      <Speaker pose="pointing" scale={1.5} voice="path" now text="Now the real thing. I'll ask, you click. If something goes wrong, I'll tell you what happened and how to fix it. **How do you want to start?**" />
+      <Speaker pose="pointing" voice="path" now text="Now the real thing. I'll ask, you click. If something goes wrong, I'll tell you what happened and how to fix it. **How do you want to start?**" />
       <div className="ts-paths">
         {existing && (
-          <PathCard icon="users" title={`Use ${accountLabel(existing)}`} onClick={() => start("existing")}>
+          <PathCard pattern="people" title={`Use ${accountLabel(existing)}`} onClick={() => start("existing")}>
             You already have a signed-in account. We'll join a game with it, run a script, and check its memory.
           </PathCard>
         )}
-        <PathCard icon="key" title="Add my Roblox account" onClick={() => start("account")}>
+        <PathCard pattern="key" title="Add my Roblox account" onClick={() => start("account")}>
           Sign in with your account's cookie (I'll show you where it is), then join a real game.
         </PathCard>
-        <PathCard icon="sandbox" title="Practice in a sandbox" onClick={() => start("sandbox")}>
+        <PathCard pattern="sandbox" title="Practice in a sandbox" onClick={() => start("sandbox")}>
           No account needed. An offline client with its own little world, perfect for trying scripts.
         </PathCard>
       </div>
-      <button className="link-btn ts-back" onClick={() => setTour({ stage: "setup" })}>back</button>
+      <div className="ts-actions ts-back"><button className="btn ghost" onClick={() => setTour({ stage: "setup" })}>back</button></div>
     </div>
   );
 }
 
-function PathCard({ icon, title, onClick, children }: { icon: IconName; title: string; onClick: () => void; children: ReactNode }) {
+function PathCard({ pattern, title, onClick, children }: { pattern: string; title: string; onClick: () => void; children: ReactNode }) {
   return (
-    <motion.button className="ts-pathcard" onClick={onClick} whileTap={{ scale: 0.98 }}>
-      <span className="ts-pathicon"><Icon name={icon} size={20} /></span>
+    <motion.button className="ts-pathcard" onClick={onClick} whileTap={{ scale: 0.985 }}>
+      <span className="ts-pathicon"><DotMatrix pattern={pattern} size={22} /></span>
       <span className="ts-pathtitle">{title}</span>
       <span className="ts-pathtext">{children}</span>
-      
+      <span className="ts-pathgo" aria-hidden><Icon name="arrowRight" size={15} /></span>
     </motion.button>
   );
 }

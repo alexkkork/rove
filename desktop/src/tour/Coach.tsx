@@ -11,7 +11,9 @@ import type { VoiceId } from "./lines";
 import { playSfx, setMusicEnabled, useMusicEnabled } from "../lib/sound";
 import { accentsReady, hush, say as speak, setAccent, setVoiceEnabled, useAccent, useVoiceEnabled, whenQuiet } from "./voice";
 import type { AccentId } from "./accents";
-import { Rich, useTyped, WizardSprite, type Pose } from "./Wizard";
+import { reducedMotion, Rich, useTyped, type Pose } from "./Wizard";
+import { adapt, compactUI, GuideMark, inDock } from "./Guide";
+import { DotMatrix, Shimmer } from "../components/DotMatrix";
 
 const NAV_ORDER: Page[] = ["home", "accounts", "play", "servers", "execute", "monitor", "settings"];
 
@@ -29,6 +31,13 @@ function useSelectorPresent(selector: string): boolean {
 
 /** Wrong-page help: where the page is and how to get there. */
 function wrongPage(now: Page, want: Page, go: (p: Page) => void, leaving: boolean): Problem {
+  if (compactUI()) {
+    // Phones: the pages are in the bar at the bottom, some behind "more".
+    const where = inDock(want) ? `Tap ${want} in the bar at the bottom.` : `Tap more in the bar at the bottom, then ${want}.`;
+    return leaving
+      ? { voice: `left.${want}` as VoiceId, title: `This step happens on ${want}`, fix: `You're on ${now} right now. Come back to ${want} to carry on.`, actions: [{ label: `back to ${want}`, run: () => go(want) }] }
+      : { voice: `wrong.${now}` as VoiceId, title: `That's the ${now} page`, fix: where, actions: [{ label: `take me to ${want}`, run: () => go(want) }] };
+  }
   const a = NAV_ORDER.indexOf(now);
   const b = NAV_ORDER.indexOf(want);
   const where = b === a + 1 ? "the tab just right of it" : b === a - 1 ? "the tab just left of it" : b > a ? `${b - a} tabs to the right` : `${a - b} tabs to the left`;
@@ -65,7 +74,6 @@ export function Coach({ onFinish, onExit }: { onFinish: () => void; onExit: () =
   const [beat, setBeat] = useState<string | null>(null);
   const [beatVoice, setBeatVoice] = useState<VoiceId | undefined>(undefined);
   const [play, setPlay] = useState<PlayState | null>(null);
-  const [bursts, setBursts] = useState(0);
   const beatTimer = useRef<number | undefined>(undefined);
 
   // Snapshot what the app looked like when this step began.
@@ -109,7 +117,6 @@ export function Coach({ onFinish, onExit }: { onFinish: () => void; onExit: () =
       const nice: VoiceId[] = ["yay.nice1", "yay.nice2", "yay.nice3"];
       setBeatVoice(s?.celebrateVoice?.({ ...ctxRef.current!, facts: useTour.getState().facts }) ?? nice[Math.floor(Math.random() * nice.length)]);
       setBeat(text ?? "");
-      setBursts((b) => b + 1);
       playSfx("step");
       // Show the cheer for a moment, then let the wizard finish talking
       // before the next step starts.
@@ -161,6 +168,12 @@ export function Coach({ onFinish, onExit }: { onFinish: () => void; onExit: () =
   }, [api]);
 
   useEffect(() => () => window.clearTimeout(beatTimer.current), []);
+  // When the ring is on a stand-in (the run button for the editor on a phone),
+  // still show the pane the step is about.
+  const revealRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (revealRef.current) window.dispatchEvent(new CustomEvent("rove:reveal", { detail: revealRef.current }));
+  }, [step?.id]);
   useEffect(() => () => hush(), []);
 
   // Speak when the line changes. The line is chosen further down, during
@@ -191,19 +204,23 @@ export function Coach({ onFinish, onExit }: { onFinish: () => void; onExit: () =
   else if (step.page && page !== step.page && !launching) pageProblem = wrongPage(page, step.page, go, true);
 
   const view = step.view(ctx);
-  const problem = beat !== null ? null : pageProblem ?? view.problem ?? eventProblem;
-  const say = beat || (note && !problem ? note.text : view.say);
+  const rawProblem = beat !== null ? null : pageProblem ?? view.problem ?? eventProblem;
+  const problem = rawProblem && { ...rawProblem, fix: adapt(rawProblem.fix) };
+  const say = adapt(beat || (note && !problem ? note.text : view.say));
   const voiceId: VoiceId | undefined = beat !== null
     ? beatVoice
     : problem ? problem.voice ?? "err.generic" : note ? note.voice : view.voice;
   const pose: Pose = beat !== null ? "success" : problem ? "error" : view.pose ?? (step.target ? "pointing" : "talking");
-  const target = typeof step.target === "function" ? step.target(ctx) : step.target ?? null;
+  const aimed = typeof step.target === "function" ? step.target(ctx) : step.target ?? null;
+  // Phones: the editor fills the screen, so point at the button that runs it.
+  const target = aimed === ".w-editor" && step.id === "exec-run" && compactUI() ? ".run-btn" : aimed;
+  revealRef.current = aimed !== target ? aimed : null;
   spokenRef.current = { key: minimized ? null : `${step.id}|${beat !== null}|${voiceId ?? ""}`, id: voiceId, problem: problem?.title ?? null };
   const spotlight = problem?.actions?.length && pageProblem ? `[data-tour="nav-${step.goal ?? step.page}"]` : target;
 
   return (
     <>
-      {!minimized && <Spotlight selector={spotlight} dim={!!step.dim && !problem && beat === null} />}
+      {!minimized && <Spotlight selector={spotlight} strong={!!step.dim && !problem && beat === null} />}
       <Dock
         step={step}
         index={index}
@@ -214,7 +231,6 @@ export function Coach({ onFinish, onExit }: { onFinish: () => void; onExit: () =
         status={beat === null ? view.status ?? (launching ? "launching" : null) : null}
         checklist={beat === null ? view.checklist : undefined}
         celebrating={beat !== null}
-        bursts={bursts}
         targetSelector={target}
         minimized={minimized}
         onMinimize={(m) => setTour({ minimized: m })}
@@ -229,18 +245,39 @@ export function Coach({ onFinish, onExit }: { onFinish: () => void; onExit: () =
 
 // ---------- spotlight ----------
 
-function Spotlight({ selector, dim }: { selector: string | null; dim: boolean }) {
+/** The first element matching `selector` that is on screen. The pages are in
+ *  the top bar on desktop and in the dock or the menu sheet on phones; a page
+ *  that isn't in the dock is reached through "more". */
+export function visibleTarget(selector: string | null): Element | null {
+  if (!selector) return null;
+  for (const el of document.querySelectorAll(selector)) {
+    const r = el.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) return el;
+  }
+  if (/^\[data-tour="nav-/.test(selector)) return visibleTarget('[data-tour="nav-more"]');
+  return null;
+}
+
+/** A ring of light around the real control: the app stays visible and usable. */
+function Spotlight({ selector, strong }: { selector: string | null; strong: boolean }) {
   const [rect, setRect] = useState<DOMRect | null>(null);
   useEffect(() => {
     if (!selector) {
       setRect(null);
       return;
     }
+    // Phones show one pane at a time: ask the page to show the one we point at.
+    if (!visibleTarget(selector)) window.dispatchEvent(new CustomEvent("rove:reveal", { detail: selector }));
+    // Bring it on screen if it's scrolled away (on a phone the launch panel is below the game).
+    const show = window.setTimeout(() => {
+      const el = visibleTarget(selector);
+      const r = el?.getBoundingClientRect();
+      if (el && r && (r.top < 0 || r.bottom > window.innerHeight)) el.scrollIntoView({ block: "center", behavior: reducedMotion() ? "auto" : "smooth" });
+    }, 350);
     let frame = 0;
     let last = "";
     const loop = () => {
-      const el = document.querySelector(selector);
-      const r = el?.getBoundingClientRect() ?? null;
+      const r = visibleTarget(selector)?.getBoundingClientRect() ?? null;
       const key = r ? `${r.x | 0},${r.y | 0},${r.width | 0},${r.height | 0}` : "";
       if (key !== last) {
         last = key;
@@ -249,21 +286,34 @@ function Spotlight({ selector, dim }: { selector: string | null; dim: boolean })
       frame = requestAnimationFrame(loop);
     };
     loop();
-    return () => cancelAnimationFrame(frame);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.clearTimeout(show);
+    };
   }, [selector]);
   const pad = 6;
+  // Keep the ring inside the window (a target at the edge, like the dock).
+  const box = rect && {
+    left: Math.max(3, rect.left - pad),
+    top: Math.max(3, rect.top - pad),
+    right: Math.min(window.innerWidth - 3, rect.right + pad),
+    bottom: Math.min(window.innerHeight - 3, rect.bottom + pad),
+  };
+  const radius = rect ? Math.min(22, Math.max(10, Math.min(rect.width, rect.height) / 2 + pad)) : 14;
   return (
     <AnimatePresence>
-      {rect && (
+      {box && (
         <motion.div
           key="ring"
-          className={`tour-ring ${dim ? "dim" : ""}`}
-          initial={{ opacity: 0, scale: 1.08 }}
-          animate={{ opacity: 1, scale: 1, left: rect.left - pad, top: rect.top - pad, width: rect.width + pad * 2, height: rect.height + pad * 2 }}
+          className={`tour-ring ${strong ? "strong" : ""}`}
+          style={{ borderRadius: radius }}
+          initial={{ opacity: 0, left: box.left, top: box.top, width: box.right - box.left, height: box.bottom - box.top }}
+          animate={{ opacity: 1, left: box.left, top: box.top, width: box.right - box.left, height: box.bottom - box.top }}
           exit={{ opacity: 0 }}
-          transition={{ type: "spring", stiffness: 260, damping: 30 }}
+          transition={{ type: "spring", stiffness: 300, damping: 34 }}
         >
           <i className="tour-ring-pulse" />
+          <i className="tour-ring-c tl" /><i className="tour-ring-c tr" /><i className="tour-ring-c bl" /><i className="tour-ring-c br" />
         </motion.div>
       )}
     </AnimatePresence>
@@ -282,7 +332,6 @@ function Dock(props: {
   status: string | null | undefined;
   checklist?: [string, boolean][];
   celebrating: boolean;
-  bursts: number;
   targetSelector: string | null;
   minimized: boolean;
   onMinimize: (m: boolean) => void;
@@ -294,37 +343,42 @@ function Dock(props: {
   const { step, say, pose, problem, minimized } = props;
   const typed = useTyped(say);
   const [side, setSide] = useState<"left" | "right">("right");
-  const [room, setRoom] = useState(9999);
+  const [place, setPlace] = useState<"top" | "bottom">("bottom");
   const [dragged, setDragged] = useState(false);
   const [copied, setCopied] = useState(false);
   const [confirmExit, setConfirmExit] = useState(false);
+  const compact = compactUI();
 
-  // Stand on the side away from what we're pointing at.
+  // Stand away from what we're pointing at: the other side on a wide
+  // window; above or below it on a phone.
   useEffect(() => {
     if (dragged || !props.targetSelector) return;
-    const r = document.querySelector(props.targetSelector)?.getBoundingClientRect();
-    if (!r) return;
-    const left = r.left;
-    const right = window.innerWidth - r.right;
-    setSide(left > right ? "left" : "right");
-    setRoom(Math.max(left, right));
+    const fit = () => {
+      const r = visibleTarget(props.targetSelector)?.getBoundingClientRect();
+      if (!r) return;
+      setSide(r.left > window.innerWidth - r.right ? "left" : "right");
+      // A tall target (a whole pane or chart): keep its head in view, sit below.
+      setPlace(r.height > window.innerHeight * 0.45 ? "bottom" : (r.top + r.bottom) / 2 > window.innerHeight * 0.5 ? "top" : "bottom");
+    };
+    fit();
+    const t = window.setInterval(fit, 600);
+    return () => window.clearInterval(t);
   }, [props.targetSelector, step.id, dragged]);
-  // Not enough room beside the target: a narrower dock, wizard on top.
-  const compact = room < 520;
-  const panelWidth = compact ? Math.max(300, Math.min(372, room - 28)) : 372;
 
   useEffect(() => {
-    document.body.classList.toggle("tour-dock-right", side === "right" && !minimized);
+    document.body.classList.toggle("tour-dock-right", side === "right" && !minimized && !compact);
     return () => document.body.classList.remove("tour-dock-right");
-  }, [side, minimized]);
+  }, [side, minimized, compact]);
 
   const talking = !typed.done && pose !== "error" && pose !== "success";
   const shownPose: Pose = talking ? "talking" : pose;
 
   if (minimized) {
     return (
-      <motion.button className={`tour-mini ${side}`} onClick={() => props.onMinimize(false)} initial={{ scale: 0.6, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} title="Show the wizard">
-        <WizardSprite pose={problem ? "error" : "idle"} scale={0.62} flip={side === "right"} />
+      <motion.button className={`tour-mini ${compact ? place : side}`} onClick={() => props.onMinimize(false)} initial={{ scale: 0.8, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} title="Show the wizard" aria-label="Show the wizard">
+        <GuideMark pose={problem ? "error" : "idle"} size={34} />
+        <span>wizard</span>
+        <span className="tour-mini-n mono">{props.index + 1}/{props.total}</span>
         {problem && <span className="tour-mini-alert" />}
       </motion.button>
     );
@@ -332,44 +386,44 @@ function Dock(props: {
 
   return (
     <motion.div
-      className={`tour-dock ${side} ${compact ? "compact" : ""}`}
-      drag
+      className={`tour-dock ${compact ? `compact ${place}` : side}`}
+      drag={!compact}
       dragMomentum={false}
       onDragStart={() => setDragged(true)}
-      initial={{ opacity: 0, y: 24 }}
+      initial={{ opacity: 0, y: compact && place === "top" ? -16 : 16 }}
       animate={{ opacity: 1, y: 0 }}
-      transition={{ type: "spring", stiffness: 300, damping: 30 }}
+      transition={{ type: "spring", stiffness: 320, damping: 32 }}
     >
-      <div className={`td-wizard ${props.celebrating ? "cheer" : ""} ${problem ? "oops" : ""}`}>
-        <WizardSprite pose={shownPose} scale={compact ? 0.62 : 1} flip={side === "right"} />
-        <div className="td-platform" />
-        <Burst key={props.bursts} on={props.bursts > 0} side={side} />
-      </div>
-      <motion.div layout style={{ width: panelWidth }} className={`td-panel ${problem ? "has-problem" : ""} ${props.celebrating ? "cheer" : ""}`} transition={{ type: "spring", stiffness: 400, damping: 36 }}>
+      <motion.div layout="position" className={`td-panel ${problem ? "has-problem" : ""} ${props.celebrating ? "cheer" : ""}`} transition={{ type: "spring", stiffness: 400, damping: 36 }}>
         <div className="td-head">
-          <div className="td-pips" aria-label={`Chapter ${step.chapter + 1} of ${CHAPTERS.length}`}>
-            {CHAPTERS.map((c, i) => (
-              <span key={c} className={i < step.chapter ? "done" : i === step.chapter ? "on" : ""} title={c} />
-            ))}
+          <GuideMark pose={shownPose} size={34} />
+          <div className="td-where">
             <span className="td-chapter">{CHAPTERS[step.chapter]}</span>
+            <span className="td-pips" aria-label={`Chapter ${step.chapter + 1} of ${CHAPTERS.length}, step ${props.index + 1} of ${props.total}`}>
+              {CHAPTERS.map((c, i) => (
+                <span key={c} className={i < step.chapter ? "done" : i === step.chapter ? "on" : ""} title={c} />
+              ))}
+              <span className="td-count mono">{props.index + 1}/{props.total}</span>
+            </span>
           </div>
-          <span className="td-count mono">{props.index + 1}/{props.total}</span>
-          <MusicToggle />
-          <VoiceToggle />
-          <button className="iconbtn tiny" title="Hide the wizard" onClick={() => props.onMinimize(true)}><Icon name="minus" size={13} /></button>
-          <button className="iconbtn tiny" title="End the tour" onClick={() => setConfirmExit(true)}><Icon name="x" size={13} /></button>
+          <div className="td-tools">
+            <MusicToggle />
+            <VoiceToggle />
+            <button className="iconbtn tiny" title="Hide the wizard" aria-label="Hide the wizard" onClick={() => props.onMinimize(true)}><Icon name="minus" size={13} /></button>
+            <button className="iconbtn tiny" title="End the tour" aria-label="End the tour" onClick={() => setConfirmExit(true)}><Icon name="x" size={13} /></button>
+          </div>
         </div>
         <div className="td-body" onClick={typed.finish}>
           <div className="td-title">{props.celebrating ? "Nice!" : step.title}</div>
           <p className="td-say"><Rich text={say} count={typed.count} />{!typed.done && <span className="td-caret" />}</p>
 
           {props.status && (
-            <div className="td-status mono"><PixelSpinner /> {props.status}</div>
+            <div className="td-status mono"><DotMatrix pattern="thinking" size={14} /> <Shimmer>{props.status}</Shimmer></div>
           )}
           {props.checklist && (
             <div className="td-checks">
               {props.checklist.map(([label, ok]) => (
-                <span key={label} className={ok ? "ok" : ""}>{ok ? <PixelCheck /> : <i className="td-box" />}{label}</span>
+                <span key={label} className={ok ? "ok" : ""}><i className="td-led" />{label}</span>
               ))}
             </div>
           )}
@@ -385,7 +439,7 @@ function Dock(props: {
             {problem && (
               <motion.div key={problem.title} className="td-problem" initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: "auto" }} exit={{ opacity: 0, height: 0 }}>
                 <div className="td-problem-in">
-                  <div className="td-problem-title"><PixelWarn /> {problem.title}</div>
+                  <div className="td-problem-title"><Icon name="x" size={13} /> {problem.title}</div>
                   <div className="td-problem-fix"><span className="label">how to fix it</span>{problem.fix}</div>
                   {problem.actions && (
                     <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
@@ -401,7 +455,7 @@ function Dock(props: {
         <div className="td-foot">
           {confirmExit ? (
             <>
-              <span className="muted grow" style={{ fontSize: 12.5 }}>End the tour? You can replay it from Settings.</span>
+              <span className="muted grow td-confirm">End the tour? You can replay it from Settings.</span>
               <button className="btn sm ghost" onClick={() => setConfirmExit(false)}>keep going</button>
               <button className="btn sm danger" onClick={props.onExit}>end tour</button>
             </>
@@ -411,7 +465,7 @@ function Dock(props: {
               <button className="link-btn" disabled={props.celebrating} onClick={props.onSkip}>skip step</button>
               <span className="grow" />
               {step.next && !props.celebrating && (
-                <button className="btn sm primary" onClick={props.onNext}>{step.next.toLowerCase()}</button>
+                <button className="btn sm primary" onClick={props.onNext}>{step.next.toLowerCase()} <Icon name="arrowRight" size={12} /></button>
               )}
             </>
           )}
@@ -421,48 +475,12 @@ function Dock(props: {
   );
 }
 
+/** A small LED tick, for lists of things you've done. */
 export function PixelCheck({ size = 12 }: { size?: number }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 16 16" shapeRendering="crispEdges" aria-hidden>
-      <path d="M2 8h3v3h3v-3h3V5h3v4h-3v3H8v3H5v-3H2z" fill="currentColor" />
+    <svg width={size} height={size} viewBox="0 0 16 16" aria-hidden>
+      <path d="M3 8.5 6.5 12 13 4.5" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
     </svg>
-  );
-}
-
-function PixelSpinner() {
-  return (
-    <svg className="td-spinner" width="12" height="12" viewBox="0 0 16 16" shapeRendering="crispEdges" aria-hidden>
-      <path d="M6 1h4v3H6zM11 3h3v3h-3zM12 7h3v4h-3zM10 12h3v3h-3zM5 12h4v3H5zM2 10h3v4H2zM1 5h3v4H1zM4 2h3v3H4z" fill="currentColor" />
-    </svg>
-  );
-}
-
-function PixelWarn() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 16 16" shapeRendering="crispEdges" aria-hidden>
-      <path d="M7 1h3v2h2v3h2v4h-2v3h-2v2H6v-2H4v-3H2V6h2V3h3z" fill="currentColor" />
-      <path d="M7 4h3v5H7zM7 10h3v2H7z" fill="#24101B" />
-    </svg>
-  );
-}
-
-/** A little spray of pixel sparks from the wand when a step is done. */
-function Burst({ on, side }: { on: boolean; side: "left" | "right" }) {
-  if (!on) return null;
-  const sparks = Array.from({ length: 14 }, (_, i) => {
-    const a = (i / 14) * Math.PI * 2 + Math.random() * 0.4;
-    const d = 26 + Math.random() * 34;
-    return { x: Math.cos(a) * d, y: Math.sin(a) * d - 10, s: 3 + Math.round(Math.random() * 3), delay: Math.random() * 0.08, hue: i % 3 };
-  });
-  return (
-    <div className={`td-burst ${side}`} aria-hidden>
-      {sparks.map((p, i) => (
-        <motion.i key={i} className={`h${p.hue}`} style={{ width: p.s, height: p.s }}
-          initial={{ x: 0, y: 0, opacity: 1, scale: 1 }}
-          animate={{ x: p.x, y: p.y, opacity: 0, scale: 0.4 }}
-          transition={{ duration: 0.75, delay: p.delay, ease: [0.16, 1, 0.3, 1] }} />
-      ))}
-    </div>
   );
 }
 
