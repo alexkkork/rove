@@ -56,6 +56,7 @@ pub mod script_threads;
 pub mod sequences;
 mod signal_lib;
 pub mod service_requests;
+pub mod text_chat;
 pub mod services;
 mod material_service;
 mod material_history;
@@ -128,6 +129,7 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
     instance_helpers::install(lua, ctx)?;
     interactions::install(lua, ctx)?;
     reflected_signals::install(lua, ctx)?;
+    text_chat::install(lua, ctx)?;
     reflection::install(lua, ctx)?;
     encoding_service::install(ctx);
     saved_properties::install_emotes(ctx);

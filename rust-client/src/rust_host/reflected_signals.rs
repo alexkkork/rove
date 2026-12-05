@@ -275,6 +275,11 @@ fn validate_signature_slice<'a>(
     Err(error("signal has no received replication signature"))
 }
 
+/// Whether the server's schema lets this event travel (it gave it a signature).
+pub(super) fn has_signature(ctx: &WorldRef, class: &str, event: &str) -> bool {
+    validate_signature_slice(&ctx.borrow().snapshot, class, event).is_ok()
+}
+
 fn signature(ctx: &WorldRef, class: &str, event: &str) -> mlua::Result<Vec<Json>> {
     let world = ctx.borrow();
     validate_signature_slice(&world.snapshot, class, event).map(<[Json]>::to_vec)
@@ -405,6 +410,80 @@ fn queue(ctx: &WorldRef, row: Json) -> mlua::Result<()> {
     Ok(())
 }
 
+/// Encode a client-to-server event with the types the server's schema gives it
+/// and queue it for the session to send, as the engine does for its own events
+/// (TextChannel:SendAsync's ClientToServerMessageReplicateSignalV4).
+pub(super) fn queue_typed(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    class: &str,
+    event: &str,
+    values: Vec<Value>,
+) -> mlua::Result<()> {
+    let types = signature(ctx, class, event)?;
+    if types.len() != values.len() {
+        return Err(error(
+            "signal argument count does not match received signature",
+        ));
+    }
+    // Match the pinned VM's native Int32 conversion, including its
+    // fractional/overflow behavior, instead of Rust's saturating cast.
+    let mut serialized = MultiValue::new();
+    for (value, kind) in values.into_iter().zip(types.iter()) {
+        if kind.as_u64() == Some(10) {
+            if !matches!(&value, Value::Integer(_) | Value::Number(_))
+                || matches!(&value, Value::Number(n) if !n.is_finite())
+            {
+                return Err(error("signal Int32 argument must be a finite number"));
+            }
+            let integer: i32 = unsafe {
+                lua.exec_raw((value,), |state| {
+                    let top = mlua::ffi::lua_gettop(state);
+                    let integer =
+                        mlua::ffi::lua_tointegerx_(state, top, std::ptr::null_mut());
+                    mlua::ffi::lua_settop(state, top - 1);
+                    mlua::ffi::lua_pushnumber(state, integer as f64);
+                })?
+            };
+            serialized.push_back(Value::Integer(integer as i64));
+        } else {
+            serialized.push_back(value);
+        }
+    }
+    let mut encoded = remotes::encode_args(lua, ctx, &serialized)?;
+    for (value, kind) in encoded.iter_mut().zip(types.iter()) {
+        if kind.as_u64() == Some(10) {
+            // Luau numbers are encoded by the shared remote serializer
+            // as JSON doubles. The reflected wire format uses Int32,
+            // so canonicalize exact in-range values to JSON integers.
+            let integer = value
+                .as_i64()
+                .or_else(|| {
+                    value
+                        .as_f64()
+                        .filter(|n| {
+                            n.is_finite()
+                                && n.fract() == 0.0
+                                && *n >= i32::MIN as f64
+                                && *n <= i32::MAX as f64
+                        })
+                        .map(|n| n as i64)
+                })
+                .filter(|n| i32::try_from(*n).is_ok())
+                .ok_or_else(|| error("signal Int32 argument must be an exact integer"))?;
+            *value = Json::Number(Number::from(integer));
+        }
+        if !valid(value, kind.as_u64().unwrap_or(u64::MAX)) {
+            return Err(error("signal argument does not match received signature"));
+        }
+    }
+    queue(
+        ctx,
+        json!({"node":id,"event":event,"argument_types":types,"arguments":encoded}),
+    )
+}
+
 pub(super) fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let globals = lua.globals();
     let weak = Rc::downgrade(ctx);
@@ -429,68 +508,8 @@ pub(super) fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
                 return Err(error("persistent client session required"));
             }
         }
-        let types = signature(&ctx, &class, &event)?;
-        if types.len() != args.len() {
-            return Err(error(
-                "signal argument count does not match received signature",
-            ));
-        }
-        // Match the pinned VM's native Int32 conversion, including its
-        // fractional/overflow behavior, instead of Rust's saturating cast.
         let values: Vec<Value> = args.into_iter().collect();
-        let mut serialized = MultiValue::new();
-        for (value, kind) in values.into_iter().zip(types.iter()) {
-            if kind.as_u64() == Some(10) {
-                if !matches!(&value, Value::Integer(_) | Value::Number(_))
-                    || matches!(&value, Value::Number(n) if !n.is_finite())
-                {
-                    return Err(error("signal Int32 argument must be a finite number"));
-                }
-                let integer: i32 = unsafe {
-                    lua.exec_raw((value,), |state| {
-                        let top = mlua::ffi::lua_gettop(state);
-                        let integer =
-                            mlua::ffi::lua_tointegerx_(state, top, std::ptr::null_mut());
-                        mlua::ffi::lua_settop(state, top - 1);
-                        mlua::ffi::lua_pushnumber(state, integer as f64);
-                    })?
-                };
-                serialized.push_back(Value::Integer(integer as i64));
-            } else {
-                serialized.push_back(value);
-            }
-        }
-        let mut encoded = remotes::encode_args(lua, &ctx, &serialized)?;
-        for (value, kind) in encoded.iter_mut().zip(types.iter()) {
-            if kind.as_u64() == Some(10) {
-                // Luau numbers are encoded by the shared remote serializer
-                // as JSON doubles. The reflected wire format uses Int32,
-                // so canonicalize exact in-range values to JSON integers.
-                let integer = value
-                    .as_i64()
-                    .or_else(|| {
-                        value
-                            .as_f64()
-                            .filter(|n| {
-                                n.is_finite()
-                                    && n.fract() == 0.0
-                                    && *n >= i32::MIN as f64
-                                    && *n <= i32::MAX as f64
-                            })
-                            .map(|n| n as i64)
-                    })
-                    .filter(|n| i32::try_from(*n).is_ok())
-                    .ok_or_else(|| error("signal Int32 argument must be an exact integer"))?;
-                *value = Json::Number(Number::from(integer));
-            }
-            if !valid(value, kind.as_u64().unwrap_or(u64::MAX)) {
-                return Err(error("signal argument does not match received signature"));
-            }
-        }
-        queue(
-            &ctx,
-            json!({"node":&*id,"event":&*event,"argument_types":types,"arguments":encoded}),
-        )
+        queue_typed(lua, &ctx, &id, &class, &event, values)
     })?;
     super::closures::mark_executor_closure(lua, &replicate)?;
     globals.set("replicatesignal", replicate)?;

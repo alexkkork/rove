@@ -679,9 +679,6 @@ fn text_family_getter(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Optio
 fn text_bounds_getter(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value>> {
     yielding_getter(lua, ctx, id, "GetTextBoundsAsync", false)
 }
-fn chat_send_getter(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value>> {
-    yielding_getter(lua, ctx, id, "SendAsync", true)
-}
 fn universe_send_getter(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value>> {
     yielding_getter(lua, ctx, id, "SendUniverseChatMessageAsync", false)
 }
@@ -756,7 +753,6 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let _ = state(lua)?;
     world::register_getter(ctx, "GetFamilyInfoAsync", text_family_getter);
     world::register_getter(ctx, "GetTextBoundsAsync", text_bounds_getter);
-    world::register_getter(ctx, "SendAsync", chat_send_getter);
     world::register_getter(ctx, "SendUniverseChatMessageAsync", universe_send_getter);
     Ok(())
 }
@@ -848,9 +844,9 @@ mod integration_tests {
         assert_eq!(name, "Test");
     }
     #[test]
-    fn chat_error_outcome_resumes_sendasync_through_the_yield_wrapper() {
+    fn chat_error_outcome_resumes_universe_send_through_the_yield_wrapper() {
         let (lua, world, sched) = fixture();
-        lua.load("task.spawn(function() local ok,value=pcall(function() return game:GetService('TextChatService'):FindFirstChild('RBXGeneral'):SendAsync('hello','') end); _chat={ok,value} end)").exec().unwrap();
+        lua.load("task.spawn(function() local ok,value=pcall(function() return game:GetService('TextChatService'):SendUniverseChatMessageAsync('hello','') end); _chat={ok,value} end)").exec().unwrap();
         step(&lua, &sched);
         let request = world.borrow().effects["chat_requests"][0].clone();
         let id = request["request_id"].as_u64().unwrap();

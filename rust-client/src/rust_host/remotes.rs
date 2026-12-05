@@ -1125,6 +1125,7 @@ pub fn process_delta_events(
         } else if (class == "RemoteEvent" || class == "UnreliableRemoteEvent")
             && name == "OnClientEvent"
         {
+            super::text_chat::record_legacy(lua, ctx, id, &Json::Array(args.clone()));
             match fire_client_event_inner(lua, ctx, id, &Json::Array(args.clone())) {
                 Ok(()) => {}
                 Err(EventDeliveryError::Runtime(error)) => return Err(error),
@@ -1135,6 +1136,20 @@ pub fn process_delta_events(
                     record_remote_diagnostic(lua, &message);
                     report.rejected_payloads += 1;
                 }
+            }
+        } else if class == "TextChatService" && super::text_chat::RECEIVE_EVENTS.contains(&name) {
+            // Chat from the server (other players' messages and our own).
+            // A message Rove can't read is reported, never fatal.
+            if let Err(e) = super::text_chat::receive(lua, ctx, name, args) {
+                record_remote_diagnostic(lua, &format!("TextChatService.{name}: {e}"));
+                report.rejected_payloads += 1;
+            }
+            if signals::has_receivers(lua, ctx, id, name)? {
+                let mut values = MultiValue::new();
+                for value in args {
+                    values.push_back(values::from_json(lua, value)?);
+                }
+                signals::fire(lua, ctx, id, name, values)?;
             }
         } else if class == "Animator" && name == "OnCombinedUpdate" {
             // Another client's animation track, relayed by the server.
