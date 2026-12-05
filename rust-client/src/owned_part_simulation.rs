@@ -252,6 +252,17 @@ impl Simulation {
             let d: f64 = (0..3).map(|i| (bounds.center[i] - root[i]).powi(2)).sum();
             let half: f64 = bounds.half_size.iter().map(|v| v * v).sum();
             if d.sqrt() > reach + half.sqrt() {
+                // Out of reach: a pair that was touching has separated
+                // (TouchEnded), however far the character moved in one step.
+                if let Some(other) = parse_guid(&target.id) {
+                    for part in parts {
+                        if c.active.contains_key(&(part.id.clone(), target.id.clone())) {
+                            if let Some(first) = parse_guid(&part.id) {
+                                transitions.push((first, other, false));
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             let (Some(other), Some(target_generation)) =
