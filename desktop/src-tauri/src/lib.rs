@@ -830,6 +830,93 @@ async fn ui_display(state: State<'_, AppState>, instance: u32, display: Value) -
     manager.ui_request(instance, instances::UiRequest::Display(display)).await
 }
 
+// ---------- network inspector, remote spy and packet controls (per client) ----------
+// Arguments keep the app's snake_case names (block_remote, hold_seconds, ...).
+
+/// Strip the unset fields, so the worker sees only what was asked.
+fn net_args(fields: Vec<(&str, Option<Value>)>) -> Value {
+    Value::Object(fields.into_iter().filter_map(|(k, v)| v.map(|v| (k.to_owned(), v))).collect())
+}
+
+/// Counters, rates, per-type totals and the controls in force.
+#[tauri::command(rename_all = "snake_case")]
+async fn net_stats(state: State<'_, AppState>, instance: u32) -> Res<Value> {
+    let manager = state.manager.clone();
+    manager.net_request(instance, "stats", json!({})).await
+}
+
+/// The detail log's packets after `after`, filtered.
+#[tauri::command(rename_all = "snake_case")]
+async fn net_log(
+    state: State<'_, AppState>,
+    instance: u32,
+    after: Option<u64>,
+    limit: Option<u64>,
+    dir: Option<String>,
+    category: Option<String>,
+    text: Option<String>,
+) -> Res<Value> {
+    let manager = state.manager.clone();
+    let args = net_args(vec![
+        ("after", after.map(Value::from)),
+        ("limit", limit.map(Value::from)),
+        ("dir", dir.map(Value::from)),
+        ("category", category.map(Value::from)),
+        ("text", text.map(Value::from)),
+    ]);
+    manager.net_request(instance, "log", args).await
+}
+
+/// The remote spy's calls after `after`.
+#[tauri::command(rename_all = "snake_case")]
+async fn net_spy(state: State<'_, AppState>, instance: u32, after: Option<u64>, limit: Option<u64>, text: Option<String>) -> Res<Value> {
+    let manager = state.manager.clone();
+    let args = net_args(vec![("after", after.map(Value::from)), ("limit", limit.map(Value::from)), ("text", text.map(Value::from))]);
+    manager.net_request(instance, "spy", args).await
+}
+
+/// Turn the detail log and the remote spy on or off.
+#[tauri::command(rename_all = "snake_case")]
+async fn net_set(state: State<'_, AppState>, instance: u32, log: Option<bool>, spy: Option<bool>) -> Res<Value> {
+    let manager = state.manager.clone();
+    manager.net_request(instance, "set", net_args(vec![("log", log.map(Value::from)), ("spy", spy.map(Value::from))])).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn net_clear(state: State<'_, AppState>, instance: u32) -> Res<Value> {
+    let manager = state.manager.clone();
+    manager.net_request(instance, "clear", json!({})).await
+}
+
+/// Freeze, block, hold, delay or ignore; every field optional.
+#[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)]
+async fn net_control(
+    state: State<'_, AppState>,
+    instance: u32,
+    freeze: Option<bool>,
+    block: Option<Value>,
+    block_remote: Option<String>,
+    unblock_remote: Option<String>,
+    hold_seconds: Option<f64>,
+    delay_ms: Option<f64>,
+    ignore: Option<Value>,
+    reset: Option<bool>,
+) -> Res<Value> {
+    let manager = state.manager.clone();
+    let args = net_args(vec![
+        ("freeze", freeze.map(Value::from)),
+        ("block", block),
+        ("block_remote", block_remote.map(Value::from)),
+        ("unblock_remote", unblock_remote.map(Value::from)),
+        ("hold_seconds", hold_seconds.map(Value::from)),
+        ("delay_ms", delay_ms.map(Value::from)),
+        ("ignore", ignore),
+        ("reset", reset.map(Value::from)),
+    ]);
+    manager.net_request(instance, "control", args).await
+}
+
 #[tauri::command]
 fn execute(state: State<'_, AppState>, ids: Vec<u32>, source: String) -> Res<Vec<Value>> {
     if source.trim().is_empty() {
@@ -1067,6 +1154,12 @@ pub fn run() {
             ui_gui,
             ui_asset,
             ui_display,
+            net_stats,
+            net_log,
+            net_spy,
+            net_set,
+            net_clear,
+            net_control,
             scripts_list,
             script_read,
             script_create,

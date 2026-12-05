@@ -168,6 +168,14 @@ export async function mockCall(cmd: string, a: Record<string, any>): Promise<unk
     if (!inst.luau_ready && cmd !== "ui_asset") throw "That client is still loading";
     return (await import("./mock-ui")).mockUi(cmd, a);
   }
+  if (cmd.startsWith("net_")) {
+    await new Promise((r) => setTimeout(r, 25));
+    const inst = instances.find((i) => i.id === Number(a.instance));
+    if (!inst) throw "That client is gone";
+    if (inst.ended_at) throw "That client isn't running";
+    if (inst.sandbox) throw "A sandbox has no network connection";
+    return (await import("./mock-net")).mockNet(cmd, a, inst.started_at);
+  }
   await new Promise((r) => setTimeout(r, 120));
   switch (cmd) {
     case "app_info":

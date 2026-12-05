@@ -471,6 +471,14 @@ export const SKILLS: Record<string, { anim: string; label: string }> = {
   // reports
   report_bug: { anim: "flag", label: "Reporting a bug" },
   my_reports: { anim: "bell", label: "Checking reports" },
+  // the network (per client)
+  packet_log: { anim: "rain", label: "Capturing packets" },
+  spy_remotes: { anim: "eye", label: "Watching remotes" },
+  packet_stats: { anim: "equalizer", label: "Reading traffic" },
+  freeze_character: { anim: "lock", label: "Freezing character" },
+  block_traffic: { anim: "shield", label: "Blocking traffic" },
+  unblock_traffic: { anim: "unlock", label: "Unblocking traffic" },
+  fire_remote: { anim: "fire", label: "Firing remote" },
   // skills on the way: their animations are ready
   teleport: { anim: "swap", label: "Teleporting" },
   follow_player: { anim: "target", label: "Following" },
@@ -480,7 +488,6 @@ export const SKILLS: Record<string, { anim: string; label: string }> = {
   walk_to: { anim: "walk", label: "Walking" },
   screenshot: { anim: "camera", label: "Snapshot" },
   save_instance: { anim: "folder", label: "Saving the game" },
-  spy_remotes: { anim: "eye", label: "Watching remotes" },
   watch_client: { anim: "eye", label: "Watching" },
   ping: { anim: "ripple", label: "Pinging" },
   upload_file: { anim: "upload", label: "Uploading" },

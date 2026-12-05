@@ -5,14 +5,15 @@
 // secret: adding accounts stays on the Accounts page, and private server
 // links are used here without ever going back to the model.
 import { call, errorText } from "../lib/ipc";
-import { exploreSource, formatExplore, newNonce, readChunks, readTest, testSource, type ExploreTool, type TestReport } from "./explore";
+import { exploreSource, fireRemoteSource, formatExplore, newNonce, readChunks, readTest, testSource, type ExploreTool, type TestReport } from "./explore";
 import { chatRefusal, chatSource, formatChat, noteSent, type ChatAction } from "./chat";
 import { useMemory } from "./memory";
 import { buildReportContext, looksLikeCookie, recentErrors, sendReport, useTickets, type Priority } from "../lib/report";
 import { applyAppearance, live, useStore } from "../lib/store";
 import type {
-  Account, AppInfo, Friend, FriendsPage, GameCard, GameDetails, GameRef, Instance, LaunchRequest, LogLine, Page, PrivateServerInfo, PrivateServerLink,
-  Presence, ScriptMeta, Server, Settings, UiGuiObject, UiRenderReply,
+  Account, AppInfo, Friend, FriendsPage, GameCard, GameDetails, GameRef, Instance, LaunchRequest, LogLine, NetBlockCategory, NetControlPatch, NetControls,
+  NetIgnoreCategory, NetLog, NetPacket, NetRemoteCall, NetSpy, NetStats, Page, PrivateServerInfo, PrivateServerLink, Presence, ScriptMeta, Server, Settings,
+  UiGuiObject, UiRenderReply,
 } from "../lib/types";
 
 export type Risk = "read" | "act" | "danger";
@@ -421,6 +422,288 @@ async function findFriend(accountId: string, who: string): Promise<Friend> {
 
 type GuiItem = { id: string; class: string; name: string; text?: string; x: number; y: number; w: number; h: number; clickable?: boolean };
 
+// ---------- the network inspector, remote spy and packet controls ----------
+// Per client, off by default. Capture is turned on only for as long as a tool
+// watches and then put back the way it was. The controls change what the
+// client sends; games' anti-cheat may kick or ban for that, so every result
+// that changes them says so.
+
+const NET_BLOCK: NetBlockCategory[] = ["movement", "physics", "animation", "chat", "remotes", "touches"];
+const NET_IGNORE: NetIgnoreCategory[] = ["other_physics", "other_animation"];
+const KICK_WARNING = "Warning: games' anti-cheat may kick or ban an account whose traffic stops, stalls or changes like this; test on an alt, not a main account.";
+const remotePath = (v: unknown) => text(v, "remote path", 500).trim();
+
+/** The client to inspect: the one asked for, else the only one in a game. Sandboxes have no connection. */
+async function netClient(id: unknown): Promise<Instance> {
+  if (id != null) {
+    const i = await readyClient(num(id, "client_id"));
+    if (i.sandbox) throw new Error(`Client ${i.id} is a sandbox: it has no game connection to inspect.`);
+    return i;
+  }
+  const games = (await instancesNow()).filter((i) => !i.ended_at && !i.sandbox);
+  if (games.length === 1) return games[0];
+  if (games.length > 1) throw new Error(`Several clients are in games (${games.map((i) => `${i.id}: ${i.game_name ?? i.place_id}`).join(", ")}). Give client_id.`);
+  throw new Error("No client is in a game. Join one (join_game), then wait_for_client.");
+}
+
+function pickList<T extends string>(v: unknown, allowed: readonly T[], what: string): T[] {
+  if (v == null) return [];
+  const list = (Array.isArray(v) ? v : [v]).map(String);
+  const bad = list.filter((x) => !allowed.includes(x as T));
+  if (bad.length) throw new Error(`Unknown ${what}: ${bad.join(", ")}. Use ${allowed.join(", ")}.`);
+  return [...new Set(list)] as T[];
+}
+
+const kb = (bytes: number) => Math.round((bytes / 1024) * 10) / 10;
+const secs = (ms: number) => Math.round(ms / 100) / 10;
+
+/** The controls that are on, in words (empty when everything is off). */
+function controlsText(c: NetControls | undefined): string[] {
+  if (!c) return [];
+  const out: string[] = [];
+  if (c.freeze) out.push("character frozen (movement and physics not sent)");
+  const blocked = NET_BLOCK.filter((k) => c.block?.[k]);
+  if (blocked.length) out.push(`blocking ${blocked.join(", ")}`);
+  if (c.block_remotes?.length) out.push(`blocking remote${c.block_remotes.length > 1 ? "s" : ""} ${c.block_remotes.join(", ")}`);
+  if (c.hold?.active) out.push(`holding outgoing traffic (${secs(c.hold.remaining_ms)} s left, ${c.hold.queued} packets queued)`);
+  if (c.hold?.delay_ms) out.push(`delaying outgoing traffic by ${c.hold.delay_ms} ms`);
+  const ignored = NET_IGNORE.filter((k) => c.ignore?.[k]).map((k) => (k === "other_physics" ? "other players' physics" : "other players' animations"));
+  if (ignored.length) out.push(`ignoring ${ignored.join(" and ")}`);
+  return out;
+}
+function controlsResult(c: NetControls, did: string) {
+  const on = controlsText(c);
+  return clip({
+    done: did, active: on.length ? on : ["nothing: the client sends and receives normally"],
+    counters: c.counters, warning: on.length ? KICK_WARNING : undefined,
+  });
+}
+
+/** Turns capture (log or spy) on for `seconds`, runs `read`, and puts it back as it was, also on abort or error. */
+async function captured<T>(instance: number, kind: "log" | "spy", seconds: number, signal: AbortSignal | undefined, read: (after?: number) => Promise<T>) {
+  const before = await call<NetStats>("net_stats", { instance });
+  const wasOn = !!before[kind];
+  if (seconds <= 0) return { result: await read(), wasOn, before, watched: 0 };
+  let turnedOn = false;
+  try {
+    if (!wasOn) {
+      await call("net_set", { instance, [kind]: true });
+      turnedOn = true;
+    }
+    const start = kind === "log"
+      ? (await call<NetLog>("net_log", { instance, limit: 1 })).seq
+      : (await call<NetSpy>("net_spy", { instance, limit: 1 })).seq;
+    await sleep(seconds * 1000, signal);
+    return { result: await read(start), wasOn, before, watched: seconds };
+  } finally {
+    if (turnedOn) await call("net_set", { instance, [kind]: false }).catch(() => undefined);
+  }
+}
+
+function packetLine(p: NetPacket) {
+  const summary = p.summary.length > 160 ? `${p.summary.slice(0, 159)}…` : p.summary;
+  return `${(p.t / 1000).toFixed(2)}s ${p.dir} ${p.name} ${p.category} ${p.size} B${p.action ? ` [${p.action}]` : ""}: ${summary}`;
+}
+
+function packetSummary(packets: NetPacket[]) {
+  const byCategory: Record<string, { in: number; out: number; bytes: number }> = {};
+  const byType = new Map<string, { dir: string; name: string; packets: number; bytes: number }>();
+  for (const p of packets) {
+    const c = (byCategory[p.category] ??= { in: 0, out: 0, bytes: 0 });
+    c[p.dir] += 1;
+    c.bytes += p.size;
+    const key = `${p.dir} ${p.name}`;
+    const t = byType.get(key) ?? { dir: p.dir, name: p.name, packets: 0, bytes: 0 };
+    t.packets += 1;
+    t.bytes += p.size;
+    byType.set(key, t);
+  }
+  const acted = packets.filter((p) => p.action);
+  return {
+    by_category: byCategory,
+    top_types: [...byType.values()].sort((a, b) => b.packets - a.packets).slice(0, 10),
+    controls_acted: acted.length ? Object.fromEntries(["blocked", "held", "ignored"].map((a) => [a, acted.filter((p) => p.action === a).length])) : undefined,
+  };
+}
+
+function spySummary(calls: NetRemoteCall[]) {
+  type Row = { path: string; class: string; out: number; in: number; kinds: Record<string, number>; first_args?: string; last_args?: string;
+    scripts: string[]; returns?: number; last_return?: string; errors?: number; last_error?: string; blocked?: number };
+  const rows = new Map<string, Row>();
+  const argsText = (a: string[]) => { const t = `(${a.join(", ")})`; return t.length > 200 ? `${t.slice(0, 199)}…` : t; };
+  for (const c of calls) {
+    const r = rows.get(c.path) ?? { path: c.path, class: c.class, out: 0, in: 0, kinds: {}, scripts: [] };
+    r[c.dir] += 1;
+    r.kinds[c.kind] = (r.kinds[c.kind] ?? 0) + 1;
+    if (c.kind === "Return") { r.returns = (r.returns ?? 0) + 1; r.last_return = argsText(c.args); }
+    else if (c.kind === "Error") { r.errors = (r.errors ?? 0) + 1; r.last_error = c.args.join(", ").slice(0, 200); }
+    else {
+      r.first_args ??= argsText(c.args);
+      r.last_args = argsText(c.args);
+    }
+    if (c.script && !r.scripts.includes(c.script) && r.scripts.length < 5) r.scripts.push(c.script);
+    if (c.blocked) r.blocked = (r.blocked ?? 0) + 1;
+    rows.set(c.path, r);
+  }
+  return [...rows.values()]
+    .sort((a, b) => b.out + b.in - (a.out + a.in))
+    .slice(0, 40)
+    .map((r) => ({ ...r, scripts: r.scripts.length ? r.scripts : undefined, last_args: r.last_args === r.first_args ? undefined : r.last_args }));
+}
+
+function statsForModel(s: NetStats, i: Instance) {
+  const top = (dir: "in" | "out") => (s.types ?? []).filter((t) => t.dir === dir).sort((a, b) => b.bytes - a.bytes).slice(0, 8)
+    .map((t) => ({ type: t.name, packets: t.packets, kb: kb(t.bytes) }));
+  const on = controlsText(s.controls);
+  return {
+    client: i.id, game: i.game_name ?? undefined, connected: s.connected, uptime_s: Math.round(s.uptime_ms / 1000),
+    capture: { packet_log: s.log, remote_spy: s.spy, buffered_packets: s.log_size, buffered_calls: s.spy_size },
+    rates: { in_packets_s: Math.round(s.rates.in_pps), out_packets_s: Math.round(s.rates.out_pps), in_kb_s: kb(s.rates.in_bps), out_kb_s: kb(s.rates.out_bps) },
+    totals: { in: { packets: s.totals.in.packets, kb: kb(s.totals.in.bytes) }, out: { packets: s.totals.out.packets, kb: kb(s.totals.out.bytes) } },
+    top_in: top("in"), top_out: top("out"),
+    categories: (s.categories ?? []).map((c) => ({ dir: c.dir, category: c.category, packets: c.packets, kb: kb(c.bytes) })),
+    controls: on.length ? on : "all off", counters: s.controls?.counters,
+  };
+}
+
+/** Runs tagged Luau in one client and returns its JSON answer (the explorer's protocol). */
+async function taggedRun(target: Instance, source: (nonce: string) => string, wait: number, signal?: AbortSignal): Promise<any> {
+  const nonce = newNonce();
+  const texts = (lines: LogLine[]) => lines.filter((l) => l.instance === target.id && l.level === "print").map((l) => l.text);
+  const r = await collect([target.id], source(nonce), wait, signal, (lines) => readChunks(nonce, texts(lines)) != null);
+  if (!r.sent.length) throw new Error(`Client ${target.id} didn't take the script (${r.states.find((x) => x.id === target.id)?.state ?? "not running"}).`);
+  const out = readChunks(nonce, texts(r.lines));
+  if (out == null) {
+    const err = errorLines(r.lines)[0];
+    throw new Error(err ? `Client ${target.id} failed: ${err}` : `Client ${target.id} didn't answer within ${wait} s. read_logs shows its console.`);
+  }
+  let answer: any;
+  try { answer = JSON.parse(out); } catch { throw new Error(`Client ${target.id} sent back an answer that isn't valid JSON.`); }
+  if (answer && typeof answer.error === "string") throw new Error(answer.error);
+  return answer;
+}
+
+async function network(name: string, input: Input, signal?: AbortSignal): Promise<string> {
+  if (name === "fire_remote") {
+    const target = await exploreClient(input.client_id);
+    if (target.sandbox) throw new Error(`Client ${target.id} is a sandbox: it has no game server to fire remotes at.`);
+    const path = remotePath(input.path);
+    let args: unknown = input.args ?? [];
+    if (typeof input.args_json === "string" && input.args_json.trim()) {
+      try { args = JSON.parse(input.args_json); } catch { throw new Error("args_json isn't valid JSON: give a JSON array like [1, \"Sword\"]."); }
+    }
+    if (!Array.isArray(args)) throw new Error("The arguments must be a JSON array, in order.");
+    if (args.length > 32) throw new Error("At most 32 arguments.");
+    if (JSON.stringify(args).length > 20_000) throw new Error("The arguments are too large (max 20,000 characters of JSON).");
+    const method = input.method == null ? undefined : String(input.method);
+    if (method && method !== "FireServer" && method !== "InvokeServer") throw new Error("method is FireServer or InvokeServer.");
+    const timeout = Math.min(30, Math.max(1, Math.floor(Number(input.timeout_seconds) || 10)));
+    const answer = await taggedRun(target, (nonce) => fireRemoteSource({ path, args, method, timeout }, nonce), timeout + 8, signal);
+    const verdict = answer.fired ? `Fired ${answer.path} with ${plural(answer.args, "argument")}.`
+      : answer.timed_out ? `Invoked ${answer.path}; the server didn't answer within ${timeout} s.`
+      : answer.error ? `Invoked ${answer.path}; it raised an error.`
+      : `Invoked ${answer.path}; it returned ${plural(answer.returned?.length ?? 0, "value")}.`;
+    return clip({ client: target.id, verdict, ...answer, note: "Sent through the game's own remote, like a script in the client would. The game's server decides what it does." });
+  }
+  const target = await netClient(input.client_id);
+  const instance = target.id;
+  switch (name) {
+    case "packet_stats":
+      return clip(statsForModel(await call<NetStats>("net_stats", { instance }), target));
+    case "packet_log": {
+      const seconds = input.seconds == null ? 5 : Math.min(30, Math.max(0, Math.floor(Number(input.seconds) || 0)));
+      const limit = Math.min(200, Math.max(1, Math.floor(Number(input.limit) || 40)));
+      const filter = {
+        dir: input.dir === "in" || input.dir === "out" ? input.dir : undefined,
+        category: typeof input.category === "string" && input.category ? input.category : undefined,
+        text: typeof input.text === "string" && input.text.trim() ? input.text.trim().slice(0, 100) : undefined,
+      };
+      const { result: log, wasOn, watched } = await captured(instance, "log", seconds, signal,
+        (after) => call<NetLog>("net_log", { instance, after, limit: 2000, ...filter }));
+      const stats = await call<NetStats>("net_stats", { instance });
+      const packets = log.packets ?? [];
+      if (!packets.length) {
+        return !watched && !wasOn
+          ? "The packet log is off for this client, so nothing is buffered. Call packet_log with seconds to capture for a while."
+          : `No packets${Object.values(filter).some(Boolean) ? " matching those filters" : ""} ${watched ? `in ${watched} s` : "in the buffer"}.`;
+      }
+      return clip({
+        client: instance, captured: watched ? `${watched} s (capture ${wasOn ? "was already on" : "turned on for this and off again"})` : "what was buffered",
+        packets: packets.length, rates: statsForModel(stats, target).rates, ...packetSummary(packets),
+        last: packets.slice(-limit).map(packetLine), earlier_rows_not_shown: packets.length > limit ? packets.length - limit : undefined,
+      });
+    }
+    case "spy_remotes": {
+      const seconds = input.seconds == null ? 10 : Math.min(60, Math.max(0, Math.floor(Number(input.seconds) || 0)));
+      const filter = typeof input.text === "string" && input.text.trim() ? input.text.trim().slice(0, 100) : undefined;
+      const { result: spy, wasOn, watched } = await captured(instance, "spy", seconds, signal,
+        (after) => call<NetSpy>("net_spy", { instance, after, limit: 2000, text: filter }));
+      const calls = spy.calls ?? [];
+      if (!calls.length) {
+        return !watched && !wasOn
+          ? "The remote spy is off for this client, so nothing is buffered. Call spy_remotes with seconds to watch for a while."
+          : `No remote calls${filter ? ` matching “${filter}”` : ""} ${watched ? `in ${watched} s` : "in the buffer"}. Many games only fire remotes when the player does something.`;
+      }
+      return clip({
+        client: instance, watched: watched ? `${watched} s (spy ${wasOn ? "was already on" : "turned on for this and off again"})` : "what was buffered",
+        calls: calls.length, outgoing: calls.filter((c) => c.dir === "out").length, incoming: calls.filter((c) => c.dir === "in").length,
+        remotes: spySummary(calls),
+      });
+    }
+    case "freeze_character": {
+      const on = input.on !== false;
+      const seconds = input.seconds == null ? 0 : Math.min(60, Math.max(0, Math.floor(Number(input.seconds) || 0)));
+      if (!on) return controlsResult(await call<NetControls>("net_control", { instance, freeze: false }), `Unfroze client ${instance}: its character's movement is sent again and the server catches up.`);
+      const c = await call<NetControls>("net_control", { instance, freeze: true });
+      if (!seconds) return controlsResult(c, `Froze client ${instance}: it keeps simulating locally but stops sending its character's movement and physics. Call freeze_character with on false to release.`);
+      try {
+        await sleep(seconds * 1000, signal);
+      } finally {
+        await call<NetControls>("net_control", { instance, freeze: false }).catch(() => undefined);
+      }
+      const after = (await call<NetStats>("net_stats", { instance })).controls;
+      return controlsResult(after, `Froze client ${instance} for ${seconds} s, then released it; the server caught up with where the character is now. Check list_clients that it is still in the game.`);
+    }
+    case "block_traffic": {
+      const cats = pickList(input.categories, NET_BLOCK, "category");
+      const ignore = pickList(input.ignore, NET_IGNORE, "ignore option");
+      const paths: string[] = (Array.isArray(input.remote_paths) ? input.remote_paths : input.remote_paths == null ? [] : [input.remote_paths]).map(remotePath);
+      if (paths.length > 20) throw new Error("At most 20 remote paths at once.");
+      const hold = input.hold_seconds == null ? undefined : Math.min(60, Math.max(0, Math.floor(Number(input.hold_seconds) || 0)));
+      const delay = input.delay_ms == null ? undefined : Math.min(5000, Math.max(0, Math.floor(Number(input.delay_ms) || 0)));
+      if (!cats.length && !ignore.length && !paths.length && !hold && !delay) throw new Error("Nothing to block: give categories, remote_paths, ignore, hold_seconds or delay_ms.");
+      const patch: NetControlPatch = {};
+      if (cats.length) patch.block = Object.fromEntries(cats.map((k) => [k, true]));
+      if (ignore.length) patch.ignore = Object.fromEntries(ignore.map((k) => [k, true]));
+      if (hold) patch.hold_seconds = hold;
+      if (delay) patch.delay_ms = delay;
+      let c = await call<NetControls>("net_control", { instance, ...patch });
+      for (const p of paths) c = await call<NetControls>("net_control", { instance, block_remote: p });
+      const did = [cats.length ? `blocked ${cats.join(", ")}` : "", paths.length ? `blocked ${paths.join(", ")}` : "",
+        hold ? `holding outgoing traffic for ${hold} s, then releasing it in order` : "", delay ? `delaying outgoing traffic by ${delay} ms` : "",
+        ignore.length ? `ignoring ${ignore.join(", ")}` : ""].filter(Boolean).join("; ");
+      return controlsResult(c, `Client ${instance}: ${did}. Keepalives, acks and login traffic always go through.`);
+    }
+    case "unblock_traffic": {
+      if (input.all === true) return controlsResult(await call<NetControls>("net_control", { instance, reset: true }), `Turned every control off for client ${instance} and released anything held.`);
+      const cats = pickList(input.categories, NET_BLOCK, "category");
+      const ignore = pickList(input.ignore, NET_IGNORE, "ignore option");
+      const paths: string[] = (Array.isArray(input.remote_paths) ? input.remote_paths : input.remote_paths == null ? [] : [input.remote_paths]).map(remotePath);
+      const stopHold = input.stop_hold === true;
+      if (!cats.length && !ignore.length && !paths.length && !stopHold) throw new Error("Nothing to unblock: give categories, remote_paths, ignore, stop_hold, or all: true.");
+      const patch: NetControlPatch = {};
+      if (cats.length) patch.block = Object.fromEntries(cats.map((k) => [k, false]));
+      if (ignore.length) patch.ignore = Object.fromEntries(ignore.map((k) => [k, false]));
+      if (stopHold) { patch.hold_seconds = 0; patch.delay_ms = 0; }
+      let c = await call<NetControls>("net_control", { instance, ...patch });
+      for (const p of paths) c = await call<NetControls>("net_control", { instance, unblock_remote: p });
+      return controlsResult(c, `Client ${instance}: turned those controls off${stopHold ? " and released held traffic" : ""}.`);
+    }
+    default:
+      throw new Error(`Rove doesn't know how to ${name.replace(/_/g, " ")}.`);
+  }
+}
+
 // ---------- the catalog ----------
 
 /** Plain-language one-liner for the action card. */
@@ -505,6 +788,23 @@ export function describe(name: string, input: Input): string {
     case "wait": return `Wait ${input.seconds} s`;
     case "report_bug": return `Report a bug${input.priority && input.priority !== "low" ? ` (${input.priority})` : ""}`;
     case "my_reports": return "Check your bug reports";
+    case "packet_log": return input.seconds === 0 ? `Read the packet log${on(input)}` : `Capture ${input.seconds ?? 5} s of packets${on(input)}`;
+    case "spy_remotes": return `Watch remote calls${input.seconds === 0 ? "" : ` for ${input.seconds ?? 10} s`}${on(input)}`;
+    case "packet_stats": return `Read network stats${on(input)}`;
+    case "freeze_character": return input.on === false ? `Unfreeze the character${on(input)}` : `Freeze the character${input.seconds ? ` for ${input.seconds} s` : ""}${on(input)}`;
+    case "block_traffic": {
+      const parts = [...(Array.isArray(input.categories) ? input.categories : []), ...(Array.isArray(input.remote_paths) ? input.remote_paths : []),
+        ...(input.hold_seconds ? [`hold ${input.hold_seconds} s`] : []), ...(input.delay_ms ? [`delay ${input.delay_ms} ms`] : []),
+        ...(Array.isArray(input.ignore) ? input.ignore.map((x: string) => `ignore ${String(x).replace("_", " ")}`) : [])];
+      return `Block ${parts.join(", ") || "traffic"}${on(input)}`;
+    }
+    case "unblock_traffic": return input.all ? `Turn every network control off${on(input)}` : `Unblock ${[...(Array.isArray(input.categories) ? input.categories : []), ...(Array.isArray(input.remote_paths) ? input.remote_paths : []), ...(input.stop_hold ? ["held traffic"] : []), ...(Array.isArray(input.ignore) ? input.ignore.map((x: string) => String(x).replace("_", " ")) : [])].join(", ") || "traffic"}${on(input)}`;
+    case "fire_remote": {
+      let n = Array.isArray(input.args) ? input.args.length : 0;
+      try { if (typeof input.args_json === "string" && input.args_json.trim()) n = (JSON.parse(input.args_json) as unknown[]).length ?? 0; } catch { /* shown as 0 */ }
+      const shown = typeof input.args_json === "string" && input.args_json.length <= 80 ? ` ${input.args_json}` : "";
+      return `${input.method === "InvokeServer" ? "Invoke" : "Fire"} ${input.path} with ${n} argument${n === 1 ? "" : "s"}${shown}${on(input)}`;
+    }
     default: return name.replace(/_/g, " ");
   }
 }
@@ -814,6 +1114,16 @@ export async function runTool(name: string, input: Input, signal?: AbortSignal):
     case "send_chat":
       return chat("send", input, signal);
 
+    // ---------- the network (per client, off by default) ----------
+    case "packet_log":
+    case "spy_remotes":
+    case "packet_stats":
+    case "freeze_character":
+    case "block_traffic":
+    case "unblock_traffic":
+    case "fire_remote":
+      return network(name, input, signal);
+
     // ---------- memory ----------
     case "remember": {
       const { fact, existed } = useMemory.getState().add(text(input.fact, "fact", 1000));
@@ -944,7 +1254,7 @@ export async function runTool(name: string, input: Input, signal?: AbortSignal):
       return clip({ saved: true, now: Object.fromEntries(sections.map((k) => [k, settings[k as keyof Settings]])) });
     }
     case "open_page": {
-      const pages: Page[] = ["home", "accounts", "play", "servers", "execute", "files", "monitor", "uipreview", "settings"];
+      const pages: Page[] = ["home", "accounts", "play", "servers", "execute", "files", "monitor", "uipreview", "network", "settings"];
       if (!pages.includes(input.page)) throw new Error("unknown page");
       store.go(input.page);
       return `Opened ${input.page}.`;

@@ -84,8 +84,11 @@ html:not([data-os="mac"]) .topbar { padding-left: 16px; }
 .topnav .underline { position: absolute; inset: 0; z-index: -1; background: var(--raised); border-radius: 999px; box-shadow: inset 0 1px 0 #ffffff12; }
 .topnav kbd { display: none; }
 .top-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+@media (max-width: 1460px) {
+  .topnav button { padding: 0 10px; }
+}
 @media (max-width: 1260px) {
-  .topnav button { padding: 0 9px; font-size: 12.5px; }
+  .topnav button { padding: 0 6px; font-size: 12.5px; }
   .island .sep, .island .island-mem { display: none; }
 }
 .topbar-cta {
