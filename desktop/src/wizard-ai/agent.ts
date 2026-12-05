@@ -2,7 +2,7 @@
 // the actions themselves run here, in the app, after the permission mode
 // says they may.
 import { create } from "zustand";
-import { inApp } from "../lib/ipc";
+import { inApp, inWeb } from "../lib/ipc";
 import { useStore } from "../lib/store";
 import { describe, runTool, toolError, type Risk, type ToolInfo } from "./tools";
 
@@ -59,8 +59,9 @@ const registered = new Set<string>();
 
 /** Tell rove.wtf which Roblox accounts use Rove (shown on the admin page). */
 export async function registerAccounts() {
-  // Only the real app reports accounts; the browser preview uses sample data.
-  if (!inApp) return;
+  // The real app and Rove on the web report accounts; the plain browser
+  // preview uses sample data.
+  if (!inApp && !inWeb) return;
   for (const a of useStore.getState().accounts) {
     const key = `${a.user_id}:${a.name}`;
     if (!a.user_id || registered.has(key)) continue;
