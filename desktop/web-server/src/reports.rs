@@ -874,7 +874,9 @@ mod tests {
         with_discord(&r, &[], false);
         let link = url::Url::parse(&r.discord_login_url(ip(), callback, web()).unwrap()).unwrap();
         let query: HashMap<String, String> = link.query_pairs().into_owned().collect();
-        assert_eq!(link.origin().ascii_serialization(), "https://discord.com");
+        // Discord's address, or the bot tests' stand-in once they have set it (a process-wide setting).
+        let base = url::Url::parse(&discord::discord_base()).unwrap();
+        assert_eq!(link.origin().ascii_serialization(), base.origin().ascii_serialization());
         assert_eq!(query["scope"], "identify");
         assert_eq!(query["client_id"], "123456789012345678");
         assert_eq!(query["redirect_uri"], callback);
