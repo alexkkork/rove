@@ -500,6 +500,10 @@ fn live_card(app: Arc<App>, user: String, app_id: String, token: String, message
                 Ok(sent) => {
                     if message_id.is_none() {
                         if let Some(id) = sent["id"].as_str() {
+                            // A button pressed on the card meanwhile started a newer refresher: it wins.
+                            if app.bot.read("live", id).is_some() {
+                                return;
+                            }
                             message_id = Some(id.to_owned());
                             let _ = app.bot.write("live", id, &json!({"gen": generation}));
                         }

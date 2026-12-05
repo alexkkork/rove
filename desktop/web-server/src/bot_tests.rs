@@ -811,6 +811,8 @@ async fn the_join_command_follows_its_clients_until_they_are_in() {
 
 // ---------- Discord's side: a stand-in Discord ----------
 
+static GATEWAY: Mutex<String> = Mutex::new(String::new());
+
 #[derive(Default)]
 struct StandIn {
     requests: Mutex<Vec<(String, String, Value)>>,
@@ -853,6 +855,9 @@ fn stand_in() -> &'static Arc<StandIn> {
                         }
                         if path.starts_with("/api/v10/channels/403") {
                             return (StatusCode::FORBIDDEN, Json(json!({"code": 50001}))).into_response();
+                        }
+                        if path == "/api/v10/gateway/bot" {
+                            return Json(json!({"url": GATEWAY.lock().unwrap().clone()})).into_response();
                         }
                         if path == "/api/v10/users/@me/channels" {
                             return Json(json!({"id": "555555555555555555"})).into_response();
@@ -939,4 +944,186 @@ async fn ask_answers_through_the_interaction_with_a_link_card_when_unlinked() {
     }
     let edits = sent_to(&format!("/api/v10/webhooks/{APP_ID}/asktoken1/messages/@original"));
     assert!(edits[0].2.to_string().contains("Link your Rove first"));
+}
+
+// ---------- the gateway, against a stand-in gateway ----------
+
+#[tokio::test]
+async fn the_gateway_identifies_answers_mentions_welcomes_new_servers_and_resumes() {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{protocol::frame::coding::CloseCode, protocol::CloseFrame, Message as Ws};
+    stand_in();
+    let bot_id = "999999999999999998";
+    let (old_guild, new_guild, welcome_channel, dm_channel) = ("111111111111111121", "111111111111111122", "111111111111111123", "111111111111111124");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    *GATEWAY.lock().unwrap() = url.clone();
+    let hellos: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let seen = hellos.clone();
+    let resume_url = url.clone();
+    tokio::spawn(async move {
+        let mut n = 0;
+        while let Ok((stream, _)) = listener.accept().await {
+            n += 1;
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            ws.send(Ws::Text(json!({"op": 10, "d": {"heartbeat_interval": 250}}).to_string())).await.unwrap();
+            let first: Value = match ws.next().await {
+                Some(Ok(Ws::Text(t))) => serde_json::from_str(&t).unwrap(),
+                _ => continue,
+            };
+            seen.lock().unwrap().push(first.clone());
+            let dm = |s: u64, id: &str, content: &str| json!({"op": 0, "s": s, "t": "MESSAGE_CREATE", "d": {"id": id, "channel_id": dm_channel, "content": content, "author": {"id": ANA, "username": "ana"}, "mentions": []}});
+            if n == 1 {
+                let events = vec![
+                    json!({"op": 0, "s": 1, "t": "READY", "d": {"session_id": "sess1", "resume_gateway_url": resume_url, "user": {"id": bot_id}, "guilds": [{"id": old_guild, "unavailable": true}]}}),
+                    json!({"op": 0, "s": 2, "t": "GUILD_CREATE", "d": {"id": old_guild, "system_channel_id": "111111111111111129"}}),
+                    json!({"op": 0, "s": 3, "t": "GUILD_CREATE", "d": {"id": new_guild, "system_channel_id": welcome_channel}}),
+                    dm(4, "111111111111111125", "help"),
+                    json!({"op": 0, "s": 5, "t": "MESSAGE_CREATE", "d": {"id": "111111111111111126", "guild_id": old_guild, "channel_id": "111111111111111127", "content": "not for the bot", "author": {"id": ANA}, "mentions": []}}),
+                ];
+                for e in events {
+                    ws.send(Ws::Text(e.to_string())).await.unwrap();
+                }
+                // Answer one heartbeat, then drop the connection like Discord sometimes does.
+                while let Some(Ok(Ws::Text(t))) = ws.next().await {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    if v["op"] == 1 {
+                        seen.lock().unwrap().push(v);
+                        ws.send(Ws::Text(json!({"op": 11}).to_string())).await.unwrap();
+                        let _ = ws.send(Ws::Close(Some(CloseFrame { code: CloseCode::Library(4000), reason: "".into() }))).await;
+                        break;
+                    }
+                }
+            } else {
+                ws.send(Ws::Text(json!({"op": 0, "s": 6, "t": "RESUMED", "d": {}}).to_string())).await.unwrap();
+                // The same message again (as a second copy would see it): answered once only.
+                ws.send(Ws::Text(dm(7, "111111111111111125", "help").to_string())).await.unwrap();
+                ws.send(Ws::Text(dm(8, "111111111111111128", "new chat").to_string())).await.unwrap();
+                while let Some(Ok(Ws::Text(t))) = ws.next().await {
+                    if serde_json::from_str::<Value>(&t).map(|v| v["op"] == 1).unwrap_or(false) {
+                        let _ = ws.send(Ws::Text(json!({"op": 11}).to_string())).await;
+                    }
+                }
+            }
+        }
+    });
+    let app = test_app();
+    let running = tokio::spawn(gateway::run(app.clone()));
+    let wait_for = |what: &str| {
+        let what = what.to_owned();
+        async move {
+            for _ in 0..100 {
+                if !sent_to(&what).is_empty() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            false
+        }
+    };
+    assert!(wait_for(&format!("/api/v10/channels/{dm_channel}/messages")).await, "answered the DM");
+    assert!(wait_for(&format!("/api/v10/channels/{welcome_channel}/messages")).await, "welcomed the new server");
+    for _ in 0..100 {
+        if hellos.lock().unwrap().iter().any(|h| h["op"] == 6) && sent_to(&format!("/api/v10/channels/{dm_channel}/messages")).len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    running.abort();
+    let hellos = hellos.lock().unwrap().clone();
+    // Identified with only the intents it needs, beat its heart, then resumed where it was.
+    assert_eq!(hellos[0]["op"], 2);
+    assert_eq!(hellos[0]["d"]["intents"], gateway::INTENTS);
+    assert_eq!(gateway::INTENTS & (1 << 15), 0, "no Message Content intent");
+    assert!(hellos.iter().any(|h| h["op"] == 1));
+    let resume = hellos.iter().find(|h| h["op"] == 6).expect("resumed");
+    assert_eq!((resume["d"]["session_id"].as_str(), resume["d"]["seq"].as_u64()), (Some("sess1"), Some(5)));
+    // The DM: help, as a reply; the repeat was not answered twice; "new chat" reset.
+    let replies = sent_to(&format!("/api/v10/channels/{dm_channel}/messages"));
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert_eq!(replies[0].2["message_reference"]["message_id"], "111111111111111125");
+    assert!(replies[0].2["embeds"][0]["title"].as_str().unwrap().contains("Rove AI"));
+    assert_eq!(replies[1].2["content"], "New chat. Ask away.");
+    // Only the new server was welcomed, once; the old one's channel heard nothing.
+    assert!(sent_to(&format!("/api/v10/channels/{welcome_channel}/messages"))[0].2.to_string().contains("Thanks for adding Rove"));
+    assert!(sent_to("/api/v10/channels/111111111111111129").is_empty());
+    assert!(sent_to("/api/v10/channels/111111111111111127").is_empty(), "a message without a mention is ignored");
+    assert_eq!(app.bot.guild(new_guild)["welcomed"], true);
+    assert_eq!(app.bot.gateway.lock().unwrap()["state"], "ready");
+}
+
+// ---------- the leader's watcher ----------
+
+#[tokio::test]
+async fn alerts_go_by_dm_or_to_the_servers_alerts_channel() {
+    stand_in();
+    let app = test_app();
+    let (guild, channel) = ("111111111111111141", "111111111111111142");
+    app.bot.set_guild(guild, &json!({"alerts_channel": channel})).unwrap();
+    // By DM (the default): no mention, nothing pings.
+    watch::alert(&app, BEN, message_for_test("dm alert")).await;
+    let dm = sent_to("/api/v10/channels/555555555555555555/messages");
+    assert!(dm.iter().any(|(_, _, b)| b["embeds"][0]["title"] == "dm alert" && b["allowed_mentions"] == json!({"parse": []})));
+    // In the server's channel when chosen: mentioning only that person.
+    app.bot.set_user_settings(ANA, &json!({"alerts": true, "where": "server", "guild": guild})).unwrap();
+    watch::alert(&app, ANA, message_for_test("server alert")).await;
+    let posted = sent_to(&format!("/api/v10/channels/{channel}/messages"));
+    assert_eq!(posted[0].2["content"], format!("<@{ANA}>"));
+    assert_eq!(posted[0].2["allowed_mentions"], json!({"users": [ANA]}));
+}
+
+fn message_for_test(title: &str) -> Value {
+    ui::message(vec![ui::embed(title, "x", RED)], vec![])
+}
+
+#[tokio::test]
+async fn due_schedules_run_once_and_say_why_they_could_not() {
+    stand_in();
+    let app = test_app();
+    let now = util::now_ms();
+    app.bot.write("schedules", "s1", &json!({"id": "s1", "user": "111111111111111151", "task": "rejoin_dead", "every": 1800, "next": now - 1000, "runs": 0})).unwrap();
+    app.bot.write("schedules", "s2", &json!({"id": "s2", "user": "111111111111111151", "task": "rejoin_dead", "every": 1800, "next": now + 600_000, "runs": 0})).unwrap();
+    watch::tick(&app).await;
+    // The next run is saved before the task starts.
+    assert!(app.bot.read("schedules", "s1").unwrap()["next"].as_u64().unwrap() > now + 1_700_000);
+    assert_eq!(app.bot.read("schedules", "s2").unwrap()["next"].as_u64().unwrap(), now + 600_000, "not due, untouched");
+    for _ in 0..60 {
+        if app.bot.read("schedules", "s1").unwrap()["last"].is_object() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let s1 = app.bot.read("schedules", "s1").unwrap();
+    assert_eq!(s1["runs"], 1);
+    assert_eq!(s1["last"]["ok"], false);
+    assert!(s1["last"]["result"].as_str().unwrap().contains("isn't open"));
+    // Ticking again right away runs nothing (it isn't due).
+    watch::tick(&app).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(app.bot.read("schedules", "s1").unwrap()["runs"], 1);
+}
+
+#[tokio::test]
+async fn a_report_filed_in_a_server_gets_a_status_card_that_follows_it() {
+    stand_in();
+    let app = test_app();
+    let (guild, channel) = ("111111111111111161", "111111111111111162");
+    app.bot.set_guild(guild, &json!({"reports_channel": channel})).unwrap();
+    let sent = app.reports.submit("10.1.1.1".parse().unwrap(), false, &json!({"text": "secret details of my bug", "context": {"kind": "script"}})).unwrap();
+    let id = sent["id"].as_str().unwrap().to_owned();
+    queue_guild_card(app.reports.dir(), guild, &id, ANA);
+    watch::tick(&app).await;
+    let posted = sent_to(&format!("/api/v10/channels/{channel}/messages"));
+    assert_eq!(posted.len(), 1);
+    let card = posted[0].2.to_string();
+    assert!(card.contains("waiting") && card.contains("a script"));
+    assert!(!card.contains("secret details"), "never the report's text");
+    // Rove starts working on it: the card follows.
+    std::fs::write(app.reports.dir().join("low").join(format!("{id}.status.json")), json!({"state": "working", "at": 1}).to_string()).unwrap();
+    watch::tick(&app).await;
+    let edits = sent_to(&format!("/api/v10/channels/{channel}/messages/777777777777777777"));
+    assert_eq!(edits.len(), 1);
+    assert!(edits[0].2.to_string().contains("being fixed"));
+    watch::tick(&app).await;
+    assert_eq!(sent_to(&format!("/api/v10/channels/{channel}/messages/777777777777777777")).len(), 1, "edited only when it changes");
 }

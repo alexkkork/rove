@@ -73,8 +73,11 @@ fn set_state(app: &App, state: &str, extra: Value) {
     let mut g = app.bot.gateway.lock().unwrap();
     let mut v = json!({"state": state, "at": util::now_ms()});
     util::merge(&mut v, &extra);
-    if let Some(n) = g["guilds"].as_u64().filter(|_| v["guilds"].is_null()) {
-        v["guilds"] = json!(n);
+    // Who the bot is and how many servers it's in stay known across reconnects.
+    for key in ["guilds", "bot_id"] {
+        if v[key].is_null() && !g[key].is_null() {
+            v[key] = g[key].clone();
+        }
     }
     *g = v;
 }
