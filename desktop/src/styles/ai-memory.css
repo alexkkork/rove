@@ -1,0 +1,96 @@
+/* Rove AI's history and memory drawer (pages/RoveAIHistory.tsx).
+   Charcoal panel, black capsules, one amber accent, like the rest of the app.
+   It is rendered into <body>, so it uses the global tokens only. */
+
+.aih-trigger .icon, .aih-trigger svg { flex: none; }
+
+.aih-layer { position: fixed; inset: 0; z-index: 90; display: flex; justify-content: flex-end; }
+.aih-scrim { position: absolute; inset: 0; background: #000000a6; backdrop-filter: blur(2px); -webkit-backdrop-filter: blur(2px); }
+.aih-drawer {
+  position: relative; display: flex; flex-direction: column; gap: 12px;
+  width: min(420px, 100vw); height: 100%; padding: 16px 16px calc(14px + env(safe-area-inset-bottom));
+  background: var(--bg-2); border-left: 1px solid var(--line-2); border-radius: 20px 0 0 20px;
+  box-shadow: -30px 0 60px -30px #000000e6; outline: none; overflow: hidden;
+}
+
+.aih-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+/* the black capsule: a dot matrix and a word */
+.aih-cap {
+  display: inline-flex; align-items: center; gap: 10px; height: 34px; padding: 0 16px 0 11px; border-radius: 999px;
+  background: var(--well); box-shadow: var(--lift), inset 0 0 0 1px var(--line);
+  font: 600 13.5px var(--font); letter-spacing: -.01em; color: var(--text);
+}
+
+.aih-icon {
+  flex: none; width: 28px; height: 28px; display: grid; place-items: center; border-radius: 999px;
+  color: var(--muted); background: transparent; transition: color .15s, background .15s;
+}
+.aih-icon:hover { color: var(--text); background: var(--raised); }
+
+.aih-tabs { display: flex; padding: 3px; border-radius: 999px; background: var(--well); border: 1px solid var(--line); }
+.aih-tabs button {
+  flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 30px; border-radius: 999px;
+  font: 500 12.5px var(--font); color: var(--muted); transition: color .15s, background .15s;
+}
+.aih-tabs button:hover { color: var(--text); }
+.aih-tabs button[aria-selected="true"] { color: var(--text); background: var(--raised); box-shadow: 0 1px 2px #00000059, inset 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent); }
+.aih-count { font: 500 11px var(--mono); color: var(--faint); font-variant-numeric: tabular-nums; }
+.aih-tabs button[aria-selected="true"] .aih-count { color: var(--accent); }
+
+.aih-list { list-style: none; margin: 0; padding: 0 2px 0 0; display: flex; flex-direction: column; gap: 6px; overflow-y: auto; min-height: 0; flex: 0 1 auto; }
+
+/* chats */
+.aih-chat {
+  display: flex; align-items: center; gap: 6px; padding: 4px 6px 4px 4px; border-radius: 14px;
+  background: var(--bg-3); border: 1px solid var(--line); transition: border-color .15s, background .15s;
+}
+.aih-chat:hover { border-color: var(--line-strong); background: #191917; }
+.aih-chat.current { border-color: color-mix(in srgb, var(--accent) 35%, transparent); }
+.aih-chat-open { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; padding: 8px 8px; text-align: left; border-radius: 10px; }
+.aih-chat-title { font: 500 13.5px/1.35 var(--font); color: var(--text); }
+.aih-chat-meta { display: flex; align-items: center; gap: 5px; font: 11.5px var(--font); color: var(--faint); }
+.aih-chat-meta em {
+  font: 500 10.5px var(--mono); font-style: normal; letter-spacing: .04em; text-transform: uppercase;
+  color: var(--accent); padding: 1px 7px; border-radius: 999px; background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.aih-bad { color: var(--red); }
+.aih-del {
+  flex: none; height: 26px; padding: 0 11px; border-radius: 999px; font: 600 12px var(--font);
+  color: #1a0400; background: var(--red); animation: aih-pop .18s var(--ease-out);
+}
+@keyframes aih-pop { from { transform: scale(.9); opacity: 0; } }
+
+/* memory */
+.aih-fact {
+  display: flex; align-items: flex-start; gap: 10px; padding: 9px 6px 9px 10px; border-radius: 14px;
+  background: var(--bg-3); border: 1px solid var(--line);
+}
+.aih-fact-id {
+  flex: none; margin-top: 1px; font-size: 10.5px; color: var(--accent); padding: 1px 7px; border-radius: 999px;
+  background: var(--well); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.aih-fact-text { flex: 1; min-width: 0; font: 13px/1.45 var(--font); color: var(--text); overflow-wrap: anywhere; }
+.aih-fact .aih-icon { width: 24px; height: 24px; margin-top: -2px; }
+
+.aih-add { display: flex; gap: 8px; align-items: center; padding: 4px 4px 4px 14px; border-radius: 999px; background: var(--well); border: 1px solid var(--line-2); }
+.aih-add:focus-within { border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+.aih-add input { flex: 1; min-width: 0; height: 30px; background: none; border: 0; outline: 0; color: var(--text); font: 13px var(--font); caret-color: var(--accent); }
+.aih-add input::placeholder { color: var(--faint); }
+.aih-add .ai-btn { border-radius: 999px; background: var(--accent); color: var(--ink); border-color: transparent; }
+.aih-add .ai-btn:hover:not(:disabled) { background: var(--accent-2); }
+.aih-add .ai-btn:disabled { background: var(--raised); color: var(--faint); }
+
+.aih-error { margin: -4px 4px 0; font: 12px/1.45 var(--font); color: color-mix(in srgb, var(--red) 70%, var(--text)); }
+.aih-fine { margin: auto 4px 0; padding-top: 6px; font: 11.5px/1.5 var(--font); color: var(--faint); }
+
+.aih-empty { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 8px; padding: 36px 18px 18px; }
+.aih-empty-mark { width: 58px; height: 58px; border-radius: 18px; display: grid; place-items: center; background: var(--well); box-shadow: var(--lift), inset 0 0 0 1px var(--line); margin-bottom: 6px; }
+.aih-empty b { font: 600 14px var(--font); color: var(--text); }
+.aih-empty p { margin: 0; max-width: 290px; font: 12.5px/1.5 var(--font); color: var(--muted); }
+
+@media (max-width: 560px) {
+  .aih-drawer { width: 100vw; border-radius: 0; border-left: 0; padding-top: calc(14px + env(safe-area-inset-top)); }
+  .aih-chat-open { padding: 10px 8px; }
+  .aih-icon { width: 34px; height: 34px; }
+}
+:root[data-motion="reduced"] .aih-del { animation: none; }

@@ -14,6 +14,7 @@ import { useNow } from "../lib/hooks";
 import { live, useStore } from "../lib/store";
 import type { Instance } from "../lib/types";
 import { MODES, registerAccounts, useWizard, type Item, type Mode } from "../wizard-ai/agent";
+import { RoveAIHistory } from "./RoveAIHistory";
 
 type ToolItem = Extract<Item, { kind: "tool" }>;
 type Turn = { id: number; user?: string; blocks: ({ kind: "text"; id: number; text: string } | { kind: "steps"; id: number; steps: ToolItem[] } | { kind: "error" | "note"; id: number; text: string })[] };
@@ -118,6 +119,7 @@ export function RoveAI() {
                 <button key={m.id} type="button" role="radio" aria-checked={w.mode === m.id} title={m.hint} onClick={() => w.setMode(m.id)}>{MODE_LABEL[m.id]}</button>
               ))}
             </div>
+            <RoveAIHistory />
             <button type="button" className="ai-btn" onClick={() => w.reset()} disabled={!w.items.length}><Icon name="plus" size={14} /> New chat</button>
           </div>
         </header>

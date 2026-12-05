@@ -1,6 +1,7 @@
 // Design-preview backend for running the UI in a plain browser (never used
 // inside the app). It simulates clients, logs and Roblox data so layouts can
 // be reviewed and screenshotted without accounts or a network.
+import { mockAiRun } from "./mock-explore";
 import type { Account, GameCard, GameDetails, Instance, LogLine, ScriptMeta } from "./types";
 
 type Listener = (payload: unknown) => void;
@@ -290,6 +291,12 @@ export async function mockCall(cmd: string, a: Record<string, any>): Promise<unk
         const inst = instances.find((i) => i.id === id);
         if (!inst || inst.ended_at) return { id, state: "ended" };
         log(id, "input", src.split("\n").find((l) => l.trim()) ?? "");
+        // Rove AI's explorer and test runs answer like a real client would.
+        const ai = mockAiRun(src);
+        if (ai) {
+          for (const line of ai) setTimeout(() => log(id, line.level, line.text), line.after);
+          return { id, state: "sent" };
+        }
         setTimeout(() => {
           const prints = [...src.matchAll(/print\(([^\n]*)\)/g)].slice(0, 3);
           for (const p of prints) log(id, "print", p[1].replace(/["']/g, "").slice(0, 80) || "(empty)");

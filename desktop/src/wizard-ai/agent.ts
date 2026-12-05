@@ -4,6 +4,8 @@
 import { create } from "zustand";
 import { inApp, inWeb } from "../lib/ipc";
 import { useStore } from "../lib/store";
+import { deleteChat as dropChat, loadChat, newChatId, saveChat } from "./history";
+import { currentUserId, memoryForRequest } from "./memory";
 import { describe, runTool, toolError, type Risk, type ToolInfo } from "./tools";
 
 export const API = "https://rove.wtf/api/rove";
@@ -14,8 +16,8 @@ export const MODES: { id: Mode; label: string; hint: string }[] = [
   { id: "bypass", label: "Bypass permissions", hint: "Everything runs without asking, including risky actions." },
 ];
 
-type Block = { type: string; [k: string]: any };
-type Msg = { role: "user" | "assistant"; content: string | Block[] };
+export type Block = { type: string; [k: string]: any };
+export type Msg = { role: "user" | "assistant"; content: string | Block[] };
 export type Item =
   | { id: number; kind: "user"; text: string }
   | { id: number; kind: "text"; text: string }
@@ -34,12 +36,18 @@ type State = {
   items: Item[];
   busy: boolean;
   noticeSeen: boolean;
+  /** The saved chat this conversation belongs to (null until the first question). */
+  chatId: string | null;
   setOpen: (open: boolean) => void;
   setMode: (mode: Mode) => void;
   loadConfig: () => Promise<void>;
   send: (text: string) => Promise<void>;
   stop: () => void;
   reset: () => void;
+  /** Reopens a saved chat to read or continue it. */
+  openChat: (id: string) => boolean;
+  /** Deletes a saved chat; deleting the open one starts a new chat. */
+  deleteChat: (id: string) => void;
   decide: (id: number, ok: boolean) => void;
   ackNotice: () => void;
 };
@@ -53,6 +61,8 @@ const write = (key: string, value: string) => {
 
 let nextId = 1;
 let messages: Msg[] = [];
+/** Bumped when the conversation is replaced, so a run still finishing can't write into the next one. */
+let generation = 0;
 let abort: AbortController | null = null;
 const approvals = new Map<number, (ok: boolean) => void>();
 const registered = new Set<string>();
@@ -89,13 +99,23 @@ export const useWizard = create<State>((set, get) => {
   };
   const patch = (id: number, change: Partial<Item>) =>
     set((s) => ({ items: s.items.map((i) => (i.id === id ? ({ ...i, ...change } as Item) : i)) }));
+  /** Saves the conversation to this device's chat history. */
+  const persist = () => {
+    const { items, chatId } = get();
+    if (!items.some((i) => i.kind === "user")) return;
+    const id = chatId ?? newChatId();
+    if (!chatId) set({ chatId: id });
+    saveChat(currentUserId(), id, items, messages);
+  };
 
   async function step(signal: AbortSignal): Promise<{ content: Block[]; stop_reason: string; stop_details?: any } | { error: string }> {
-    const userId = useStore.getState().accounts.find((a) => a.status !== "expired")?.user_id ?? useStore.getState().accounts[0]?.user_id;
+    const userId = currentUserId();
     if (!userId) return { error: "Add a Roblox account on the Accounts page first. The wizard works for people signed in to Rove." };
+    // Remembered notes travel only here, as their own field; rove.wtf shows them to Claude as the user's notes.
+    const memory = memoryForRequest();
     let r: Response;
     try {
-      r = await fetch(`${API}?action=ask`, { method: "POST", signal, headers: { "content-type": "application/json" }, body: JSON.stringify({ userId, messages }) });
+      r = await fetch(`${API}?action=ask`, { method: "POST", signal, headers: { "content-type": "application/json" }, body: JSON.stringify({ userId, messages, ...(memory.length ? { memory } : {}) }) });
     } catch (e) {
       if (signal.aborted) return { error: "Stopped." };
       return { error: "Couldn't reach rove.wtf. Check your connection and try again." };
@@ -114,6 +134,7 @@ export const useWizard = create<State>((set, get) => {
     items: [],
     busy: false,
     noticeSeen: read("rove:wizard-notice", "") === "1",
+    chatId: null,
 
     setOpen: (open) => {
       set({ open });
@@ -145,8 +166,31 @@ export const useWizard = create<State>((set, get) => {
     },
     reset: () => {
       get().stop();
+      persist();
+      generation++;
       messages = [];
-      set({ items: [] });
+      set({ items: [], chatId: null, busy: false });
+    },
+    openChat: (id) => {
+      const chat = loadChat(currentUserId(), id);
+      if (!chat) return false;
+      get().stop();
+      persist();
+      generation++;
+      messages = chat.messages;
+      // Reopened items get negative ids: they show at once (no typing animation) and never clash with new ones.
+      const items = chat.items.map((it, i) => ({ ...it, id: -(chat.items.length - i) }) as Item);
+      set({ items, chatId: id, busy: false });
+      return true;
+    },
+    deleteChat: (id) => {
+      if (get().chatId === id) {
+        get().stop();
+        generation++;
+        messages = [];
+        set({ items: [], chatId: null, busy: false });
+      }
+      dropChat(currentUserId(), id);
     },
     stop: () => {
       abort?.abort();
@@ -170,9 +214,13 @@ export const useWizard = create<State>((set, get) => {
       set({ busy: true });
       abort = new AbortController();
       const signal = abort.signal;
+      const gen = generation;
+      const current = () => gen === generation;
+      persist();
       try {
         for (let turn = 0; turn < 24; turn++) {
           const reply = await step(signal);
+          if (!current()) return;
           if ("error" in reply) {
             push({ kind: "error", text: reply.error });
             // Keep the conversation valid for the next question.
@@ -193,6 +241,7 @@ export const useWizard = create<State>((set, get) => {
           const catalog = get().tools;
           const results: Block[] = [];
           for (const use of uses) {
+            if (!current()) return;
             const risk: Risk = catalog.find((t) => t.name === use.name)?.risk ?? "danger";
             const id = push({ kind: "tool", name: use.name, label: describe(use.name, use.input ?? {}), input: use.input, risk, status: "waiting" });
             let allowed = true;
@@ -209,6 +258,7 @@ export const useWizard = create<State>((set, get) => {
             patch(id, { status: "running" });
             try {
               const out = await runTool(use.name, use.input ?? {}, signal);
+              if (!current()) return;
               patch(id, { status: "done", result: out });
               results.push({ type: "tool_result", tool_use_id: use.id, content: out });
             } catch (e) {
@@ -217,7 +267,9 @@ export const useWizard = create<State>((set, get) => {
               results.push({ type: "tool_result", tool_use_id: use.id, content: why, is_error: true });
             }
           }
+          if (!current()) return;
           messages.push({ role: "user", content: results });
+          persist();
           if (signal.aborted) {
             push({ kind: "note", text: "Stopped." });
             return;
@@ -225,8 +277,11 @@ export const useWizard = create<State>((set, get) => {
         }
         push({ kind: "note", text: "That took a lot of steps, so the wizard paused. Say “continue” to keep going." });
       } finally {
-        abort = null;
-        set({ busy: false });
+        if (current()) {
+          abort = null;
+          set({ busy: false });
+          persist();
+        }
       }
     },
   };

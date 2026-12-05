@@ -4,6 +4,7 @@ import { App } from "./App";
 import "./styles/app.css";
 import "./styles/pages.css";
 import "./styles/tour.css";
+import "./styles/ai-memory.css";
 
 import { call, inApp, inWeb } from "./lib/ipc";
 import { localizeShortcutLabels } from "./lib/platform";

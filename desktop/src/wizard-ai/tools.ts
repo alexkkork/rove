@@ -5,6 +5,8 @@
 // secret: adding accounts stays on the Accounts page, and private server
 // links are used here without ever going back to the model.
 import { call, errorText } from "../lib/ipc";
+import { exploreSource, formatExplore, newNonce, readChunks, readTest, testSource, type ExploreTool, type TestReport } from "./explore";
+import { useMemory } from "./memory";
 import { buildReportContext, looksLikeCookie, recentErrors, sendReport, useTickets, type Priority } from "../lib/report";
 import { applyAppearance, live, useStore } from "../lib/store";
 import type {
@@ -184,26 +186,155 @@ async function waitFor(clientIds: number[] | null, timeoutS: number, signal?: Ab
   }
 }
 
-/** Runs Luau and collects what the clients print for up to `wait` seconds. */
-async function execute(targets: number[], source: string, wait: number, signal?: AbortSignal) {
+/**
+ * Runs Luau and collects what the clients print, for up to `wait` seconds.
+ * Without `done` it stops once every client printed something and then went
+ * quiet for a moment; with it, as soon as `done` says the output is complete.
+ */
+async function collect(targets: number[], source: string, wait: number, signal?: AbortSignal, done?: (lines: LogLine[]) => boolean) {
   const seqNow = async () => Math.max(0, ...(await call<LogLine[]>("logs_get", { instance: null, limit: 50 })).map((l) => l.seq));
   const since = await seqNow();
   const states = await call<{ id: number; state: string }[]>("execute", { ids: targets, source });
   const sent = states.filter((r) => r.state === "sent" || r.state === "queued").map((r) => r.id);
   let out: LogLine[] = [];
   let lastNew = Date.now();
+  let finished = false;
   const deadline = Date.now() + wait * 1000;
   while (sent.length && Date.now() < deadline) {
-    await sleep(400, signal);
+    await sleep(done ? 250 : 400, signal);
     const lines = (await call<LogLine[]>("logs_get", { instance: sent.length === 1 ? sent[0] : null, limit: 300 }))
       .filter((l) => l.seq > since && sent.includes(l.instance) && l.level !== "input" && l.level !== "debug");
     if (lines.length > out.length) { out = lines; lastNew = Date.now(); }
+    if (done) {
+      if (done(out)) { finished = true; break; }
+      continue;
+    }
     // Every client answered and nothing new for a moment: done.
     const answered = new Set(out.map((l) => l.instance));
     if (sent.every((id) => answered.has(id)) && Date.now() - lastNew > 700) break;
   }
-  const output = out.map((l) => `[client ${l.instance}] ${l.level}: ${l.text}`).join("\n");
+  return { states, sent, lines: out, finished };
+}
+
+async function execute(targets: number[], source: string, wait: number, signal?: AbortSignal) {
+  const { states, sent, lines } = await collect(targets, source, wait, signal);
+  const output = lines.map((l) => `[client ${l.instance}] ${l.level}: ${l.text}`).join("\n");
   return clip({ clients: states, output: output || (sent.length ? `(nothing printed within ${wait} s; read_logs shows later output)` : "(not run)") });
+}
+
+// ---------- the game explorer and test runs ----------
+
+const clientLabel = (i: Instance) => `Client ${i.id} (${i.sandbox ? "sandbox" : i.game_name ?? `place ${i.place_id ?? "?"}`})`;
+
+/** The client to look inside: the one asked for, else the only one in a game, else the only ready one. */
+async function exploreClient(id: unknown): Promise<Instance> {
+  if (id != null) {
+    const i = await readyClient(num(id, "client_id"));
+    if (!i.luau_ready) throw new Error(`Client ${i.id} is still loading (${stage(i)}). Call wait_for_client first.`);
+    return i;
+  }
+  const ready = (await instancesNow()).filter((i) => !i.ended_at && i.luau_ready);
+  const games = ready.filter((i) => !i.sandbox);
+  if (games.length === 1) return games[0];
+  if (games.length > 1) throw new Error(`Several clients are in games (${games.map((i) => `${i.id}: ${i.game_name ?? i.place_id}`).join(", ")}). Give client_id.`);
+  if (ready.length === 1) return ready[0];
+  if (ready.length > 1) throw new Error(`Several sandboxes are open (${ready.map((i) => i.id).join(", ")}). Give client_id.`);
+  throw new Error("No client is in a game with Luau ready. Join one (join_game) or open a sandbox (launch_sandbox), then wait_for_client.");
+}
+
+const errorLines = (lines: LogLine[]) => lines.filter((l) => l.level === "error").map((l) => l.text);
+
+async function explore(tool: ExploreTool, input: Input, signal?: AbortSignal): Promise<string> {
+  const target = await exploreClient(input.client_id);
+  const { client_id, ...args } = input;
+  void client_id;
+  const nonce = newNonce();
+  const wait = tool === "decompile" ? 20 : 12;
+  const texts = (lines: LogLine[]) => lines.filter((l) => l.instance === target.id && l.level === "print").map((l) => l.text);
+  const r = await collect([target.id], exploreSource(tool, args, nonce), wait, signal, (lines) => readChunks(nonce, texts(lines)) != null);
+  const state = r.states.find((x) => x.id === target.id)?.state;
+  if (!r.sent.length) throw new Error(`Client ${target.id} didn't take the script (${state ?? "not running"}).`);
+  const text = readChunks(nonce, texts(r.lines));
+  if (text == null) {
+    const err = errorLines(r.lines)[0];
+    throw new Error(err ? `Client ${target.id} failed to run the explorer: ${err}` : `Client ${target.id} didn't answer within ${wait} s; it may be busy or frozen. read_logs shows its console.`);
+  }
+  let answer: any;
+  try { answer = JSON.parse(text); } catch { throw new Error(`Client ${target.id} sent back an answer that isn't valid JSON.`); }
+  if (answer && typeof answer.error === "string") throw new Error(answer.error);
+  return clip(formatExplore(tool, answer, clientLabel(target)));
+}
+
+/** Where a test runs: the client asked for, else a sandbox (reused, or started). */
+async function sandboxClient(signal?: AbortSignal): Promise<{ box: Instance; note: string }> {
+  let box = (await instancesNow()).find((i) => i.sandbox && live(i) && i.luau_ready) ?? (await instancesNow()).find((i) => i.sandbox && live(i));
+  let note = "";
+  if (!box) {
+    const r = await launch({ accounts: [], sandbox: 1, target: {}, server_mode: "any", stagger_seconds: 0, options: options(true) }, signal);
+    if (!r.ids.length) throw new Error("The sandbox didn't start. Try launch_sandbox.");
+    box = (await instancesNow()).find((i) => i.id === r.ids[0])!;
+    note = `Started sandbox client ${box.id}. `;
+  }
+  for (let t = 0; t < 40 && !box.luau_ready; t++) {
+    await sleep(500, signal);
+    box = (await instancesNow()).find((i) => i.id === box!.id) ?? box;
+    if (box.ended_at) throw new Error(`The sandbox ended: ${stage(box)}`);
+  }
+  if (!box.luau_ready) throw new Error("The sandbox isn't ready after 20 s.");
+  return { box, note };
+}
+
+async function testScript(input: Input, signal?: AbortSignal): Promise<string> {
+  const source = text(input.source, "source");
+  let target: Instance, note = "";
+  if (input.client_id != null) {
+    target = await readyClient(num(input.client_id, "client_id"));
+    if (!target.luau_ready) throw new Error(`Client ${target.id} is still loading (${stage(target)}). Call wait_for_client first.`);
+  } else ({ box: target, note } = await sandboxClient(signal));
+  const wait = Math.min(30, Math.max(1, Math.floor(Number(input.wait_seconds) || 6)));
+  const watch = Math.min(10, Math.max(0, Math.floor(Number(input.watch_seconds ?? 1))));
+  const nonce = newNonce();
+  let endedAt = 0;
+  const own = (lines: LogLine[]) => lines.filter((l) => l.instance === target.id);
+  const report = (lines: LogLine[]): TestReport | null => {
+    for (const l of own(lines)) {
+      const t = l.level === "print" ? readTest(nonce, l.text) : null;
+      if (t && "report" in t) return t.report;
+    }
+    return null;
+  };
+  // After the script returns, keep listening for watch seconds: errors from threads it spawned show up then.
+  const r = await collect([target.id], testSource(source, nonce), wait + watch, signal, (lines) => {
+    if (!report(lines)) return false;
+    endedAt ||= Date.now();
+    return Date.now() - endedAt >= watch * 1000;
+  });
+  if (!r.sent.length) throw new Error(`Client ${target.id} didn't take the script (${r.states[0]?.state ?? "not running"}).`);
+  const rep = report(r.lines);
+  const started = own(r.lines).some((l) => l.level === "print" && (readTest(nonce, l.text) as { start?: true } | null)?.start);
+  let afterEnd = false;
+  const output: string[] = [];
+  const later: string[] = [];
+  for (const l of own(r.lines)) {
+    const tagged = l.level === "print" ? readTest(nonce, l.text) : null;
+    if (tagged) { if ("report" in tagged) afterEnd = true; continue; }
+    if (/^\[rove-ai[ -]/.test(l.text)) continue;
+    const line = `${l.level}: ${l.text.length > 400 ? `${l.text.slice(0, 400)}…` : l.text}`;
+    (afterEnd ? later : output).push(line);
+  }
+  const status = rep?.status ?? (started ? "still_running" : "no_answer");
+  const verdict =
+    status === "ok" ? (later.some((l) => l.startsWith("error")) ? "Ran without an error, but something it started errored afterwards." : "Ran without errors.")
+    : status === "error" ? `Failed with a runtime error${rep?.line ? ` on line ${rep.line}` : ""}.`
+    : status === "compile_error" ? `Didn't compile${rep?.line ? ` (line ${rep.line})` : ""}; nothing ran.`
+    : status === "still_running" ? `Still running after ${wait} s (it yields or loops). It keeps running in the client; output so far is below.`
+    : `Client ${target.id} didn't answer within ${wait} s.`;
+  return note + clip({
+    client: target.id, sandbox: target.sandbox || undefined, status, verdict,
+    error: rep?.error, line: rep?.line, stack: rep?.stack, returned: rep?.returned, seconds: rep?.seconds,
+    output: output.length ? output.slice(-60) : ["(printed nothing)"], output_lines: output.length > 60 ? output.length : undefined,
+    after_return: later.length ? later.slice(0, 20) : undefined,
+  });
 }
 
 async function readyClient(id: number) {
@@ -258,6 +389,8 @@ export function describe(name: string, input: Input): string {
   const script = (id: unknown) => s.scripts.find((x) => x.id === id)?.name ?? String(id);
   const clients = (list: unknown) => { const l = Array.isArray(list) ? list : []; return `client${l.length > 1 ? "s" : ""} ${l.join(", ")}`; };
   const gameName = (i: Input) => i.game_name || (i.place_id ? `place ${i.place_id}` : "the game");
+  const on = (i: Input) => (i.client_id ? ` (client ${i.client_id})` : "");
+  const clipText = (t: string, max: number) => (t.length > max ? `${t.slice(0, max - 1)}…` : t);
   switch (name) {
     case "list_accounts": return "List your accounts";
     case "check_accounts": return input.account_ids?.length ? `Check the sign-in of ${who(input.account_ids)}` : "Check every account's sign-in";
@@ -297,6 +430,21 @@ export function describe(name: string, input: Input): string {
     case "rename_script": return `Rename ${script(input.script_id)} to “${input.name}”`;
     case "set_autoexec": return `${input.on ? "Auto-run" : "Stop auto-running"} ${script(input.script_id)}`;
     case "delete_script": return `Delete script ${script(input.script_id)}`;
+    case "test_script": return `Test a script in ${input.client_id ? `client ${input.client_id}` : "a sandbox"}`;
+    case "find_instances": {
+      const what = [input.name ? `“${input.name}”` : "", input.class_name ? `${input.class_name}s` : ""].filter(Boolean).join(" ") || "instances";
+      return `Find ${what} in ${input.root || "the game"}${on(input)}`;
+    }
+    case "get_tree": return `Map ${input.path || "the game"}${input.depth ? ` ${input.depth} levels deep` : ""}${on(input)}`;
+    case "get_properties": return `Read the properties of ${input.path}${on(input)}`;
+    case "list_remotes": return `List remotes in ${input.root || "the game"}${on(input)}`;
+    case "list_scripts_in_game": return `List the scripts in ${input.root || "the game"}${on(input)}`;
+    case "decompile": return `Decompile ${input.path}${input.start_line > 1 ? ` from line ${input.start_line}` : ""}${on(input)}`;
+    case "remember": return `Remember “${clipText(String(input.fact ?? ""), 70)}”`;
+    case "forget": {
+      const f = useMemory.getState().facts.find((x) => x.id === input.fact_id);
+      return f ? `Forget “${clipText(f.text, 70)}”` : `Forget note ${input.fact_id}`;
+    }
     case "list_files": return input.folder ? `List files in ${input.folder}` : "List workspace files";
     case "read_file": return `Read ${input.path}`;
     case "write_file": return `${input.overwrite ? "Write (replacing)" : "Write"} ${input.path}`;
@@ -566,22 +714,11 @@ export async function runTool(name: string, input: Input, signal?: AbortSignal):
     }
     case "run_in_sandbox": {
       const source = text(input.source, "source");
-      let box = (await instancesNow()).find((i) => i.sandbox && live(i) && i.luau_ready) ?? (await instancesNow()).find((i) => i.sandbox && live(i));
-      let note = "";
-      if (!box) {
-        const r = await launch({ accounts: [], sandbox: 1, target: {}, server_mode: "any", stagger_seconds: 0, options: options(true) }, signal);
-        if (!r.ids.length) throw new Error("The sandbox didn't start. Try launch_sandbox.");
-        box = (await instancesNow()).find((i) => i.id === r.ids[0])!;
-        note = `Started sandbox client ${box.id}. `;
-      }
-      for (let t = 0; t < 40 && !box.luau_ready; t++) {
-        await sleep(500, signal);
-        box = (await instancesNow()).find((i) => i.id === box!.id) ?? box;
-        if (box.ended_at) throw new Error(`The sandbox ended: ${stage(box)}`);
-      }
-      if (!box.luau_ready) throw new Error("The sandbox isn't ready after 20 s.");
+      const { box, note } = await sandboxClient(signal);
       return note + await execute([box.id], source, Math.min(20, Math.max(0, Number(input.wait_seconds ?? 3))), signal);
     }
+    case "test_script":
+      return testScript(input, signal);
     case "list_scripts": {
       await store.refreshScripts();
       const list = useStore.getState().scripts;
@@ -617,6 +754,27 @@ export async function runTool(name: string, input: Input, signal?: AbortSignal):
       await call("script_delete", { id: String(input.script_id) });
       await store.refreshScripts();
       return "Deleted.";
+
+    // ---------- looking inside a game (read-only Luau in one client) ----------
+    case "find_instances":
+    case "get_tree":
+    case "get_properties":
+    case "list_remotes":
+    case "list_scripts_in_game":
+    case "decompile":
+      return explore(name as ExploreTool, input, signal);
+
+    // ---------- memory ----------
+    case "remember": {
+      const { fact, existed } = useMemory.getState().add(text(input.fact, "fact", 1000));
+      return existed ? `Already remembered as ${fact.id}: “${fact.text}”.` : `Remembered as ${fact.id}: “${fact.text}”. It's kept on this device and comes with every chat.`;
+    }
+    case "forget": {
+      const id = text(input.fact_id, "fact_id", 12).trim();
+      const gone = useMemory.getState().remove(id);
+      if (!gone) throw new Error(`There is no note ${id}. The remembered notes list the ids.`);
+      return `Forgot ${gone.id}: “${gone.text}”.`;
+    }
 
     // ---------- files ----------
     case "list_files": {
