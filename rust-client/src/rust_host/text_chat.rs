@@ -311,9 +311,11 @@ fn wire_timestamp(value: &Json) -> Option<i64> {
     })
 }
 
-/// The dictionary as key/value pairs: a decoded `$remote_map`, or an object.
+/// The dictionary as key/value pairs. A reflected event's Dictionary arrives
+/// as an array of `[key, value]` pairs (seen live, 5 Dec 2026); a remote's is
+/// wrapped in `$remote_map`; a plain object is accepted too.
 fn dictionary(value: &Json) -> Option<Vec<(String, Json)>> {
-    if let Some(entries) = value.get("$remote_map").and_then(Json::as_array) {
+    if let Some(entries) = value.get("$remote_map").and_then(Json::as_array).or_else(|| value.as_array()) {
         return entries
             .iter()
             .map(|pair| {
@@ -975,6 +977,27 @@ mod tests {
         assert!(decode_incoming("ServerToClientMessageReplicateSignalV2", &[json!("nope")]).is_err());
         assert!(decode_incoming("ServerToClientMessageReplicateSignalV2", &[json!({"text":"x","status":12})]).is_err());
         assert!(decode_incoming("ServerToClientMessageReplicateSignal", &v1[..7]).is_err());
+    }
+
+    #[test]
+    fn decodes_the_payload_a_live_server_sent() {
+        // The server's answer to alt01's "hi" in Natural Disaster Survival
+        // (5 Dec 2026): the account may not chat, so InvalidPrivacySettings
+        // and an empty text, and it reached no one else.
+        let live = json!([["presetId",""],["chatActionType",""],["rewrittenText",""],["isHiddenMessage",false],
+            ["rewrittenTranslation",""],["originalText",""],
+            ["status",{"$enum":{"type":"TextChatMessageStatus","name":"InvalidPrivacySettings","value":6}}],
+            ["textSource",{"$ref":"src_me"}],["wasRewritten",false],["timestamp",1796500227997i64],
+            ["textChannel",{"$ref":"general"}],["messageId","12093424022-{995DAB53-F5E0-4740-BE84-725023F524E1}"],
+            ["prefixText","EvXx4149385:"],["presetChatVersion",""],["metadata",""],["translation",""],
+            ["forModeration",false],["text",""]]);
+        let m = decode_incoming("ServerToClientMessageReplicateSignalV2", &[live]).unwrap();
+        assert_eq!(m.status, 6);
+        assert_eq!(m.text, "");
+        assert_eq!(m.prefix_text, "EvXx4149385:");
+        assert_eq!(m.message_id, "12093424022-{995DAB53-F5E0-4740-BE84-725023F524E1}");
+        assert_eq!((m.text_source.as_deref(), m.text_channel.as_deref()), (Some("src_me"), Some("general")));
+        assert_eq!(m.timestamp_ms, 1796500227997);
     }
 
     #[test]
