@@ -1127,3 +1127,51 @@ async fn a_report_filed_in_a_server_gets_a_status_card_that_follows_it() {
     watch::tick(&app).await;
     assert_eq!(sent_to(&format!("/api/v10/channels/{channel}/messages/777777777777777777")).len(), 1, "edited only when it changes");
 }
+
+// ---------- cards ----------
+
+#[test]
+fn the_client_card_shows_each_client_and_buttons_for_the_picked_one() {
+    let now = util::now_ms();
+    let list = vec![
+        json!({"id": 1, "user_name": "Orbit", "game_name": "Greenville", "luau_ready": true, "ended_at": null, "rejoin_at": null, "started_at": now - 3_720_000, "rss": 157_286_400, "rtt_ms": 42.4}),
+        json!({"id": 2, "user_name": "Alt", "game_name": "Brookhaven", "luau_ready": false, "ended_at": now - 1000, "failed": true, "end_reason": "Kicked (267)", "rejoin_at": null, "started_at": now - 60_000}),
+        json!({"id": 3, "label": "sandbox", "sandbox": true, "luau_ready": true, "ended_at": null, "rejoin_at": null, "started_at": now - 5000}),
+    ];
+    let card = ui::clients_card(&list, None, Some(now + 60_000));
+    let text = card["embeds"][0]["description"].as_str().unwrap();
+    assert_eq!(card["embeds"][0]["title"], "Your clients · 2 running");
+    assert!(text.contains("● `#1` **Orbit** · Greenville · in game") && text.contains("up 1h 2m · 150 MB · 42 ms"), "{text}");
+    assert!(text.contains("✕ `#2` **Alt** · Brookhaven · failed: Kicked (267)"));
+    assert!(text.contains("Sandbox · sandbox ready"));
+    assert!(card["embeds"][0]["footer"]["text"].as_str().unwrap().contains("live"));
+    // Nothing picked: the menu, Refresh and Leave all.
+    let ids: Vec<&str> = card["components"][1]["components"].as_array().unwrap().iter().map(|b| b["custom_id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec!["cl:ref:0", "cl:stopall:0"]);
+    // A running client picked: Rejoin, Leave, Screen, Console for it.
+    let picked = ui::clients_card(&list, Some(1), None);
+    let ids: Vec<&str> = picked["components"][1]["components"].as_array().unwrap().iter().map(|b| b["custom_id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec!["cl:ref:1", "cl:rejoin:1", "cl:stop:1", "cl:screen:1", "cl:logs:1"]);
+    assert_eq!(picked["components"][0]["components"][0]["options"][0]["default"], true);
+    // An ended one: no Leave or Screen. A sandbox: no Rejoin.
+    let ids: Vec<String> = ui::clients_card(&list, Some(2), None)["components"][1]["components"].as_array().unwrap().iter().map(|b| b["custom_id"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(ids, vec!["cl:ref:2", "cl:rejoin:2", "cl:logs:2"]);
+    assert!(!ui::clients_card(&list, Some(3), None).to_string().contains("cl:rejoin:3"));
+    // A name can't ping or format.
+    let sneaky = vec![json!({"id": 9, "user_name": "@everyone**", "game_name": "x", "ended_at": null, "rejoin_at": null, "started_at": now})];
+    assert!(ui::clients_card(&sneaky, None, None).to_string().contains("@\u{200b}everyone"));
+    assert!(ui::clients_card(&[], None, None)["embeds"][0]["description"].as_str().unwrap().contains("/join"));
+}
+
+#[test]
+fn a_run_card_shows_the_output_the_error_line_and_the_code() {
+    let lines = vec![("print".to_owned(), "hi ``` there".to_owned()), ("error".to_owned(), "runtime error: persistent-source:3: nope\nstack".to_owned())];
+    let card = commands::run_card("client #1", "print('hi')", &lines, None, Duration::from_millis(1500));
+    let e = &card["embeds"][0];
+    assert_eq!(e["title"], "Ran with an error");
+    assert_eq!(e["description"], "```\nhi ''' there\nerror: line 3: nope\n```");
+    assert!(e["fields"][0]["value"].as_str().unwrap().starts_with("```lua\nprint('hi')"));
+    assert_eq!(e["footer"]["text"], "1.5 s · in client #1");
+    let failed = commands::run_card("a fresh sandbox", "x", &[], Some("session-expired"), Duration::ZERO);
+    assert!(failed["embeds"][0]["description"].as_str().unwrap().contains("Rove session ended"));
+}
