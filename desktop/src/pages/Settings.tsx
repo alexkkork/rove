@@ -66,18 +66,18 @@ export function Settings() {
                 <Switch on={l.lightweight} onChange={(v) => save({ launch: { lightweight: v } })} />
               </Row>
               <Row title={<>Luau memory <b className="mono accent">{l.lua_memory_mib} MB</b></>} desc="The script allocator's cap per client (process memory is separate).">
-                <div style={{ width: 220 }}><Range value={l.lua_memory_mib} min={8} max={512} step={8} onChange={(v) => save({ launch: { lua_memory_mib: v } })} /></div>
+                <div className="set-range"><Range value={l.lua_memory_mib} min={8} max={512} step={8} onChange={(v) => save({ launch: { lua_memory_mib: v } })} /></div>
               </Row>
               <Row title="Stay until I leave" desc="Clients have no session timer and stay in game until you press leave. With auto-rejoin on, a dropped client comes back by itself.">
                 <Switch on={l.endless} onChange={(v) => save({ launch: { endless: v } })} />
               </Row>
               {!l.endless && (
                 <Row title={<>Session length <b className="mono accent">{l.minutes} min</b></>} desc="Clients leave on their own after this long.">
-                  <div style={{ width: 220 }}><Range value={l.minutes} min={1} max={60} onChange={(v) => save({ launch: { minutes: v } })} /></div>
+                  <div className="set-range"><Range value={l.minutes} min={1} max={60} onChange={(v) => save({ launch: { minutes: v } })} /></div>
                 </Row>
               )}
               <Row title={<>Stagger <b className="mono accent">{l.stagger_seconds} s</b></>} desc="Pause between accounts in a batch launch.">
-                <div style={{ width: 220 }}><Range value={l.stagger_seconds} min={0} max={30} onChange={(v) => save({ launch: { stagger_seconds: v } })} /></div>
+                <div className="set-range"><Range value={l.stagger_seconds} min={0} max={30} onChange={(v) => save({ launch: { stagger_seconds: v } })} /></div>
               </Row>
             </Group>
           )}

@@ -33,3 +33,19 @@ export function useDebounced<T>(value: T, ms: number): T {
   }, [value, ms]);
   return v;
 }
+
+/** True while a media query matches (e.g. the phone and tablet layout). */
+export function useMedia(query: string): boolean {
+  const [on, setOn] = useState(() => typeof matchMedia === "function" && matchMedia(query).matches);
+  useEffect(() => {
+    const m = matchMedia(query);
+    const sync = () => setOn(m.matches);
+    sync();
+    m.addEventListener("change", sync);
+    return () => m.removeEventListener("change", sync);
+  }, [query]);
+  return on;
+}
+
+/** The phone and tablet layout (the desktop app's window is never this narrow). */
+export const COMPACT = "(max-width: 1099px)";

@@ -58,7 +58,7 @@ export function Monitor() {
         <>
           <div className="card chart-card" data-tour="ram-chart">
             <div className="chart-head">
-              <div className="row" style={{ gap: 26 }}>
+              <div className="row big-reads" style={{ gap: 26 }}>
                 <div className="big-read"><span className="label">total memory</span><b className="num">{mb(total)}<small>MB</small></b></div>
                 <div className="big-read"><span className="label">cpu</span><b className="num">{cpu.toFixed(1)}<small>%</small></b></div>
                 <div className="big-read"><span className="label">clients</span><b className="num">{running.length}</b></div>
@@ -71,23 +71,25 @@ export function Monitor() {
           </div>
           <div className="card table" style={{ marginTop: 18 }}>
             <div className="thead mon-grid">
-              <span /><span>client</span><span>status</span><span>memory</span><span>peak</span><span>cpu</span><span>ping</span><span>uptime</span><span>trend</span><span />
+              <span /><span>client</span><span>status</span><div className="mon-meta"><span>memory</span><span>peak</span><span>cpu</span><span>ping</span><span>uptime</span><span>trend</span></div><span />
             </div>
             {running.map((i) => (
               <div key={i.id} className="trow mon-grid">
                 <span className="target-color" style={{ background: tagColor(i.id) }} />
-                <span style={{ minWidth: 0 }}>
+                <span className="mon-name" style={{ minWidth: 0 }}>
                   <div className="ellipsis" style={{ fontWeight: 500 }}>{label(i)}</div>
                   <div className="mono faint ellipsis" style={{ fontSize: 11.5 }}>{i.game_name ?? "—"} · client #{i.id}</div>
                 </span>
-                <span><StatusPill status={i.status} /></span>
-                <span className="num">{mb(i.rss)} <span className="faint">MB</span></span>
-                <span className="num muted">{mb(i.peak)} MB</span>
-                <span className="num muted">{i.cpu.toFixed(1)}%</span>
-                <span className="num muted">{i.rtt_ms != null ? `${Math.round(i.rtt_ms)} ms` : "—"}</span>
-                <span className="num muted">{duration(Date.now() - (i.connected_at ?? i.started_at))}</span>
-                <span><Sparkline values={i.ram.slice(-60)} width={110} height={28} color={tagColor(i.id)} /></span>
-                <span style={{ textAlign: "right" }}>
+                <span className="mon-status"><StatusPill status={i.status} /></span>
+                <div className="mon-meta">
+                  <span className="num" data-k="memory">{mb(i.rss)} <span className="faint">MB</span></span>
+                  <span className="num muted" data-k="peak">{mb(i.peak)} MB</span>
+                  <span className="num muted" data-k="cpu">{i.cpu.toFixed(1)}%</span>
+                  <span className="num muted" data-k="ping">{i.rtt_ms != null ? `${Math.round(i.rtt_ms)} ms` : "—"}</span>
+                  <span className="num muted" data-k="uptime">{duration(Date.now() - (i.connected_at ?? i.started_at))}</span>
+                  <span className="mon-trend"><Sparkline values={i.ram.slice(-60)} width={110} height={28} color={tagColor(i.id)} /></span>
+                </div>
+                <span className="mon-leave" style={{ textAlign: "right" }}>
                   <button className="iconbtn" title="Leave" onClick={() => stop([i.id])}><Icon name="logout" size={15} /></button>
                 </span>
               </div>

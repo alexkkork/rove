@@ -5,12 +5,16 @@ import { Check, Segmented, StatusDot } from "../components/Controls";
 import { Icon } from "../components/Icon";
 import { Window } from "../components/Window";
 import { clock, mb, tagColor } from "../lib/format";
+import { COMPACT, useMedia } from "../lib/hooks";
 import { call, errorText, inApp, inWeb } from "../lib/ipc";
 import { live, useStore } from "../lib/store";
 import type { LogLine, ScriptMeta } from "../lib/types";
 import { modKey } from "../lib/platform";
 
 type Level = "all" | "output" | "errors";
+/** Phones and tablets show one pane at a time. */
+type Pane = "editor" | "output" | "clients" | "scripts";
+const PANE_OF: Record<string, Pane> = { ".w-editor": "editor", ".w-console": "output", ".w-targets": "clients", ".w-scripts": "scripts" };
 
 function loadTabs(): { open: string[]; active: string | null } {
   try {
@@ -36,7 +40,18 @@ export function Execute() {
   const [filter, setFilter] = useState("");
   const [cursor, setCursor] = useState<[number, number]>([1, 1]);
   const [flash, setFlash] = useState(0);
+  const [pane, setPane] = useState<Pane>("editor");
+  const compact = useMedia(COMPACT);
   const running = instances.filter(live);
+  // The tour points at a pane: show it.
+  useEffect(() => {
+    const reveal = (e: Event) => {
+      const want = PANE_OF[(e as CustomEvent<string>).detail];
+      if (want) setPane(want);
+    };
+    window.addEventListener("rove:reveal", reveal);
+    return () => window.removeEventListener("rove:reveal", reveal);
+  }, []);
   const chosen = targets.filter((id) => running.some((i) => i.id === id));
 
   useEffect(() => {
@@ -53,7 +68,10 @@ export function Execute() {
     });
   }, [scripts]);
 
-  const openScript = (id: string) => setTabs((t) => ({ open: t.open.includes(id) ? t.open : [...t.open, id], active: id }));
+  const openScript = (id: string) => {
+    setTabs((t) => ({ open: t.open.includes(id) ? t.open : [...t.open, id], active: id }));
+    setPane("editor");
+  };
   const closeTab = (id: string) =>
     setTabs((t) => {
       const index = t.open.indexOf(id);
@@ -113,6 +131,8 @@ export function Execute() {
     if (!source.trim()) return;
     setFlash((f) => f + 1);
     void execute(source, chosen);
+    // One pane at a time: show what the script printed.
+    if (compact && chosen.length) setPane("output");
   };
   const runActive = () => {
     if (!tabs.active) return;
@@ -140,7 +160,7 @@ export function Execute() {
           <div className="page-sub">Write Luau once and run it in any of your clients. <span className="mono faint">⌘↵ run · ⌘S save · ⌘N new</span></div>
         </div>
         <div className="row">
-          <button className="btn" onClick={openFile}><Icon name="upload" size={15} /> open file</button>
+          <button className="btn exec-open" onClick={openFile} aria-label="Open a file"><Icon name="upload" size={15} /> <span>open file</span></button>
           <motion.button key={flash} className="btn primary run-btn" disabled={!chosen.length} onClick={runActive}
             animate={flash ? { scale: [1, 0.96, 1] } : undefined} transition={{ duration: 0.25 }}>
             <Icon name="play" size={13} /> execute on {chosen.length || "—"} <span className="k">⌘↵</span>
@@ -148,7 +168,17 @@ export function Execute() {
         </div>
       </div>
 
-      <div className="exec">
+      <div className="exec-panes seg" role="tablist" aria-label="Panes">
+        {(["editor", "output", "clients", "scripts"] as Pane[]).map((p) => (
+          <button key={p} role="tab" aria-selected={pane === p} onClick={() => setPane(p)}>
+            {pane === p && <motion.span layoutId="exec-pane" className="seg-pill" transition={{ type: "spring", stiffness: 520, damping: 40 }} />}
+            {p}
+            {p === "clients" && <span className="exec-pane-n mono">{chosen.length}/{running.length}</span>}
+          </button>
+        ))}
+      </div>
+
+      <div className="exec" data-pane={pane}>
         <Window className="w-scripts" title={<><b>scripts</b> · {scripts.length}</>}
           actions={<button className="iconbtn" title="New script (⌘N)" onClick={() => newScript()}><Icon name="plus" size={15} /></button>}>
           <div className="scripts">

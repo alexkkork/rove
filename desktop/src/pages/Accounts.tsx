@@ -10,6 +10,8 @@ import { cookieProblem, tourEmit } from "../tour/bus";
 import { OwnerAccounts } from "./OwnerAccounts";
 
 const PRESENCE = ["offline", "online", "in game", "in Studio", "invisible"];
+// Dragging rows to reorder needs a mouse: on a touch screen the same swipe scrolls the page.
+const finePointer = typeof matchMedia === "function" && matchMedia("(pointer: fine)").matches;
 
 export function Accounts() {
   // A private Rove server with an owner vault holds the accounts itself
@@ -113,7 +115,7 @@ function LocalAccounts() {
       </div>
 
       <div className="toolbar">
-        <div className="search" style={{ width: 280 }}>
+        <div className="search toolbar-search">
           <Icon name="search" size={15} />
           <input className="input" placeholder="Filter by name, alias, note, id…" value={query} onChange={(e) => setQuery(e.target.value)} />
         </div>
@@ -150,10 +152,12 @@ function LocalAccounts() {
             <Check on={selected.length > 0 && selected.length === shown.length} onClick={() => setSelected(selected.length === shown.length ? [] : shown.map((a) => a.id))} />
             <span />
             <span>account</span>
-            <span>group</span>
-            <span>presence</span>
-            <span>robux</span>
-            <span>sign-in</span>
+            <div className="acc-meta">
+              <span>group</span>
+              <span>presence</span>
+              <span>robux</span>
+              <span>sign-in</span>
+            </div>
             <span />
           </div>
           <Reorder.Group as="div" axis="y" values={shown.map((a) => a.id)}
@@ -166,7 +170,7 @@ function LocalAccounts() {
             {shown.map((a) => {
               const p = presence[a.user_id];
               return (
-                <Reorder.Item as="div" key={a.id} value={a.id} dragListener={reorderable} className={`trow acc-grid ${selected.includes(a.id) ? "sel" : ""}`}
+                <Reorder.Item as="div" key={a.id} value={a.id} dragListener={reorderable && finePointer} className={`trow acc-grid ${selected.includes(a.id) ? "sel" : ""}`}
                   whileDrag={{ scale: 1.01, boxShadow: "0 20px 50px -20px #000", background: "var(--bg-3)" }}>
                   <Check on={selected.includes(a.id)} onClick={() => setSelected((s) => (s.includes(a.id) ? s.filter((x) => x !== a.id) : [...s, a.id]))} />
                   <span className="acc-tag" style={{ background: a.color || "transparent" }} />
@@ -180,16 +184,18 @@ function LocalAccounts() {
                       <div className="mono faint ellipsis" style={{ fontSize: 11.5 }}>@{a.name} · {a.user_id}{a.note ? ` · ${a.note}` : ""}</div>
                     </div>
                   </div>
-                  <span className="muted ellipsis">{a.group || <span className="faint">—</span>}</span>
-                  <span className="row" style={{ gap: 8, minWidth: 0 }}>
-                    <span className={`dot ${p?.kind === 2 ? "live" : p?.kind === 1 ? "busy" : p?.kind === 3 ? "warm" : ""}`} />
-                    <span className="ellipsis muted">{p ? (p.kind === 2 && p.location ? p.location : PRESENCE[p.kind] ?? "offline") : "—"}</span>
-                  </span>
-                  <span className="num muted">{a.robux == null ? "—" : a.robux.toLocaleString()}</span>
-                  <span>
-                    <span className={`pill ${a.status === "valid" ? "ok" : a.status === "expired" ? "bad" : ""}`}>{a.status === "valid" ? "valid" : a.status}</span>
-                    <span className="mono faint" style={{ fontSize: 11, marginLeft: 8 }}>{ago(a.checked_at)}</span>
-                  </span>
+                  <div className="acc-meta">
+                    <span className="muted ellipsis acc-group" data-k="group">{a.group || <span className="faint">—</span>}</span>
+                    <span className="row" style={{ gap: 8, minWidth: 0 }}>
+                      <span className={`dot ${p?.kind === 2 ? "live" : p?.kind === 1 ? "busy" : p?.kind === 3 ? "warm" : ""}`} />
+                      <span className="ellipsis muted">{p ? (p.kind === 2 && p.location ? p.location : PRESENCE[p.kind] ?? "offline") : "—"}</span>
+                    </span>
+                    <span className="num muted" data-k="robux">{a.robux == null ? "—" : a.robux.toLocaleString()}</span>
+                    <span>
+                      <span className={`pill ${a.status === "valid" ? "ok" : a.status === "expired" ? "bad" : ""}`}>{a.status === "valid" ? "valid" : a.status}</span>
+                      <span className="mono faint" style={{ fontSize: 11, marginLeft: 8 }}>{ago(a.checked_at)}</span>
+                    </span>
+                  </div>
                   <span className="row-actions">
                     <button className={`iconbtn ${a.favorite ? "on" : ""}`} onClick={() => toggleFav(a)} title="Favorite"><Icon name={a.favorite ? "starFill" : "star"} size={15} /></button>
                     <button className="iconbtn" onClick={() => launchSelected([a.id])} title="Launch"><Icon name="play" size={13} /></button>

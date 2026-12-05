@@ -72,10 +72,10 @@ export function Servers() {
   return (
     <div className="page">
       <div className="page-head">
-        <div className="row" style={{ gap: 16, alignItems: "center" }}>
+        <div className="row srv-title" style={{ gap: 16, alignItems: "center" }}>
           <span className="game-icon xl">{game.icon ? <img src={game.icon} alt="" /> : <Icon name="play" size={18} />}</span>
           <div>
-            <h1 className="page-title" style={{ fontSize: 36 }}>{game.name}</h1>
+            <h1 className="page-title srv-name" style={{ fontSize: 36 }}>{game.name}</h1>
             <div className="page-sub">{servers.length} servers loaded · {compact(players)} players · {game.max_players} per server</div>
           </div>
         </div>
@@ -86,7 +86,7 @@ export function Servers() {
       </div>
       <div className="card table">
         <div className="thead srv-grid">
-          <span>#</span><span>players</span><span>ping</span><span>fps</span><span>server id</span><span>your clients</span><span />
+          <span>#</span><span>players</span><div className="srv-meta"><span>ping</span><span>fps</span><span>server id</span><span>your clients</span></div><span />
         </div>
         {loading && !servers.length && Array.from({ length: 8 }, (_, i) => <div key={i} className="trow srv-grid"><span className="skel" style={{ height: 14, gridColumn: "1 / -1" }} /></div>)}
         {sorted.map((s, i) => {
@@ -95,23 +95,25 @@ export function Servers() {
           return (
             <motion.div key={s.id} className="trow srv-grid" initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: Math.min(i, 20) * 0.012 }}>
               <span className="mono faint">{i + 1}</span>
-              <span className="row" style={{ gap: 10 }}>
+              <span className="row srv-players" style={{ gap: 10 }}>
                 <span className="fill"><i style={{ width: `${fill * 100}%`, background: fill >= 1 ? "var(--red)" : fill > 0.8 ? "var(--amber)" : "var(--accent)" }} /></span>
                 <span className="num">{s.playing}<span className="faint">/{s.max_players}</span></span>
               </span>
-              <span className="num" style={{ color: s.ping == null ? "var(--faint)" : s.ping < 80 ? "var(--green)" : s.ping < 160 ? "var(--amber)" : "var(--red)" }}>
-                {s.ping != null ? `${Math.round(s.ping)} ms` : "—"}
-                {best?.id === s.id && <span className="pill ok" style={{ marginLeft: 8 }}>fastest</span>}
-              </span>
-              <span className="num muted">{s.fps != null ? Math.round(s.fps) : "—"}</span>
-              <span className="row" style={{ gap: 6 }}>
-                <span className="mono muted ellipsis" style={{ fontSize: 12 }}>{s.id}</span>
-                <button className="iconbtn" title="Copy server ID" onClick={() => { void navigator.clipboard.writeText(s.id); toast("ok", "Server ID copied"); }}><Icon name="copy" size={13} /></button>
-              </span>
-              <span className="row" style={{ gap: 4 }}>
-                {here.map((m) => <span key={m.id} className="mini-tag" style={{ borderColor: tagColor(m.id) }}>{m.display_name ?? m.label}</span>)}
-              </span>
-              <span style={{ textAlign: "right" }}>
+              <div className="srv-meta">
+                <span className="num" style={{ color: s.ping == null ? "var(--faint)" : s.ping < 80 ? "var(--green)" : s.ping < 160 ? "var(--amber)" : "var(--red)" }}>
+                  {s.ping != null ? `${Math.round(s.ping)} ms` : "—"}
+                  {best?.id === s.id && <span className="pill ok" style={{ marginLeft: 8 }}>fastest</span>}
+                </span>
+                <span className="num muted" data-k="fps">{s.fps != null ? Math.round(s.fps) : "—"}</span>
+                <span className="row srv-id" style={{ gap: 6 }}>
+                  <span className="mono muted ellipsis" style={{ fontSize: 12 }}>{s.id}</span>
+                  <button className="iconbtn" title="Copy server ID" onClick={() => { void navigator.clipboard.writeText(s.id); toast("ok", "Server ID copied"); }}><Icon name="copy" size={13} /></button>
+                </span>
+                <span className="row srv-here" style={{ gap: 4 }}>
+                  {here.map((m) => <span key={m.id} className="mini-tag" style={{ borderColor: tagColor(m.id) }}>{m.display_name ?? m.label}</span>)}
+                </span>
+              </div>
+              <span className="srv-join" style={{ textAlign: "right" }}>
                 <button className="btn sm" disabled={s.playing >= s.max_players} onClick={() => setJoining(s)}>join <Icon name="arrowRight" size={13} /></button>
               </span>
             </motion.div>

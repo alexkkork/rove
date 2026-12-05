@@ -6,21 +6,26 @@ import { accountLabel, live, useStore } from "../lib/store";
 import type { Page } from "../lib/types";
 import { Avatar, StatusDot } from "./Controls";
 import { DotMatrix, Shimmer } from "./DotMatrix";
-import { Icon } from "./Icon";
+import { Icon, type IconName } from "./Icon";
 import { call, inApp, inWeb } from "../lib/ipc";
 import { useReport, useTickets } from "../lib/report";
 
-export const NAV: { page: Page; label: string; key: string }[] = [
-  { page: "home", label: "home", key: "1" },
-  { page: "ai", label: "rove ai", key: "0" },
-  { page: "accounts", label: "accounts", key: "2" },
-  { page: "play", label: "play", key: "3" },
-  { page: "servers", label: "servers", key: "4" },
-  { page: "execute", label: "execute", key: "5" },
-  { page: "files", label: "files", key: "8" },
-  { page: "monitor", label: "monitor", key: "6" },
-  { page: "uipreview", label: "ui preview", key: "9" },
-  { page: "settings", label: "settings", key: "7" },
+export const NAV: { page: Page; label: string; key: string; icon: IconName; hint: string }[] = [
+  { page: "home", label: "home", key: "1", icon: "home", hint: "Your running clients" },
+  { page: "ai", label: "rove ai", key: "0", icon: "sparkles", hint: "Tell Rove what to do" },
+  { page: "accounts", label: "accounts", key: "2", icon: "users", hint: "Sign-ins in the vault" },
+  { page: "play", label: "play", key: "3", icon: "play", hint: "Join a game" },
+  { page: "servers", label: "servers", key: "4", icon: "servers", hint: "Browse a game's servers" },
+  { page: "execute", label: "execute", key: "5", icon: "code", hint: "Run Luau in your clients" },
+  { page: "files", label: "files", key: "8", icon: "folder", hint: "Your workspace" },
+  { page: "monitor", label: "monitor", key: "6", icon: "activity", hint: "Memory and CPU, live" },
+  { page: "uipreview", label: "ui preview", key: "9", icon: "eye", hint: "A client's screen UI" },
+  { page: "settings", label: "settings", key: "7", icon: "settings", hint: "Defaults and looks" },
+];
+
+/** Phones and tablets: the pages in the bottom dock (wide ones from 600 px). The rest are in the menu sheet. */
+export const DOCK: { page: Page; wide?: boolean }[] = [
+  { page: "home" }, { page: "ai" }, { page: "accounts", wide: true }, { page: "play" }, { page: "execute" }, { page: "monitor", wide: true },
 ];
 
 export function TopBar() {
@@ -31,7 +36,9 @@ export function TopBar() {
   const setPalette = useStore((s) => s.setPalette);
   const running = instances.filter(live);
   const unreadTickets = useTickets((s) => s.unread.length);
+  const [menu, setMenu] = useState(false);
   return (
+    <>
     <header className="topbar" data-tauri-drag-region>
       <div className="brand" data-tauri-drag-region>
         <img src={mark} alt="" draggable={false} />
@@ -48,26 +55,127 @@ export function TopBar() {
       </nav>
       <div className="top-actions">
         {(inWeb || inApp) && (
-          <button className="kbd-hint" onClick={() => (unreadTickets ? useReport.getState().showMine() : useReport.getState().show())}
+          <button className="kbd-hint report-btn" onClick={() => (unreadTickets ? useReport.getState().showMine() : useReport.getState().show())}
             title={unreadTickets ? "Rove replied to your report" : "Report a problem"} aria-label={unreadTickets ? "Rove replied to your report" : "Report a problem"}>
-            <Icon name="upload" size={14} /> report{unreadTickets > 0 && <i className="tk-dot" />}
+            <Icon name="upload" size={14} /> <span className="kbd-text">report</span>{unreadTickets > 0 && <i className="tk-dot" />}
           </button>
         )}
         <ClipboardHistory />
-        <button className="kbd-hint" data-tour="palette-hint" onClick={() => setPalette(true)} title="Command menu">
-          ⌘K
+        <button className="kbd-hint palette-btn" data-tour="palette-hint" onClick={() => setPalette(true)} title="Command menu" aria-label="Command menu">
+          <Icon name="search" size={15} className="kbd-icon" /><span className="kbd-text">⌘K</span>
         </button>
         {running.length > 0 ? (
-          <button className="topbar-cta danger" onClick={stopAll}>
-            <Icon name="stop" size={13} /> stop all
+          <button className="topbar-cta danger" onClick={stopAll} aria-label="Stop all clients">
+            <Icon name="stop" size={13} /> <span className="cta-text">stop all</span>
           </button>
         ) : (
-          <button className="topbar-cta" onClick={() => go("play")}>
-            launch <Icon name="arrowUpRight" size={13} />
+          <button className="topbar-cta" onClick={() => go("play")} aria-label="Launch">
+            <span className="cta-text">launch</span> <Icon name="arrowUpRight" size={13} />
           </button>
         )}
       </div>
     </header>
+    <MobileDock menuOpen={menu} onMenu={() => setMenu((m) => !m)} />
+    <MenuSheet open={menu} onClose={() => setMenu(false)} />
+    </>
+  );
+}
+
+/** Phones and tablets: the main pages in a capsule at the bottom, the rest behind "more". */
+function MobileDock({ menuOpen, onMenu }: { menuOpen: boolean; onMenu: () => void }) {
+  const page = useStore((s) => s.page);
+  const go = useStore((s) => s.go);
+  const inDock = DOCK.some((d) => d.page === page);
+  return (
+    <nav className="dock" aria-label="Pages">
+      <div className="dock-in">
+        {DOCK.map((d) => {
+          const n = NAV.find((x) => x.page === d.page)!;
+          const on = page === n.page && !menuOpen;
+          return (
+            <button key={n.page} className={`dock-item ${d.wide ? "wide" : ""}`} data-tour={`nav-${n.page}`} aria-current={page === n.page ? "page" : undefined} onClick={() => go(n.page)}>
+              {on && <motion.span layoutId="dock-pill" className="dock-pill" transition={{ type: "spring", stiffness: 520, damping: 42 }} />}
+              {n.page === "ai" ? <DotMatrix pattern={on ? "thinking" : "idle"} tone={on ? "accent" : "dim"} size={16} /> : <Icon name={n.icon} size={18} />}
+              <span>{n.label}</span>
+            </button>
+          );
+        })}
+        <button className="dock-item" data-tour="nav-more" aria-expanded={menuOpen} aria-controls="app-menu" aria-current={!inDock && !menuOpen ? "page" : undefined} onClick={onMenu}>
+          {(menuOpen || !inDock) && <motion.span layoutId="dock-pill" className="dock-pill" transition={{ type: "spring", stiffness: 520, damping: 42 }} />}
+          <span className="dock-more" aria-hidden><i /><i /><i /><i /></span>
+          <span>{menuOpen ? "close" : inDock ? "more" : NAV.find((n) => n.page === page)?.label.split(" ")[0] ?? "more"}</span>
+        </button>
+      </div>
+    </nav>
+  );
+}
+
+/** Every page, in a sheet that slides up from the dock. Swipe it down or tap outside to close. */
+function MenuSheet({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const page = useStore((s) => s.page);
+  const go = useStore((s) => s.go);
+  const setPalette = useStore((s) => s.setPalette);
+  const instances = useStore((s) => s.instances);
+  const stopAll = useStore((s) => s.stopAll);
+  const running = instances.filter(live);
+  const sheet = useRef<HTMLDivElement>(null);
+  const drag = useRef<{ y: number; dy: number } | null>(null);
+  useEffect(() => {
+    if (!open) return;
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    window.addEventListener("keydown", esc);
+    return () => window.removeEventListener("keydown", esc);
+  }, [open, onClose]);
+  // Closing it whenever the page changes keeps the tour (and links) simple.
+  useEffect(() => { onClose(); }, [page]); // eslint-disable-line react-hooks/exhaustive-deps
+  const pick = (p: Page) => { go(p); onClose(); };
+  const down = (e: React.PointerEvent) => {
+    if (e.pointerType === "mouse") return;
+    drag.current = { y: e.clientY, dy: 0 };
+  };
+  const move = (e: React.PointerEvent) => {
+    const d = drag.current;
+    if (!d || !sheet.current) return;
+    d.dy = Math.max(0, e.clientY - d.y);
+    sheet.current.style.transform = d.dy ? `translateY(${d.dy}px)` : "";
+  };
+  const up = () => {
+    const d = drag.current;
+    drag.current = null;
+    if (!sheet.current) return;
+    sheet.current.style.transform = "";
+    if (d && d.dy > 80) onClose();
+  };
+  return (
+    <AnimatePresence>
+      {open && (
+        <>
+          <motion.div key="scrim" className="sheet-scrim" onClick={onClose} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.2 }} aria-hidden />
+          <motion.div key="sheet" id="app-menu" className="sheet" role="dialog" aria-modal="true" aria-label="Menu"
+            initial={{ y: 40, opacity: 0 }} animate={{ y: 0, opacity: 1 }} exit={{ y: 30, opacity: 0, transition: { duration: 0.16 } }} transition={{ type: "spring", stiffness: 460, damping: 40 }}>
+            <div ref={sheet} className="sheet-in" onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up}>
+              <div className="sheet-grip" aria-hidden />
+              <div className="sheet-grid">
+                {NAV.map((n) => (
+                  <button key={n.page} className="sheet-link" data-tour={`nav-${n.page}`} aria-current={page === n.page ? "page" : undefined} onClick={() => pick(n.page)}>
+                    <span className="sheet-icon">{n.page === "ai" ? <DotMatrix pattern="idle" size={16} /> : <Icon name={n.icon} size={17} />}</span>
+                    <span className="sheet-text"><b>{n.label}</b><small>{n.hint}</small></span>
+                  </button>
+                ))}
+              </div>
+              <div className="sheet-actions">
+                <button className="btn" onClick={() => { onClose(); setPalette(true); }}><Icon name="search" size={15} /> command menu</button>
+                {running.length > 0 ? (
+                  <button className="btn danger" onClick={() => { onClose(); void stopAll(); }}><Icon name="stop" size={13} /> stop all {running.length}</button>
+                ) : (
+                  <button className="btn primary" onClick={() => pick("play")}><Icon name="play" size={13} /> launch</button>
+                )}
+              </div>
+            </div>
+          </motion.div>
+        </>
+      )}
+    </AnimatePresence>
   );
 }
 

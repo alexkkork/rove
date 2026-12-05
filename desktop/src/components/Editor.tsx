@@ -8,6 +8,22 @@ const views = new Map<string, Monaco.editor.ICodeEditorViewState | null>();
 let monacoRef: M | null = null;
 
 let liveEditor: Monaco.editor.IStandaloneCodeEditor | null = null;
+
+/** Narrow screens: wrap long lines (no sideways scrolling) and give the code more room. */
+const NARROW = "(max-width: 720px)";
+export function narrowOptions(pad = 16): Monaco.editor.IEditorOptions {
+  const narrow = typeof matchMedia === "function" && matchMedia(NARROW).matches;
+  return narrow
+    ? { wordWrap: "on", wrappingIndent: "same", lineNumbersMinChars: 2, folding: false, lineDecorationsWidth: 6, padding: { top: 12, bottom: 12 } }
+    : { wordWrap: "off", lineNumbersMinChars: 3, folding: true, lineDecorationsWidth: 10, padding: { top: pad, bottom: pad } };
+}
+/** Keeps an editor's wrapping in step with the window width. Returns a cleanup. */
+export function followWidth(ed: Monaco.editor.IStandaloneCodeEditor, pad = 16): () => void {
+  const m = matchMedia(NARROW);
+  const sync = () => ed.updateOptions(narrowOptions(pad));
+  m.addEventListener("change", sync);
+  return () => m.removeEventListener("change", sync);
+}
 /** The mounted editor, for the recording demo (ROVE_DEMO) only. */
 export function demoEditor(): Monaco.editor.IStandaloneCodeEditor | null {
   return liveEditor;
@@ -49,6 +65,7 @@ export function Editor({ scriptId, onRun, onDirty, onSaved, onCursor }: {
 
   useEffect(() => {
     let disposed = false;
+    let unfollow = () => {};
     (async () => {
       await Promise.all([document.fonts.load("13px RoveCode"), document.fonts.load("500 13px RoveCode")]).catch(() => {});
       const { setupLuau } = await import("../lib/luau");
@@ -92,7 +109,9 @@ export function Editor({ scriptId, onRun, onDirty, onSaved, onCursor }: {
         stickyScroll: { enabled: false },
         contextmenu: true,
         model: null,
+        ...narrowOptions(),
       });
+      unfollow = followWidth(ed);
       liveEditor = ed;
       editor.current = ed;
       ed.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => {
@@ -111,6 +130,7 @@ export function Editor({ scriptId, onRun, onDirty, onSaved, onCursor }: {
     })();
     return () => {
       disposed = true;
+      unfollow();
       editor.current?.dispose();
       editor.current = null;
     };
@@ -145,7 +165,7 @@ export function Editor({ scriptId, onRun, onDirty, onSaved, onCursor }: {
       ed.setModel(model);
       const view = views.get(scriptId);
       if (view) ed.restoreViewState(view);
-      ed.focus();
+      if (matchMedia("(pointer: fine)").matches) ed.focus();
     })();
     return () => { cancelled = true; };
   }, [scriptId, ready]);

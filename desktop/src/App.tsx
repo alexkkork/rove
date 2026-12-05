@@ -75,8 +75,10 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [go, setPalette]);
 
+  useVisualViewport();
   const Page = PAGES[page];
   const reduced = settings?.appearance.reduced_motion;
+  const fine = typeof matchMedia === "function" && matchMedia("(hover: hover) and (pointer: fine)").matches;
   return (
     <div className="app">
       <TopBar />
@@ -101,9 +103,35 @@ export function App() {
       {(inWeb || inApp) && <ReportDialog />}
       {(inWeb || inApp) && <DiscordWelcome />}
       <Tour />
-      {settings?.appearance.cursor !== false && <Cursor />}
+      {settings?.appearance.cursor !== false && fine && <Cursor />}
     </div>
   );
+}
+
+/** Phones: the app follows the visible part of the screen, so the on-screen
+ *  keyboard never covers a composer or editor. Sets --vvh and data-kb. */
+function useVisualViewport() {
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const root = document.documentElement;
+    const sync = () => {
+      // Pinch zoom also shrinks the visual viewport; only follow the keyboard.
+      if (Math.abs(vv.scale - 1) > 0.01) return;
+      const kb = window.innerHeight - vv.height > 120;
+      root.style.setProperty("--vvh", `${Math.round(vv.height)}px`);
+      root.style.setProperty("--vvtop", `${Math.round(vv.offsetTop)}px`);
+      if (kb) root.dataset.kb = "open";
+      else delete root.dataset.kb;
+    };
+    sync();
+    vv.addEventListener("resize", sync);
+    vv.addEventListener("scroll", sync);
+    return () => {
+      vv.removeEventListener("resize", sync);
+      vv.removeEventListener("scroll", sync);
+    };
+  }, []);
 }
 
 function Boot() {

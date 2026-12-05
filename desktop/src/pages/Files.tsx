@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type * as Monaco from "monaco-editor";
+import { followWidth, narrowOptions } from "../components/Editor";
 import { Icon } from "../components/Icon";
 import { call, errorText, inApp, inWeb } from "../lib/ipc";
 import { modKey } from "../lib/platform";
@@ -99,6 +100,8 @@ export function Files() {
   const [naming, setNaming] = useState<{ kind: "file" | "folder" | "rename"; at: string; value: string } | null>(null);
   const [drop, setDrop] = useState("");
   const [filter, setFilter] = useState("");
+  /** Phones show the tree or the open file, not both. */
+  const [view, setView] = useState<"tree" | "file">("tree");
   const host = useRef<HTMLDivElement>(null);
   const editor = useRef<Monaco.editor.IStandaloneCodeEditor | null>(null);
   const fileRef = useRef<Opened | null>(null);
@@ -135,6 +138,7 @@ export function Files() {
   // The editor: created once, one model per opened file.
   useEffect(() => {
     let disposed = false;
+    let unfollow = () => {};
     (async () => {
       const { setupLuau } = await import("../lib/luau");
       if (disposed || !host.current) return;
@@ -145,7 +149,6 @@ export function Files() {
         fontSize: 13.5,
         lineHeight: 22,
         minimap: { enabled: false },
-        padding: { top: 14, bottom: 14 },
         scrollBeyondLastLine: false,
         smoothScrolling: true,
         automaticLayout: true,
@@ -153,13 +156,15 @@ export function Files() {
         tabSize: 4,
         lineNumbersMinChars: 3,
         renderLineHighlight: "all",
-        wordWrap: "off",
+        ...narrowOptions(14),
       });
       ed.onDidChangeModelContent(() => setDirty(true));
       editor.current = ed;
+      unfollow = followWidth(ed, 14);
     })();
     return () => {
       disposed = true;
+      unfollow();
       editor.current?.getModel()?.dispose();
       editor.current?.dispose();
       editor.current = null;
@@ -185,6 +190,7 @@ export function Files() {
     try {
       const opened = await call<Opened>("file_read", { path });
       setFile(opened);
+      setView("file");
       await showInEditor(opened);
       if (focus) editor.current?.focus();
     } catch (e) {
@@ -396,7 +402,7 @@ export function Files() {
           <div className="page-sub">Everything your scripts save with writefile, shared by all your clients. <span className="faint">{where}</span></div>
         </div>
       </div>
-      <div className="fx">
+      <div className="fx" data-view={view}>
         <aside
           className={`fx-side ${drop === "/" ? "drop-root" : ""}`}
           onDragOver={(e) => {
@@ -453,13 +459,14 @@ export function Files() {
         </aside>
         <section className="fx-main">
           <div className="fx-tabbar">
+            <button className="fx-back" onClick={() => setView("tree")} aria-label="Back to the files"><Icon name="chevronRight" size={16} /></button>
             {file ? (
               <>
                 <Icon name="file" size={14} />
                 <span className="fx-path mono">{file.path}{dirty && <span className="accent"> ●</span>}</span>
                 <span className="faint fx-meta">{bytes(file.size)}{entries.find((e) => e.path === file.path) ? ` · saved ${ago(entries.find((e) => e.path === file.path)!.modified)}` : ""}</span>
                 <span className="fx-tab-actions">
-                  <button className="btn sm" onClick={() => void download(file.path).catch((e) => toast("error", "Could not download", errorText(e)))}><Icon name="external" size={13} /> download</button>
+                  <button className="btn sm" aria-label="Download" onClick={() => void download(file.path).catch((e) => toast("error", "Could not download", errorText(e)))}><Icon name="external" size={13} /> <span className="fx-btn-text">download</span></button>
                   {file.text !== undefined && (
                     <button className="btn sm primary" disabled={!dirty || busy} onClick={() => void save()}><Icon name="check" size={13} /> save</button>
                   )}

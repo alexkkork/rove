@@ -63,7 +63,13 @@ export function RoveAI() {
 
   useEffect(() => { void w.loadConfig(); void registerAccounts(); }, [accounts.length]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (matchMedia("(pointer: fine)").matches) box.current?.focus(); }, []);
-  useEffect(() => { scroll.current?.scrollTo({ top: scroll.current.scrollHeight, behavior: "smooth" }); }, [w.items]);
+  useEffect(() => {
+    const el = scroll.current;
+    if (!el) return;
+    // Phones scroll the whole page (the chat isn't its own scroll box there).
+    if (getComputedStyle(el).overflowY === "visible") { if (w.items.length) el.querySelector(".ai-thread")?.lastElementChild?.scrollIntoView({ block: "end", behavior: "smooth" }); }
+    else el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+  }, [w.items]);
   useEffect(() => {
     const el = box.current;
     if (!el) return;
