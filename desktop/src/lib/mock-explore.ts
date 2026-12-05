@@ -3,6 +3,7 @@
 // so the whole explore → write → test → fix loop can be tried in a browser.
 import { chunkLines, EXPLORE_HEADER, TEST_HEADER, testLine, unluaString, type TestReport } from "../wizard-ai/explore";
 import { CHAT_HEADER } from "../wizard-ai/chat";
+import { MOVE_HEADER } from "../wizard-ai/move";
 
 type Node = { name: string; cls: string; kids?: Node[]; props?: Record<string, unknown>; attrs?: Record<string, unknown>; tags?: string[]; src?: string; nil?: boolean };
 type Placed = { node: Node; parent: Placed | null };
@@ -279,6 +280,19 @@ export function mockAiRun(source: string): { level: string; text: string; after:
           { ago_s: 5, channel: "RBXGeneral", from: "Orbit", display_name: "Orbit", text: "thanks!", mine: true },
         ] };
     return chunkLines(nonce, JSON.stringify(body), 3000).map((text, i) => ({ level: "print", text, after: 300 + i * 30 }));
+  }
+  if (source.startsWith(MOVE_HEADER)) {
+    const m = /^local NONCE, ACTION, ARGS_JSON = ("(?:\\.|[^"\\])*"), ("(?:\\.|[^"\\])*"), ("(?:\\.|[^"\\])*")$/m.exec(source);
+    if (!m) return [{ level: "error", text: "move:1: malformed header", after: 200 }];
+    const nonce = unluaString(m[1]), action = unluaString(m[2]), args = JSON.parse(unluaString(m[3]));
+    const before = { position: [12, 3, -4], state: "Running", sit: false };
+    const seat = String(args.path ?? "Workspace.Lobby.Car.VehicleSeat");
+    const body = action === "sit" ? { action, seat, seat_class: "VehicleSeat", how: "path", seated: true, before, after: { position: [40, 4.6, 18], state: "Seated", seat, sit: true } }
+      : action === "stand" ? { action, stood: true, before, after: { position: [40, 6, 18], state: "Jumping", sit: false } }
+      : action === "jump" ? { action, states: ["Jumping", "Freefall", "Landed", "Running"], before, after: before }
+      : action === "walk_to" ? { action, how: "path", goal: args.position ?? [30, 3, 8], arrived: true, distance_left: 0.6, before, after: { position: args.position ?? [30, 3, 8], state: "Running" } }
+      : { action, part: String(args.path ?? "Workspace.Button"), how: "straight", touched: true, before, after: { position: [20, 3, 2], state: "Running" } };
+    return chunkLines(nonce, JSON.stringify(body), 3000).map((text, i) => ({ level: "print", text, after: 600 + i * 30 }));
   }
   if (source.startsWith(TEST_HEADER)) {
     const m = /^local NONCE, SOURCE = ("(?:\\.|[^"\\])*"), ("(?:\\.|[^"\\])*")$/m.exec(source);

@@ -7,6 +7,7 @@
 import { call, errorText } from "../lib/ipc";
 import { exploreSource, fireRemoteSource, formatExplore, newNonce, readChunks, readTest, testSource, type ExploreTool, type TestReport } from "./explore";
 import { chatRefusal, chatSource, formatChat, noteSent, type ChatAction } from "./chat";
+import { formatMove, moveSource, moveWait, type MoveAction } from "./move";
 import { useMemory } from "./memory";
 import { buildReportContext, looksLikeCookie, recentErrors, sendReport, useTickets, type Priority } from "../lib/report";
 import { applyAppearance, live, useStore } from "../lib/store";
@@ -306,6 +307,29 @@ async function chat(action: ChatAction, input: Input, signal?: AbortSignal): Pro
     ModerationTimeout: " The account is in a chat timeout.",
   };
   return `${said}${delivered}.${why[status] ?? ""}${answer?.note ? ` ${answer.note}` : ""}`;
+}
+
+// ---------- the character (sit, stand, jump, walk_to, touch) ----------
+
+async function move(action: MoveAction, input: Input, signal?: AbortSignal): Promise<string> {
+  const target = await exploreClient(input.client_id);
+  const { client_id, ...args } = input;
+  void client_id;
+  const nonce = newNonce();
+  const wait = moveWait(action, args);
+  const texts = (lines: LogLine[]) => lines.filter((l) => l.instance === target.id && l.level === "print").map((l) => l.text);
+  const r = await collect([target.id], moveSource(action, args, nonce), wait, signal, (lines) => readChunks(nonce, texts(lines)) != null);
+  const state = r.states.find((x) => x.id === target.id)?.state;
+  if (!r.sent.length) throw new Error(`Client ${target.id} didn't take the script (${state ?? "not running"}).`);
+  const text = readChunks(nonce, texts(r.lines));
+  if (text == null) {
+    const err = errorLines(r.lines)[0];
+    throw new Error(err ? `Client ${target.id} failed to ${action.replace("_", " ")}: ${err}` : `Client ${target.id} didn't answer within ${wait} s; read_logs shows its console.`);
+  }
+  let answer: any;
+  try { answer = JSON.parse(text); } catch { throw new Error(`Client ${target.id} sent back an answer that isn't valid JSON.`); }
+  if (answer && typeof answer.error === "string") throw new Error(answer.error);
+  return clip(formatMove(action, answer, clientLabel(target)));
 }
 
 /** Where a test runs: the client asked for, else a sandbox (reused, or started). */
@@ -765,6 +789,11 @@ export function describe(name: string, input: Input): string {
     case "list_remotes": return `List remotes in ${input.root || "the game"}${on(input)}`;
     case "list_scripts_in_game": return `List the scripts in ${input.root || "the game"}${on(input)}`;
     case "decompile": return `Decompile ${input.path}${input.start_line > 1 ? ` from line ${input.start_line}` : ""}${on(input)}`;
+    case "sit": return `Sit ${input.path ? `in ${input.path}` : "in the nearest seat"}${on(input)}`;
+    case "stand": return `Stand up${on(input)}`;
+    case "jump": return `Jump${on(input)}`;
+    case "walk_to": return `Walk to ${input.path ?? (Array.isArray(input.position) ? `(${input.position.join(", ")})` : "a spot")}${on(input)}`;
+    case "touch": return `Touch ${input.path}${on(input)}`;
     case "read_chat": return `Read the chat${on(input)}`;
     case "send_chat": return `Say “${clipText(String(input.text ?? ""), 70)}” in chat${on(input)}`;
     case "remember": return `Remember “${clipText(String(input.fact ?? ""), 70)}”`;
@@ -1107,6 +1136,14 @@ export async function runTool(name: string, input: Input, signal?: AbortSignal):
     case "list_scripts_in_game":
     case "decompile":
       return explore(name as ExploreTool, input, signal);
+
+    // ---------- the character ----------
+    case "sit":
+    case "stand":
+    case "jump":
+    case "walk_to":
+    case "touch":
+      return move(name as MoveAction, input, signal);
 
     // ---------- chat ----------
     case "read_chat":
