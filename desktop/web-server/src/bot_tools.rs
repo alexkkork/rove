@@ -34,7 +34,7 @@ pub fn risk_of(name: &str) -> Risk {
         "remove_accounts" | "leave_all" | "delete_script" | "delete_file" => Risk::Danger,
         "update_account" | "leave_clients" | "rejoin" | "clear_ended" | "cancel_launch" | "launch_sandbox" | "favorite_game" | "join_game" | "join_server"
         | "server_hop" | "join_friend" | "create_private_server" | "join_private_server" | "run_script" | "run_saved_script" | "test_script"
-        | "run_in_sandbox" | "save_script" | "rename_script" | "set_autoexec" | "send_chat" | "remember" | "forget" | "write_file" | "make_folder"
+        | "run_in_sandbox" | "save_script" | "rename_script" | "set_autoexec" | "send_chat" | "remember" | "forget" | "learn" | "write_file" | "make_folder"
         | "rename_file" | "click_gui" | "type_gui" | "change_settings" | "report_bug" => Risk::Act,
         _ => Risk::Danger,
     }
@@ -1669,6 +1669,11 @@ impl<R: RoveApi> ToolRunner for Tools<R> {
             "send_chat" => format!("Say “{}” in chat{}", ui::clip(&s("text"), 70), on(input)),
             "remember" => format!("Remember “{}”", ui::clip(&s("fact"), 70)),
             "forget" => format!("Forget note {}", s("fact_id")),
+            "learn" => match input["lessons"].as_array().map(Vec::len).unwrap_or(0) {
+                0 => "Note which lessons helped".into(),
+                1 => format!("Learn “{}”", ui::clip(input["lessons"][0]["text"].as_str().unwrap_or(""), 70)),
+                n => format!("Learn {n} lessons from this task"),
+            },
             "list_files" => "List workspace files".into(),
             "read_file" => format!("Read {}", ui::clip(&s("path"), 60)),
             "write_file" => format!("Write {}", ui::clip(&s("path"), 60)),

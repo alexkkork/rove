@@ -450,6 +450,7 @@ export const SKILLS: Record<string, { anim: string; label: string }> = {
   decompile: { anim: "code", label: "Decompiling" },
   // memory
   remember: { anim: "pin", label: "Remembering" },
+  learn: { anim: "pin", label: "Learning" },
   forget: { anim: "minus", label: "Forgetting" },
   // files
   list_files: { anim: "folder", label: "Listing files" },
