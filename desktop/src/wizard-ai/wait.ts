@@ -115,7 +115,9 @@ export function waitSource(plan: WaitPlan, nonce: string): string {
   return `${WAIT_HEADER} ${plan.luau.map((c) => c.kind).join(", ")} (watches the game, changes nothing)\n`
     + `local NONCE, ARGS_JSON = ${luaString(nonce)}, ${luaString(JSON.stringify(spec))}\n`
     + explorePrelude()
-    + WAIT_LUA;
+    + "local __rove_ok, __rove_err = xpcall(function()\n"
+    + WAIT_LUA
+    + "\nend, debug.traceback)\nif not __rove_ok then emit(encode({ outcome = \"bad_condition\", waited = 0, conditions = {{ index = 1, kind = \"watcher\", met = false, error = \"the watcher failed: \" .. tostring(__rove_err) }} })) end\n";
 }
 
 /** Luau that tells a running watcher to stop (it disconnects and answers "cancelled"). */
@@ -160,7 +162,7 @@ type Row = { index: number; kind: string; met: boolean; detail?: string; at?: nu
 type Answer = { outcome: "met" | "timeout" | "cancelled" | "bad_condition"; waited: number; place_id?: number; job_id?: string; conditions: Row[] };
 type Track = {
   id: number; start: Instance; last: Instance; nonce: string | null; since: number; where: string;
-  answer: Answer | null; rearmed: number; done: boolean; failed: string | null; app: Record<number, string>; metAt?: number;
+  answer: Answer | null; chunks: Map<number, string>; rearmed: number; done: boolean; failed: string | null; app: Record<number, string>; metAt?: number;
 };
 
 const whereOf = (i: Instance) => `${i.place_id ?? "?"}/${i.job_id ?? "?"}`;
@@ -183,11 +185,12 @@ export async function runWait(plan: WaitPlan, clients: Instance[], deps: WaitDep
   const t0 = deps.now();
   const deadline = t0 + plan.timeout * 1000;
   const seqNow = async () => Math.max(0, ...(await deps.call<LogLine[]>("logs_get", { instance: null, limit: 50 })).map((l) => l.seq));
-  const tracks: Track[] = clients.map((i) => ({ id: i.id, start: i, last: i, nonce: null, since: 0, where: whereOf(i), answer: null, rearmed: 0, done: false, failed: null, app: {} }));
+  const tracks: Track[] = clients.map((i) => ({ id: i.id, start: i, last: i, nonce: null, since: 0, where: whereOf(i), answer: null, chunks: new Map(), rearmed: 0, done: false, failed: null, app: {} }));
   const arm = async (t: Track) => {
     t.nonce = newNonce();
     t.since = await seqNow();
     t.answer = null;
+    t.chunks = new Map();
     const states = await deps.call<{ id: number; state: string }[]>("execute", { ids: [t.id], source: waitSource(plan, t.nonce) });
     const s = states.find((x) => x.id === t.id)?.state;
     if (s !== "sent" && s !== "queued") throw new Error(`Client ${t.id} didn't take the watcher (${s ?? "not running"}).`);
@@ -199,7 +202,9 @@ export async function runWait(plan: WaitPlan, clients: Instance[], deps: WaitDep
   const readAnswer = async (t: Track) => {
     if (!t.nonce || t.answer) return;
     const lines = (await deps.call<LogLine[]>("logs_get", { instance: t.id, limit: 300 })).filter((l) => l.seq > t.since && l.instance === t.id && l.level === "print");
-    const text = readChunks(t.nonce, lines.map((l) => l.text));
+    // keep this watcher's chunks across polls: game scripts can flood the console
+    for (const l of lines) if (l.text.startsWith(`[rove-ai ${t.nonce} `)) t.chunks.set(l.seq, l.text);
+    const text = readChunks(t.nonce, [...t.chunks.values()]);
     if (text != null) {
       try { t.answer = JSON.parse(text); } catch { t.failed = `client ${t.id} sent back a watcher answer that isn't JSON`; }
     }

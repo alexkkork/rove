@@ -126,11 +126,54 @@ local function blocker(char, root, goal)
 	local params = RaycastParams.new()
 	params.FilterType = Enum.RaycastFilterType.Exclude
 	params.FilterDescendantsInstances = { char }
+	pcall(function()
+		params.RespectCanCollide = true
+	end)
 	local ok, hit = pcall(function()
 		return workspace:Raycast(root.Position, dir.Unit * 4, params)
 	end)
 	if ok and hit and hit.Instance then
 		return pathOf(hit.Instance)
+	end
+	return nil
+end
+
+-- A path from the character to goal. Some engines refuse a start inside the
+-- character's own body or a goal inside the target part (FailStartNotEmpty /
+-- FailFinishNotEmpty), so this also tries starts just beside the body and a
+-- goal just in front of the part, and takes the first path found.
+local lastPathStatus = nil
+local function computePath(root, goal, part)
+	local toward = Vector3.new(goal.X - root.Position.X, 0, goal.Z - root.Position.Z)
+	local dir = toward.Magnitude > 0.1 and toward.Unit or Vector3.new(0, 0, 1)
+	local side = Vector3.new(-dir.Z, 0, dir.X)
+	local up = Vector3.new(0, 4, 0)
+	local starts = { root.Position, root.Position + up, root.Position + dir * 2.5, root.Position + side * 2.5 + up, root.Position - side * 2.5 + up, root.Position - dir * 2.5 + up }
+	local goals = { goal }
+	if part then
+		local reach = math.min(math.max(part.Size.X, part.Size.Z) / 2 + 2, 12)
+		goals[2] = Vector3.new(goal.X, root.Position.Y, goal.Z) - dir * reach
+	end
+	for _, g in goals do
+		for _, from in starts do
+			local ok, path = pcall(function()
+				local p = PathfindingService:CreatePath({ AgentCanJump = true, AgentRadius = 2, AgentHeight = 5 })
+				p:ComputeAsync(from, g)
+				return p
+			end)
+			if ok and path then
+				local status = path.Status
+				lastPathStatus = status.Name
+				if status == Enum.PathStatus.Success then
+					local points = path:GetWaypoints()
+					if #points > 1 then
+						return points
+					end
+				elseif status ~= Enum.PathStatus.FailStartNotEmpty and status ~= Enum.PathStatus.FailFinishNotEmpty then
+					return nil
+				end
+			end
+		end
 	end
 	return nil
 end
@@ -145,15 +188,7 @@ local function walk(char, hum, root, goal, timeout, done, part, near)
 	near = near or 1.5
 	local how, stuckAt = nil, nil
 	for attempt = 1, 3 do
-		local waypoints
-		local ok, path = pcall(function()
-			local p = PathfindingService:CreatePath({ AgentCanJump = true, AgentRadius = 2, AgentHeight = 5 })
-			p:ComputeAsync(root.Position, goal)
-			return p
-		end)
-		if ok and path and path.Status == Enum.PathStatus.Success then
-			waypoints = path:GetWaypoints()
-		end
+		local waypoints = computePath(root, goal, part)
 		local thisHow = waypoints and #waypoints > 1 and "path" or "straight"
 		how = how and (how .. "+" .. thisHow) or thisHow
 		if not waypoints or #waypoints < 2 then
@@ -588,7 +623,7 @@ elseif ACTION == "walk_to" then
 	local how, stuck = walk(char, hum, root, goal, timeout, nil, part, near)
 	local left = flat(goal, root.Position)
 	return answer({
-		action = "walk_to", how = how, goal = vec(goal), before = before, after = state(hum, root),
+		action = "walk_to", how = how, path_status = lastPathStatus, goal = vec(goal), before = before, after = state(hum, root),
 		distance_left = round(left), arrived = left <= near + 0.5, stuck_on = (left > near + 0.5) and stuck or nil,
 		height_difference = math.abs(goal.Y - root.Position.Y) > 8 and round(goal.Y - root.Position.Y) or nil,
 	})
@@ -698,7 +733,7 @@ elseif ACTION == "interact" then
 	if prompt and not prompt.Enabled then
 		return refuse(pathOf(prompt) .. " is disabled right now: the game turns it on when it can be used.")
 	end
-	local at = placeOf(thing.Parent)
+	local at, atPart = placeOf(thing.Parent)
 	if not at then
 		return refuse(pathOf(thing) .. " is not in the world.")
 	end
@@ -707,12 +742,12 @@ elseif ACTION == "interact" then
 	if (at - root.Position).Magnitude > reach - 1 then
 		how, stuck = walk(char, hum, root, at, timeout, function()
 			return (at - root.Position).Magnitude <= reach - 1.5
-		end, nil, math.max(1, reach - 2))
+		end, atPart, math.max(1, reach - 2))
 		hum:MoveTo(root.Position)
 	end
 	local distance = (at - root.Position).Magnitude
 	if distance > reach then
-		return answer({ action = "interact", target = pathOf(thing), used = false, how = how, stuck_on = stuck, distance = round(distance), reach = reach, after = state(hum, root) })
+		return answer({ action = "interact", target = pathOf(thing), used = false, how = how, path_status = lastPathStatus, stuck_on = stuck, distance = round(distance), reach = reach, after = state(hum, root) })
 	end
 	local seen = snapshot(char, root)
 	local ok, problem

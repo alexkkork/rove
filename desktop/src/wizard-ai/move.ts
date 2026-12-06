@@ -37,7 +37,11 @@ export function moveSource(action: MoveAction, args: Record<string, unknown>, no
   return `${MOVE_HEADER} ${action.replace("_", " ")}\n`
     + `local NONCE, ACTION, ARGS_JSON = ${luaString(nonce)}, ${luaString(action)}, ${luaString(JSON.stringify(args))}\n`
     + explorePrelude()
-    + MOVE_LUA;
+    // A failure inside the tool comes back as its answer, so it can't be
+    // confused with errors the game's own scripts print.
+    + "local __rove_ok, __rove_err = xpcall(function()\n"
+    + MOVE_LUA
+    + "\nend, debug.traceback)\nif not __rove_ok then emit(encode({ error = \"The tool's script failed: \" .. tostring(__rove_err) })) end\n";
 }
 
 type Pose = { position?: number[]; state?: string; seat?: string | null; sit?: boolean; health?: number };
@@ -64,7 +68,8 @@ export function formatMove(action: MoveAction, a: any, where: string): string {
   const after: Pose = a?.after ?? {};
   const state = after.state ? `, ${after.state}` : "";
   const hurt = after.health != null ? `, health ${after.health}` : "";
-  const stuck = a?.stuck_on ? ` It got stuck on ${a.stuck_on}; try walk_to a spot around it, jump, or another route.` : "";
+  const noPath = a?.path_status && a.path_status !== "Success" ? ` Pathfinding found no route (${a.path_status}), so it walked straight; walk_to nearer points one at a time (around corners, through doorways), or open a door first (interact).` : "";
+  const stuck = a?.stuck_on ? ` It got stuck on ${a.stuck_on}; try walk_to a spot around it, jump, or another route.${noPath}` : "";
   switch (action) {
     case "sit":
       if (a?.seated) return `${where} sat in ${a.seat} (${a.seat_class ?? "seat"}); the server seated the character${a.how ? `, reached by ${a.how}` : ""}. Now at ${at(after)}${state}.`;
@@ -80,8 +85,11 @@ export function formatMove(action: MoveAction, a: any, where: string): string {
       const climb = a?.height_difference ? ` The goal is ${Math.abs(a.height_difference)} studs ${a.height_difference > 0 ? "above" : "below"} where it stopped (another floor? look for stairs or a ladder).` : "";
       return `${where} ${a?.arrived ? "arrived" : `stopped ${a?.distance_left ?? "?"} studs short`} near (${(a?.goal ?? []).join(", ")}) by ${how || "walking"}; now at ${at(after)}${state}${hurt}.${a?.arrived ? "" : stuck + climb}`;
     }
-    case "touch":
+    case "touch": {
+      const reacted = !a?.touched && (a?.changed?.moved_studs || a?.changed?.new_text?.length);
+      if (reacted) return `${where} walked into ${a?.part}: the game reacted, so the server got the touch even though the client saw no Touched event; now at ${at(after)}${state}${hurt}.${changedText(a?.changed)}`;
       return `${where} walked into ${a?.part}: ${a?.touched ? "the character touched it" : `no touch was seen (${a?.distance_left ?? "?"} studs away)`}; now at ${at(after)}${state}${hurt}.${a?.touched ? "" : stuck}${a?.note ? ` ${a.note}` : ""}${changedText(a?.changed)}`;
+    }
     case "interact": {
       if (!a?.used) return `${where} couldn't get within reach of ${a?.target} (${a?.distance} studs away, reach ${a?.reach}); now at ${at(after)}${state}.${stuck}`;
       const what = a.kind === "ProximityPrompt"

@@ -202,6 +202,10 @@ async function collect(targets: number[], source: string, wait: number, signal?:
   const states = await call<{ id: number; state: string }[]>("execute", { ids: targets, source });
   const sent = states.filter((r) => r.state === "sent" || r.state === "queued").map((r) => r.id);
   let out: LogLine[] = [];
+  // Lines are kept by seq across polls: a game script that floods the console
+  // pushes older lines out of logs_get's window before the next poll.
+  const seen = new Map<number, LogLine>();
+  const texts = new Set<string>();
   let lastNew = Date.now();
   let finished = false;
   const deadline = Date.now() + wait * 1000;
@@ -209,7 +213,16 @@ async function collect(targets: number[], source: string, wait: number, signal?:
     await sleep(done ? 250 : 400, signal);
     const lines = (await call<LogLine[]>("logs_get", { instance: sent.length === 1 ? sent[0] : null, limit: 300 }))
       .filter((l) => l.seq > since && sent.includes(l.instance) && l.level !== "input" && l.level !== "debug");
-    if (lines.length > out.length) { out = lines; lastNew = Date.now(); }
+    const before = seen.size;
+    let fresh = false;
+    for (const l of lines) {
+      if (seen.has(l.seq)) continue;
+      seen.set(l.seq, l);
+      // a line the console already showed (a game script's error every frame) isn't news
+      if (!texts.has(l.text)) { texts.add(l.text); fresh = true; }
+    }
+    if (seen.size > before) out = [...seen.values()].sort((a, b) => a.seq - b.seq);
+    if (fresh) lastNew = Date.now();
     if (done) {
       if (done(out)) { finished = true; break; }
       continue;
@@ -224,9 +237,18 @@ async function collect(targets: number[], source: string, wait: number, signal?:
 /** One console line for the model; identical lines in a row arrive as one with a count. */
 const logText = (l: LogLine) => `[client ${l.instance}] ${l.level}: ${l.text}${(l.repeat ?? 1) > 1 ? ` (×${l.repeat} in a row)` : ""}`;
 
+/** Console lines with repeats folded (a game script erroring every frame becomes one line with a count). */
+export function foldLines(lines: string[], max = 120): string[] {
+  const count = new Map<string, number>();
+  for (const l of lines) count.set(l, (count.get(l) ?? 0) + 1);
+  const out: string[] = [];
+  for (const [l, n] of count) out.push(n > 1 ? `${l} (×${n})` : l);
+  return out.length > max ? [...out.slice(0, max), `… ${out.length - max} more different lines`] : out;
+}
+
 async function execute(targets: number[], source: string, wait: number, signal?: AbortSignal) {
   const { states, sent, lines } = await collect(targets, source, wait, signal);
-  const output = lines.map(logText).join("\n");
+  const output = foldLines(lines.map(logText)).join("\n");
   return clip({ clients: states, output: output || (sent.length ? `(nothing printed within ${wait} s; read_logs shows later output)` : "(not run)") });
 }
 
@@ -342,8 +364,8 @@ async function move(action: MoveAction, input: Input, signal?: AbortSignal): Pro
   if (text == null) {
     const left = await movedOn(target);
     if (left) throw new Error(left);
-    const err = errorLines(r.lines)[0];
-    throw new Error(err ? `Client ${target.id} failed to ${action.replace("_", " ")}: ${err}` : `Client ${target.id} didn't answer within ${wait} s; read_logs shows its console.`);
+    // The tool answers its own failures (xpcall), so error lines here are the game's own scripts.
+    throw new Error(`Client ${target.id} didn't answer within ${wait} s (it may be busy, frozen or in a cutscene). observe or read_logs shows what is going on.`);
   }
   let answer: any;
   try { answer = JSON.parse(text); } catch { throw new Error(`Client ${target.id} sent back an answer that isn't valid JSON.`); }
@@ -938,10 +960,12 @@ export async function runTool(name: string, input: Input, signal?: AbortSignal):
       const limit = Math.min(300, Math.max(1, Number(input.limit) || 80));
       const only = input.client_id ? num(input.client_id, "client_id") : null;
       const levels: string[] | null = Array.isArray(input.levels) && input.levels.length ? input.levels.map(String) : null;
-      const lines = (await call<LogLine[]>("logs_get", { instance: only, limit: levels ? 1500 : limit }))
-        .filter((l) => (only == null || l.instance === only) && (!levels || levels.includes(l.level)))
-        .slice(-limit);
-      return clip(lines.map(logText).join("\n") || "(no output yet)");
+      const needle = typeof input.contains === "string" && input.contains.trim() ? input.contains.trim().toLowerCase() : null;
+      const lines = (await call<LogLine[]>("logs_get", { instance: only, limit: levels || needle ? 1500 : Math.max(limit, 300) }))
+        .filter((l) => (only == null || l.instance === only) && (!levels || levels.includes(l.level)) && (!needle || l.text.toLowerCase().includes(needle)));
+      // Fold repeats (a game script erroring every frame) so the rest stays readable.
+      const folded = foldLines(lines.map(logText), 100000);
+      return clip(folded.slice(-limit).join("\n") || "(no output yet)");
     }
     case "client_history": {
       const id = num(input.client_id, "client_id");
