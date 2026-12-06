@@ -882,3 +882,5 @@ button.px-friend:hover:not(:disabled) { background: var(--bg-3); }
 .ai-code-wrap > pre { margin: 0; padding-top: 30px; user-select: text; -webkit-user-select: text; }
 .ai-code-copy { position: absolute; top: 6px; right: 6px; display: inline-flex; align-items: center; gap: 5px; font: 500 11.5px var(--font); color: var(--muted); background: var(--bg-2); border: 1px solid var(--line); border-radius: 7px; padding: 3px 8px; cursor: pointer; opacity: .85; }
 .ai-code-copy:hover { color: var(--text); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); opacity: 1; }
+.ai-code.monaco-colorized, .wz-code.monaco-colorized { white-space: pre; }
+.ai-code.monaco-colorized br + br { display: none; }
