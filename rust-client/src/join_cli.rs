@@ -33,6 +33,7 @@ enum Command {
         lua_memory_mib: Option<u32>,
         physics: bool,
         lightweight: bool,
+        afk: bool,
     },
 }
 
@@ -52,6 +53,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
     let mut physics = false;
     let mut no_physics = false;
     let mut lightweight = false;
+    let mut afk = false;
     let mut seen = std::collections::HashSet::new();
     let mut options = args[1..].iter();
     while let Some(flag) = options.next() {
@@ -69,6 +71,10 @@ fn parse(args: &[String]) -> Result<Command, String> {
         }
         if command == "join" && flag == "--lightweight" {
             lightweight = true;
+            continue;
+        }
+        if command == "join" && flag == "--afk" {
+            afk = true;
             continue;
         }
         let Some(value) = options.next() else {
@@ -163,6 +169,9 @@ fn parse(args: &[String]) -> Result<Command, String> {
             if lightweight && session_seconds.is_none() {
                 return Err("--lightweight requires --session-seconds".into());
             }
+            if afk && session_seconds.is_none() {
+                return Err("--afk requires --session-seconds".into());
+            }
             if lua_memory_mib.is_some() && script.is_none() {
                 return Err("--lua-memory-mib requires --script".into());
             }
@@ -190,6 +199,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 lua_memory_mib,
                 physics,
                 lightweight,
+                afk,
             })
         }
         _ => Err(usage()),
@@ -222,10 +232,14 @@ pub fn run(args: &[String]) -> Result<Value, String> {
             lua_memory_mib,
             physics,
             lightweight,
+            afk,
         } => {
             // This CLI owns a fresh process and configures storage before any
             // world or VM worker is constructed.
-            if lightweight {
+            if afk {
+                std::env::set_var("ROVE_AFK", "1");
+            }
+            if lightweight || afk {
                 std::env::set_var("ROVE_LIGHTWEIGHT","1");
                 if std::env::var_os("ROVE_PROPERTY_CACHE_MIB").is_none() {
                     std::env::set_var("ROVE_PROPERTY_CACHE_MIB","1");
@@ -484,7 +498,7 @@ fn transport_probe_succeeded(probe: &Value) -> bool {
 }
 
 fn usage() -> String {
-    "usage: rove auth [--credential-file FILE] | rove join (--place-id ID [--job-id UUID] | --private-link-file FILE | --owned-private-server-file FILE) [--credential-file FILE] [--transport-seconds 1..30 | --session-seconds 1..3600 [--physics | --no-physics] [--lightweight] [--script FILE [--lua-memory-mib 1536]]]".into()
+    "usage: rove auth [--credential-file FILE] | rove join (--place-id ID [--job-id UUID] | --private-link-file FILE | --owned-private-server-file FILE) [--credential-file FILE] [--transport-seconds 1..30 | --session-seconds 1..3600 [--physics | --no-physics] [--lightweight] [--afk] [--script FILE [--lua-memory-mib 1536]]]".into()
 }
 
 #[cfg(test)]
@@ -502,6 +516,9 @@ mod tests {
         assert!(matches!(parse(&argv(&["join","--place-id","4","--session-seconds","60","--physics","--lightweight"])),
             Ok(Command::Join {lightweight:true,physics:true,..})));
         assert!(parse(&argv(&["join","--place-id","4","--session-seconds","60","--lightweight","--lightweight"])).is_err());
+        assert!(parse(&argv(&["join","--place-id","4","--afk"])).is_err());
+        assert!(matches!(parse(&argv(&["join","--place-id","4","--session-seconds","60","--afk"])),
+            Ok(Command::Join {afk:true,lightweight:false,..})));
     }
 
     #[test]

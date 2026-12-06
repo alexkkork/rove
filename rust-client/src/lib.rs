@@ -86,4 +86,5 @@ pub mod animation_assets;
 mod script_catalog;
 
 mod stage_timing;
+mod streaming_state;
 mod attribute_receipts;

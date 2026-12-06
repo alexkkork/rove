@@ -1031,6 +1031,8 @@ struct ReceivedWorld {
     events: u64,
     regions: u64,
     region_records: ReceivedRegions,
+    streaming: crate::streaming_state::StreamingState,
+    pending_capacity: Option<Vec<u8>>,
     property_changes: u64,
     skip_decode_errors: bool,
     /// Why skipped world packets were rejected (bounded), for the session report.
@@ -1159,6 +1161,10 @@ impl ReceivedWorld {
             events: 0,
             regions: 0,
             region_records: ReceivedRegions::default(),
+            streaming: crate::streaming_state::StreamingState::new(
+                crate::streaming_state::StreamProfile::from_env(),
+            ),
+            pending_capacity: None,
             property_changes: 0,
             skip_decode_errors: false,
             rejected_packet_reasons: BTreeMap::new(),
@@ -2495,6 +2501,13 @@ impl ReceivedWorld {
         for region in record.regions.iter().chain(&pinned_regions) {
             self.region_records.observe(region);
         }
+        self.streaming.observe(record.regions.iter().chain(&pinned_regions));
+        if let Some(packet) = self
+            .streaming
+            .capacity_update(Instant::now(), || rove_client_core::memory::current_process_rss_bytes().ok())
+        {
+            self.pending_capacity = Some(packet);
+        }
         if self.region_records.len() > 100_000 {
             return Err("streaming-region-history-limit");
         }
@@ -2705,6 +2718,7 @@ impl ReceivedWorld {
             "remote_rpc_pending":self.rpc.as_ref().map_or(0,RpcSession::pending_len),
             "unconsumed_receipts":{"remote_events":self.events,"streaming_regions":self.regions,
                 "property_acknowledgements":self.property_acks.report()["pending"],"metadata":self.metadata}});
+        report["streaming"] = self.streaming.report();
         report["character_contacts_dropped"] = json!(self.character_contacts_dropped);
         // The own root as received: which part, its owner and pose fields.
         if let (Ok(Some(player)), Some(view)) = (self.local_player(), self.core.world_view()) {
@@ -3741,6 +3755,11 @@ fn worker(
                     .send(Effect::Focus { payload })
                     .map_err(|_| "session-stopped-before-send")?;
             }
+            if let Some(payload) = world.pending_capacity.take() {
+                outgoing
+                    .send(Effect::Focus { payload })
+                    .map_err(|_| "session-stopped-before-send")?;
+            }
             if std::env::var_os("ROVE_SEND_FOCUS").is_some() {
                 if let Some(payload) = world.pending_focus.take() {
                     outgoing
@@ -4577,7 +4596,11 @@ pub fn run_with_options(
                         }
                         Effect::Focus { payload } => {
                             sender.send(4,1,&payload).await.map_err(|_| "focus-send-failed")?;
-                            record_out(&payload,crate::net_inspector::Category::Replication,None,|| "Replication focus".into());
+                            record_out(&payload,crate::net_inspector::Category::Replication,None,|| match payload.get(1) {
+                                Some(28) => "Streaming capacity".into(),
+                                Some(14) => "Region removal".into(),
+                                _ => "Replication focus".into(),
+                            });
                         }
                         Effect::StreamingReady { payload,.. } => {
                             sender.send(4,1,&payload).await.map_err(|_| "streaming-resume-send-failed")?;

@@ -38,7 +38,7 @@ const MAX_SESSION_SECONDS: u64 = 30 * 24 * 60 * 60;
 #[cfg(feature = "embedded-worker")]
 const _: () = assert!(MAX_SESSION_SECONDS == headless_luau::live_session::MAX_SESSION_SECONDS);
 
-const HELP: &str = "rove terminal — live RAM, game search, and Luau\n\n  terminal/run.sh [--credential-file FILE] [--place-id ID]\n  terminal/run.sh --offline\n\n  --seconds 1..2592000    session duration (default: 3600)\n  --lua-memory-mib 8..512 Luau allocator cap (default: 32)\n  --no-physics           disable own-character physics\n  --lightweight          omit visual/audio asset properties\n  --job-id UUID          join this public server of the place\n  --private-link URL     join a private server share link\n  --search NAME          print public Roblox search results\n  --images MODE          auto (default), blocks, off; kitty/iterm2/sixel override\n\n  Ctrl+K actions · F2 search · Alt+1/2/3 views · Ctrl+T theme · Ctrl+Q quit\n  Enter runs Luau · Alt+Enter adds a line · :run PATH loads a script\n\nWhole-client RAM uses a 128 MB soft budget, growing by 10 MB with a 10 MB buffer.\nThis includes the dashboard and is separate from the Luau script cap.\n\nSet ROVE_COOKIE_FILE or pass --credential-file. Cookies are never typed in the UI.";
+const HELP: &str = "rove terminal — live RAM, game search, and Luau\n\n  terminal/run.sh [--credential-file FILE] [--place-id ID]\n  terminal/run.sh --offline\n\n  --seconds 1..2592000    session duration (default: 3600)\n  --lua-memory-mib 8..512 Luau allocator cap (default: 32)\n  --no-physics           disable own-character physics\n  --lightweight          omit visual/audio asset properties\n  --afk                  lightweight, and ask streaming servers for their minimum radius\n  --job-id UUID          join this public server of the place\n  --private-link URL     join a private server share link\n  --search NAME          print public Roblox search results\n  --images MODE          auto (default), blocks, off; kitty/iterm2/sixel override\n\n  Ctrl+K actions · F2 search · Alt+1/2/3 views · Ctrl+T theme · Ctrl+Q quit\n  Enter runs Luau · Alt+Enter adds a line · :run PATH loads a script\n\nWhole-client RAM uses a 128 MB soft budget, growing by 10 MB with a 10 MB buffer.\nThis includes the dashboard and is separate from the Luau script cap.\n\nSet ROVE_COOKIE_FILE or pass --credential-file. Cookies are never typed in the UI.";
 
 fn main() {
     // Live sessions queue updates for objects that haven't arrived yet instead
@@ -72,6 +72,7 @@ fn run() -> Result<(), String> {
             "--offline" => target = Some(Target::Sandbox),
             "--no-physics" => options.physics = false,
             "--lightweight" => options.lightweight = true,
+            "--afk" => options.afk = true,
             "--credential-file" => {
                 options.credential_file = Some(PathBuf::from(
                     args.next().ok_or("Missing credential file path")?,

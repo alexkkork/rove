@@ -184,6 +184,7 @@ pub struct StreamingEvidence {
 const REQUEST_CHARACTER: [u8; 2] = [131, 8];
 const DELETE_PURE_OBJECT: [u8; 2] = [131, 12];
 const CFRAME_ACK: [u8; 2] = [131, 10];
+const REGION_REMOVAL: [u8; 2] = [131, 14];
 const INSTANCE_REMOVAL_GC: [u8; 2] = [131, 15];
 const STREAM_PREFETCH_REQUEST: [u8; 2] = [131, 25];
 const REPLICATION_FOCUS: [u8; 2] = [131, 26];
@@ -304,6 +305,52 @@ pub fn client_stream_capacity_update(
     packet.extend_from_slice(&max_regions.to_le_bytes());
     packet.push(0);
     packet
+}
+
+/// `ClientQuotaStreamUpdateItem` as the 0.749 client writes it (`sub_104DBF930`) when the
+/// connection negotiated the GC-region quota source (replicator byte `+16124 & 0x20`): the
+/// short form above plus `u8 (bit0 shrink-from-gc, bit1 gc-focus-valid)` and `i32 gc_focus`.
+/// The fields mean: low-memory flag (`sub_104F5AE5C`), instance-quota delta (the server adds
+/// it, `sub_104F83428`), and the client's max region radius in 64-stud regions (`0x7FFF` =
+/// no cap; the server never goes below its own `StreamingMinRadius`).
+pub fn client_stream_capacity_update_extended(
+    memory_low: bool,
+    quota_delta: i32,
+    max_regions: u16,
+    gc_flags: u8,
+    gc_focus: i32,
+) -> Vec<u8> {
+    let mut packet = client_stream_capacity_update(u8::from(memory_low), quota_delta, max_regions);
+    packet.pop();
+    packet.push(gc_flags & 3);
+    packet.extend_from_slice(&gc_focus.to_le_bytes());
+    packet.push(0);
+    packet
+}
+
+/// Encode `RegionRemovalItem` (`[131, 14, StreamRegion::Id, u32 gc_version, u32 count, u8 0, count * Guid, 0]`),
+/// the client's notice that it streamed a region out (`sub_104F6BE90`). `gc_version` is the
+/// client's own counter, raised once per removed region (`sub_104F67724`); the GUID list is
+/// uncompressed and carries no hashes (`comp_flags` 0, which every server reader accepts).
+pub fn region_removal(
+    region_cell: [i32; 3],
+    gc_version: u32,
+    instances: &[Guid],
+) -> Result<Vec<u8>, WireError> {
+    if instances.len() > 100_000 {
+        return Err(WireError::new("Too many region removal GUIDs"));
+    }
+    let mut packet = Vec::with_capacity(24 + instances.len() * 6);
+    packet.extend_from_slice(&REGION_REMOVAL);
+    encode_stream_region_id(region_cell, &mut packet);
+    packet.extend_from_slice(&gc_version.to_le_bytes());
+    packet.extend_from_slice(&(instances.len() as u32).to_le_bytes());
+    packet.push(0);
+    for instance in instances {
+        packet.extend_from_slice(&guid(Some(*instance))?);
+    }
+    packet.push(0);
+    Ok(packet)
 }
 
 /// Encode `GCJob::RegionTerrainLodRemovalItem` (`[131, 43, StreamRegion::Id, u8 lod_level, 0]`).
@@ -714,6 +761,23 @@ mod tests {
                 "flags": 3,
                 "memory_level": 512,
                 "max_regions": 64,
+            })]
+        );
+
+        assert_eq!(
+            client_stream_capacity_update_extended(true, -3, 1, 2, 9),
+            vec![131, 28, 1, 0xfd, 0xff, 0xff, 0xff, 1, 0, 2, 9, 0, 0, 0, 0]
+        );
+
+        let region_rm = region_removal([1, -2, 300], 7, &[(1, 88), (1, 89)]).unwrap();
+        assert_eq!(
+            decoder.packet(&region_rm).unwrap().metadata,
+            vec![serde_json::json!({
+                "kind": "remove_region",
+                "coordinate": [1, -2, 300],
+                "gc_token": 7,
+                "flags": 0,
+                "keys": [{"$ref": "1:88"}, {"$ref": "1:89"}],
             })]
         );
 

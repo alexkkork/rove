@@ -30,6 +30,9 @@ pub struct Options {
     pub memory_mib: u32,
     pub physics: bool,
     pub lightweight: bool,
+    /// AFK profile: lightweight, and a StreamingEnabled server is told this client has
+    /// little memory, so it streams only its minimum radius around the character.
+    pub afk: bool,
     /// A specific public server (job id) of the target place.
     pub job_id: Option<String>,
 }
@@ -41,6 +44,7 @@ impl Default for Options {
             memory_mib: 32,
             physics: true,
             lightweight: false,
+            afk: false,
             job_id: None,
         }
     }
@@ -104,6 +108,9 @@ impl Backend {
         }
         if options.lightweight {
             command.arg("--lightweight");
+        }
+        if options.afk {
+            command.arg("--afk");
         }
         if let Some(job) = &options.job_id {
             command.args(["--job-id", job]);
@@ -289,7 +296,10 @@ fn net_reply(request: &Value) -> Value {
 
 #[cfg(feature = "embedded-worker")]
 pub fn worker(target: Target, options: Options) -> Result<(), String> {
-    if options.lightweight {
+    if options.afk {
+        std::env::set_var("ROVE_AFK", "1");
+    }
+    if options.lightweight || options.afk {
         std::env::set_var("ROVE_LIGHTWEIGHT", "1");
         if std::env::var_os("ROVE_PROPERTY_CACHE_MIB").is_none() {
             std::env::set_var("ROVE_PROPERTY_CACHE_MIB", "1");
@@ -545,7 +555,7 @@ fn join(
                 }
             };
             let mut public = json!({});
-            for key in ["ok", "stage", "error", "transport_error", "stopped_by_user", "connected_seconds", "elapsed_seconds", "close_kind", "close_code", "application_close", "receive_failure", "player_spawned", "application_messages_received", "application_ping_requests_received", "application_ping_replies_sent", "peak_kernel_resident_bytes", "owned_part_physics", "physics_contact_packets_sent", "character_physics", "remote_client_replies_sent", "remote_server_calls_sent", "remote_server_results_received", "remote_server_errors_received", "remote_rpc_pending", "remote_rpc_pending_details", "remote_receive_error", "engine_error", "streaming_ready_sent", "instance_state_replication", "unknown_datagrams", "fragmented_datagrams", "unhandled_game_packets", "unreliable_packets_received", "quic_datagram_frames_received", "unreliable_channels_received", "unreliable_channel_mappings", "world_stage_timings", "attribute_receipts", "archivable_receipts", "time_sync", "remote_client_callback_successes", "remote_client_callback_errors", "last_client_callback_error"] {
+            for key in ["ok", "stage", "error", "transport_error", "stopped_by_user", "connected_seconds", "elapsed_seconds", "close_kind", "close_code", "application_close", "receive_failure", "player_spawned", "application_messages_received", "application_ping_requests_received", "application_ping_replies_sent", "peak_kernel_resident_bytes", "owned_part_physics", "physics_contact_packets_sent", "character_physics", "remote_client_replies_sent", "remote_server_calls_sent", "remote_server_results_received", "remote_server_errors_received", "remote_rpc_pending", "remote_rpc_pending_details", "remote_receive_error", "engine_error", "streaming_ready_sent", "streaming", "world_nodes", "instance_state_replication", "unknown_datagrams", "fragmented_datagrams", "unhandled_game_packets", "unreliable_packets_received", "quic_datagram_frames_received", "unreliable_channels_received", "unreliable_channel_mappings", "world_stage_timings", "attribute_receipts", "archivable_receipts", "time_sync", "remote_client_callback_successes", "remote_client_callback_errors", "last_client_callback_error"] {
                 if let Some(value) = report.get(key) { public[key] = value.clone(); }
             }
             // Why the Luau engine stopped, when it did: the session's own error
