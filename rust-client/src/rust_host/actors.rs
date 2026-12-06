@@ -1423,6 +1423,7 @@ impl ActorVm {
         )?;
         super::host_io_bindings::pump(&self.lua)?;
         super::services::tick(&self.lua, &self.world)?;
+        super::gc_pacing::after_frame(&self.lua, budget, report.execution_time);
         self.task_errors.extend(report.errors);
         if self.task_errors.len() > 64 {
             let remove = self.task_errors.len() - 64;
