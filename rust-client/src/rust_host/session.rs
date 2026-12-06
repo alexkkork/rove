@@ -155,6 +155,11 @@ impl Session {
             .and_then(|vm| super::frame_phases::fps_cap_handle(&vm.lua))
     }
 
+    /// When the root VM's earliest sleeping task is due (see `scheduler::next_wake_at`).
+    pub fn next_timer_wake(&self) -> Option<Instant> {
+        self.vm.as_ref().and_then(|vm| scheduler::next_wake_at(&vm.scheduler))
+    }
+
     pub(crate) fn with_host_world<R>(
         &mut self,
         f: impl FnOnce(&Lua, &world::WorldRef) -> Result<R, String>,
@@ -263,6 +268,8 @@ struct Vm {
     actor_io: super::actor_io::ActorIoRouter,
     last_prune: Instant,
     nodes_pruned: u64,
+    /// When the reply last carried the diagnostic-only fields (see `pump`).
+    last_diagnostics: Option<Instant>,
 }
 
 impl Drop for Vm {
@@ -365,6 +372,7 @@ impl Vm {
             memory_limit: memory as usize * 1024 * 1024,
             actor_io: super::actor_io::ActorIoRouter::default(),
             last_prune: Instant::now(),
+            last_diagnostics: None,
             nodes_pruned: 0,
         })
     }
@@ -946,6 +954,13 @@ impl Vm {
             "running_tasks":queues.running,"done_tasks":queues.done,"cancelled_tasks":queues.cancelled,
             "ready_queue_entries":queues.ready_queue_entries,"sleeping_queue_entries":queues.sleeping_queue_entries,
             "callback_task_limit":queues.active_task_limit,"callback_ready_queue_limit":queues.queue_limit});
+        // Diagnostic-only fields (read from the session's end report, never by
+        // scripts or the server): sorting every script and sampled line each frame
+        // cost real time, so they are refreshed at most once a second, and the
+        // owner keeps the last copy.
+        let diagnostics_due = self.last_diagnostics.is_none_or(|at| at.elapsed() >= DIAGNOSTICS_INTERVAL);
+        if diagnostics_due {
+        self.last_diagnostics = Some(Instant::now());
         // The scripts that have used the most of this client's time so far.
         response["script_cpu_ms"] = {
             let world = self.world.borrow();
@@ -971,6 +986,7 @@ impl Vm {
         response["host_stage_timings"] = json!(self.stage_timings);
         response["frame_stage_timings"] = super::frame_phases::timings(&self.lua);
         response["actor_stage_timings"] = super::actors::diagnostics(&self.lua).map_err(|e|e.to_string())?;
+        }
         response["root_ready_owners"] = json!({"available":queues.ready_owner_attribution_available,
             "owners":[],"total_ready_tasks":queues.ready,"unmapped_queue_entries":queues.ready_queue_entries});
         for key in [
@@ -1020,6 +1036,9 @@ impl Vm {
         Ok(response)
     }
 }
+
+/// How often a reply carries the diagnostic-only fields.
+const DIAGNOSTICS_INTERVAL: Duration = Duration::from_secs(1);
 
 #[allow(dead_code)]
 fn empty_snapshot(job_id: &str) -> Json {

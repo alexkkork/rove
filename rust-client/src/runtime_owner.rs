@@ -276,6 +276,25 @@ impl Runtime {
         // Roblox's default frame rate is 60.
         cpu_saver_interval().unwrap_or(Duration::from_micros(16_667))
     }
+    /// When the root VM's earliest sleeping task (task.wait, task.delay) is due.
+    pub(crate) fn next_timer_wake(&self) -> Option<Instant> {
+        #[cfg(feature = "rust-host")]
+        {
+            self.vm.as_ref().and_then(Session::next_timer_wake)
+        }
+        #[cfg(not(feature = "rust-host"))]
+        {
+            None
+        }
+    }
+    /// Whether a submitted (authored or console) script is still running.
+    pub(crate) fn has_active_jobs(&self) -> bool {
+        !self.active.is_empty()
+    }
+    /// How many submitted scripts are still running (`summary()["active_jobs"]`).
+    pub fn active_job_count(&self) -> usize {
+        self.active.len()
+    }
     pub(crate) fn poll_with_budget(&mut self, timeout_ms: u32) -> Result<Value, String> {
         if !(1..=2000).contains(&timeout_ms) {
             return Err("VM polling budget must be 1..2000 ms".into());

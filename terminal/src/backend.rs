@@ -30,6 +30,9 @@ pub struct Options {
     pub memory_mib: u32,
     pub physics: bool,
     pub lightweight: bool,
+    /// AFK (low-power) mode: fewer script frames while nothing happens
+    /// (`afk_frame_interval` in the client). None: off; Some(fps).
+    pub afk_fps: Option<u32>,
     /// A specific public server (job id) of the target place.
     pub job_id: Option<String>,
 }
@@ -41,6 +44,7 @@ impl Default for Options {
             memory_mib: 32,
             physics: true,
             lightweight: false,
+            afk_fps: None,
             job_id: None,
         }
     }
@@ -104,6 +108,9 @@ impl Backend {
         }
         if options.lightweight {
             command.arg("--lightweight");
+        }
+        if let Some(fps) = options.afk_fps {
+            command.args(["--afk-fps", &fps.to_string()]);
         }
         if let Some(job) = &options.job_id {
             command.args(["--job-id", job]);
@@ -289,6 +296,10 @@ fn net_reply(request: &Value) -> Value {
 
 #[cfg(feature = "embedded-worker")]
 pub fn worker(target: Target, options: Options) -> Result<(), String> {
+    if let Some(fps) = options.afk_fps {
+        // Read once by the client (`afk_frame_interval`), before any session starts.
+        std::env::set_var("ROVE_AFK", fps.to_string());
+    }
     if options.lightweight {
         std::env::set_var("ROVE_LIGHTWEIGHT", "1");
         if std::env::var_os("ROVE_PROPERTY_CACHE_MIB").is_none() {
@@ -559,6 +570,9 @@ fn join(
             for key in ["frame_stage_timings", "actor_stage_timings"] { public[key] = report["engine_runtime"]["runtime"]["diagnostics"][key].clone(); }
             public["host_stage_timings"] = report["engine_runtime"]["runtime"]["diagnostics"]["host_stage_timings"].clone();
             public["vm_stage_timings"] = report["engine_runtime"]["vm_stage_timings"].clone();
+            // AFK mode's frame counts and wake-ups; the animation rig cache.
+            public["afk"] = report["engine_runtime"]["afk"].clone();
+            public["animation_rig_cache"] = report["engine_runtime"]["animation_rig_cache"].clone();
             public["script_runtime"] = report["engine_runtime"]["runtime"]["diagnostics"]["script_runtime"].clone();
             public["engine_runtime_error"] = report["engine_runtime"]["error"].clone();
             if !teleports.is_empty() {

@@ -103,9 +103,15 @@ fn configure_allocator() {
     // Option numbers from the pinned mimalloc v2 header (`mi_option_e`).
     const ARENA_EAGER_COMMIT: i32 = 4;
     const PURGE_DELAY: i32 = 15;
+    // `ROVE_ALLOC_PURGE_DELAY_MS` overrides the purge delay (measurements).
+    let purge_delay = std::env::var("ROVE_ALLOC_PURGE_DELAY_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<std::ffi::c_long>().ok())
+        .filter(|ms| (0..=60_000).contains(ms))
+        .unwrap_or(0);
     // SAFETY: plain integer options on the pinned allocator; safe at any time.
     unsafe {
-        mi_option_set(PURGE_DELAY, 0);
+        mi_option_set(PURGE_DELAY, purge_delay);
         mi_option_set(ARENA_EAGER_COMMIT, 0);
     }
 }

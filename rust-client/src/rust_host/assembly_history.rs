@@ -255,6 +255,15 @@ struct View {
     membership: BTreeMap<Arc<str>, usize>,
 }
 pub(crate) struct Snapshot(Option<View>);
+impl Snapshot {
+    /// Too large to track: `record` then marks overflow.
+    pub(crate) fn overflow() -> Self {
+        Snapshot(None)
+    }
+    pub(crate) fn overflowed(&self) -> bool {
+        self.0.is_none()
+    }
+}
 fn digest(ids: &[Arc<str>]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     for id in ids {
