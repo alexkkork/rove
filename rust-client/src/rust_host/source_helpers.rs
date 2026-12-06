@@ -4399,8 +4399,11 @@ pub(super) fn executor_chunk_name(lua: &Lua) -> String {
     }
 }
 
+/// Registry key of executed code's `script` (see executor_script).
+pub(super) const EXECUTOR_SCRIPT_KEY: &str = "Rove.ExecutorScript";
+
 fn executor_script(lua: &Lua) -> mlua::Result<Value> {
-    const KEY: &str = "Rove.ExecutorScript";
+    const KEY: &str = EXECUTOR_SCRIPT_KEY;
     if let Some(script) = lua.named_registry_value::<Option<Value>>(KEY)? {
         if !script.is_nil() {
             return Ok(script);
