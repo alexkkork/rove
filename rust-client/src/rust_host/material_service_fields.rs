@@ -88,6 +88,11 @@ pub(crate) const OVERRIDE_FIELDS: &[&str] = &[
     "WoodPlanksName",
 ];
 
+/// Roblox's default for an override field: the material's own name ("PlasticName" is "Plastic").
+pub(crate) fn override_default(field: &str) -> &str {
+    field.strip_suffix("Name").unwrap_or(field)
+}
+
 pub(crate) fn override_material(field: &str) -> Option<i64> {
     Some(match field {
         "AsphaltName" => 1376,

@@ -2779,8 +2779,16 @@ mod lifecycle_legacy_tests;
 /// parent. Brookhaven's framework and its ripple package require siblings this way.
 fn resolve_require_path(lua: &Lua, ctx: &WorldRef, path: &str, from: &Value) -> Result<Value> {
     let fail = |why: String| err(format!("error requiring \"{path}\": {why}"));
+    // `from` is read from the globals (the glue's getfenv(2), read there so the
+    // caller's environment keeps its fast builtins), where executed code's
+    // nil-parented LocalScript lives: it is never a game module's requiring script.
+    let executor_script = lua
+        .named_registry_value::<Value>(super::source_helpers::EXECUTOR_SCRIPT_KEY)
+        .ok()
+        .and_then(|script| world::instance_id(&script));
     let script = world::instance_id(from)
         .filter(|_| world::instance_belongs_to(from, ctx))
+        .filter(|id| executor_script.as_deref() != Some(id.as_str()))
         .or_else(|| {
             super::script_threads::script_for_thread(lua, &lua.current_thread())
                 .as_ref()

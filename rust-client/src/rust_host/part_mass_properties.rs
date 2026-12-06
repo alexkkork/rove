@@ -1,7 +1,7 @@
 //! Shared mass resolution and bounded per-receipt observations.
 use super::*;
 use std::collections::BTreeMap;
-const KEYS: [&str; 7] = [
+const KEYS: [&str; 9] = [
     "Mass",
     "Size",
     "Shape",
@@ -9,7 +9,12 @@ const KEYS: [&str; 7] = [
     "MaterialVariant",
     "CustomPhysicalProperties",
     "CurrentPhysicalProperties",
+    // A TriangleMeshPart's replicated mass geometry (see `mesh_geometry`).
+    "InitialSize",
+    "UnscaledVolume",
 ];
+/// Every input but the received Mass itself.
+const SHAPE_INPUTS: u16 = (1 << KEYS.len()) - 2;
 pub(crate) fn is_input(key: &str) -> bool {
     KEYS.contains(&key)
 }
@@ -18,9 +23,9 @@ pub(crate) struct Observation {
     class: String,
     world: Option<Weak<RefCell<world::World>>>,
     received: bool,
-    local: u8,
-    values: [Option<Json>; 7],
-    revisions: [u64; 7],
+    local: u16,
+    values: [Option<Json>; KEYS.len()],
+    revisions: [u64; KEYS.len()],
 }
 impl Observation {
     pub(crate) fn capture(ctx: &WorldRef, id: &str) -> mlua::Result<Self> {
@@ -117,7 +122,7 @@ impl Observation {
     }
     pub(crate) fn read(&self) -> mlua::Result<f64> {
         let current_report = self.received
-            && self.local & 0b1111110 == 0
+            && self.local & SHAPE_INPUTS == 0
             && self.revisions[0] >= *self.revisions[1..].iter().max().unwrap()
             && self.material_report_current(self.revisions[0]);
         if current_report {
@@ -128,7 +133,21 @@ impl Observation {
                     .ok_or_else(|| err("received Mass must be finite and nonnegative"));
             }
         }
-        let size = read_size(self.value(1)?)?;
+        let size = if self.class == "Terrain" {
+            TERRAIN_SIZE
+        } else {
+            read_size(self.value(1)?)?
+        };
+        if let Some((_, volume)) =
+            mesh_geometry(&self.class, size, self.values[7].as_ref(), self.values[8].as_ref())
+        {
+            // Roblox (checked to the bit): float32 density x scaled volume.
+            let mass = self.density()? as f32 * volume;
+            if !mass.is_finite() || mass <= 0. {
+                return Err(err("Mass exceeds finite positive range"));
+            }
+            return Ok(mass as f64);
+        }
         let mut volume = size[0] * size[1] * size[2];
         match read_shape(&self.class, self.values[2].as_ref())? {
             0 => {
@@ -192,6 +211,15 @@ impl Observation {
         Ok(None)
     }
     pub(crate) fn physical(&self) -> mlua::Result<[f64; 6]> {
+        if self.class == "Terrain" {
+            // The server sends Terrain none of these; Roblox's is Plastic (checked).
+            if let Some(custom) = self.values[5].as_ref().filter(|v| !v.is_null()) {
+                return canonical_physical(custom);
+            }
+            return crate::engine_physical_properties::PhysicalPropertiesValue::from_material(256)
+                .map(|p| p.components().map(f64::from))
+                .ok_or_else(|| err("material physical properties are unavailable"));
+        }
         if let Some(value) = self.observed_physical()? {
             return Ok(value);
         }
@@ -266,6 +294,9 @@ fn read_size(value: &Json) -> mlua::Result<[f64; 3]> {
     point(value)
 }
 pub(super) fn size(ctx: &WorldRef, id: &str) -> mlua::Result<[f64; 3]> {
+    if ctx.borrow().nodes.class_name(id) == Some("Terrain") {
+        return Ok(TERRAIN_SIZE);
+    }
     read_size(&world::get_property(ctx, id, "Size")?)
 }
 fn read_shape(class: &str, value: Option<&Json>) -> mlua::Result<i64> {
@@ -273,7 +304,10 @@ fn read_shape(class: &str, value: Option<&Json>) -> mlua::Result<i64> {
         "WedgePart" => Ok(3),
         "CornerWedgePart" => Ok(4),
         // A TrussPart's physical mass is its box (Roblox: volume x density).
-        "Seat" | "VehicleSeat" | "TrussPart" => Ok(1),
+        // Terrain's is its Size box too (checked: 2044x252x2044 x Plastic's 0.7),
+        // and so is a TriangleMeshPart's without mesh geometry (`mesh_geometry`).
+        "Seat" | "VehicleSeat" | "TrussPart" | "Terrain" => Ok(1),
+        _ if is_triangle_mesh(class) => Ok(1),
         // Part's subclasses (SpawnLocation, FlagStand, SkateboardPlatform) take its Shape.
         _ if world::class_chain(class).iter().any(|c| c == "Part") => value
             .and_then(|v| v.get("$enum"))
@@ -283,6 +317,72 @@ fn read_shape(class: &str, value: Option<&Json>) -> mlua::Result<i64> {
             .ok_or_else(|| err("mass geometry requires a known PartType")),
         _ => Err(err("mass geometry is unavailable for this part class")),
     }
+}
+/// Roblox's Terrain is always this Size (checked: empty, filled near and far away,
+/// cleared), so its Mass is always 2044 x 252 x 2044 x 0.7 = 736987904. It is always
+/// anchored: its AssemblyMass is inf.
+const TERRAIN_SIZE: [f64; 3] = [2044., 252., 2044.];
+pub(super) fn anchored(ctx: &WorldRef, id: &str) -> mlua::Result<bool> {
+    if ctx.borrow().nodes.class_name(id) == Some("Terrain") {
+        return Ok(true);
+    }
+    world::get_property(ctx, id, "Anchored")?
+        .as_bool()
+        .ok_or_else(|| err("assembly Anchored state is unavailable"))
+}
+fn is_triangle_mesh(class: &str) -> bool {
+    world::class_chain(class).iter().any(|c| c == "TriangleMeshPart")
+}
+/// A MeshPart's or union's mass geometry. Roblox (checked with real meshes, 6 Dec
+/// 2026) replicates the mesh's volume and centre of mass at the size it was made
+/// (`UnscaledVolume`, `UnscaledCofm`, `InitialSize`), whatever the CollisionFidelity,
+/// and scales them by `Size / InitialSize` per axis, in float32:
+/// `scale_i = Size_i / InitialSize_i`, `volume = UnscaledVolume * (scale_x * scale_y * scale_z)`,
+/// `CenterOfMass = UnscaledCofm * scale`. A part with box physics (R15 body parts with
+/// `CSGPHS` "BLOCK" data, `Instance.new("MeshPart")`) has a NaN UnscaledVolume and
+/// weighs its Size box with its centre at the origin, like a block; so does one whose
+/// data never arrived. Returns the per-axis scale and the scaled volume.
+fn mesh_geometry(
+    class: &str,
+    size: [f64; 3],
+    initial: Option<&Json>,
+    unscaled: Option<&Json>,
+) -> Option<([f32; 3], f32)> {
+    if !is_triangle_mesh(class) {
+        return None;
+    }
+    let unscaled = unscaled?.as_f64().filter(|v| v.is_finite() && *v > 0.)? as f32;
+    let initial = vector3(initial?)?;
+    if initial.iter().any(|v| !v.is_finite() || *v <= 0.) {
+        return None;
+    }
+    let scale: [f32; 3] = std::array::from_fn(|i| size[i] as f32 / initial[i] as f32);
+    let volume = unscaled * (scale[0] * scale[1] * scale[2]);
+    (volume.is_finite() && volume > 0.).then_some((scale, volume))
+}
+/// A Vector3 value as is (no clamping; NaN components stay NaN as None).
+fn vector3(value: &Json) -> Option<[f64; 3]> {
+    let a = value.get("$vector3")?.as_array().filter(|a| a.len() == 3)?;
+    let mut out = [0.; 3];
+    for (o, v) in out.iter_mut().zip(a) {
+        *o = v.as_f64()?;
+    }
+    Some(out)
+}
+/// A TriangleMeshPart's centre of mass from its mesh geometry, if it has some.
+pub(super) fn mesh_center(ctx: &WorldRef, id: &str) -> Option<[f64; 3]> {
+    let class = ctx.borrow().nodes.class_name(id)?.to_owned();
+    if !is_triangle_mesh(&class) {
+        return None;
+    }
+    let get = |key| world::get_property(ctx, id, key).ok();
+    let size = read_size(&get("Size")?).ok()?;
+    let (scale, _) = mesh_geometry(&class, size, get("InitialSize").as_ref(), get("UnscaledVolume").as_ref())?;
+    let cofm = get("UnscaledCofm").and_then(|v| vector3(&v)).unwrap_or([0.; 3]);
+    Some(std::array::from_fn(|i| {
+        let c = cofm[i] as f32 * scale[i];
+        if c.is_finite() { c as f64 } else { 0. }
+    }))
 }
 pub(super) fn shape(ctx: &WorldRef, id: &str) -> mlua::Result<i64> {
     let class = ctx

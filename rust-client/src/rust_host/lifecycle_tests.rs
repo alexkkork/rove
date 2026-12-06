@@ -1000,6 +1000,11 @@ fn require_by_string_resolves_from_the_requiring_script() {
     let (lua, world) = session(&snapshot);
     lua.globals().set("module_a", world::instance(&lua, &world, "a").unwrap()).unwrap();
     lua.globals().set("module_bad", world::instance(&lua, &world, "bad").unwrap()).unwrap();
+    // Executed code has a global `script` (a nil-parented LocalScript); a
+    // module's require must still read its own script, not that global.
+    let executor_script = world::instance(&lua, &world, "top").unwrap();
+    lua.set_named_registry_value(crate::rust_host::source_helpers::EXECUTOR_SCRIPT_KEY, executor_script.clone()).unwrap();
+    lua.globals().set("script", executor_script).unwrap();
     let task: Function = lua
         .load("return function() local a = require(module_a); shared.result = a.c .. ',' .. a.b.name .. ',' .. a.t .. ',' .. tostring(a.same); shared.bad = require(module_bad) end")
         .eval()

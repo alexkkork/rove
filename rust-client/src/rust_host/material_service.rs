@@ -36,15 +36,19 @@ fn name(value: &Value) -> mlua::Result<String> {
     }
     Ok(s.to_str()?.to_string())
 }
+/// The base override name for `material`. Roblox (checked): each of the 40
+/// overridable materials defaults to its own name (`GetBaseMaterialOverride(Plastic)`
+/// is "Plastic"), and a name no variant has leaves the built-in material. The server
+/// does not send these fields (Crossroads' MaterialService arrives with none), so a
+/// field Rove has no value for is that default, received service or not.
 pub(crate) fn override_name(ctx: &WorldRef, id: &str, material: i64) -> mlua::Result<String> {
     receiver(ctx, id)?;
     let key = fields::override_field(material)
         .ok_or_else(|| error("base material overrides are unavailable for this material"))?;
     match world::get_property(ctx, id, key) {
         Ok(Json::String(name)) => Ok(name),
+        Ok(Json::Null) | Err(_) => Ok(fields::override_default(key).to_owned()),
         Ok(_) => Err(error("received material override name must be a string")),
-        Err(_) if ctx.borrow().nodes.get(id).is_some_and(|n| !n.server_owned) => Ok(String::new()),
-        Err(e) => Err(e),
     }
 }
 fn descendant(ctx: &WorldRef, id: &str, service: &str) -> mlua::Result<bool> {
@@ -281,26 +285,19 @@ fn catalog_physical(
     if fields::override_field(material).is_none() {
         return Ok(None);
     }
-    let base = if received {
-        // A locally synthesized service does not establish the server's empty
-        // override. An explicit method write or received field does.
-        let key = fields::override_field(material).unwrap();
-        world::get_property(ctx, &service, key)?
-            .as_str()
-            .ok_or_else(|| error("received material override name must be a string"))?
-            .to_owned()
-    } else {
-        override_name(ctx, &service, material)?
-    };
+    let base = override_name(ctx, &service, material)?;
     if base.is_empty() {
         return Ok(None);
     }
+    // The default name (the material's own) is no override: a missing variant
+    // of that name is the built-in material, not one still to arrive.
+    let default = fields::override_default(fields::override_field(material).unwrap());
     if let Some(id) = find_variant(ctx, &service, material, &base)? {
         let value = world::get_property(ctx, &id, "CustomPhysicalProperties")?;
         if !value.is_null() {
             return Ok(Some(value));
         }
-    } else if received && !complete {
+    } else if received && !complete && base != default {
         return Err(error("base material variant has not been received"));
     }
     Ok(None)
