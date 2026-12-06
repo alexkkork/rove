@@ -535,12 +535,18 @@ fn tween_get_value(
 ) -> mlua::Result<MultiValue> {
     tween_service_receiver(ctx, id, "GetValue")?;
     let a = args.into_vec();
-    if a.len() != 3 {
+    if a.len() < 3 {
         return Err(err(
             "TweenService:GetValue expects alpha, EasingStyle and EasingDirection",
         ));
     }
-    let alpha = number_value(a.first().ok_or_else(|| err("alpha is missing"))?)?;
+    // Roblox (checked): alpha is clamped, so math.huge gives 1, and NaN
+    // passes through.
+    let alpha = match a[0] {
+        Value::Number(n) => n,
+        Value::Integer(n) => n as f64,
+        _ => return Err(err("number expected")),
+    };
     // Roblox (checked): the two newer styles have their own message.
     if let Value::UserData(item) = &a[1] {
         if super::enums::enum_item_matches(item, "EasingStyle")?

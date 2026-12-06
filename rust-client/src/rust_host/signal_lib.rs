@@ -93,7 +93,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     if !has_task {
         return Ok(());
     }
-    let chunk: Function = lua.load(SIGNAL_LUAU).set_name("=Signal").into_function()?;
+    let chunk: Function = lua.load(SIGNAL_LUAU).set_name("=[C]").into_function()?;
     // Marks every prototype in the chunk, so its functions are executor closures.
     super::closures::mark_executor_closure(lua, &chunk)?;
     let library: Table = chunk.call(())?;

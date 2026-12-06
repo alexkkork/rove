@@ -355,7 +355,9 @@ int isfunctionhooked(lua_State* L) {
 
 int newcclosure(lua_State* L) {
     luaL_checktype(L, 1, LUA_TFUNCTION);
-    const char* debug_name = luaL_optstring(L, 2, "newcclosure");
+    // Like a C closure an executor makes around a Lua function: no debug
+    // name unless one is given (debug.info(f, "n") is "", as for [C]).
+    const char* debug_name = luaL_optstring(L, 2, nullptr);
     if (lua_iscfunction(L, 1)) {
         lua_pushvalue(L, 1);
         return 1;
@@ -888,6 +890,10 @@ extern "C" void rove_vm_install_default_namecall(lua_State* L, int index) {
         lua_pushvalue(L, metatable);
         lua_setmetatable(L, index);
     }
+    // Roblox's Instance metatable is read-only (isreadonly is true on a
+    // real executor); setreadonly(mt, false) still opens it for hooks, and
+    // hookmetamethod restores the flag after writing.
+    lua_setreadonly(L, metatable, 1);
     // Remember it for LOP_NAMECALL's absent cache, and keep it alive in the
     // registry so the pointer stays valid for this VM's life.
     lua_pushvalue(L, metatable);

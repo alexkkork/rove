@@ -781,7 +781,7 @@ fn spherecast_supports_zero_and_positive_radii_oblique_contacts_and_terrain() ->
             assert(not pcall(function() workspace:Spherecast(Vector3.zero, 256.1, Vector3.xAxis) end))
             assert(not pcall(function() workspace:Spherecast(Vector3.zero, 0/0, Vector3.xAxis) end))
             assert(not pcall(function() workspace:Spherecast(Vector3.zero, math.huge, Vector3.xAxis) end))
-            assert(not pcall(function() workspace:Spherecast(Vector3.zero, "1", Vector3.xAxis) end))
+            assert(pcall(function() workspace:Spherecast(Vector3.zero, "1", Vector3.xAxis) end)) -- "1" casts to 1 (checked)
             assert(not pcall(function() workspace:Spherecast(Vector3.zero, 1, Vector3.xAxis, OverlapParams.new()) end))
             return true
         "#,

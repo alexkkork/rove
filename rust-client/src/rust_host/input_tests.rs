@@ -292,7 +292,7 @@ fn virtual_input_playback_cancel_releases_only_its_held_key() -> mlua::Result<()
     let uis = world::instance(&lua, &ctx, "uis")?;
     lua.globals().set("vim", vim)?;
     lua.globals().set("uis", uis)?;
-    lua.load("vim:SendKeyEvent(true, Enum.KeyCode.A, false)")
+    lua.load("vim:SendKeyEvent(true, Enum.KeyCode.A, false, game)")
         .exec()?;
     let tape = json!({
         "format":"rove.virtual-input", "version":1, "duration":2.0,

@@ -158,7 +158,7 @@ fn hierarchy_queries_leave_non_matching_projected_stubs_unmaterialized() {
         assert(mid:FindFirstChild("Leaf", true).Name == "Leaf")
         assert(mid:FindFirstChildOfClass("Decal").Name == "Poster")
         assert(mid:FindFirstChildOfClass("WedgePart").Name == "Beta")
-        assert(workspace:FindFirstChildOfClass("Decal", true).Name == "Poster")
+        assert(workspace:FindFirstChildWhichIsA("Decal", true).Name == "Poster")
         assert(mid:FindFirstChildWhichIsA("BasePart").Name == "Alpha")
         assert(mid:FindFirstChildWhichIsA("Decal").Name == "Poster")
 
@@ -189,7 +189,7 @@ fn hierarchy_queries_leave_non_matching_projected_stubs_unmaterialized() {
     // Reading a concrete property on the matched Decal uses a temporary Node,
     // so even the Decal stays a lazy entry.
     let tex: String = lua
-        .load(r#"return workspace:FindFirstChildOfClass("Decal", true).Texture"#)
+        .load(r#"return workspace:FindFirstChildWhichIsA("Decal", true).Texture"#)
         .eval()
         .unwrap();
     assert_eq!(tex, "rbxassetid://42");

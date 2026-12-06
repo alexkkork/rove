@@ -793,10 +793,11 @@ pub(crate) fn reflected_string_arg(lua: &Lua, value: &Value, position: usize) ->
         Value::UserData(item) if super::enums::enum_item_type(item).is_some() => {
             super::enums::enum_item_name(item)?
         }
-        other if matches!(
-            world::luau_typeof(lua, other).as_str(),
-            "Enum" | "Enums" | "userdata" | "RBXScriptSignal"
-        ) => "nil".to_owned(),
+        // Checked: a signal reads as "EventInstance" (its reflection type).
+        other if world::luau_typeof(lua, other) == "RBXScriptSignal" => "EventInstance".to_owned(),
+        other if matches!(world::luau_typeof(lua, other).as_str(), "Enum" | "Enums" | "userdata") => {
+            "nil".to_owned()
+        }
         other => {
             let stringify: mlua::Function = lua.globals().get("tostring")?;
             stringify.call::<mlua::LuaString>(other.clone())?.to_string_lossy().to_string()
@@ -984,6 +985,28 @@ fn collection_method(
         return Err(expected("CollectionService", method));
     }
     let mut out = MultiValue::new();
+    // Roblox (checked on a live server): CollectionService:HasTag answers
+    // false for anything but an Instance and a tag; only no arguments, or nil
+    // for both, are errors.
+    if method == "HasTag" {
+        let target = values.first();
+        let tag = values.get(1).unwrap_or(&Value::Nil);
+        match target {
+            None => return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into())),
+            Some(Value::Nil) if matches!(tag, Value::Nil) => {
+                return Err(mlua::Error::RuntimeError("Argument 2 missing or nil".into()))
+            }
+            Some(target_value)
+                if matches!(tag, Value::Nil)
+                    || world::instance_id(target_value).is_none()
+                    || !world::instance_belongs_to(target_value, ctx) =>
+            {
+                out.push_back(Value::Boolean(false));
+                return Ok(out);
+            }
+            _ => {}
+        }
+    }
     match method {
         "AddTag" | "RemoveTag" | "HasTag" | "GetTags" => {
             let Some(target_value) = values.first() else {
@@ -1172,12 +1195,9 @@ fn instance_tag_method(
     let values = collect_args(args);
     let mut out = MultiValue::new();
     match method {
+        // Roblox (checked): extra arguments are ignored, a missing or nil
+        // tag is "Argument 1 missing or nil".
         "GetTags" => {
-            if !values.is_empty() {
-                return Err(mlua::Error::RuntimeError(
-                    "GetTags takes no arguments".into(),
-                ));
-            }
             let tags = read_tags(ctx, id)?;
             let table = lua.create_table_with_capacity(tags.len(), 0)?;
             for (i, tag) in tags.iter().enumerate() {
@@ -1186,12 +1206,7 @@ fn instance_tag_method(
             out.push_back(Value::Table(table));
         }
         "AddTag" | "RemoveTag" | "HasTag" => {
-            if values.len() != 1 {
-                return Err(mlua::Error::RuntimeError(format!(
-                    "{method} expects one tag"
-                )));
-            }
-            let tag = tag_arg(lua, &values[0], 1, 1)?;
+            let tag = tag_arg(lua, values.first().unwrap_or(&Value::Nil), 1, 1)?;
             match method {
                 "AddTag" => change_tag(lua, ctx, id, &tag, true)?,
                 "RemoveTag" => change_tag(lua, ctx, id, &tag, false)?,
@@ -2875,11 +2890,7 @@ fn run_info(
             out.push_back(Value::String(lua.create_string("production")?));
         }
         "Get3dRenderingEnabled" => {
-            if !values.is_empty() {
-                return Err(mlua::Error::RuntimeError(
-                    "Get3dRenderingEnabled takes no arguments".into(),
-                ));
-            }
+            // Extra arguments are ignored, as by every Roblox method.
             let enabled = with_run_service_state(lua, ctx, |state| state.rendering_3d_enabled);
             out.push_back(Value::Boolean(enabled));
         }

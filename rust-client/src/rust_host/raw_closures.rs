@@ -84,7 +84,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 return Ok(function);
             }
             let name = match extra.first() {
-                None | Some(Value::Nil) => "newcclosure".to_owned(),
+                None | Some(Value::Nil) => String::new(),
                 Some(Value::String(value)) => value.to_str()?.to_owned(),
                 Some(_) => return Err(err("newcclosure name must be a string")),
             };

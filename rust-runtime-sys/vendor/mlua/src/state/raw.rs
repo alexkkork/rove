@@ -1366,8 +1366,13 @@ impl RawLua {
             }
         }
 
-        ffi::lua_pushcfunction(state, registry.destructor);
-        rawset_field(state, metatable_index, "__gc")?;
+        // Rove: Luau never calls __gc (userdata are freed by their dtor), and
+        // a Roblox metatable has no such key for getrawmetatable to show.
+        #[cfg(not(feature = "luau"))]
+        {
+            ffi::lua_pushcfunction(state, registry.destructor);
+            rawset_field(state, metatable_index, "__gc")?;
+        }
 
         init_userdata_metatable(
             state,

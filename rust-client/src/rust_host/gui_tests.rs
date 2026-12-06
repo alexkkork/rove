@@ -379,7 +379,7 @@ fn get_gui_objects_at_position_sorts_display_order_zindex_behavior_and_creation_
         assert(not pcall(function() pg:GetGuiObjectsAtPosition(0/0, 10) end))
         assert(not pcall(function() pg:GetGuiObjectsAtPosition(10, math.huge) end))
         assert(not pcall(function() pg:GetGuiObjectsAtPosition(-math.huge, 10) end))
-        assert(not pcall(function() pg:GetGuiObjectsAtPosition("10", 10) end))
+        assert(pcall(function() pg:GetGuiObjectsAtPosition("10", 10) end)) -- "10" casts to 10 (checked)
         assert(not pcall(function() pg:GetGuiObjectsAtPosition(10) end))
         "#,
     )
@@ -1280,8 +1280,11 @@ fn haptic_service_takes_motor_calls_without_a_device() {
     world::install(&lua, &ctx).unwrap();
     let out: (bool, bool, f64) = lua.load(r#"
         local H = game:GetService("HapticService")
-        H:SetMotor(nil, nil, 0.5)
-        return H:IsMotorSupported(nil, nil), H:IsVibrationSupported(nil), H:GetMotor(nil, nil)
+        local pad, large = "Gamepad1", "Large" -- enum names cast to their items
+        H:SetMotor(pad, large, 0.5)
+        -- Roblox (checked for enums): a missing enum argument is an error.
+        assert(not pcall(H.SetMotor, H, nil, nil, 0.5))
+        return H:IsMotorSupported(pad, large), H:IsVibrationSupported(pad), H:GetMotor(pad, large)
     "#).eval().unwrap();
     assert_eq!(out, (false, false, 0.0));
 }

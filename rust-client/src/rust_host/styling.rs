@@ -308,7 +308,7 @@ fn set_parent_fn(lua: &Lua) -> mlua::Result<mlua::Function> {
     }
     let f: mlua::Function = lua
         .load("local child, parent = ...; child.Parent = parent")
-        .set_name("=StyleSheet")
+        .set_name("=[C]")
         .into_function()?;
     lua.set_named_registry_value(KEY, &f)?;
     Ok(f)
@@ -521,7 +521,7 @@ fn sheet_set_derives(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> m
     }
     let setup: mlua::Function = lua
         .load("local derive, name, sheet, parent = ...; derive.Name = name; derive.StyleSheet = sheet; derive.Parent = parent")
-        .set_name("=StyleSheet")
+        .set_name("=[C]")
         .into_function()?;
     let me = world::instance(lua, ctx, id)?;
     for (value, sheet) in sheets {
@@ -1132,7 +1132,7 @@ fn instance_get_styled(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) ->
     if let Some(value) = styled {
         return Ok(MultiValue::from_vec(vec![world::value_from_json(lua, ctx, &value)?]));
     }
-    let read: mlua::Function = lua.load("local i, k = ...; return i[k]").set_name("=GetStyled").into_function()?;
+    let read: mlua::Function = lua.load("local i, k = ...; return i[k]").set_name("=[C]").into_function()?;
     let value: Value = read.call((world::instance(lua, ctx, id)?, name))?;
     Ok(MultiValue::from_vec(vec![value]))
 }

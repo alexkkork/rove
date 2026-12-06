@@ -576,13 +576,13 @@ fn http_service_generate_guid_formats_rfc4122_v4_entropy_and_rejects_bad_args() 
     lua.load(
         r#"
         local http = game:GetService("HttpService")
-        assert(not pcall(function() http:GenerateGUID(0) end))
-        assert(not pcall(function() http:GenerateGUID(1) end))
-        assert(not pcall(function() http:GenerateGUID("false") end))
-        assert(not pcall(function() http:GenerateGUID("true") end))
+        assert(pcall(function() http:GenerateGUID(0) end)) -- 0 casts to false (checked)
+        assert(pcall(function() http:GenerateGUID(1) end)) -- casts like Roblox (checked)
+        assert(pcall(function() http:GenerateGUID("false") end))
+        assert(pcall(function() http:GenerateGUID("true") end))
         assert(not pcall(function() http:GenerateGUID({}) end))
         assert(not pcall(function() http:GenerateGUID(game) end))
-        assert(not pcall(function() http:GenerateGUID(true, false) end))
+        assert(pcall(function() http:GenerateGUID(true, false) end))
         assert(not pcall(function() http.GenerateGUID(game, false) end))
     "#,
     )
@@ -632,8 +632,8 @@ fn http_service_url_encode_follows_rfc3986_and_enforces_1mib_bound() {
         assert(not pcall(function() return http:UrlEncode() end))
         -- Roblox (checked) accepts a number as its text.
         assert(http:UrlEncode(123) == "123")
-        assert(not pcall(function() return http:UrlEncode(true) end))
-        assert(not pcall(function() return http:UrlEncode("a", "b") end))
+        assert(select(2, pcall(function() return http:UrlEncode(true) end)) == "true") -- checked
+        assert(pcall(function() return http:UrlEncode("a", "b") end))
     "#,
     )
     .exec()
@@ -662,7 +662,7 @@ fn run_service_exposes_run_mode_and_session_local_rendering_and_focus_state() {
         assert(run.FrameNumber == 1)
         assert(not pcall(function() run.FrameNumber = 5 end))
         assert(not pcall(function() run.RunState = Enum.RunState.Stopped end))
-        assert(not pcall(function() run:IsRunMode(true) end))
+        assert(pcall(function() run:IsRunMode(true) end))
 
         assert(run:Get3dRenderingEnabled() == true)
         run:Set3dRenderingEnabled(false)
@@ -672,10 +672,10 @@ fn run_service_exposes_run_mode_and_session_local_rendering_and_focus_state() {
 
         assert(not pcall(function() run:Set3dRenderingEnabled() end))
         assert(not pcall(function() run:Set3dRenderingEnabled(nil) end))
-        assert(not pcall(function() run:Set3dRenderingEnabled(1) end))
-        assert(not pcall(function() run:Set3dRenderingEnabled("false") end))
-        assert(not pcall(function() run:Set3dRenderingEnabled(true, false) end))
-        assert(not pcall(function() run:Get3dRenderingEnabled(true) end))
+        assert(pcall(function() run:Set3dRenderingEnabled(0) end) and run:Get3dRenderingEnabled() == false)
+        assert(pcall(function() run:Set3dRenderingEnabled("TRUE") end) and run:Get3dRenderingEnabled() == true)
+        assert(not pcall(function() run:Set3dRenderingEnabled({}) end))
+        assert(pcall(function() run:Get3dRenderingEnabled(true) end))
 
         focused_events = {}
         run.RobloxGuiFocusedChanged:Connect(function(focused)
@@ -691,7 +691,7 @@ fn run_service_exposes_run_mode_and_session_local_rendering_and_focus_state() {
         assert(run:getThrottleFramerateEnabled() == false)
         run:setThrottleFramerateEnabled(true)
         assert(run:getThrottleFramerateEnabled() == true)
-        assert(not pcall(function() run:setThrottleFramerateEnabled(0) end))
+        assert(not pcall(function() run:setThrottleFramerateEnabled("x") end))
     "#,
     )
     .exec()
@@ -747,7 +747,7 @@ fn debris_supports_local_creation_nil_noop_positive_lifetimes_and_bounds() {
         assert(not pcall(function() debris:AddItem(nil, "bad") end))
         assert(not pcall(function() debris:AddItem(nil, 0/0) end))
         assert(not pcall(function() debris:AddItem(nil, math.huge) end))
-        assert(not pcall(function() debris:AddItem(nil, 1, 2) end))
+        assert(pcall(function() debris:AddItem(nil, 1, 2) end)) -- checked: a no-op
 
         default_item = Instance.new("Part", game)
         negative_item = Instance.new("Part", game)
@@ -853,11 +853,11 @@ fn starter_gui_tracks_core_gui_enabled_all_and_setcore_getcore_contracts() {
         assert(sg:GetCoreGuiEnabled(Enum.CoreGuiType.All) == true)
 
         -- Invalid CoreGuiType / enabled arguments rejected
-        assert(not pcall(function() sg:SetCoreGuiEnabled("Chat", false) end))
+        assert(pcall(function() sg:SetCoreGuiEnabled("Chat", true) end)) -- the name casts (checked)
         assert(not pcall(function() sg:SetCoreGuiEnabled(Enum.Material.Plastic, false) end))
         assert(not pcall(function() sg:SetCoreGuiEnabled(Enum.CoreGuiType.Chat, nil) end))
-        assert(not pcall(function() sg:SetCoreGuiEnabled(Enum.CoreGuiType.Chat, 1) end))
-        assert(not pcall(function() sg:GetCoreGuiEnabled("Chat") end))
+        assert(not pcall(function() sg:SetCoreGuiEnabled(Enum.CoreGuiType.Chat, {}) end))
+        assert(sg:GetCoreGuiEnabled("Chat") == true) -- the name casts (checked for enums)
         assert(not pcall(function() sg:GetCoreGuiEnabled(Enum.Material.Plastic) end))
 
         -- SetCore / GetCore defaults and updates
@@ -1124,8 +1124,8 @@ fn log_service_tracks_message_out_in_bounded_ring_buffer_and_clears_output() {
             assert(hist[2].messageType == Enum.MessageType.MessageWarning)
             log:ClearOutput()
             assert(#log:GetLogHistory() == 0)
-            assert(not pcall(function() log:GetLogHistory(true) end))
-            assert(not pcall(function() log:ClearOutput(1) end))
+            assert(pcall(function() log:GetLogHistory(true) end))
+            assert(pcall(function() log:ClearOutput(1) end)) -- checked
         "#,
         )
         .exec()
@@ -1267,7 +1267,7 @@ fn policy_service_validates_player_and_returns_client_policy_table() {
         assert(not pcall(function() policy:GetPolicyInfoForPlayerAsync(game:FindFirstChild("TaggedPart")) end))
         assert(not pcall(function() policy:GetPolicyInfoForPlayerAsync(foreign_player) end))
         assert(not pcall(function() policy:GetPolicyInfoForPlayerAsync(dead_plr) end))
-        assert(not pcall(function() policy:GetPolicyInfoForPlayerAsync(player, true) end))
+        assert(pcall(function() policy:GetPolicyInfoForPlayerAsync(player, true) end))
     "#,
     )
     .exec()
@@ -1328,7 +1328,7 @@ fn user_service_resolves_present_players_deduplicates_and_enforces_bounds() {
         assert(not pcall(function() us:GetUserInfosByUserIdsAsync({"101"}) end))
         assert(not pcall(function() us:GetUserInfosByUserIdsAsync({id = 101}) end))
         assert(not pcall(function() us:GetUserInfosByUserIdsAsync({[1] = 101, [3] = 202}) end))
-        assert(not pcall(function() us:GetUserInfosByUserIdsAsync({101}, true) end))
+        assert(pcall(function() us:GetUserInfosByUserIdsAsync({101}, true) end))
     "#,
     )
     .exec()
@@ -1413,9 +1413,9 @@ fn gui_service_exposes_properties_selection_and_menu_signals() {
         gs:SetMenuIsOpen(false) -- idempotent when already closed
 
         assert(not pcall(function() gs:SetMenuIsOpen() end))
-        assert(not pcall(function() gs:SetMenuIsOpen("true") end))
-        assert(not pcall(function() gs:SetMenuIsOpen(true, 123) end))
-        assert(not pcall(function() gs:SetMenuIsOpen(true, "a", "b") end))
+        assert(not pcall(function() gs:SetMenuIsOpen("yes") end))
+        assert(not pcall(function() gs:SetMenuIsOpen({}) end))
+        assert(pcall(function() gs:SetMenuIsOpen(false, "a", "b") end))
     "#,
     )
     .exec()
@@ -1808,7 +1808,7 @@ fn selection_service_manages_live_instances_fires_signal_and_keeps_stubs_unmater
         assert(#got == 2 and got[1] == a and got[2] == c)
 
         -- Validation & 4,096 bound
-        assert(not pcall(function() sel:Get(true) end))
+        assert(pcall(function() sel:Get(true) end))
         assert(not pcall(function() sel:Set() end))
         assert(not pcall(function() sel:Set("bad") end))
         assert(not pcall(function() sel:Set({123}) end))
@@ -1984,7 +1984,7 @@ fn sound_service_exposes_client_local_properties_and_plays_local_sound_cleanly()
         assert(not pcall(function() ss:PlayLocalSound(game:FindFirstChild("TaggedPart")) end))
         assert(not pcall(function() ss:PlayLocalSound(dead_snd) end))
         assert(not pcall(function() ss:PlayLocalSound(foreign_sound) end))
-        assert(not pcall(function() ss:PlayLocalSound(snd, true) end))
+        assert(not pcall(function() ss:PlayLocalSound(5) end))
     "#,
     )
     .exec()
@@ -2236,7 +2236,7 @@ fn teleport_service_auto_provisions_records_bounded_requests_options_settings_gu
         assert(not pcall(function() ts:Teleport(0) end))
         assert(not pcall(function() ts:Teleport(-10) end))
         assert(not pcall(function() ts:Teleport(1.5) end))
-        assert(not pcall(function() ts:Teleport("1818") end))
+        assert(not pcall(function() ts:Teleport({}) end))
         assert(not pcall(function() ts:Teleport(1818, foreign_player) end))
         assert(not pcall(function() ts:TeleportToPlaceInstance(1818, "") end))
         assert(not pcall(function() ts:TeleportToPrivateServer(1818, "code", "not_table") end))
@@ -2335,7 +2335,7 @@ fn player_and_players_expose_ping_social_group_appearance_and_fallback_propertie
         -- Default ping when Stats RTT is absent -> 0.045s
         -- (single precision, as Roblox's float field)
         assert(plr:GetNetworkPing() == buffer.readf32((function() local b = buffer.create(4) buffer.writef32(b, 0, 0.045) return b end)(), 0))
-        assert(not pcall(function() plr:GetNetworkPing(1) end))
+        assert(pcall(function() plr:GetNetworkPing(1) end))
 
         -- Social & Group defaults + validation
         assert(plr:IsFriendsWith(42) == false)
@@ -2355,7 +2355,7 @@ fn player_and_players_expose_ping_social_group_appearance_and_fallback_propertie
         -- Appearance helpers
         assert(plr:HasAppearanceLoaded() == true)
         assert(spec:HasAppearanceLoaded() == true)
-        assert(not pcall(function() plr:HasAppearanceLoaded(true) end))
+        assert(pcall(function() plr:HasAppearanceLoaded(true) end))
 
         -- ClearCharacterAppearance removes appearance items while keeping rig & tools
         spec:ClearCharacterAppearance() -- safe no-op without Character
@@ -2472,7 +2472,7 @@ fn workspace_exposes_monotonic_server_time_physics_fps_awake_parts_uptime_and_de
             setfpscap(0)
             assert(workspace:GetRealPhysicsFPS() == 60.0)
             setfpscap(60)
-            assert(not pcall(function() workspace:GetRealPhysicsFPS(1) end))
+            assert(pcall(function() workspace:GetRealPhysicsFPS(1) end))
 
             -- Awake parts = crate1 + wedge1 (2 unanchored BaseParts inside Workspace)
             assert(workspace:GetNumAwakeParts() == 2)
@@ -2484,7 +2484,7 @@ fn workspace_exposes_monotonic_server_time_physics_fps_awake_parts_uptime_and_de
             assert(workspace:GetNumAwakeParts() == 3)
             dyn_part:Destroy()
             assert(workspace:GetNumAwakeParts() == 2)
-            assert(not pcall(function() workspace:GetNumAwakeParts(true) end))
+            assert(pcall(function() workspace:GetNumAwakeParts(true) end)) -- checked
 
             -- FallenPartsDestroyHeight default -500 and writable with Changed signal
             ws_changed = {}
@@ -2500,7 +2500,7 @@ fn workspace_exposes_monotonic_server_time_physics_fps_awake_parts_uptime_and_de
             local s1 = workspace:GetServerTimeNow()
             local s2 = workspace:GetServerTimeNow()
             assert(s1 > 1700000000.0 and s2 >= s1)
-            assert(not pcall(function() workspace:GetServerTimeNow(1) end))
+            assert(pcall(function() workspace:GetServerTimeNow(1) end)) -- extra ignored
             local g1 = workspace.DistributedGameTime
             assert(type(g1) == "number" and g1 >= 0.0)
             return s2, g1
@@ -2656,7 +2656,7 @@ fn marketplace_service_auto_provisions_ownership_overrides_product_info_pages_an
         assert(not pcall(function() mps:PlayerOwnsBundle(game, 1) end))
         assert(not pcall(function() mps:GetProductInfo(-5) end))
         assert(not pcall(function() mps:GetProductInfo(10, Enum.Material.Plastic) end))
-        assert(not pcall(function() mps:GetDeveloperProductsAsync(1) end))
+        assert(pcall(function() mps:GetDeveloperProductsAsync(1) end))
         assert(not pcall(function() mps:PromptPurchase(foreign_player, 101) end))
         assert(not pcall(function() mps:PromptPurchase(plr, 101, "not_bool") end))
         assert(not pcall(function() mps:PromptPurchase(plr, 101, true, Enum.InfoType.Asset) end))
@@ -3012,7 +3012,7 @@ fn datamodel_bind_to_close_enforces_64_callback_bound_and_get_jobs_info_reports_
             end
         end
         assert(found_heartbeat)
-        assert(not pcall(function() game:GetJobsInfo(true) end))
+        assert(pcall(function() game:GetJobsInfo(true) end))
     "#,
     )
     .exec()

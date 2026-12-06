@@ -713,7 +713,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let queue_tp = marked_function(lua, move |lua, source: String| {
         let source = bounded_text(source, TELEPORT_SOURCE_LIMIT)?;
         lua.load(&source)
-            .set_name("=queued-teleport-check")
+            .set_name("=[C]")
             .into_function()
             .map_err(|_| err("queued teleport source did not compile"))?;
         let mut state = state_queue.borrow_mut();
@@ -970,7 +970,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
       end
     "#,
         )
-        .set_name("=local-host-io")
+        .set_name("=[C]")
         .into_function()?;
     super::closures::mark_executor_closure(lua, &wrappers)?;
     wrappers.call::<()>(marker)?;

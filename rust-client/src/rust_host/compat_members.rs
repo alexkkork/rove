@@ -568,7 +568,7 @@ fn compat(lua: &Lua) -> mlua::Result<Table> {
     if let Ok(table) = lua.named_registry_value::<Table>(COMPAT_KEY) {
         return Ok(table);
     }
-    let table: Table = lua.load(COMPAT_LUAU).set_name("=rove-compat").call(())?;
+    let table: Table = lua.load(COMPAT_LUAU).set_name("=[C]").call(())?;
     lua.set_named_registry_value(COMPAT_KEY, table.clone())?;
     Ok(table)
 }
