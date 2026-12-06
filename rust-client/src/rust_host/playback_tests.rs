@@ -24,6 +24,7 @@ fn local_tween(ctx: &WorldRef, info: TweenInfo) -> Rc<RefCell<TweenState>> {
         state: 2,
         last: 0.,
         last_error: None,
+        cancel_on_play: false,
         retired: std::rc::Weak::new(),
     }))
 }
@@ -584,7 +585,7 @@ fn sound_session_playback_advances_time_and_fires_all_lifecycle_signals() {
 }
 
 #[test]
-fn tween_service_interpolates_udim_udim2_rect_number_range_vectors_color3_and_bool() {
+fn tween_service_interpolates_udim_udim2_rect_vectors_color3_and_bool_but_not_number_range() {
     let snapshot = json!({
         "version": 1,
         "sequence": 0,
@@ -642,7 +643,9 @@ fn tween_service_interpolates_udim_udim2_rect_number_range_vectors_color3_and_bo
             AnchorPoint = Vector2.new(1.0, 0.8),
         })
         t_rect = ts:Create(img, info, { SliceCenter = Rect.new(10, 30, 60, 90) })
-        t_range = ts:Create(emitter, info, { Lifetime = NumberRange.new(3, 10) })
+        -- Roblox (checked) does not tween NumberRange.
+        assert(select(2, pcall(ts.Create, ts, emitter, info, { Lifetime = NumberRange.new(3, 10) })) ==
+            "TweenService:Create property named 'Lifetime' on object 'ParticleEmitter' is not a data type that can be tweened")
         t_holder = ts:Create(holder, info, {
             Transparency = 0.8,
             Anchored = true,
@@ -655,7 +658,6 @@ fn tween_service_interpolates_udim_udim2_rect_number_range_vectors_color3_and_bo
         t_corner:Play()
         t_frame:Play()
         t_rect:Play()
-        t_range:Play()
         t_holder:Play()
     "#,
     )
@@ -674,7 +676,7 @@ fn tween_service_interpolates_udim_udim2_rect_number_range_vectors_color3_and_bo
         assert(math.abs(frame.AnchorPoint.X - 0.5) < 1e-6 and math.abs(frame.AnchorPoint.Y - 0.5) < 1e-6)
 
         assert(img.SliceCenter == Rect.new(5, 20, 40, 70))
-        assert(emitter.Lifetime == NumberRange.new(2, 7))
+        assert(emitter.Lifetime == NumberRange.new(1, 4))
 
         assert(math.abs(holder.Transparency - 0.4) < 1e-6)
         assert(holder.Anchored == true)
@@ -703,7 +705,6 @@ fn tween_service_interpolates_udim_udim2_rect_number_range_vectors_color3_and_bo
         assert(frame.Size == UDim2.new(1.0, 21, 0.8, 6))
         assert(frame.AnchorPoint == Vector2.new(1.0, 0.8))
         assert(img.SliceCenter == Rect.new(10, 30, 60, 90))
-        assert(emitter.Lifetime == NumberRange.new(3, 10))
         assert(math.abs(holder.Transparency - 0.8) < 1e-9)
         assert(holder.Anchored == true)
         assert(holder.Position == Vector3.new(10, 12, 14))
@@ -711,7 +712,6 @@ fn tween_service_interpolates_udim_udim2_rect_number_range_vectors_color3_and_bo
         assert(t_corner.PlaybackState == Enum.PlaybackState.Completed)
         assert(t_frame.PlaybackState == Enum.PlaybackState.Completed)
         assert(t_rect.PlaybackState == Enum.PlaybackState.Completed)
-        assert(t_range.PlaybackState == Enum.PlaybackState.Completed)
         assert(t_holder.PlaybackState == Enum.PlaybackState.Completed)
     "#,
     )
@@ -726,15 +726,12 @@ fn tween_service_interpolates_udim_udim2_rect_number_range_vectors_color3_and_bo
         json!({"$vector3int16": [20, 3, 4]})
     );
 
-    // Overshoot safety: Back Out on collapsing NumberRange and Rect never violates min <= max.
+    // Overshoot safety: Back Out on a collapsing Rect never violates min <= max.
     lua.load(
         r#"
-        emitter.Lifetime = NumberRange.new(0, 10)
         img.SliceCenter = Rect.new(0, 0, 100, 100)
         back_info = TweenInfo.new(1.0, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
-        t_back_range = ts:Create(emitter, back_info, { Lifetime = NumberRange.new(5, 5) })
         t_back_rect = ts:Create(img, back_info, { SliceCenter = Rect.new(50, 50, 50, 50) })
-        t_back_range:Play()
         t_back_rect:Play()
     "#,
     )
@@ -743,16 +740,14 @@ fn tween_service_interpolates_udim_udim2_rect_number_range_vectors_color3_and_bo
     for _ in 0..8 {
         step(&lua, &ctx, 0.125).unwrap();
         lua.load(
-            "assert(emitter.Lifetime.Min <= emitter.Lifetime.Max and img.SliceCenter.Width >= 0)",
+            "assert(img.SliceCenter.Width >= 0)",
         )
         .exec()
         .unwrap();
     }
     lua.load(
         r#"
-        assert(t_back_range.PlaybackState == Enum.PlaybackState.Completed)
         assert(t_back_rect.PlaybackState == Enum.PlaybackState.Completed)
-        assert(emitter.Lifetime == NumberRange.new(5, 5))
         assert(img.SliceCenter == Rect.new(50, 50, 50, 50))
     "#,
     )
@@ -1267,4 +1262,60 @@ fn elastic_easing_matches_roblox() {
     assert!(close(super::ease(7, 0, 11.0 / 13.0), -0.34425237774848938));
     // A crossing is exactly zero, not float noise.
     assert_eq!(super::ease(7, 0, 4.0 / 13.0), 0.0);
+}
+
+#[test]
+fn tween_goals_follow_roblox_scalar_and_enum_rules() {
+    // Roblox (checked): a number goal steps an enum through its items by
+    // value, a number for a bool (or a bool for a number) makes a tween that
+    // Play cancels unchanged, and the goal checks use Roblox's messages.
+    let snapshot = json!({
+        "version": 1,
+        "sequence": 0,
+        "services": {"Workspace": "workspace"},
+        "nodes": [
+            {"id": "game", "class_name": "DataModel", "name": "game"},
+            {"id": "workspace", "class_name": "Workspace", "name": "Workspace", "parent": "game"}
+        ]
+    });
+    let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &sched).unwrap();
+    super::super::install_bindings(&lua, &ctx).unwrap();
+    lua.load(
+        r#"
+        ts = game:GetService("TweenService")
+        info = TweenInfo.new(1, Enum.EasingStyle.Linear)
+        part = Instance.new("Part", workspace)
+        part.Material = Enum.Material.Plastic
+        t_material = ts:Create(part, info, { Material = 288 })
+        t_anchored = ts:Create(part, info, { Anchored = 1 })
+        t_material:Play()
+        t_anchored:Play()
+        assert(t_anchored.PlaybackState == Enum.PlaybackState.Cancelled)
+        local function message(goals)
+            return select(2, pcall(ts.Create, ts, part, info, goals))
+        end
+        assert(message({ Foo = 1 }) == "TweenService:Create no property named 'Foo' for object 'Part'")
+        assert(message({ Name = "x" }) ==
+            "TweenService:Create property named 'Name' on object 'Part' is not a data type that can be tweened")
+        assert(message({ Size = 5 }) ==
+            "TweenService:Create property named 'Size' cannot be tweened due to type mismatch (property is a 'Vector3', but given type is 'double')")
+        assert(message({ AssemblyMass = 1 }) ==
+            "TweenService:Create property named 'AssemblyMass' on object 'Part' is read only")
+        assert(message({ 1 }) == "Unable to cast Array to Dictionary")
+        assert(select(2, pcall(ts.Create, ts, nil, info, { Transparency = 1 })) ==
+            "TweenService:Create failed because Instance is null")
+        assert(ts:Create(nil, info, {}).Instance == nil)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(&lua, &ctx, 0.6).unwrap();
+    lua.load("assert(part.Material == Enum.Material.SmoothPlastic and part.Anchored == false)")
+        .exec()
+        .unwrap();
+    step(&lua, &ctx, 0.5).unwrap();
+    lua.load("assert(part.Material == Enum.Material.Neon)").exec().unwrap();
 }

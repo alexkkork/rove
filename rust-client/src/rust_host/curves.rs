@@ -342,7 +342,14 @@ pub(crate) fn clone_state(
 ) -> mlua::Result<CurveState> {
     let mut state = ctx.borrow().curve_state.clone();
     for (source, target) in ids {
-        if matches!(class(ctx, source)?.as_str(), "FloatCurve" | "RotationCurve") {
+        // A destroyed instance clones too (Roblox, checked); only live
+        // curves carry key data to copy.
+        let curve = {
+            let world = ctx.borrow();
+            world.nodes.is_live(source)
+                && matches!(world.nodes.class_name(source), Some("FloatCurve" | "RotationCurve"))
+        };
+        if curve {
             state.entries.insert(
                 target.clone(),
                 Entry {

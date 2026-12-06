@@ -966,11 +966,13 @@ fn humanoid_change_state(
     if class(ctx, id)? != "Humanoid" {
         return Err(err("Humanoid receiver required"));
     }
+    // Roblox (checked): the state defaults to None, so ChangeState() and
+    // ChangeState(nil) do nothing.
     let args: Vec<Value> = args.into_iter().collect();
-    if args.len() != 1 {
-        return Err(err("ChangeState expects a HumanoidStateType"));
-    }
-    let Some(state) = state_arg(&args[0])? else {
+    let Some(first) = args.first().filter(|value| !value.is_nil()) else {
+        return Ok(MultiValue::new());
+    };
+    let Some(state) = state_arg(first)? else {
         return Ok(MultiValue::new());
     };
     let node = ctx
@@ -1238,16 +1240,16 @@ fn humanoid_equip_tool(
     if class(ctx, id)? != "Humanoid" || !ctx.borrow().nodes.is_live(id) {
         return Err(err("EquipTool requires a live Humanoid"));
     }
+    // Roblox (checked): nil, or an Instance that is no live Tool, does nothing.
     let args: Vec<Value> = args.into_iter().collect();
-    if args.len() != 1 {
-        return Err(err("EquipTool expects one Tool instance"));
-    }
-    let tool_id = world::instance_id(&args[0])
-        .filter(|_| world::instance_belongs_to(&args[0], ctx))
-        .ok_or_else(|| err("EquipTool expects a Tool from this world"))?;
-    if !ctx.borrow().nodes.is_live(&tool_id) || !world::is_a(ctx, &tool_id, "Tool") {
-        return Err(err("EquipTool expects a live Tool"));
-    }
+    let Some(tool_id) = args
+        .first()
+        .filter(|value| world::instance_belongs_to(value, ctx))
+        .and_then(world::instance_id)
+        .filter(|id| ctx.borrow().nodes.is_live(id) && world::is_a(ctx, id, "Tool"))
+    else {
+        return Ok(MultiValue::new());
+    };
     let Some(character) = ctx.borrow().nodes.live_parent(id) else {
         return Ok(MultiValue::new());
     };
@@ -1898,15 +1900,16 @@ fn humanoid_add_accessory(
     if !world::is_a(ctx, id, "Humanoid") || !ctx.borrow().nodes.is_live(id) {
         return Err(err("AddAccessory requires a live Humanoid"));
     }
+    // Roblox's message (checked) for nil or anything that is no accessory.
+    const NOT_ACCESSORY: &str = "AddAccessory should be passed a valid Accessory object.";
     let args_vec: Vec<Value> = args.into_iter().collect();
-    if args_vec.len() != 1 {
-        return Err(err("AddAccessory expects one Accoutrement instance"));
-    }
-    let acc_id = world::instance_id(&args_vec[0])
-        .filter(|_| world::instance_belongs_to(&args_vec[0], ctx))
-        .ok_or_else(|| err("AddAccessory expects an Accoutrement from this world"))?;
+    let acc_id = args_vec
+        .first()
+        .filter(|value| world::instance_belongs_to(value, ctx))
+        .and_then(world::instance_id)
+        .ok_or_else(|| err(NOT_ACCESSORY))?;
     if !ctx.borrow().nodes.is_live(&acc_id) || !world::is_a(ctx, &acc_id, "Accoutrement") {
-        return Err(err("AddAccessory expects a live Accoutrement"));
+        return Err(err(NOT_ACCESSORY));
     }
     let Some(character) = ctx.borrow().nodes.live_parent(id) else {
         return Ok(MultiValue::new());

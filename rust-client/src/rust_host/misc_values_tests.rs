@@ -277,9 +277,16 @@ fn raycast_and_overlap_params_support_add_to_filter_fields_eq_tostring_and_bound
         assert(select(2, pcall(function() flags.FilterType = 1 end)):find("Invalid value for enum 'RaycastFilterType'", 1, true))
         assert(select(2, pcall(function() return flags.Bogus end)):find("Bogus is not a valid member of RaycastParams", 1, true))
         assert(not pcall(function() r1:AddToFilter("not_instance") end))
-        assert(not pcall(function() r1:AddToFilter(p1, p2) end))
-        assert(not pcall(function() r1:AddToFilter({["1"] = p1}) end))
-        assert(not pcall(function() r1:AddToFilter({[1] = p1, [3] = p2}) end))
+        -- Roblox (checked): extra arguments and keyed entries are ignored,
+        -- and only the array part (up to its border) is read.
+        local loose = RaycastParams.new()
+        loose:AddToFilter(p1, p2)
+        loose:AddToFilter({["1"] = p2})
+        assert(#loose.FilterDescendantsInstances == 1)
+        loose:AddToFilter({p2, {p1}})
+        assert(#loose.FilterDescendantsInstances == 3)
+        assert(select(2, pcall(function() r1:AddToFilter({p1, 5}) end)) ==
+            "Invalid value type; table must only contain Instances and other tables")
 
         local capped = OverlapParams.new()
         local batch = table.create(4096, p1)

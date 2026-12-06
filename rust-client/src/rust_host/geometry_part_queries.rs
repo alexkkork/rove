@@ -46,12 +46,14 @@ pub(super) fn validate_root(ctx: &WorldRef, root: &str, label: &str) -> mlua::Re
 }
 
 fn source_id(ctx: &WorldRef, value: &Value) -> mlua::Result<String> {
-    if !world::instance_belongs_to(value, ctx) {
-        return Err(err(
-            "query part belongs to another world or is not an Instance",
-        ));
+    // Roblox's message (checked) for nil or anything that is no BasePart.
+    const NOT_PART: &str = "Part parameter must be BasePart";
+    let id = world::instance_id(value)
+        .filter(|_| world::instance_belongs_to(value, ctx))
+        .ok_or_else(|| err(NOT_PART))?;
+    if !world::is_a(ctx, &id, "BasePart") {
+        return Err(err(NOT_PART));
     }
-    let id = world::instance_id(value).ok_or_else(|| err("BasePart expected"))?;
     let valid = {
         let w = ctx.borrow();
         w.nodes.is_live(&id)
@@ -1055,15 +1057,23 @@ fn are_parts_touching_others(
         if !part_set.insert(id.clone()) {
             continue;
         }
-        let valid_part = {
+        let (is_part, in_root) = {
             let w = ctx.borrow();
-            w.nodes.is_live(&id)
-                && w.nodes
-                    .class_name(&id)
-                    .is_some_and(|c| !matches!(part_class_info(c), PartClass::NotPart | PartClass::Terrain))
-                && in_root_fast(&w, &id, root, &mut membership, &mut work)?
+            let is_part = w
+                .nodes
+                .class_name(&id)
+                .is_some_and(|c| !matches!(part_class_info(c), PartClass::NotPart | PartClass::Terrain));
+            let in_root = is_part
+                && w.nodes.is_live(&id)
+                && in_root_fast(&w, &id, root, &mut membership, &mut work)?;
+            (is_part, in_root)
         };
-        if valid_part {
+        // Roblox (checked): a part outside this WorldRoot (unparented, say)
+        // is refused, not skipped.
+        if is_part && !in_root {
+            return Err(err("All parts passed to ArePartsTouchingOthers must be in the WorldRoot"));
+        }
+        if in_root {
             source_ids.push(id);
         }
     }

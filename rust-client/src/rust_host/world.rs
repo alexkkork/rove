@@ -3710,9 +3710,10 @@ fn begin_instance_wait(
     if timeout == Some(0.0) {
         return Ok((true, Value::Nil));
     }
-    // Roblox: WaitForChild on a destroyed instance suspends the caller for
-    // good (no child can arrive; even a timeout never fires).
-    if child_name.is_some() && !world.borrow().nodes.is_live(id) {
+    // Roblox: WaitForChild on a destroyed instance with no timeOut suspends
+    // the caller for good (no child can arrive). With a timeOut it answers
+    // nil (checked, parented or not before Destroy).
+    if child_name.is_some() && timeout.is_none() && !world.borrow().nodes.is_live(id) {
         if unsafe { mlua::ffi::lua_isyieldable(lua.state()) } == 0 {
             return Err(mlua::Error::RuntimeError("thread is not yieldable".into()));
         }
@@ -9158,8 +9159,9 @@ fn humanoid_character(ctx: &WorldRef, humanoid: &str) -> Option<String> {
 
 fn body_part_arg(ctx: &WorldRef, method: &str, args: MultiValue) -> mlua::Result<String> {
     let value = args.into_iter().next().unwrap_or(Value::Nil);
+    // Roblox (checked): "GetLimb must be passed a non-nil part."
     let id = instance_id(&value).ok_or_else(|| {
-        mlua::Error::RuntimeError(format!("Argument 1 missing or nil to '{method}'"))
+        mlua::Error::RuntimeError(format!("{method} must be passed a non-nil part."))
     })?;
     if !is_a(ctx, &id, "BasePart") {
         return Err(mlua::Error::RuntimeError(format!("{method} expects a BasePart")));
@@ -9246,7 +9248,8 @@ fn humanoid_get_body_part_r15(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiVa
 
 fn arg_instance(args: &[Value], index: usize, method: &str) -> mlua::Result<String> {
     args.get(index).and_then(instance_id).ok_or_else(|| {
-        mlua::Error::RuntimeError(format!("Argument {} missing or nil to '{method}'", index + 1))
+        let _ = method;
+        mlua::Error::RuntimeError(format!("Argument {} missing or nil", index + 1))
     })
 }
 
@@ -9259,7 +9262,7 @@ fn arg_number(args: &[Value], index: usize, method: &str) -> mlua::Result<f64> {
             index + 1,
             other.type_name()
         ))),
-        None => Err(mlua::Error::RuntimeError(format!("Argument {} missing or nil to '{method}'", index + 1))),
+        None => Err(mlua::Error::RuntimeError(format!("Argument {} missing or nil", index + 1))),
     }
 }
 

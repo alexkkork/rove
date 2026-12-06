@@ -175,6 +175,9 @@ struct TweenState {
     state: i32,
     last: f64,
     last_error: Option<String>,
+    /// A goal gave a number for a bool property or a bool for a number:
+    /// Roblox (checked) creates the tween, and Play cancels it unchanged.
+    cancel_on_play: bool,
     retired: std::rc::Weak<RefCell<Vec<(std::rc::Weak<RefCell<world::World>>, String)>>>,
 }
 impl Drop for TweenState {
@@ -292,6 +295,14 @@ impl UserData for TweenHandle {
     }
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         m.add_method("Play", |lua, this, ()| {
+            if this.state.borrow().cancel_on_play {
+                let mut s = this.state.borrow_mut();
+                if s.state != 5 {
+                    s.state = 5;
+                    notify(lua, &mut s, 5)?;
+                }
+                return Ok(());
+            }
             let (id, target, goals) = {
                 let s = this.state.borrow();
                 if s.state == 1 || s.state == 2 {
@@ -449,6 +460,26 @@ fn extract_tween_info(value: &Value) -> mlua::Result<TweenInfo> {
     }
     Err(err("TweenInfo expected"))
 }
+/// Roblox (checked) takes a number for an enum item's value (Material = 288
+/// tweens to Neon): the goal becomes that item.
+fn scalar_goal(start: &Json, goal: Json) -> Json {
+    match (start, &goal) {
+        (Json::Object(map), Json::Number(n)) => {
+            let Some(kind) = map.get("$enum").and_then(|e| e.get("type")).and_then(Json::as_str) else {
+                return goal;
+            };
+            let Some(value) = n.as_f64().map(|n| n as i32) else {
+                return goal;
+            };
+            super::enums::catalog_items(kind)
+                .and_then(|items| items.into_iter().find(|(_, v)| *v == value))
+                .map(|(name, value)| json!({"$enum": {"type": kind, "name": name, "value": value}}))
+                .unwrap_or(goal)
+        }
+        _ => goal,
+    }
+}
+
 fn tween_create(
     lua: &Lua,
     ctx: &WorldRef,
@@ -462,29 +493,71 @@ fn tween_create(
             "TweenService:Create expects instance, TweenInfo, and goals",
         ));
     }
-    let target =
-        world::instance_id(&a[0]).ok_or_else(|| err("Tween target must be an Instance"))?;
-    // Roblox (checked) creates and plays a tween on a destroyed or unparented
-    // Instance without error; it just changes a detached object.
-    if !world::instance_belongs_to(&a[0], ctx) || !ctx.borrow().nodes.contains_key(&target) {
-        return Err(err(
-            "Tween target must be a live Instance in the same world",
-        ));
-    }
     let info = extract_tween_info(&a[1])?;
     let Value::Table(goals) = &a[2] else {
         return Err(err("Tween goals must be a table"));
     };
+    // Roblox (checked): a goals table with array items is refused by the
+    // Dictionary cast.
+    if goals.raw_len() > 0 {
+        return Err(err("Unable to cast Array to Dictionary"));
+    }
+    // Roblox (checked): a nil Instance makes a Tween that plays without
+    // effect, unless there are goals to set.
+    let target = if a[0].is_nil() {
+        if goals.clone().pairs::<Value, Value>().next().is_some() {
+            return Err(err("TweenService:Create failed because Instance is null"));
+        }
+        String::new()
+    } else {
+        let target =
+            world::instance_id(&a[0]).ok_or_else(|| err("Unable to cast value to Object"))?;
+        // Roblox (checked) creates and plays a tween on a destroyed or unparented
+        // Instance without error; it just changes a detached object.
+        if !world::instance_belongs_to(&a[0], ctx) || !ctx.borrow().nodes.contains_key(&target) {
+            return Err(err("Unable to cast value to Object"));
+        }
+        target
+    };
+    let class_name = ctx.borrow().nodes.class_name(&target).unwrap_or_default().to_owned();
     let mut values = Vec::new();
-    for pair in goals.clone().pairs::<String, Value>() {
+    let mut cancel_on_play = false;
+    for pair in goals.clone().pairs::<Value, Value>() {
         let (key, value) = pair?;
+        let Value::String(key) = key else {
+            return Err(err("Unable to cast Array to Dictionary"));
+        };
+        let key = key.to_str()?.to_string();
         if key.is_empty() || key.len() > 128 || values.len() >= TWEEN_GOAL_LIMIT {
             return Err(err("Tween goals exceed property limits"));
+        }
+        let given = match &value {
+            Value::Number(_) | Value::Integer(_) => "double".to_owned(),
+            Value::Boolean(_) => "bool".to_owned(),
+            _ => match world::luau_typeof(lua, &value).as_str() {
+                "CFrame" => "CoordinateFrame".to_owned(),
+                "EnumItem" => "token".to_owned(),
+                other => other.to_owned(),
+            },
+        };
+        let mut known = false;
+        if let Some(message) = super::reflection::tween_goal_error(&class_name, &key, &given, &mut known) {
+            return Err(err(message));
+        }
+        if !known && world::get_property(ctx, &target, &key).is_err() {
+            return Err(err(format!(
+                "TweenService:Create no property named '{key}' for object '{class_name}'"
+            )));
         }
         // Received CFrames (properties and attributes) can carry a compact
         // rotation id or packed quaternion; tween between full matrices.
         let goal = full_cframe(values::to_json(lua, &value)?);
         let start = full_cframe(world::get_property(ctx, &target, &key)?);
+        let goal = scalar_goal(&start, goal);
+        if matches!((&start, &goal), (Json::Bool(_), Json::Number(_)) | (Json::Number(_), Json::Bool(_))) {
+            cancel_on_play = true;
+            continue;
+        }
         if !compatible(&start, &goal) {
             let shown = |v: &serde_json::Value| v.to_string().chars().take(160).collect::<String>();
             return Err(err(format!(
@@ -495,9 +568,7 @@ fn tween_create(
         }
         values.push((key, goal));
     }
-    if values.is_empty() {
-        return Err(err("Tween goals cannot be empty"));
-    }
+    // Roblox (checked) makes a Tween with no goals; playing it changes nothing.
     let state = {
         let mut store = ensure_store(lua);
         prune_tweens(&mut store.tweens);
@@ -517,6 +588,7 @@ fn tween_create(
             state: 0,
             last: 0.,
             last_error: None,
+            cancel_on_play,
             retired,
         }));
         store.tweens.push(state.clone());
@@ -722,11 +794,33 @@ fn compatible(a: &Json, b: &Json) -> bool {
                 "$cframe" => {
                     parse_cframe_payload(av).is_some() && parse_cframe_payload(bv).is_some()
                 }
+                // An enum property takes its new item at the end (Roblox, checked:
+                // Material = 288 ends as Neon).
+                "$enum" => av.get("type").is_some() && av.get("type") == bv.get("type"),
                 _ => false,
             }
         }
         _ => false,
     }
+}
+/// The enum item a tween from `a` to `b` has reached at `t`: the last item
+/// value passed on the way.
+fn lerp_enum(a: &Json, b: &Json, t: f64) -> Option<Json> {
+    let kind = a.get("type")?.as_str()?;
+    let (from, to) = (a.get("value")?.as_i64()?, b.get("value")?.as_i64()?);
+    if t >= 1. {
+        return Some(b.clone());
+    }
+    let at = lerp_f64(from as f64, to as f64, t.max(0.));
+    let items = super::enums::catalog_items(kind)?;
+    let (low, high) = (from.min(to), from.max(to));
+    let passed = items.into_iter().filter(|(_, v)| (low..=high).contains(&(*v as i64)));
+    let (name, value) = if to >= from {
+        passed.filter(|(_, v)| *v as f64 <= at).max_by_key(|(_, v)| *v)?
+    } else {
+        passed.filter(|(_, v)| *v as f64 >= at).min_by_key(|(_, v)| *v)?
+    };
+    Some(json!({"type": kind, "name": name, "value": value}))
 }
 fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
     if t == 0.0 {
@@ -917,6 +1011,13 @@ fn tween_value(_lua: &Lua, a: &Json, b: &Json, t: f64) -> mlua::Result<Json> {
                             let rot = super::cframe::slerp(r0, r1, t)?;
                             Ok(json!({"$cframe": {"position": pos, "rotation": rot}}))
                         }
+                        // Roblox (checked) steps an enum property through
+                        // the items between start and goal by value
+                        // (Plastic 256, SmoothPlastic 272, Neon 288).
+                        "$enum" => Ok(lerp_enum(av, bv, t).map_or_else(
+                            || if t >= 1. { b.clone() } else { a.clone() },
+                            |item| json!({ "$enum": item }),
+                        )),
                         _ => Err(err("unsupported tween value type")),
                     };
                 }
@@ -2638,16 +2739,16 @@ fn animator_load(
     id: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
-    if args.is_empty() {
-        return Err(err("LoadAnimation expects an Animation"));
-    }
-    let animation =
-        world::instance_id(&args[0]).ok_or_else(|| err("LoadAnimation expects an Animation"))?;
-    if !world::instance_belongs_to(&args[0], ctx) {
-        return Err(err("LoadAnimation Animation belongs to another world"));
-    }
+    // Roblox's message (checked) for nil, a missing argument or any other Instance.
+    const NOT_ANIMATION: &str = "LoadAnimation requires an Animation object";
+    let Some(first) = args.front() else {
+        return Err(err(NOT_ANIMATION));
+    };
+    let animation = world::instance_id(first)
+        .filter(|_| world::instance_belongs_to(first, ctx))
+        .ok_or_else(|| err(NOT_ANIMATION))?;
     if !world::is_a(ctx, &animation, "Animation") {
-        return Err(err("LoadAnimation expects an Animation"));
+        return Err(err(NOT_ANIMATION));
     }
     // Roblox only requires the Animator to be in the DataModel (Animate
     // preloads animations before the character is parented to Workspace).
@@ -3067,6 +3168,30 @@ fn ensure_store(lua: &Lua) -> mlua::AppDataRefMut<'_, Store> {
         .expect("playback store installed")
 }
 
+/// VideoFrame:Play and :Pause set Playing (Roblox, checked: with or without
+/// a Video and a parent; Changed fires only when the value changes). Rove
+/// decodes no video, so TimePosition stays where it is and Played/Paused,
+/// which Roblox fires once a video has loaded, do not fire.
+fn video_set_playing(lua: &Lua, ctx: &WorldRef, id: &str, playing: bool) -> mlua::Result<MultiValue> {
+    if !ctx.borrow().nodes.is_live(id) {
+        return Ok(MultiValue::new());
+    }
+    let current = world::get_property(ctx, id, "Playing").ok().and_then(|value| value.as_bool());
+    if current != Some(playing) {
+        world::set_engine_property(ctx, id, "Playing", json!(playing), None)?;
+        if lua.app_data_ref::<super::signals::SignalHubRef>().is_some() {
+            world::emit_property_changed(lua, ctx, id, "Playing")?;
+        }
+    }
+    Ok(MultiValue::new())
+}
+fn video_play(lua: &Lua, ctx: &WorldRef, id: &str, _args: MultiValue) -> mlua::Result<MultiValue> {
+    video_set_playing(lua, ctx, id, true)
+}
+fn video_pause(lua: &Lua, ctx: &WorldRef, id: &str, _args: MultiValue) -> mlua::Result<MultiValue> {
+    video_set_playing(lua, ctx, id, false)
+}
+
 pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     if matches!(lua.globals().get::<Value>("Enum")?, Value::Nil) {
         super::enums::install(lua)?;
@@ -3089,6 +3214,8 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     ] {
         world::register_method(ctx, "Sound", name, method);
     }
+    world::register_method(ctx, "VideoFrame", "Play", video_play);
+    world::register_method(ctx, "VideoFrame", "Pause", video_pause);
     for (key, getter) in [
         ("SoundId", get_sound_id as world::Getter),
         ("IsLoaded", get_sound_is_loaded),

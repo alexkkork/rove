@@ -643,8 +643,9 @@ fn apply(
     target: f64,
     replay: Option<ScaleCache>,
 ) -> mlua::Result<()> {
+    // Roblox's message (checked: ScaleTo(0)).
     if !target.is_finite() || target <= 0. {
-        return Err(err("ScaleTo expects one positive finite number"));
+        return Err(err("Only positive non-zero scale values are allowed."));
     }
     let current = scale(ctx, root)?;
     if target == current {

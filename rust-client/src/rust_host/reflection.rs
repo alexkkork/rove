@@ -67,6 +67,48 @@ impl Class {
     }
 }
 
+/// Roblox's TweenService:Create refusal for goal `key` on a `class_name`
+/// object given a value of Roblox type `given` ("double" for a number,
+/// "token" for an EnumItem, "CoordinateFrame" for a CFrame), checked on a
+/// server. None when Roblox takes the goal. A property this API table does
+/// not list (`known` false) is left to the caller: a newer Roblox property
+/// the world holds still tweens.
+pub(super) fn tween_goal_error(class_name: &str, key: &str, given: &str, known: &mut bool) -> Option<String> {
+    let Some((_, declared)) = property(class_name, key).filter(|(_, p)| p.scriptable()) else {
+        *known = false;
+        return None;
+    };
+    *known = true;
+    if declared.read_only() {
+        return Some(format!(
+            "TweenService:Create property named '{key}' on object '{class_name}' is read only"
+        ));
+    }
+    let expected = match (declared.category, declared.type_name) {
+        (Category::Enum, _) => "int",
+        (Category::Primitive, kind @ ("float" | "double" | "int" | "int64" | "bool")) => kind,
+        (Category::DataType, "CFrame") => "CoordinateFrame",
+        (
+            Category::DataType,
+            kind @ ("Vector3" | "Vector2" | "Color3" | "UDim" | "UDim2" | "Rect" | "Vector2int16"),
+        ) => kind,
+        _ => {
+            return Some(format!(
+                "TweenService:Create property named '{key}' on object '{class_name}' is not a data type that can be tweened"
+            ))
+        }
+    };
+    // Numbers and bools stand in for each other (checked: Anchored = 1,
+    // Transparency = true, Material = 288 all tween).
+    let scalar = |kind: &str| matches!(kind, "float" | "double" | "int" | "int64" | "bool");
+    if expected == given || (scalar(expected) && matches!(given, "double" | "bool")) {
+        return None;
+    }
+    Some(format!(
+        "TweenService:Create property named '{key}' cannot be tweened due to type mismatch (property is a '{expected}', but given type is '{given}')"
+    ))
+}
+
 /// How a property's type is classified, as in Roblox's API dump.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Category {
@@ -1043,8 +1085,13 @@ pub(super) fn member_fallback(
         }
         let message = format!("{key} is not available for {class_name} in this client");
         let (class_owned, key_owned) = (class_name.clone(), key.to_owned());
-        let stand_in = lua.create_function(move |lua, _: MultiValue| -> mlua::Result<()> {
+        let stand_in = lua.create_function(move |lua, args: MultiValue| -> mlua::Result<()> {
             check_method_capability(lua, &class_owned, &key_owned)?;
+            // Roblox's argument casts come first (ApplyDescription(nil) is
+            // "Argument 1 missing or nil" there too).
+            if let Some(spec) = super::method_params::spec(&class_owned, &key_owned) {
+                spec.apply(lua, args.into_iter().skip(1).collect())?;
+            }
             Err(error(message.clone()))
         })?;
         stand_ins(lua)?.raw_set(stand_in.clone(), true)?;

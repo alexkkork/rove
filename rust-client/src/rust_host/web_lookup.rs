@@ -288,7 +288,7 @@ fn integer(args: &MultiValue, index: usize, method: &str, what: &str) -> mlua::R
             .ok()
             .and_then(|s| s.trim().parse::<i64>().ok())
             .ok_or_else(|| err(format!("{method}: {what} must be a number"))),
-        _ => Err(err(format!("Argument {} missing or nil to '{method}' ({what})", index + 1))),
+        _ => Err(err(format!("Argument {} missing or nil", index + 1))),
     }
 }
 
@@ -388,7 +388,7 @@ fn name_from_user_id(_: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::
 fn user_id_from_name(_: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<Start> {
     let name = match args.front() {
         Some(Value::String(s)) => s.to_str()?.trim().to_owned(),
-        _ => return Err(err("Argument 1 missing or nil to 'GetUserIdFromNameAsync' (userName)")),
+        _ => return Err(err("Argument 1 missing or nil")),
     };
     if name.is_empty() || name.len() > 64 {
         return Err(err("GetUserIdFromNameAsync: invalid user name"));
