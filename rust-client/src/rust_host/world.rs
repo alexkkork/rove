@@ -2974,8 +2974,11 @@ fn attribute_child_class(value: &Json) -> Option<&'static str> {
 }
 
 /// The engine exposes every attribute as a `$Attribute<name>` child holding
-/// the value. Games walk children directly instead of calling GetAttribute,
-/// so keep these holders in sync.
+/// the value. The holders are no children a script lists (GetChildren and
+/// descendants skip them): only a lookup by that name finds one, so a holder is
+/// built when it is first looked up (`ensure_attribute_holder`) instead of for
+/// every attribute; a game with 30k attributes kept 30k such nodes. This keeps
+/// an existing holder in sync with its attribute (value, class, removal).
 pub(crate) fn sync_attribute_child(
     lua: &Lua,
     ctx: &WorldRef,
@@ -3024,20 +3027,7 @@ pub(crate) fn sync_attribute_child(
             return set_property(lua, ctx, &child, "Value", fallback);
         }
     };
-    let mut encoded = match value.get("$instance_handle").and_then(Json::as_str) {
-        Some(target) => json!({"$ref":target}),
-        None => match value.get("$vector2").and_then(Json::as_array) {
-            Some(xy) if xy.len() == 2 => json!({"$vector3":[xy[0], xy[1], 0]}),
-            _ => value.clone(),
-        },
-    };
-    // A null attribute still owns a holder; the holder keeps its typed empty
-    // value so `.X` style reads never see nil.
-    if encoded.is_null() {
-        if let Some(default) = value_object_default(class, "Value") {
-            encoded = default;
-        }
-    }
+    let encoded = attribute_holder_value(class, value);
     match existing {
         Some(child) => {
             // Retype in place rather than destroy+recreate: a script that just
@@ -3068,9 +3058,59 @@ pub(crate) fn sync_attribute_child(
                 set_property(lua, ctx, &child, "Value", encoded)?;
             }
         }
-        None => create_attribute_child(lua, ctx, id, &child_name, class, encoded)?,
+        // No holder yet: it is built from the current value when looked up.
+        None => {}
     }
     Ok(())
+}
+
+/// The `Value` a holder of `class` keeps for an attribute value.
+fn attribute_holder_value(class: &str, value: &Json) -> Json {
+    let mut encoded = match value.get("$instance_handle").and_then(Json::as_str) {
+        Some(target) => json!({"$ref":target}),
+        None => match value.get("$vector2").and_then(Json::as_array) {
+            Some(xy) if xy.len() == 2 => json!({"$vector3":[xy[0], xy[1], 0]}),
+            _ => value.clone(),
+        },
+    };
+    // A null attribute still owns a holder; the holder keeps its typed empty
+    // value so `.X` style reads never see nil.
+    if encoded.is_null() {
+        if let Some(default) = value_object_default(class, "Value") {
+            encoded = default;
+        }
+    }
+    encoded
+}
+
+/// The child named `child_name` (`$Attribute<name>`) under `parent`: an
+/// existing one, else the holder of that attribute, built now from its current
+/// value. None when there is no such child or attribute (or a null one).
+pub(crate) fn ensure_attribute_holder(
+    ctx: &WorldRef,
+    parent: &str,
+    child_name: &str,
+) -> mlua::Result<Option<String>> {
+    {
+        let world = ctx.borrow();
+        if let Some(found) = world.nodes.child_named(parent, child_name, &world.node_order) {
+            return Ok(Some(found));
+        }
+    }
+    let attribute = match child_name.strip_prefix("$Attribute") {
+        Some(name) if !name.is_empty() && !name.starts_with("RBX") => name,
+        _ => return Ok(None),
+    };
+    let Some(value) = ctx.borrow().nodes.attribute(parent, attribute) else {
+        return Ok(None);
+    };
+    let Some(class) = attribute_child_class(&value) else {
+        return Ok(None);
+    };
+    let encoded = attribute_holder_value(class, &value);
+    create_attribute_child(ctx, parent, child_name, class, encoded)?;
+    let world = ctx.borrow();
+    Ok(world.nodes.child_named(parent, child_name, &world.node_order))
 }
 
 /// The synthetic holder for `child_name` under `parent`, from the lazily built
@@ -3103,7 +3143,6 @@ fn attribute_holder(world: &World, parent: &str, child_name: &str) -> Option<Str
 }
 
 fn create_attribute_child(
-    _lua: &Lua,
     ctx: &WorldRef,
     parent: &str,
     name: &str,
@@ -3912,6 +3951,13 @@ fn begin_instance_handle_wait(
 }
 
 fn wait_target(ctx: &WorldRef, id: &str, child_name: Option<&str>) -> Option<String> {
+    // `WaitForChild("$AttributeX")` finds the attribute's holder (built when
+    // first looked up), also once the attribute is set while it waits.
+    if let Some(name) = child_name.filter(|name| name.starts_with("$Attribute")) {
+        if let Ok(Some(holder)) = ensure_attribute_holder(ctx, id, name) {
+            return Some(holder);
+        }
+    }
     let world = ctx.borrow();
     if let Some(name) = child_name {
         // A destroyed instance can still hold children (Instance.new parents
@@ -8035,6 +8081,10 @@ impl UserData for InstanceHandle {
             let raw_key = raw_key.to_str()?;
             let raw_key: &str = &raw_key;
             let ctx = this.ctx()?;
+            // `instance["$AttributeX"]` finds the attribute's holder.
+            if raw_key.starts_with("$Attribute") {
+                ensure_attribute_holder(&ctx, &this.id, raw_key)?;
+            }
             // Deprecated spellings (`:clone()`, `:destroy()`, `:getService()`)
             // resolve exactly like the canonical member, including built-in
             // methods that are found before this metamethod runs.
@@ -8699,30 +8749,7 @@ impl UserData for InstanceHandle {
                 let recursive = recursive.unwrap_or(false);
                 if name.starts_with("$Attribute") {
                     let check_or_materialize = |parent_id: &str| -> mlua::Result<Option<String>> {
-                        if let Some(existing) = {
-                            let world = ctx.borrow();
-                            world.nodes.child_named(parent_id, &name, &world.node_order)
-                        } {
-                            return Ok(Some(existing));
-                        }
-                        if let Some(attr_name) = name.strip_prefix("$Attribute") {
-                            if !attr_name.is_empty() && !attr_name.starts_with("RBX") {
-                                let attr_val = ctx
-                                    .borrow()
-                                    .nodes
-                                    .attribute(parent_id, attr_name);
-                                if let Some(val) = attr_val {
-                                    sync_attribute_child(lua, &ctx, parent_id, attr_name, Some(&val))?;
-                                    let world = ctx.borrow();
-                                    return Ok(world.nodes.child_named(
-                                        parent_id,
-                                        &name,
-                                        &world.node_order,
-                                    ));
-                                }
-                            }
-                        }
-                        Ok(None)
+                        ensure_attribute_holder(&ctx, parent_id, &name)
                     };
                     if let Some(found) = check_or_materialize(&this.id)? {
                         return instance(lua, &ctx, &found);
@@ -9197,28 +9224,6 @@ impl UserData for InstanceHandle {
             },
         );
     }
-}
-
-/// Build `$Attribute*` child holders for every attribute already present in
-/// the initial snapshot.
-fn materialize_snapshot_attributes(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
-    let pending: Vec<(String, String, Json)> = {
-        let world = ctx.borrow();
-        let mut pending = Vec::new();
-        for node in world.nodes.materialized_values() {
-            for (name, value) in &node.attributes {
-                if name.starts_with("RBX") || node.destroyed {
-                    continue;
-                }
-                pending.push((node.id.clone(), name.clone(), value.clone()));
-            }
-        }
-        pending
-    };
-    for (id, name, value) in pending {
-        sync_attribute_child(lua, ctx, &id, &name, Some(&value))?;
-    }
-    Ok(())
 }
 
 /// True when the class declares this property as an Enum in the schema.
@@ -9724,9 +9729,6 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         },
     )?;
     let globals = lua.globals();
-    // Snapshot attributes predate the VM; materialize their `$Attribute*`
-    // holders now so scripts walking children never see them missing.
-    materialize_snapshot_attributes(lua, ctx)?;
     refresh_globals(lua, ctx)?;
     for service in ["UserInputService", "RunService", "CoreGui", "CorePackages"] {
         if !ctx.borrow().services.contains_key(service) {
