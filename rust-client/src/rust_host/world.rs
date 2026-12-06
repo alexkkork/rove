@@ -2823,12 +2823,21 @@ pub fn sync_actor_fork_with_lua(
 ) -> mlua::Result<()> {
     let camera_before = super::camera::observe_actor(actor_world, root_world);
     let mut player_events = super::player_lifecycle::prepare(lua, actor_world, journal, None, None);
-    let mut collection_events = super::collection_events::prepare(actor_world, journal, None);
+    // Instances this VM listens to: received changes to any other instance fire
+    // nothing here, so the Actor skips planning their property and tag events.
+    let listened = super::signals::ids_with_receivers(lua, actor_world);
+    let collection_service = actor_world.borrow().services.get("CollectionService").cloned();
+    let mut collection_events = if collection_service.is_some_and(|id| listened.contains(id.as_str())) {
+        super::collection_events::prepare(actor_world, journal, None)
+    } else {
+        Default::default()
+    };
     let mut attribute_events = super::attribute_events::prepare(actor_world, journal, None);
     let mut hierarchy_events = super::hierarchy_events::prepare(lua, actor_world, journal, None)?;
     let mut state_events = super::humanoid_state::prepare(actor_world, journal, None)?;
     let mut health_events = super::humanoid_health::prepare(actor_world, journal, None);
-    let mut property_events = super::property_events::prepare(lua, actor_world, journal, None);
+    let mut property_events =
+        super::property_events::prepare_for_actor(lua, actor_world, journal, &listened);
     {
         let root = root_world.borrow();
         let mut actor = actor_world.borrow_mut();
