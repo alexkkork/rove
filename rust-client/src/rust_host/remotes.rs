@@ -713,6 +713,45 @@ fn validate_remote_json_detailed(
         }
     }
 }
+/// Roblox hands a remote's receiver nil for an Instance it does not have: one that is
+/// streamed out, parented to nil or kept in a server-only container such as
+/// ServerStorage (create.roblox.com/docs/scripting/events/remote, "Argument limitations":
+/// "If you pass an Instance ... that doesn't exist on the receiving end, it is nil").
+/// The rest of the call arrives as sent: an argument becomes nil, a dictionary loses that
+/// key and an array gets a hole. Returns the rewritten tuple, or None when every reference
+/// names an instance this client received.
+fn nil_unreceived_refs(ctx: &WorldRef, values: &[Json]) -> Option<Vec<Json>> {
+    fn unreceived(world: &world::World, value: &Json) -> bool {
+        match value {
+            Json::Object(map) if map.len() == 1 && map.contains_key("$ref") => {
+                map.get("$ref").and_then(Json::as_str).is_some_and(|id| {
+                    !world.nodes.is_live(id) || world.nodes.server_owned(id) != Some(true)
+                })
+            }
+            Json::Array(items) => items.iter().any(|item| unreceived(world, item)),
+            Json::Object(map) => map.values().any(|item| unreceived(world, item)),
+            _ => false,
+        }
+    }
+    fn rewrite(world: &world::World, value: &Json) -> Json {
+        match value {
+            Json::Object(map) if map.len() == 1 && map.contains_key("$ref") => {
+                if unreceived(world, value) { Json::Null } else { value.clone() }
+            }
+            Json::Array(items) => Json::Array(items.iter().map(|item| rewrite(world, item)).collect()),
+            Json::Object(map) => Json::Object(
+                map.iter().map(|(key, item)| (key.clone(), rewrite(world, item))).collect(),
+            ),
+            _ => value.clone(),
+        }
+    }
+    let world = ctx.borrow();
+    if !values.iter().any(|value| unreceived(&world, value)) {
+        return None;
+    }
+    Some(values.iter().map(|value| rewrite(&world, value)).collect())
+}
+
 fn validate_received_refs(ctx: &WorldRef, value: &Json) -> mlua::Result<()> {
     match value {
         Json::Object(map) if map.len() == 1 && map.contains_key("$ref") => {
@@ -761,6 +800,167 @@ pub(super) fn encode_args(lua: &Lua, ctx: &WorldRef, args: &MultiValue) -> mlua:
         .map(|v| encode_remote(lua, ctx, v, 0, &mut budget))
         .collect()
 }
+/// What one FireServer/InvokeServer may carry on a Roblox client: Roblox's
+/// live client settings (6 Dec 2026) set DFIntClientSendEventStringDataLimitBytes
+/// to 100,000,000 and DFIntClientSendEventVariantCountLimit to 5,000,000, and
+/// a table may hold fewer than DFIntReplicatorVariantContainerCountLimit
+/// (16,777,215) items.
+const ROBLOX_SEND_STRING_BYTES: u64 = 100_000_000;
+const ROBLOX_SEND_VALUES: u64 = 5_000_000;
+const ROBLOX_CONTAINER_ITEMS: usize = 16_777_215;
+/// Roblox converts a table argument by pushing each item onto the calling
+/// function's Lua stack (an array item takes one slot, a dictionary entry
+/// two: key and value) and fails once the stack holds 301 values, counting
+/// `self` and every argument (0.749 client, the Lua-to-Variant table bridge).
+const ROBLOX_BRIDGE_STACK: usize = 301;
+const ROBLOX_BRIDGE_STACK_ERROR: &str = "Max lua stack size reached";
+
+/// What a Roblox client does with arguments Rove's own encoder refused.
+enum RobloxSend {
+    /// Roblox converts and sends them; Rove's transport limits are the cause.
+    Sends,
+    /// Converting them fails in the call, with this message.
+    Fails(&'static str),
+    /// The call is queued and the replicator's write throws this, which
+    /// disconnects the client.
+    Disconnects(String),
+}
+
+/// How a Roblox client handles these arguments. It converts them in the call:
+/// a table's items go onto the Lua stack (see ROBLOX_BRIDGE_STACK), so with
+/// many arguments any non-empty table fails ("Max lua stack size reached",
+/// checked on a Roblox server: 298 arguments of `{1}` pass, 299 fail; `{x=1}`
+/// and `{{1}}` fail at 298, `{{{1}}}` at 297; empty tables and plain values
+/// never do; one argument nested 299 tables deep fails). The call then returns
+/// (FireServer) or waits (InvokeServer) and the replicator checks the send
+/// limits while it writes the call: after each value it compares the string
+/// bytes written so far (string values, not dictionary keys) and the values
+/// written so far, and throws "Replicator send variant: Total string data size
+/// exceed limit! (N)" or "... Variant count exceeded limit! (N)"; a table with
+/// too many items throws "Too many items in ValueArray (write)" before its
+/// items. Roblox's send job catches the exception and disconnects the client
+/// with DisconnectSendPacketError (262). Cyclic arguments, or ones nested
+/// deeper than Rove follows, are left to Rove's encoder (`Sends`).
+fn roblox_send(args: &MultiValue) -> RobloxSend {
+    struct Walk {
+        strings: u64,
+        values: u64,
+        over: Option<String>,
+        ancestors: HashSet<usize>,
+    }
+    enum Stop {
+        Bridge,
+        Unsure,
+    }
+    fn walk(value: &Value, height: usize, depth: usize, w: &mut Walk) -> Result<(), Stop> {
+        w.values += 1;
+        match value {
+            Value::String(text) => w.strings += text.as_bytes().len() as u64,
+            Value::Table(table) => {
+                let pointer = table.to_pointer() as usize;
+                if depth > MAX_DEPTH * 32 || !w.ancestors.insert(pointer) {
+                    return Err(Stop::Unsure);
+                }
+                let result = (|| {
+                    let length = table.raw_len();
+                    if length > 0 {
+                        if height + 1 >= ROBLOX_BRIDGE_STACK {
+                            return Err(Stop::Bridge);
+                        }
+                        if length >= ROBLOX_CONTAINER_ITEMS && w.over.is_none() {
+                            w.over = Some("Too many items in ValueArray (write)".into());
+                        }
+                        for index in 1..=length {
+                            let item = table.raw_get::<Value>(index).map_err(|_| Stop::Unsure)?;
+                            walk(&item, height + 1, depth + 1, w)?;
+                        }
+                    } else {
+                        let mut items = Vec::new();
+                        for pair in table.clone().pairs::<Value, Value>() {
+                            let (_, item) = pair.map_err(|_| Stop::Unsure)?;
+                            if height + 2 >= ROBLOX_BRIDGE_STACK {
+                                return Err(Stop::Bridge);
+                            }
+                            items.push(item);
+                        }
+                        if items.len() >= ROBLOX_CONTAINER_ITEMS && w.over.is_none() {
+                            w.over = Some("Too many items in ValueTable (write)".into());
+                        }
+                        for item in &items {
+                            walk(item, height + 2, depth + 1, w)?;
+                        }
+                    }
+                    Ok(())
+                })();
+                w.ancestors.remove(&pointer);
+                result?;
+            }
+            _ => {}
+        }
+        if w.over.is_none() {
+            if w.strings > ROBLOX_SEND_STRING_BYTES {
+                w.over = Some(format!(
+                    "Replicator send variant: Total string data size exceed limit! ({})",
+                    w.strings as u32
+                ));
+            } else if w.values > ROBLOX_SEND_VALUES {
+                w.over = Some(format!(
+                    "Replicator send variant: Variant count exceeded limit! ({})",
+                    w.values as u32
+                ));
+            }
+        }
+        Ok(())
+    }
+    let mut w = Walk { strings: 0, values: 0, over: None, ancestors: HashSet::new() };
+    // `self` and the arguments are on the stack while each argument converts.
+    let height = 1 + args.len();
+    for value in args.iter() {
+        match walk(value, height, 0, &mut w) {
+            Ok(()) => {}
+            Err(Stop::Bridge) => return RobloxSend::Fails(ROBLOX_BRIDGE_STACK_ERROR),
+            Err(Stop::Unsure) => return RobloxSend::Sends,
+        }
+    }
+    match w.over {
+        Some(message) => RobloxSend::Disconnects(message),
+        None => RobloxSend::Sends,
+    }
+}
+
+/// The arguments of a FireServer/InvokeServer: encoded for the transport, or
+/// what a Roblox client does instead of sending them. Rove's own transport
+/// limits (argument count, items, bytes) are far below Roblox's, so only a
+/// call they refuse is checked against Roblox's conversion and send limits;
+/// calls within them take no extra pass (within Rove's limits Roblox's
+/// conversion cannot fail either: at most 257 values plus 2 per level of
+/// MAX_DEPTH are on the stack).
+enum SendArguments {
+    Encoded(Vec<Json>),
+    /// Roblox's own error for the call, raised as it is.
+    Fails(&'static str),
+    Disconnects(String),
+}
+fn send_arguments(
+    lua: &Lua,
+    ctx: &WorldRef,
+    args: &MultiValue,
+    too_many: &str,
+) -> mlua::Result<SendArguments> {
+    let encoded = if args.len() > MAX_ARGUMENTS {
+        Err(error(too_many))
+    } else {
+        encode_args(lua, ctx, args)
+    };
+    match encoded {
+        Ok(values) => Ok(SendArguments::Encoded(values)),
+        Err(failure) => match roblox_send(args) {
+            RobloxSend::Fails(message) => Ok(SendArguments::Fails(message)),
+            RobloxSend::Disconnects(message) => Ok(SendArguments::Disconnects(message)),
+            RobloxSend::Sends => Err(failure),
+        },
+    }
+}
 fn effect_len(ctx: &WorldRef, key: &str) -> usize {
     ctx.borrow()
         .effects
@@ -785,7 +985,15 @@ fn fire_server(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::R
     if queued >= MAX_EVENT_QUEUE_ROWS {
         return Err(error("RemoteEvent argument or queue limit exceeded"));
     }
-    let mut event = json!({"node":id,"arguments":encode_args(lua, ctx, &args)?});
+    let arguments = match send_arguments(lua, ctx, &args, "RemoteEvent argument or queue limit exceeded")? {
+        SendArguments::Encoded(values) => values,
+        SendArguments::Fails(message) => return Err(error(message)),
+        SendArguments::Disconnects(message) => {
+            crate::session_control::request_send_error(message);
+            return Ok(MultiValue::new());
+        }
+    };
+    let mut event = json!({"node":id,"arguments":arguments});
     // The remote spy shows the calling script (null: Rove's own executor).
     if crate::net_inspector::spy_on() {
         event["script"] = json!(super::closures::raw_vm_debug::calling_script_id(lua));
@@ -811,10 +1019,21 @@ fn invoke_server(
 ) -> mlua::Result<MultiValue> {
     received_node(ctx, id, &["RemoteFunction"])?;
     prune_inactive_callers(lua, ctx)?;
-    if args.len() > MAX_ARGUMENTS || effect_len(ctx, "remote_server_calls") >= MAX_QUEUE_ROWS {
+    if effect_len(ctx, "remote_server_calls") >= MAX_QUEUE_ROWS {
         return Err(error("RemoteFunction argument or pending limit exceeded"));
     }
-    let encoded = encode_args(lua, ctx, &args).map_err(|e|error(format!("InvokeServer arguments: {e}")))?;
+    let encoded = match send_arguments(lua, ctx, &args, "RemoteFunction argument or pending limit exceeded") {
+        Ok(SendArguments::Encoded(values)) => Some(values),
+        Ok(SendArguments::Fails(message)) => return Err(error(message)),
+        Ok(SendArguments::Disconnects(message)) => {
+            // As on Roblox: the call waits for an answer that never comes,
+            // and the session ends with the replicator's send error.
+            crate::session_control::request_send_error(message);
+            None
+        }
+        Err(e) if args.len() > MAX_ARGUMENTS => return Err(e),
+        Err(e) => return Err(error(format!("InvokeServer arguments: {e}"))),
+    };
     let state = app_state(lua)?;
     let (request_id, thread) = {
         let mut state = state.borrow_mut();
@@ -837,24 +1056,32 @@ fn invoke_server(
         );
         (request, thread)
     };
-    let mut call = json!({"node":id,"request_id":request_id,"arguments":encoded});
-    if crate::net_inspector::spy_on() {
-        call["script"] = json!(super::closures::raw_vm_debug::calling_script_id(lua));
-    }
-    let size = json_encoded_len(&call);
-    if size > MAX_ROW_BYTES
-        || effect_bytes(ctx, "remote_server_calls").saturating_add(size) > MAX_QUEUE_BYTES
-    {
-        state.borrow_mut().pending.remove(&request_id);
-        return Err(error("RemoteFunction byte queue limit exceeded"));
-    }
+    let call = match encoded {
+        Some(arguments) => {
+            let mut call = json!({"node":id,"request_id":request_id,"arguments":arguments});
+            if crate::net_inspector::spy_on() {
+                call["script"] = json!(super::closures::raw_vm_debug::calling_script_id(lua));
+            }
+            let size = json_encoded_len(&call);
+            if size > MAX_ROW_BYTES
+                || effect_bytes(ctx, "remote_server_calls").saturating_add(size) > MAX_QUEUE_BYTES
+            {
+                state.borrow_mut().pending.remove(&request_id);
+                return Err(error("RemoteFunction byte queue limit exceeded"));
+            }
+            Some(call)
+        }
+        None => None,
+    };
     if scheduler::park(lua, &thread).is_err() {
         state.borrow_mut().pending.remove(&request_id);
         return Err(error(
             "InvokeServer requires a scheduled persistent client thread",
         ));
     }
-    world::emit(ctx, "remote_server_calls", call);
+    if let Some(call) = call {
+        world::emit(ctx, "remote_server_calls", call);
+    }
     let mut marker = MultiValue::new();
     marker.push_back(Value::Integer(request_id as i64));
     Ok(marker)
@@ -1023,6 +1250,8 @@ fn fire_client_event_inner(
     let normalized_values = normalize_received_remote_arguments(values)
         .map_err(|(index, failure)| EventDeliveryError::Payload { index, failure })?;
     let values = normalized_values.as_deref().unwrap_or(values);
+    let delivered = nil_unreceived_refs(ctx, values);
+    let values = delivered.as_deref().unwrap_or(values);
     if let Err((index, failure)) = validate_remote_arguments(ctx, values) {
         return Err(EventDeliveryError::Payload { index, failure });
     }
@@ -1057,6 +1286,11 @@ pub fn queue_client_invocation(
         .as_array()
         .filter(|v| v.len() <= MAX_ARGUMENTS)
         .ok_or_else(|| error("invalid RemoteOnInvokeClient request"))?;
+    let (arguments, delivered) = match nil_unreceived_refs(ctx, args) {
+        Some(values) => (Json::Array(values.clone()), Some(values)),
+        None => (arguments.clone(), None),
+    };
+    let args = delivered.as_deref().unwrap_or(args);
     let argument_error = match validate_remote_arguments(ctx, args) {
         Ok(()) => None,
         Err((index, failure)) => Some(remote_argument_diagnostic(
@@ -1499,6 +1733,8 @@ pub fn complete_server_results(
                     .get("values")
                     .and_then(Json::as_array)
                     .ok_or_else(|| error("invalid RemoteFunction return tuple"))?;
+                let delivered = nil_unreceived_refs(ctx, values_json);
+                let values_json = delivered.as_ref().unwrap_or(values_json);
                 let mut items = MAX_RECEIVED_ITEMS;
                 let mut invalid_result = (values_json.len() > MAX_ARGUMENTS).then(|| {
                     remote_argument_diagnostic("server-to-client", "RemoteFunction.InvokeServer result", MAX_ARGUMENTS + 1,

@@ -628,3 +628,21 @@ fn interpolate_updates_pose_and_fires_interpolation_finished_sync_and_delayed() 
     assert!(scheduler::drain_errors(&root.scheduler).is_empty());
     root.run("assert(finished == 2)");
 }
+
+#[test]
+fn part_render_cframe_is_its_cframe() {
+    // Roblox (checked on a server): BasePart:GetRenderCFrame() equals part.CFrame, in or
+    // out of the Workspace, and ignores extra arguments.
+    let (root, _) = setup();
+    root.run(
+        r#"
+        local p = Instance.new("Part")
+        p.CFrame = CFrame.new(1, 2, 3) * CFrame.Angles(0, 1, 0)
+        assert(p:GetRenderCFrame() == p.CFrame)
+        p.Parent = workspace
+        assert(p:GetRenderCFrame(5) == p.CFrame)
+        assert(Instance.new("MeshPart"):GetRenderCFrame() == CFrame.new())
+        assert(not pcall(function() return p.GetRenderCFrame(workspace) end))
+        "#,
+    );
+}

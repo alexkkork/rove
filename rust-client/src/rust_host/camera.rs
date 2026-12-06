@@ -1080,6 +1080,18 @@ fn get_render_cframe(
     )]))
 }
 
+/// BasePart:GetRenderCFrame() (deprecated): where the part is drawn, which is its CFrame
+/// for a client that draws no interpolation. Checked on a Roblox server: it equals
+/// part.CFrame, in or out of the Workspace, and extra arguments are ignored.
+fn part_render_cframe(lua: &Lua, ctx: &WorldRef, id: &str, _args: MultiValue) -> mlua::Result<MultiValue> {
+    if !world::is_a(ctx, id, "BasePart") {
+        return Err(error("Expected ':' not '.' calling member function GetRenderCFrame"));
+    }
+    let read: mlua::Function = lua.load("local part = ...; return part.CFrame").set_name("=GetRenderCFrame").into_function()?;
+    let value: Value = read.call(world::instance(lua, ctx, id)?)?;
+    Ok(MultiValue::from_vec(vec![value]))
+}
+
 fn pan_units(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     camera(ctx, id)?;
     if args.len() != 1 {
@@ -2540,6 +2552,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         get_largest_cutoff_distance,
     );
     world::register_method(ctx, "Camera", "GetRenderCFrame", get_render_cframe);
+    world::register_method(ctx, "BasePart", "GetRenderCFrame", part_render_cframe);
     world::register_method(ctx, "Camera", "PanUnits", pan_units);
     world::register_method(ctx, "Camera", "TiltUnits", tilt_units);
     world::register_method(ctx, "Camera", "Zoom", zoom);

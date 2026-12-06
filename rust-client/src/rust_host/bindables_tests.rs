@@ -438,6 +438,99 @@ fn bindable_values_cross_as_roblox_copies() {
 }
 
 #[test]
+fn bindable_dictionary_keys_are_named_by_roblox_value_types() {
+    // Roblox (checked on a server, 6 Dec 2026): a key is "<type> (tostring)"
+    // with Roblox's internal type name; a thread key fails like a boolean.
+    // The whole host, for the datatype constructors.
+    let snapshot = json!({"version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":[
+        {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{},"server_owned":true},
+        {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{},"server_owned":true}
+    ]});
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(Scheduler::new()));
+    scheduler::install(&lua, &sched).unwrap();
+    crate::rust_host::install_bindings(&lua, &world).unwrap();
+    lua.load(r#"
+        event = Instance.new("BindableEvent")
+        names = {}
+        event.Event:Connect(function(t) table.insert(names, (next(t))) end)
+        local proxy = newproxy(true)
+        getmetatable(proxy).__tostring = function() return "KEY" end
+        cases = {
+            {function() return CFrame.new() end, "<CoordinateFrame>"},
+            {function() return buffer.create(1) end, "<Buffer>"},
+            {function() return BrickColor.new("Bright red") end, "<int>"},
+            {function() return Rect.new(1, 2, 3, 4) end, "<Rect2D>"},
+            {function() return workspace.ChildAdded end, "<EventInstance>"},
+            {function() return workspace.ChildAdded:Connect(function() end) end, "<Connection>"},
+            {function() return newproxy(false) end, "<null>"},
+            {function() return Enum.KeyCode end, "<null>"},
+            {function() return Enum end, "<null>"},
+            {function() return Vector3.one end, "<Vector3>"},
+            {function() return Enum.KeyCode.A end, "<token>"},
+        }
+        expected = {}
+        for _, case in cases do
+            local ok, key = pcall(case[1])
+            if ok and key ~= nil then
+                event:Fire({[key] = 1})
+                table.insert(expected, case[2])
+            end
+        end
+        event:Fire({[proxy] = 1})
+        ok_thread, thread_error = pcall(function() event:Fire({[coroutine.create(print)] = 1}) end)
+    "#).exec().unwrap();
+    step(&lua, &sched, Instant::now());
+    lua.load(r#"
+        assert(#expected == 11 and #names == 12, #expected .. " " .. #names)
+        for i, name in expected do
+            assert(string.match(names[i], "^<[^>]*>") == name, name .. " got " .. tostring(names[i]))
+        end
+        assert(names[#names] == "<null> (KEY)", names[#names])
+        assert(not ok_thread and thread_error == "Invalid table key type used", thread_error)
+    "#).exec().unwrap();
+}
+
+#[test]
+fn waits_in_a_metamethod_fail_with_roblox_messages() {
+    // Roblox (checked): engine waits test the thread first, so a wait inside
+    // __tostring (a C call) reads "thread is not yieldable" or, for a
+    // signal's Wait, "thread cannot be yielded to Wait"; only
+    // coroutine.yield has Luau's own message.
+    let (lua, _world, sched) = fixture();
+    lua.load(r#"
+        results = {}
+        local event = Instance.new("BindableEvent")
+        local function inside(f)
+            local proxy = newproxy(true)
+            getmetatable(proxy).__tostring = function() f() return "k" end
+            local ok, message = pcall(tostring, proxy)
+            table.insert(results, tostring(ok) .. " " .. tostring(message))
+        end
+        task.spawn(function()
+            inside(function() task.wait() end)
+            inside(function() wait() end)
+            inside(function() event.Event:Wait() end)
+            inside(function() coroutine.yield() end)
+            inside(function() local ok, e = pcall(task.wait) error(e, 0) end)
+        end)
+    "#).exec().unwrap();
+    step(&lua, &sched, Instant::now());
+    let results: Vec<String> = lua.globals().get("results").unwrap();
+    assert_eq!(
+        results,
+        [
+            "false thread is not yieldable",
+            "false thread is not yieldable",
+            "false thread cannot be yielded to Wait",
+            "false attempt to yield across metamethod/C-call boundary",
+            "false thread is not yieldable",
+        ]
+    );
+}
+
+#[test]
 fn bindable_function_errors_that_are_not_strings_reach_the_invoker_as_empty_text() {
     // Roblox (checked): error({}), error(nil) or error(Vector3) in OnInvoke
     // gives the invoker "", a string error keeps its text.
