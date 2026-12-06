@@ -71,7 +71,7 @@ impl Builder {
         finite(&clip["authored_hip_height"], 1.35)?;
         // Validate auxiliary data before creating anything. Body poses were
         // validated while compiling the shared clip for playback.
-        for rig in optional_array(&clip, "rig_data")? {
+        for rig in clip.rig_data()? {
             rig_properties(rig)?;
         }
         let mut count = 0;
@@ -144,7 +144,7 @@ impl Builder {
         if !ctx.borrow().nodes.get(&root).is_some_and(|n| !n.destroyed) {
             return Err(err("animation result was destroyed during loading"));
         }
-        let rigs = optional_array(&clip, "rig_data")?;
+        let rigs = clip.rig_data()?;
         if let Some(rig) = rigs.get(self.rig) {
             self.create(
                 lua,
@@ -173,7 +173,8 @@ impl Builder {
                 )?);
                 return Ok(false);
             };
-            while let Some(channel) = clip.channels.get(self.channel) {
+            let poses = clip.poses();
+            while let Some(channel) = poses.channels.get(self.channel) {
                 let Some(key) = channel.key_at_frame(self.frame_index) else {
                     self.channel += 1;
                     continue;

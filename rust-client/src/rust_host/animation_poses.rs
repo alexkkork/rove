@@ -389,7 +389,8 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
         let Some(clip) = store.animation_clips.get(&t.reference) else {
             continue;
         };
-        if clip.channels.is_empty() && clip.numbers.is_empty() {
+        let poses = clip.poses();
+        if poses.channels.is_empty() && poses.numbers.is_empty() {
             continue;
         }
         if !rigs.contains_key(t.animator.as_str()) {
@@ -401,7 +402,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
             continue;
         };
         let scale = movement::model_scale_or_one(ctx, &rig.model);
-        for channel in &clip.channels {
+        for channel in &poses.channels {
             work += 1;
             if work > 65_536 {
                 return Err(err("animation frame exceeds 65536 channel evaluations"));
@@ -439,7 +440,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                     });
             }
         }
-        for channel in &clip.numbers {
+        for channel in &poses.numbers {
             work += 1;
             if work > 65_536 {
                 return Err(err("animation frame exceeds 65536 channel evaluations"));
