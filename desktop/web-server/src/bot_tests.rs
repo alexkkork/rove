@@ -410,11 +410,12 @@ fn only_dms_and_mentions_start_rove_ai() {
 struct FakeAsker {
     replies: Mutex<Vec<Result<Value, String>>>,
     seen: Mutex<Vec<Value>>,
+    learned: Mutex<Vec<Value>>,
 }
 
 impl FakeAsker {
     fn new(replies: Vec<Result<Value, String>>) -> Self {
-        Self { replies: Mutex::new(replies.into_iter().rev().collect()), seen: Mutex::default() }
+        Self { replies: Mutex::new(replies.into_iter().rev().collect()), seen: Mutex::default(), learned: Mutex::default() }
     }
 }
 
@@ -424,6 +425,34 @@ impl Asker for FakeAsker {
         let next = self.replies.lock().unwrap().pop().unwrap_or_else(|| Ok(json!({"content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn"})));
         Box::pin(async move { next })
     }
+    fn lessons<'a>(&'a self, body: Value) -> BoxFuture<'a, Result<Value, String>> {
+        self.learned.lock().unwrap().push(body);
+        Box::pin(async { Ok(json!({"ok": true, "message": "Learned Labc123: “In Doors the elevator leaves after 30 seconds”."})) })
+    }
+}
+
+#[tokio::test]
+async fn learn_goes_to_rove_wtf_with_its_ticket_not_to_the_session() {
+    let bot = Bot::new(&temp());
+    let input = json!({"lessons": [{"text": "In Doors the elevator leaves after 30 seconds", "scope": "game", "place_id": 6516141723u64, "game_name": "Doors"}]});
+    let mut first = tool_use("t9", "learn", input.clone()).unwrap();
+    first["learn_tickets"] = json!({"t9": "1765000000000.t9.abcdefabcdefabcdefabcdefabcdefab"});
+    first["lessons"] = json!(["Sx81kqa"]);
+    let asker = FakeAsker::new(vec![Ok(first), answer("Noted for next time.")]);
+    let tools = FakeTools { calls: Mutex::default() };
+    let out = FakeOut::default();
+    assert_eq!(tools::risk_of("learn"), Risk::Act, "never waits for Approve");
+    let outcome = agent::run(job(&bot, &asker, &tools, &out, "jobl")).await;
+    assert_eq!(outcome.tracker.end, Some(End::Answered));
+    assert!(tools.calls.lock().unwrap().is_empty(), "the session never sees learn");
+    let learned = asker.learned.lock().unwrap();
+    assert_eq!(learned.len(), 1);
+    assert_eq!(learned[0]["op"], "learn");
+    assert_eq!(learned[0]["discord"], "sealed");
+    assert_eq!(learned[0]["input"], input);
+    assert_eq!(learned[0]["ticket"], "1765000000000.t9.abcdefabcdefabcdefabcdefabcdefab");
+    let seen = asker.seen.lock().unwrap();
+    assert_eq!(seen[1]["messages"][2]["content"][0]["content"], "Learned Labc123: “In Doors the elevator leaves after 30 seconds”.");
 }
 
 fn tool_use(id: &str, name: &str, input: Value) -> Result<Value, String> {

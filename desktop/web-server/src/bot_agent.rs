@@ -24,6 +24,11 @@ pub const APPROVAL_WAIT: Duration = Duration::from_secs(180);
 /// One step of the loop: rove.wtf's `?action=ask`.
 pub trait Asker: Send + Sync {
     fn ask<'a>(&'a self, body: Value) -> BoxFuture<'a, Result<Value, String>>;
+    /// Rove AI's learned lessons: rove.wtf's `?action=lessons` (the `learn` tool
+    /// runs there, for the same Discord account, as it does from the app).
+    fn lessons<'a>(&'a self, _body: Value) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async { Err("Learning isn't available here.".to_owned()) })
+    }
 }
 
 pub struct HttpAsker {
@@ -52,6 +57,24 @@ impl Asker for HttpAsker {
                 return Ok(v);
             }
             Err(v["error"].as_str().map(str::to_owned).unwrap_or_else(|| format!("Rove AI failed ({status}).")))
+        })
+    }
+
+    fn lessons<'a>(&'a self, body: Value) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async move {
+            let reply = reqwest::Client::new()
+                .post(format!("{}?action=lessons", self.url))
+                .json(&body)
+                .timeout(Duration::from_secs(30))
+                .send()
+                .await
+                .map_err(|_| "Couldn't reach rove.wtf to save the lesson.".to_owned())?;
+            let status = reply.status().as_u16();
+            let v: Value = reply.json().await.unwrap_or(Value::Null);
+            if (200..300).contains(&status) {
+                return Ok(v);
+            }
+            Err(v["error"].as_str().map(str::to_owned).unwrap_or_else(|| format!("Saving the lesson failed ({status}).")))
         })
     }
 }
@@ -344,7 +367,15 @@ pub async fn run(job: Job<'_>) -> Outcome {
                 continue;
             }
             shown.show(&t, n == 0).await;
-            match job.tools.run(name, &input).await {
+            // learn runs on rove.wtf, with the ticket rove.wtf gave for this exact call
+            // (it proves Rove AI wrote the lesson, so it may count toward the community notes).
+            let ran = if name == "learn" {
+                let body = json!({"discord": job.discord_token, "op": "learn", "input": input, "ticket": reply["learn_tickets"][id.as_str().unwrap_or("")]});
+                job.asker.lessons(body).await.map(|v| v["message"].as_str().unwrap_or("Saved.").to_owned())
+            } else {
+                job.tools.run(name, &input).await
+            };
+            match ran {
                 Ok(out) => {
                     t.steps[step].1 = Mark::Done;
                     results.push(json!({"type": "tool_result", "tool_use_id": id, "content": out}));
