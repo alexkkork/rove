@@ -398,3 +398,32 @@ fn failed_actor_merge_restores_root_intent_emission_and_rejects_captured_command
     root_lua.load("local h=Instance.new('Humanoid',workspace);h:Move(Vector3.new(1,0,0))").exec().unwrap();
     assert_eq!(root.borrow().effects["movement_intents"].as_array().unwrap().len(),1);
 }
+
+#[test]
+fn actor_attribute_holders_follow_root_attribute_changes() {
+    let (lua, root, alua, actor) = setup_worlds();
+    lua.load(r#"workspace.Part:SetAttribute("Coins", 5)"#).exec().unwrap();
+    world::sync_actor_fork_with_lua(&alua, &actor, &root, &actor_journal(&root)).unwrap();
+    root.borrow_mut().effects.clear();
+    alua.load(
+        r#"
+        getgenv().holder = workspace.Part:FindFirstChild("$AttributeCoins")
+        assert(holder and holder.Value == 5)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    lua.load(r#"workspace.Part:SetAttribute("Coins", 9)"#).exec().unwrap();
+    let journal = actor_journal(&root);
+    assert!(!journal.is_empty());
+    world::sync_actor_fork_with_lua(&alua, &actor, &root, &journal).unwrap();
+    alua.load(
+        r#"
+        assert(workspace.Part:GetAttribute("Coins") == 9)
+        assert(holder.Value == 9, "the Actor's holder follows the root's attribute")
+        assert(workspace.Part:FindFirstChild("$AttributeCoins") == holder)
+    "#,
+    )
+    .exec()
+    .unwrap();
+}

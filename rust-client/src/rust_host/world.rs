@@ -2904,6 +2904,7 @@ pub fn sync_actor_fork_with_lua(
     super::geometry::mass_events::synchronize(lua, actor_world, &property_events)?;
     resolve_instance_handle_waiters(lua, actor_world)?;
     super::camera::refresh_after_actor_sync(lua, actor_world, camera_before, journal)?;
+    refresh_attribute_holders(lua, actor_world, journal)?;
     for (row_index, row) in journal.iter().enumerate() {
         player_events.publish(lua, actor_world, row_index)?;
         collection_events.publish(lua, actor_world, row_index)?;
@@ -2919,6 +2920,40 @@ pub fn sync_actor_fork_with_lua(
         }
     }
     refresh_derived_properties(lua)
+}
+
+/// An Actor's attribute holders follow the attributes a sync brought from the
+/// root world, before AttributeChanged fires. Holders are built on lookup, so
+/// an Actor's holder is its own node, not a copy of a root one that the merge
+/// keeps current.
+fn refresh_attribute_holders(lua: &Lua, ctx: &WorldRef, journal: &[Json]) -> mlua::Result<()> {
+    let mut parents: Vec<&str> = journal
+        .iter()
+        .filter(|row| super::attribute_events::relevant(row))
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    parents.sort_unstable();
+    parents.dedup();
+    for parent in parents {
+        let names: Vec<String> = {
+            let world = ctx.borrow();
+            world
+                .nodes
+                .children(parent, &world.node_order)
+                .into_iter()
+                .filter(|child| is_synthetic_attribute_holder_id(child))
+                .filter_map(|child| {
+                    let name = world.nodes.header_name(&child)?;
+                    name.strip_prefix("$Attribute").map(str::to_owned)
+                })
+                .collect()
+        };
+        for name in names {
+            let current = ctx.borrow().nodes.attribute(parent, &name);
+            sync_attribute_child(lua, ctx, parent, &name, current.as_ref())?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn fire_attribute_changed(
