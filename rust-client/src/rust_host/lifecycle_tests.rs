@@ -1084,3 +1084,105 @@ fn destroyed_or_disabled_script_loses_its_connections_and_threads() {
     step(&lua);
     lua.load(r#"assert(shared.other == 3 and not shared.other_conn.Connected, `{shared.other}`)"#).exec().unwrap();
 }
+
+#[test]
+fn clones_of_received_instances_read_their_values_from_the_source_record() {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use crate::rust_host::record_base;
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    let nodes = vec![
+        json!({"id":"game","class_name":"DataModel","name":"game"}),
+        json!({"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"}),
+        json!({"id":"m","class_name":"Model","name":"Template","parent":"ws","received_creation_complete":true,
+            "properties":{"LevelOfDetail":{"$enum":{"type":"ModelLevelOfDetail","name":"Disabled","value":2}}}}),
+        json!({"id":"a","class_name":"Part","name":"Body","parent":"m","received_creation_complete":true,
+            "attributes":{"Hp":3},
+            "properties":{"Anchored":true,"Transparency":0.5,"CanCollide":false,"CastShadow":true,
+                "Size":{"$vector3":[2.0,3.0,4.0]},"Material":{"$enum":{"type":"Material","name":"Neon","value":288}},
+                "Color":{"$color3":[0.1,0.2,0.3]}}}),
+        json!({"id":"b","class_name":"Part","name":"Partial","parent":"m","properties":{"Anchored":true}}),
+        json!({"id":"link","class_name":"ObjectValue","name":"Link","parent":"m","received_creation_complete":true,
+            "properties":{"Value":{"$ref":"a"}}}),
+        json!({"id":"far","class_name":"ObjectValue","name":"Far","parent":"m","received_creation_complete":true,
+            "properties":{"Value":{"$ref":"ws"}}}),
+    ];
+    let names = ["Template", "Body", "Partial", "Link", "Far"];
+    let snapshot = json!({"version":1,"sequence":1,"nodes":nodes});
+    let store = WorldStore::from_snapshot(&snapshot).unwrap();
+    let schema = Schema { version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![], events: vec![],
+        strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0 };
+    let view = SharedWorldView::projected(store.view(), ProjectionContext::new(&schema, Default::default()).unwrap());
+    // Each world clones the template three times: twice from the record and
+    // once more from the second copy. Reads are compared by instance name,
+    // with references written as the referenced instance's name.
+    let run = |bases: bool| {
+        record_base::set_disabled(!bases);
+        let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, Some(&view)).unwrap()));
+        let lua = Lua::new();
+        super::super::integrity::install(&lua).unwrap();
+        scheduler::install(&lua, &Rc::new(RefCell::new(scheduler::Scheduler::new()))).unwrap();
+        super::super::world::install(&lua, &world).unwrap();
+        let ids = |world: &Rc<RefCell<World>>| world.borrow().nodes.ids().map(str::to_owned).collect::<HashSet<_>>();
+        let mut copies: Vec<HashMap<String, String>> = Vec::new();
+        for round in 0..3 {
+            let known = ids(&world);
+            let source = if round < 2 { "m".to_owned() } else { copies[1]["Template"].clone() };
+            super::super::world::clone_instance_tree(&lua, &world, &source, false).unwrap();
+            let w = world.borrow();
+            let new: HashMap<String, String> = ids(&world)
+                .difference(&known)
+                .map(|id| (w.nodes.get(id).unwrap().name.clone(), id.clone()))
+                .collect();
+            assert_eq!(new.len(), names.len());
+            copies.push(new);
+        }
+        // Writes stay with the clone that made them.
+        {
+            let mut w = world.borrow_mut();
+            let first = w.nodes.get_mut(&copies[0]["Body"]).unwrap();
+            first.properties.insert("Anchored".into(), json!(false));
+            first.properties.remove("Transparency");
+            first.properties.insert("Extra".into(), json!(1));
+        }
+        record_base::set_disabled(false);
+        let w = world.borrow();
+        let id_names: HashMap<String, String> =
+            w.nodes.ids().map(|id| (id.to_owned(), w.nodes.get(id).unwrap().name.clone())).collect();
+        let named = |mut value: Json| {
+            if let Some(target) = value.get("$ref").and_then(Json::as_str) {
+                value = json!({"$ref": id_names[target]});
+            }
+            value
+        };
+        let mut reads = Vec::new();
+        for (round, copy) in copies.iter().enumerate() {
+            for name in names {
+                let node = w.nodes.get(&copy[name]).unwrap();
+                let map: Map<String, Json> = node.properties.to_map().into_iter().map(|(k, v)| (k, named(v))).collect();
+                let local: Map<String, Json> = node.properties.local_map().into_iter().map(|(k, v)| (k, named(v))).collect();
+                for key in map.keys() {
+                    assert_eq!(node.properties.get(key).cloned().map(named).as_ref(), map.get(key));
+                }
+                if bases && name == "Body" {
+                    let (_, keys, decoded) = node.properties.shared_layer().unwrap();
+                    assert!(keys >= 5 && decoded.is_some(), "{keys}");
+                }
+                reads.push((round, name, map, local, node.attributes.to_map(), node.parent.clone().map(|p| id_names[&p].clone())));
+            }
+        }
+        if bases {
+            let layer = |round: usize| w.nodes.get(&copies[round]["Body"]).unwrap().properties.shared_layer().unwrap().0;
+            assert!(layer(0) == layer(1) && layer(1) == layer(2));
+        }
+        reads
+    };
+    let plain = run(false);
+    let based = run(true);
+    assert_eq!(plain.len(), based.len());
+    for (plain, based) in plain.iter().zip(&based) {
+        assert_eq!(plain, based);
+    }
+    // The source's values are untouched by the clone's writes.
+    assert_eq!(based[names.len() + 1].2.get("Anchored"), Some(&json!(true)));
+    assert_eq!(based[1].2.get("Anchored"), Some(&json!(false)));
+}

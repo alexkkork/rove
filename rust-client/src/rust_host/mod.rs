@@ -83,6 +83,7 @@ pub mod temporal;
 pub mod value_types;
 pub mod values;
 pub mod property_map;
+pub mod record_base;
 pub mod small_map;
 pub mod world;
 pub(crate) mod web_lookup;

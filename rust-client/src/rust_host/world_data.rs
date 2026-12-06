@@ -3,7 +3,6 @@ use super::Node;
 #[cfg(test)]
 use super::Json;
 use std::ops::{Deref, DerefMut};
-use std::sync::OnceLock;
 
 #[derive(Clone, Default)]
 pub struct NodeData {
@@ -72,10 +71,14 @@ impl NodeData {
 impl Deref for Node {
     type Target = NodeData;
     fn deref(&self) -> &NodeData {
-        static EMPTY: OnceLock<NodeData> = OnceLock::new();
+        // One empty value per thread: `NodeData` may hold thread-bound shared
+        // layers (see `property_map::Shared`), so it cannot be a global.
+        thread_local! {
+            static EMPTY: &'static NodeData = Box::leak(Box::new(NodeData::default()));
+        }
         self.data
             .as_deref()
-            .unwrap_or_else(|| EMPTY.get_or_init(NodeData::default))
+            .unwrap_or_else(|| EMPTY.with(|empty| *empty))
     }
 }
 

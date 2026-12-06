@@ -11,7 +11,8 @@
 //! from that source (`shared`): scripts clone the same templates many times,
 //! and each copy used to hold every value as its own JSON.
 use serde_json::{Map, Value};
-use std::sync::Arc;
+use std::borrow::Cow;
+use std::rc::Rc;
 
 use super::small_map::SmallMap;
 
@@ -49,6 +50,60 @@ fn default_index(defaults: &'static JsonMap) -> &'static DefaultIndex {
     })
 }
 
+/// Values a clone reads below its own: JSON shared with other clones of the
+/// same source, or a received source's values packed (see `record_base`). Never
+/// changed in place: a write goes to `own`. Held behind one `Rc` so a
+/// `PropertyMap` (and `NodeData`) stays one pointer wider than its own values.
+#[derive(Debug)]
+pub enum Shared {
+    Values(SmallMap),
+    Record(super::record_base::RecordBase),
+}
+
+impl Shared {
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        match self {
+            Self::Values(values) => values.get(key),
+            Self::Record(base) => base.get(key),
+        }
+    }
+    fn contains_key(&self, key: &str) -> bool {
+        match self {
+            Self::Values(values) => values.contains_key(key),
+            Self::Record(base) => base.contains_key(key),
+        }
+    }
+    /// The value for `key` without keeping a decoded copy.
+    fn peek(&self, key: &str) -> Option<Cow<'_, Value>> {
+        match self {
+            Self::Values(values) => values.get(key).map(Cow::Borrowed),
+            Self::Record(base) => base.peek(key),
+        }
+    }
+    /// Whether `key` holds `value`, without keeping a decoded copy.
+    fn holds(&self, key: &str, value: &Value) -> Option<bool> {
+        self.peek(key).map(|held| held.as_ref() == value)
+    }
+    fn keys(&self) -> Box<dyn Iterator<Item = &String> + '_> {
+        match self {
+            Self::Values(values) => Box::new(values.keys()),
+            Self::Record(base) => Box::new(base.keys()),
+        }
+    }
+    fn iter(&self) -> Box<dyn Iterator<Item = (&String, &Value)> + '_> {
+        match self {
+            Self::Values(values) => Box::new(values.iter()),
+            Self::Record(base) => Box::new(base.iter()),
+        }
+    }
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Values(values) => values.len(),
+            Self::Record(base) => base.len(),
+        }
+    }
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct PropertyMap {
     /// Own values, exactly sized: most nodes own one or two values, and a
@@ -57,9 +112,9 @@ pub struct PropertyMap {
     /// Constructor catalog records (`{key: {"value": ..}}`). A record without
     /// a `value` was never copied, so it is not part of the map.
     defaults: Option<&'static JsonMap>,
-    /// Values shared with other clones of the same source, read below `own`
-    /// and above `defaults`. Never changed in place: a write goes to `own`.
-    shared: Option<Arc<SmallMap>>,
+    /// Values shared with other clones of the same source or packed from a
+    /// received source, below `own` and above `defaults`.
+    shared: Option<Rc<Shared>>,
     /// Shared or default keys that were removed (or cleared) and must stay
     /// hidden. Exactly sized: a boxed slice header is 8 bytes smaller than a
     /// `Vec`.
@@ -104,7 +159,7 @@ impl PropertyMap {
     /// `from_full` with the entries of `full` that are also in `shared` (same
     /// value) read from it instead of copied. `to_map()` of the result is
     /// exactly `full`.
-    pub fn from_full_sharing(full: JsonMap, defaults: Option<&'static JsonMap>, shared: Arc<SmallMap>) -> Self {
+    pub fn from_full_sharing(full: JsonMap, defaults: Option<&'static JsonMap>, shared: Rc<Shared>) -> Self {
         let default = |key: &str| defaults.and_then(|d| d.get(key)).and_then(|record| record.get("value"));
         let mut hidden = Vec::new();
         for (key, record) in defaults.into_iter().flatten() {
@@ -112,21 +167,26 @@ impl PropertyMap {
                 hidden.push(key.clone());
             }
         }
-        for (key, _) in shared.iter() {
+        for key in shared.keys() {
             if !full.contains_key(key) && !hidden.contains(key) {
                 hidden.push(key.clone());
             }
         }
         let own = full
             .into_iter()
-            .filter(|(key, value)| match shared.get(key) {
+            .filter(|(key, value)| match shared.holds(key, value) {
                 // Read from `shared` when equal; a different value must be own
                 // even when it is the default, or `shared` would show through.
-                Some(other) => other != value,
+                Some(same) => !same,
                 None => default(key) != Some(value),
             })
             .collect();
         Self { own, defaults, shared: Some(shared), hidden: hidden.into_boxed_slice() }
+    }
+
+    /// The layer below `own` this map reads, to give a clone of this node.
+    pub fn shared(&self) -> Option<&Rc<Shared>> {
+        self.shared.as_ref()
     }
 
     fn push_hidden(&mut self, key: &str) {
@@ -148,7 +208,7 @@ impl PropertyMap {
     }
 
     fn default_entries(&self) -> impl Iterator<Item = (&String, &Value)> + '_ {
-        let shared = self.shared.as_deref();
+        let shared = self.shared.as_ref();
         let visible = move |key: &String| {
             !self.own.contains_key(key) && !self.hidden.iter().any(|hidden| hidden == key)
         };
@@ -167,6 +227,54 @@ impl PropertyMap {
             )
     }
 
+    fn is_hidden(&self, key: &str) -> bool {
+        self.hidden.iter().any(|hidden| hidden == key)
+    }
+
+    /// `default_entries` without the values: a record base decodes a value
+    /// only when it is read.
+    fn default_keys(&self) -> impl Iterator<Item = &String> + '_ {
+        let shared = self.shared.as_deref();
+        let visible = move |key: &String| !self.own.contains_key(key) && !self.is_hidden(key);
+        shared
+            .into_iter()
+            .flat_map(|shared| shared.keys())
+            .filter(move |key| visible(key))
+            .chain(
+                self.defaults
+                    .into_iter()
+                    .flat_map(|defaults| defaults.iter())
+                    .filter_map(move |(key, record)| {
+                        record.get("value")?;
+                        (visible(key) && !shared.is_some_and(|shared| shared.contains_key(key))).then_some(key)
+                    }),
+            )
+    }
+
+    /// `default_value` without keeping a decoded copy.
+    fn default_value_peek(&self, key: &str) -> Option<Cow<'_, Value>> {
+        if self.is_hidden(key) {
+            return None;
+        }
+        if let Some(value) = self.shared.as_ref().and_then(|shared| shared.peek(key)) {
+            return Some(value);
+        }
+        default_index(self.defaults?).get(key).map(|value| Cow::Borrowed(*value))
+    }
+
+    /// Tests: the shared layer's address, entries and (for a record) how
+    /// many it has decoded.
+    #[cfg(test)]
+    pub fn shared_layer(&self) -> Option<(usize, usize, Option<usize>)> {
+        self.shared.as_ref().map(|shared| {
+            let decoded = match &**shared {
+                Shared::Values(_) => None,
+                Shared::Record(base) => Some(base.decoded_len()),
+            };
+            (Rc::as_ptr(shared) as usize, shared.len(), decoded)
+        })
+    }
+
     /// Values set on this node, without the shared defaults: its own and,
     /// for a clone, those it shares with other clones.
     pub fn local(&self, key: &str) -> Option<&Value> {
@@ -182,9 +290,11 @@ impl PropertyMap {
     pub fn local_map(&self) -> JsonMap {
         let mut map = self.own.to_map();
         if let Some(shared) = &self.shared {
-            for (key, value) in shared.iter() {
-                if !map.contains_key(key) && !self.hidden.iter().any(|hidden| hidden == key) {
-                    map.insert(key.clone(), value.clone());
+            for key in shared.keys() {
+                if !map.contains_key(key) && !self.is_hidden(key) {
+                    if let Some(value) = shared.peek(key) {
+                        map.insert(key.clone(), value.into_owned());
+                    }
                 }
             }
         }
@@ -198,7 +308,7 @@ impl PropertyMap {
 
     #[cfg(test)]
     pub fn shares_with(&self, other: &Self) -> bool {
-        matches!((&self.shared, &other.shared), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+        matches!((&self.shared, &other.shared), (Some(a), Some(b)) if Rc::ptr_eq(a, b))
     }
 
     /// Default keys removed from this map.
@@ -217,16 +327,27 @@ impl PropertyMap {
         self.own.get(key).or_else(|| self.default_value(key))
     }
 
+    /// `get` without keeping a value decoded from a record base.
+    pub fn peek(&self, key: &str) -> Option<Cow<'_, Value>> {
+        match self.own.get(key) {
+            Some(value) => Some(Cow::Borrowed(value)),
+            None => self.default_value_peek(key),
+        }
+    }
+
     pub fn contains_key(&self, key: &str) -> bool {
-        self.get(key).is_some()
+        self.own.contains_key(key)
+            || (!self.is_hidden(key)
+                && (self.shared.as_ref().is_some_and(|shared| shared.contains_key(key))
+                    || self.defaults.is_some_and(|defaults| default_index(defaults).contains_key(key))))
     }
 
     pub fn len(&self) -> usize {
-        self.own.len() + self.default_entries().count()
+        self.own.len() + self.default_keys().count()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.own.is_empty() && self.default_entries().next().is_none()
+        self.own.is_empty() && self.default_keys().next().is_none()
     }
 
     /// Same return value as `Map::insert`: the previous value, if any.
@@ -234,7 +355,7 @@ impl PropertyMap {
         let previous_default = if self.own.contains_key(&key) {
             None
         } else {
-            self.default_value(&key).cloned()
+            self.default_value_peek(&key).map(Cow::into_owned)
         };
         if self.hidden.iter().any(|hidden| hidden == &key) {
             let hidden = std::mem::take(&mut self.hidden).into_vec();
@@ -245,7 +366,7 @@ impl PropertyMap {
 
     pub fn remove(&mut self, key: &str) -> Option<Value> {
         let own = self.own.remove(key);
-        let default = self.default_value(key).cloned();
+        let default = self.default_value_peek(key).map(Cow::into_owned);
         if default.is_some() {
             self.push_hidden(key);
         }
@@ -255,7 +376,7 @@ impl PropertyMap {
     /// Copy-on-write: a default becomes the node's own value before mutation.
     pub fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
         if !self.own.contains_key(key) {
-            let default = self.default_value(key)?.clone();
+            let default = self.default_value_peek(key)?.into_owned();
             self.own.insert(key.to_owned(), default);
         }
         self.own.get_mut(key)
@@ -277,12 +398,22 @@ impl PropertyMap {
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &String> + '_ {
-        self.iter().map(|(key, _)| key)
+        let mut keys: Vec<&String> = self.own.keys().collect();
+        keys.extend(self.default_keys());
+        keys.sort_unstable();
+        keys.into_iter()
     }
 
-    /// The full map, for serialization and APIs that need a `Map`.
+    /// The full map, for serialization and APIs that need a `Map`. Values
+    /// read from a record base are decoded for the copy only.
     pub fn to_map(&self) -> JsonMap {
-        self.iter().map(|(key, value)| (key.clone(), value.clone())).collect()
+        let mut map: JsonMap = self.own.iter().map(|(key, value)| (key.clone(), value.clone())).collect();
+        for key in self.default_keys() {
+            if let Some(value) = self.default_value_peek(key) {
+                map.insert(key.clone(), value.into_owned());
+            }
+        }
+        map
     }
 
     /// Release spare storage when nothing of the node's own remains.
@@ -312,7 +443,7 @@ impl From<JsonMap> for PropertyMap {
 
 impl PartialEq for PropertyMap {
     fn eq(&self, other: &Self) -> bool {
-        self.len() == other.len() && self.iter().all(|(key, value)| other.get(key) == Some(value))
+        self.len() == other.len() && self.keys().all(|key| other.peek(key).is_some_and(|value| Some(value) == self.peek(key)))
     }
 }
 
@@ -320,8 +451,8 @@ impl serde::Serialize for PropertyMap {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
         let mut map = serializer.serialize_map(Some(self.len()))?;
-        for (key, value) in self.iter() {
-            map.serialize_entry(key, value)?;
+        for key in self.keys() {
+            map.serialize_entry(key, &self.peek(key))?;
         }
         map.end()
     }
@@ -420,10 +551,10 @@ mod tests {
         let defaults = defaults();
         // What other clones share: a changed default, a value equal to the
         // default, a non-default key, and a key this clone does not have.
-        let shared: Arc<SmallMap> = Arc::new(
+        let shared = Rc::new(Shared::Values(
             json!({"Anchored": true, "Transparency": 0, "Color": [1, 2, 3], "Gone": "x"})
                 .as_object().unwrap().clone().into(),
-        );
+        ));
         let mut fulls = Vec::new();
         let mut base = copied(defaults);
         base.insert("Anchored".into(), json!(true));
@@ -465,7 +596,7 @@ mod tests {
         full.insert("Anchored".into(), json!(true));
         full.insert("Color".into(), json!([1, 2, 3]));
         full.insert("Link".into(), json!({"$ref": "a"}));
-        let exact: Arc<SmallMap> = Arc::new(json!({"Anchored": true, "Color": [1, 2, 3]}).as_object().unwrap().clone().into());
+        let exact = Rc::new(Shared::Values(json!({"Anchored": true, "Color": [1, 2, 3]}).as_object().unwrap().clone().into()));
         let lazy = PropertyMap::from_full_sharing(full.clone(), Some(defaults), exact);
         let plain = PropertyMap::from_full(full.clone(), Some(defaults));
         same(&lazy, &full);
