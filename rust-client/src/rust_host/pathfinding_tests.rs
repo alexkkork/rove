@@ -669,7 +669,9 @@ fn reports_honest_failure_statuses_and_supports_terrain_voxels() -> mlua::Result
         assert(path.Status == Enum.PathStatus.Success, "expected Terrain floor walk Success, got " .. tostring(path.Status))
         assert(#path:GetWaypoints() >= 6)
 
-        -- 2. FailStartNotEmpty / FailFinishNotEmpty when buried inside a solid block
+        -- 2. An endpoint buried in a block snaps to the block's top, as on
+        -- Roblox (which never reports FailStartNotEmpty/FailFinishNotEmpty):
+        -- the start drops off it, while a goal up there can't be reached.
         local block = Instance.new("Part")
         block.Anchored = true
         block.Size = Vector3.new(8, 10, 8)
@@ -677,10 +679,12 @@ fn reports_honest_failure_statuses_and_supports_terrain_voxels() -> mlua::Result
         block.Parent = workspace
 
         path:ComputeAsync(Vector3.new(-10, 4, 0), Vector3.new(12, 2, 0))
-        assert(path.Status == Enum.PathStatus.FailStartNotEmpty, "expected FailStartNotEmpty, got " .. tostring(path.Status))
+        assert(path.Status == Enum.PathStatus.Success, "expected Success from inside the block, got " .. tostring(path.Status))
+        local first = path:GetWaypoints()[1].Position
+        assert(math.abs(first.Y - 10) < 0.05 and math.abs(first.X + 10) < 0.05, "expected the start on the block's top, got " .. tostring(first))
 
         path:ComputeAsync(Vector3.new(12, 2, 0), Vector3.new(-10, 4, 0))
-        assert(path.Status == Enum.PathStatus.FailFinishNotEmpty, "expected FailFinishNotEmpty, got " .. tostring(path.Status))
+        assert(path.Status == Enum.PathStatus.NoPath, "expected NoPath to the block's top, got " .. tostring(path.Status))
 
         -- 3. ClosestOutOfRange when distance exceeds search bound
         path:ComputeAsync(Vector3.new(0, 2, 0), Vector3.new(5000, 2, 0))
@@ -689,6 +693,123 @@ fn reports_honest_failure_statuses_and_supports_terrain_voxels() -> mlua::Result
         -- 4. Empty space with no floor -> NoPath
         path:ComputeAsync(Vector3.new(200, 50, 200), Vector3.new(220, 50, 200))
         assert(path.Status == Enum.PathStatus.NoPath)
+        "#,
+    )
+    .exec()
+}
+
+/// Endpoint snapping and characters, each case checked against a Roblox
+/// server with the same parts (Dec 2026; ~/luraph-agents/wsdfix-work/pf*.lua).
+#[test]
+fn endpoints_snap_to_walkable_ground_and_characters_never_block_like_roblox() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(
+        r#"
+        local pfs = game:GetService("PathfindingService")
+        local function part(size, pos, parent)
+            local p = Instance.new("Part")
+            p.Anchored = true
+            p.Size = size
+            p.Position = pos
+            p.Parent = parent or workspace
+            return p
+        end
+        part(Vector3.new(240, 1, 240), Vector3.new(0, -0.5, 0)) -- top at y = 0, edges at +-120
+        local function run(from, to)
+            local path = pfs:CreatePath({ AgentCanJump = true })
+            path:ComputeAsync(from, to)
+            local w = path:GetWaypoints()
+            return path.Status, w[1] and w[1].Position, w[#w] and w[#w].Position
+        end
+        local function near(v, x, y, z, tol)
+            tol = tol or 0.05
+            return v ~= nil and math.abs(v.X - x) <= tol and math.abs(v.Y - y) <= tol and math.abs(v.Z - z) <= tol
+        end
+        local S = Enum.PathStatus
+
+        -- A character: the path from its HumanoidRootPart starts on the floor
+        -- under it (Roblox: Success, first waypoint (0, 0, 0)).
+        local rig = Instance.new("Model")
+        rig.Name = "Rig"
+        local root = part(Vector3.new(2, 2, 1), Vector3.new(0, 3, 0), rig)
+        root.Name = "HumanoidRootPart"
+        part(Vector3.new(2, 2, 1), Vector3.new(0, 3, 0), rig).Name = "Torso"
+        part(Vector3.new(1, 2, 1), Vector3.new(-0.5, 1, 0), rig).Name = "Left Leg"
+        part(Vector3.new(1, 2, 1), Vector3.new(0.5, 1, 0), rig).Name = "Right Leg"
+        part(Vector3.new(2, 1, 1), Vector3.new(0, 4.5, 0), rig).Name = "Head"
+        Instance.new("Humanoid").Parent = rig
+        rig.PrimaryPart = root
+        rig.Parent = workspace
+        local st, a, b = run(root.Position, Vector3.new(40, 3, 40))
+        assert(st == S.Success, "from a HumanoidRootPart: " .. tostring(st))
+        assert(near(a, 0, 0, 0) and near(b, 40, 0, 40), "from a HumanoidRootPart: " .. tostring(a) .. " " .. tostring(b))
+        st, a, b = run(Vector3.new(40, 3, 40), root.Position)
+        assert(st == S.Success and near(b, 0, 0, 0), "to a HumanoidRootPart: " .. tostring(st) .. " " .. tostring(b))
+        rig:Destroy()
+
+        -- A wall inside a model with a Humanoid, even nested, doesn't block
+        -- (Roblox: a straight 40-stud path); the same wall alone does.
+        local npc = Instance.new("Model")
+        local inner = Instance.new("Model")
+        part(Vector3.new(1, 12, 80), Vector3.new(20, 6, 0), inner)
+        inner.Parent = npc
+        Instance.new("Humanoid").Parent = npc
+        npc.Parent = workspace
+        local path = pfs:CreatePath({ AgentCanJump = true })
+        path:ComputeAsync(Vector3.new(0, 3, 0), Vector3.new(40, 3, 0))
+        assert(path.Status == S.Success and #path:GetWaypoints() == 11, "through a character's wall: " .. tostring(path.Status) .. " " .. #path:GetWaypoints())
+        npc:Destroy()
+        local wall = part(Vector3.new(1, 12, 80), Vector3.new(20, 6, 0))
+        path:ComputeAsync(Vector3.new(0, 3, 0), Vector3.new(40, 3, 0))
+        assert(path.Status == S.Success and #path:GetWaypoints() > 11, "around a plain wall: " .. tostring(path.Status) .. " " .. #path:GetWaypoints())
+        wall:Destroy()
+
+        -- Start inside a 4-stud cube: on its top (Roblox (0, 4, 0)); goal
+        -- inside one: on its top, reached by a jump (Roblox (40, 4, 40)).
+        local box = part(Vector3.new(4, 4, 4), Vector3.new(0, 2, 0))
+        st, a = run(Vector3.new(0, 3, 0), Vector3.new(40, 3, 40))
+        assert(st == S.Success and near(a, 0, 4, 0), "start in a 4-stud cube: " .. tostring(st) .. " " .. tostring(a))
+        box.Position = Vector3.new(40, 2, 40)
+        st, a, b = run(Vector3.new(0, 3, 0), Vector3.new(40, 2, 40))
+        assert(st == S.Success and near(b, 40, 4, 40), "goal in a 4-stud cube: " .. tostring(st) .. " " .. tostring(b))
+        box:Destroy()
+
+        -- Goal inside an 8-stud cube: its top is out of jumping reach, so
+        -- NoPath (Roblox: NoPath for goals at y = 1, 4 and 7).
+        box = part(Vector3.new(8, 8, 8), Vector3.new(40, 4, 40))
+        for _, y in { 1, 4, 7 } do
+            st = run(Vector3.new(0, 3, 0), Vector3.new(40, y, 40))
+            assert(st == S.NoPath, "goal in an 8-stud cube at y=" .. y .. ": " .. tostring(st))
+        end
+        box:Destroy()
+
+        -- A 20-stud cube: from 17 studs under its top the start goes onto
+        -- the top (Roblox (0, 20, 0)); a goal 18 under it goes to the floor
+        -- beside it (Roblox (30, 0, 40), at the face; Rove's standing spot
+        -- keeps the agent's radius from the face).
+        box = part(Vector3.new(20, 20, 20), Vector3.new(0, 10, 0))
+        st, a = run(Vector3.new(0, 3, 0), Vector3.new(40, 3, 40))
+        assert(st == S.Success and near(a, 0, 20, 0), "start in a 20-stud cube: " .. tostring(st) .. " " .. tostring(a))
+        box.Position = Vector3.new(40, 10, 40)
+        st, a, b = run(Vector3.new(0, 3, 0), Vector3.new(40, 2, 40))
+        assert(st == S.Success and b and b.Y < 0.05 and b.X > 27.5 and b.X <= 30.05 and math.abs(b.Z - 40) < 0.05,
+            "goal low in a 20-stud cube: " .. tostring(st) .. " " .. tostring(b))
+        st = run(Vector3.new(0, 3, 0), Vector3.new(40, 10, 40))
+        assert(st == S.NoPath, "goal in the middle of a 20-stud cube: " .. tostring(st))
+        box:Destroy()
+
+        -- In the air or past the floor's edge: ground within 64 studs on
+        -- each axis (Roblox: Success at 63, NoPath at 66).
+        st, a = run(Vector3.new(0, 63, 0), Vector3.new(40, 3, 40))
+        assert(st == S.Success and near(a, 0, 0, 0), "63 above: " .. tostring(st) .. " " .. tostring(a))
+        st = run(Vector3.new(0, 66, 0), Vector3.new(40, 3, 40))
+        assert(st == S.NoPath, "66 above: " .. tostring(st))
+        st, a = run(Vector3.new(0, -5, 0), Vector3.new(40, 3, 40))
+        assert(st == S.Success and near(a, 0, 0, 0), "under the floor: " .. tostring(st) .. " " .. tostring(a))
+        st, a, b = run(Vector3.new(40, 3, 40), Vector3.new(180, 3, 0))
+        assert(st == S.Success and b and b.X > 115 and b.X <= 120.05 and math.abs(b.Y) < 0.05, "60 past the edge: " .. tostring(st) .. " " .. tostring(b))
+        st = run(Vector3.new(40, 3, 40), Vector3.new(190, 3, 0))
+        assert(st == S.NoPath, "70 past the edge: " .. tostring(st))
         "#,
     )
     .exec()
