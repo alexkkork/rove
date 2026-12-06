@@ -3089,6 +3089,86 @@ mod tests {
         assert!(intents.iter().any(|i| i["kind"] == "PivotTo" && i["root_id"] == "root"), "{intents:?}");
     }
 
+    /// weird strict dad's Glass of Water: a Handle and a Union joined by a
+    /// WeldConstraint, held by the Right Arm's RightGrip, with nothing animating
+    /// RootJoint (the R6 ToolNoneAnim holds the Torso still). The predicted root
+    /// walks; the Torso, Head, arm and both tool parts keep their offsets from it,
+    /// as on Roblox, where they are one assembly rooted at the HumanoidRootPart.
+    /// A part outside the character welded to the root (a seat) stays put.
+    #[test]
+    fn the_body_and_a_welded_tool_follow_the_predicted_root_without_animation() {
+      for seated in [false, true] {
+        let part = |id: &str, cls: &str, name: &str, parent: &str, p: [f64; 3], size: [f64; 3]| json!({"id": id, "class_name": cls, "name": name, "parent": parent,
+            "received_creation_complete": true, "properties": {
+            "Size": {"$vector3": size}, "NetworkOwnerV3": 227, "CanCollide": name != "HumanoidRootPart",
+            "CFrame": {"$cframe": {"position": p, "rotation_id": 2}}}});
+        let joint = |id: &str, cls: &str, name: &str, parent: &str, p0: &str, p1: &str, c0: [f64; 3], c1: [f64; 3]| json!({"id": id, "class_name": cls, "name": name, "parent": parent,
+            "received_creation_complete": true, "properties": {
+            "Enabled": true, "Part0": {"$ref": p0}, "Part1": {"$ref": p1},
+            "C0": {"$cframe": {"position": c0, "rotation_id": 2}},
+            "C1": {"$cframe": {"position": c1, "rotation_id": 2}}}});
+        let mut snapshot = json!({"version":1,"sequence":10,"local_player":"player",
+            "services":{"Players":"players","Workspace":"workspace"},
+            "nodes":[{"id":"game","class_name":"DataModel","name":"Game","properties":{}},
+                {"id":"players","class_name":"Players","name":"Players","parent":"game","properties":{}},
+                {"id":"workspace","class_name":"Workspace","name":"Workspace","parent":"game","properties":{"Gravity":196.2}},
+                {"id":"player","class_name":"Player","name":"Player","parent":"players","properties":{"Character":{"$ref":"character"}}},
+                {"id":"character","class_name":"Model","name":"Player","parent":"workspace","properties":{"PrimaryPart":{"$ref":"head"}}},
+                {"id":"humanoid","class_name":"Humanoid","name":"Humanoid","parent":"character","properties":{"HipHeight":0,"RigType":0}},
+                part("root", "Part", "HumanoidRootPart", "character", [0., 3., 0.], [2., 2., 1.]),
+                part("torso", "Part", "Torso", "character", [0., 3., 0.], [2., 2., 1.]),
+                part("head", "Part", "Head", "character", [0., 4.5, 0.], [2., 1., 1.]),
+                part("rarm", "Part", "Right Arm", "character", [1.5, 3., 0.], [1., 2., 1.]),
+                joint("rootj", "Motor6D", "RootJoint", "root", "root", "torso", [0., 0., 0.], [0., 0., 0.]),
+                joint("neck", "Motor6D", "Neck", "torso", "torso", "head", [0., 1., 0.], [0., -0.5, 0.]),
+                joint("rsh", "Motor6D", "Right Shoulder", "torso", "torso", "rarm", [1., 0.5, 0.], [-0.5, 0.5, 0.]),
+                {"id":"tool","class_name":"Tool","name":"Glass of Water","parent":"character","received_creation_complete":true,"properties":{}},
+                part("handle", "Part", "Handle", "tool", [1.5, 2., -1.], [0.56, 1.27, 0.56]),
+                part("union", "UnionOperation", "Union", "tool", [1.5, 2.1, -1.], [0.75, 1.5, 0.75]),
+                {"id":"wc","class_name":"WeldConstraint","name":"WeldConstraint","parent":"handle","received_creation_complete":true,"properties":{
+                    "Enabled": true, "Part0": {"$ref":"union"}, "Part1": {"$ref":"handle"}}},
+                joint("grip", "Weld", "RightGrip", "rarm", "rarm", "handle", [0., -1., 0.], [0., 0., 1.]),
+                part("seat", "Seat", "Seat", "workspace", [0., 1.5, 0.], [2., 1., 2.]),
+        ]});
+        if seated {
+            snapshot["nodes"].as_array_mut().unwrap().push(joint("seatweld", "Weld", "SeatWeld", "seat", "seat", "root", [0., 1.5, 0.], [0., 0., 0.]));
+        }
+        let view = fixture_shared_view(&snapshot);
+        std::env::set_var("ROVE_TOLERATE_UNKNOWN_SETS", "1");
+        let vm = Runtime::new_with_shared_world(snapshot, 32, &view);
+        std::env::remove_var("ROVE_TOLERATE_UNKNOWN_SETS");
+        let mut vm = vm.unwrap();
+        let read = "local c=game.Players.LocalPlayer.Character; local t=c['Glass of Water']; local r=c.HumanoidRootPart.CFrame; \
+            local out={} for _,p in {c.Torso,c.Head,c['Right Arm'],t.Handle,t.Union,workspace.Seat} do \
+            local o=r:ToObjectSpace(p.CFrame) table.insert(out, string.format('%s %.3f %.3f %.3f %s', p.Name, o.X, o.Y, o.Z, p.AssemblyRootPart and p.AssemblyRootPart.Name or 'nil')) end \
+            return table.concat(out, '; '), workspace.Seat.Position";
+        let before = vm.execute_control(read.into(), 50).unwrap();
+        let before_offsets = before["values"][0].as_str().unwrap().to_owned();
+        // Roblox (checked): every part of the rig and the tool reads the root as its
+        // assembly root; seated, the seat is the root (a Seat outranks it).
+        assert_eq!(before_offsets.matches(if seated { "Seat;" } else { "HumanoidRootPart;" }).count(), 5, "{before_offsets}");
+        let pending = Arc::new(Mutex::new(PhysicsFeedbackQueue::default()));
+        let turn = std::f64::consts::FRAC_PI_2;
+        for (i, (x, z, yaw)) in [(4.0f64, 0.0f64, 0.0f64), (9.0, 2.0, turn), (15.0, 7.0, turn)].iter().enumerate() {
+            let seq = 10 + i as u64;
+            let (s, c) = yaw.sin_cos();
+            pending.lock().unwrap().push(seq, json!({"humanoid_id":"humanoid",
+                "state":{"name":"Running","value":8},"running_speed":16,
+                "motion":{"root_id":"root","linear_velocity":[16,0,0]},
+                "engine_poses":{"character_id":"character","root_id":"root","frames":[
+                    {"id":"root","cframe":{"$cframe":{"position":[x,3,z],"rotation":[c,0,s,0,1,0,-s,0,c]}}}]}})).unwrap();
+            assert!(deliver_physics_feedback(&mut vm, &pending, seq, &mut MotionWatch::default()).unwrap());
+            let after = vm.execute_control(read.into(), 50).unwrap();
+            let offsets = after["values"][0].as_str().unwrap();
+            // Offsets in the root's space are unchanged: Seat aside, nothing was left behind.
+            let body = |text: &str| text.split("; ").filter(|p| !p.starts_with("Seat")).collect::<Vec<_>>().join("; ");
+            assert_eq!(body(offsets), body(&before_offsets), "step {i}: {after}");
+            // The seat is outside the character: it stays where the server put it.
+            assert_eq!(after["values"][1], json!({"$vector3": [0.0, 1.5, 0.0]}), "step {i}: {after}");
+        }
+      }
+    }
+
     #[test]
     fn movement_backpressure_preserves_commands_until_physics_drains_them() {
         let snapshot = json!({"version":1,"sequence":0,
