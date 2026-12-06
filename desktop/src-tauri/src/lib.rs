@@ -8,6 +8,10 @@ mod library;
 mod roblox;
 mod util;
 mod vault;
+/// Load tests of a creator's own experience.
+mod loadtest;
+mod loadtest_desktop;
+mod loadtest_owner;
 
 use instances::{LaunchOptions, LaunchSpec, Manager};
 use library::{GameRef, Library};
@@ -1114,7 +1118,9 @@ pub fn run() {
                 Err(e) => (None, Some(e)),
             };
             let handle = app.handle().clone();
+            loadtest_desktop::init(&data_dir);
             let emit: instances::Emit = Arc::new(move |event, payload| {
+                loadtest_desktop::on_event(event, &payload);
                 let _ = handle.emit(event, payload);
             });
             let manager = Manager::new(emit, worker_path(), data_dir.join("handoff"));
@@ -1217,12 +1223,14 @@ pub fn run() {
             demo_report,
             demo_record,
             selftest_report,
+            loadtest_desktop::loadtest,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Rove")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 if let Some(state) = app.try_state::<AppState>() {
+                    loadtest_desktop::stop();
                     state.manager.kill_all();
                 }
             }

@@ -1,4 +1,4 @@
-export type Page = "ai" | "home" | "accounts" | "play" | "servers" | "execute" | "files" | "monitor" | "uipreview" | "network" | "settings";
+export type Page = "ai" | "home" | "accounts" | "play" | "servers" | "execute" | "files" | "monitor" | "uipreview" | "network" | "loadtest" | "settings";
 
 export interface AppInfo {
   version: string;

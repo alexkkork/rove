@@ -21,6 +21,7 @@ export const NAV: { page: Page; label: string; key: string; icon: IconName; hint
   { page: "monitor", label: "monitor", key: "6", icon: "activity", hint: "Memory and CPU, live" },
   { page: "uipreview", label: "ui preview", key: "9", icon: "eye", hint: "A client's screen UI" },
   { page: "network", label: "network", key: "i", icon: "wifi", hint: "Packets, remotes and controls" },
+  { page: "loadtest", label: "load test", key: "b", icon: "bolt", hint: "Bots that test your own game" },
   { page: "settings", label: "settings", key: "7", icon: "settings", hint: "Defaults and looks" },
 ];
 
