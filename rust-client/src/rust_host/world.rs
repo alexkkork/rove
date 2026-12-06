@@ -155,7 +155,12 @@ pub(crate) type ScriptCatalog = Arc<HashMap<String, Arc<CatalogEntry>>>;
 /// session but reads each one's bytecode only when it loads. `to_json`
 /// rebuilds the exact admitted JSON entry.
 pub(crate) struct CatalogEntry {
-    meta: Json,
+    /// The entry's other fields (hashes, provenance, plain source) as compact
+    /// JSON text: a parsed object of a dozen short fields took ~1.5 KiB, and
+    /// they are read only when the entry is handed out (`to_json`).
+    meta: Box<str>,
+    /// `meta` has a string `source` (see `has_code`).
+    has_source: bool,
     bytecode: Option<StoredBytecode>,
 }
 
@@ -225,10 +230,14 @@ impl CatalogEntry {
             }
             Some(_) => return Err("invalid script bytecode".into()),
         };
-        Ok(Self { meta: value, bytecode })
+        let has_source = value.get("source").and_then(Json::as_str).is_some();
+        // Serializing a parsed Value and parsing it back gives the same Value
+        // (keys sorted, numbers exact).
+        let meta = serde_json::to_string(&value).map_err(|e| e.to_string())?.into_boxed_str();
+        Ok(Self { meta, has_source, bytecode })
     }
     pub(crate) fn to_json(&self) -> Json {
-        let mut value = self.meta.clone();
+        let mut value: Json = serde_json::from_str(&self.meta).expect("catalog metadata is JSON this entry wrote");
         if let (Some(stored), Some(object)) = (&self.bytecode, value.as_object_mut()) {
             const HEX: &[u8; 16] = b"0123456789abcdef";
             let bytes = stored.bytes();
@@ -243,7 +252,7 @@ impl CatalogEntry {
     }
     /// Same rule as lifecycle's `has_script_code`, without rebuilding JSON.
     pub(crate) fn has_code(&self) -> bool {
-        self.meta.get("source").and_then(Json::as_str).is_some()
+        self.has_source
             || self.bytecode.as_ref().is_some_and(|b| !b.is_empty())
     }
     /// Bytes the bytecode occupies at rest (compressed when that was smaller).

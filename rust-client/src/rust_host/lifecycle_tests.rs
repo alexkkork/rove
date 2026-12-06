@@ -813,6 +813,30 @@ fn catalog_bytecode_is_compressed_at_rest_and_round_trips_exactly() {
 }
 
 #[test]
+fn catalog_metadata_kept_as_text_reads_back_as_the_same_json() {
+    use crate::rust_host::world::CatalogEntry;
+    let entries = [
+        json!({"provenance":"source","origin":"Source","source":"print('héllo')\n\treturn {1.5, -2, 3e300}",
+            "input_sha256":"ab".repeat(32),"source_sha256":"cd".repeat(32)}),
+        json!({"signature_verified":true,"bytecode_version":6,"type_version":3,"opcode_decode_multiplier":227,
+            "ratio":0.1,"negative":-1,"big":u64::MAX,"tiny":5e-324,"nested":{"z":[null,false,{"a":1.0}],"a":"x"},
+            "bytecode_hex":"00ff10"}),
+        json!({"reason":"code_unavailable"}),
+        json!({}),
+    ];
+    for entry in entries {
+        let stored = CatalogEntry::from_json(entry.clone()).unwrap();
+        assert_eq!(stored.to_json(), entry);
+        assert_eq!(
+            stored.has_code(),
+            entry.get("source").is_some_and(Json::is_string) || entry.get("bytecode_hex").is_some()
+        );
+    }
+    // A non-string source is not code.
+    assert!(!CatalogEntry::from_json(json!({"source":7})).unwrap().has_code());
+}
+
+#[test]
 fn deprecated_aliases_and_compat_members_resolve_like_roblox() {
     let snapshot = json!({"nodes":[{"id":"root","class_name":"DataModel","name":"game","server_owned":true}]});
     let (lua, world) = session(&snapshot);
