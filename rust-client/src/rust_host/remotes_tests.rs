@@ -867,7 +867,9 @@ fn invoke_server_is_one_native_method_for_every_remote_function() {
         r#"
         local a = workspace.Function
         local first = a.InvokeServer
-        same = first == a.InvokeServer and first == workspace.Function.InvokeServer
+        local made = Instance.new("RemoteFunction")
+        same = first == a.InvokeServer and first == workspace.Function.InvokeServer and made.InvokeServer == first
+        local_ok, local_err = pcall(function() return made:InvokeServer() end)
         native = debug.info(a.InvokeServer, "s") == "[C]"
             and debug.info(a.InvokeServer, "n") == "InvokeServer"
         dot_ok, dot_err = pcall(a.InvokeServer, "not an instance")
@@ -882,6 +884,8 @@ fn invoke_server_is_one_native_method_for_every_remote_function() {
     assert!(lua.globals().get::<bool>("same").unwrap());
     assert!(lua.globals().get::<bool>("native").unwrap());
     assert!(!lua.globals().get::<bool>("dot_ok").unwrap());
+    // Calling it on a RemoteFunction the server never sent still fails.
+    assert!(!lua.globals().get::<bool>("local_ok").unwrap());
     let calls = super::drain_outbound(&ctx);
     let calls = calls["remote_server_calls"].as_array().unwrap();
     assert_eq!(calls.len(), 2);

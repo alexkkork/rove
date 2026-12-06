@@ -867,12 +867,11 @@ fn invoke_server(
 /// method and which a hookfunction on the method never reached.
 fn invoke_server_getter(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value>> {
     const KEY: &str = "rove.remote_function_invoke_server";
-    let (class, owned, destroyed) = node_info(ctx, id)?;
+    // Reading the method never fails (Instance.new("RemoteFunction").InvokeServer
+    // is the same function); only calling it needs a received RemoteFunction.
+    let (class, _, _) = node_info(ctx, id)?;
     if class != "RemoteFunction" {
         return Ok(None);
-    }
-    if !owned || destroyed {
-        return Err(error("received RemoteFunction receiver required"));
     }
     if let Ok(method) = lua.named_registry_value::<Function>(KEY) {
         return Ok(Some(Value::Function(method)));
