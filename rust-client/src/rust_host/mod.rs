@@ -180,6 +180,7 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
             }
         }
     }
+    native_executor_globals(lua, &globals)?;
     // Built-ins report their names to debug.info / debug.getinfo, as in
     // Roblox (obfuscators check that print, Vector3.new ... look native).
     // Canonical names first, where one function sits under several keys.
@@ -270,6 +271,63 @@ mod services_tests;
 mod signals_tests;
 #[cfg(test)]
 mod world_tests;
+
+/// Executor functions that Rove writes in Luau (request, http_request,
+/// http.request, HttpGet, HttpPost and game:HttpGet's function,
+/// getconnections, firesignal, fireproximityprompt, decompile, saveinstance,
+/// consoleinput ...) become named C closures, as every one of them is on a
+/// real executor. As Lua functions they reported iscclosure(f) == false and
+/// debug.info(f, "s") == "local-host-io", which is how a script tells a
+/// hooked or replaced function from the executor's own: sUNC sends its
+/// results with request() only when request looks genuine, and took its
+/// fallback path in Rove. One function under several names stays one
+/// function (request == http_request == http.request).
+fn native_executor_globals(lua: &mlua::Lua, globals: &mlua::Table) -> mlua::Result<()> {
+    let mut wrapped: std::collections::HashMap<usize, mlua::Function> = std::collections::HashMap::new();
+    let mut nativize = |table: &mlua::Table, key: &str, name: &str| -> mlua::Result<()> {
+        let mlua::Value::Function(f) = table.raw_get::<mlua::Value>(key)? else { return Ok(()) };
+        if f.info().what == "C" {
+            return Ok(());
+        }
+        let pointer = f.to_pointer() as usize;
+        let native = match wrapped.get(&pointer) {
+            Some(native) => native.clone(),
+            None => {
+                let native = closures::wrap_builtin(lua, f, name)?;
+                closures::mark_executor_closure(lua, &native)?;
+                wrapped.insert(pointer, native.clone());
+                native
+            }
+        };
+        table.raw_set(key, native)
+    };
+    for (key, name) in [
+        ("request", "request"), ("http_request", "request"),
+        ("HttpGet", "HttpGet"), ("httpget", "HttpGet"), ("__game_http_get", "HttpGet"),
+        ("HttpPost", "HttpPost"), ("httppost", "HttpPost"), ("__game_http_post", "HttpPost"),
+        ("getconnections", "getconnections"), ("firesignal", "firesignal"),
+        ("fireproximityprompt", "fireproximityprompt"), ("decompile", "decompile"),
+        ("saveinstance", "saveinstance"), ("saveplace", "saveinstance"), ("synsaveinstance", "saveinstance"),
+        ("rconsoleinput", "rconsoleinput"), ("consoleinput", "rconsoleinput"),
+    ] {
+        nativize(globals, key, name)?;
+    }
+    if let Ok(http) = globals.raw_get::<mlua::Table>("http") {
+        for (key, name) in [("request", "request"), ("HttpGet", "HttpGet"), ("HttpPost", "HttpPost")] {
+            nativize(&http, key, name)?;
+        }
+    }
+    // WebSocket.connect (and its aliases) was the last Luau one: debug.info named
+    // "local-host-io" where MacSploit's WebSocket functions are [C].
+    for library in ["WebSocket", "Websocket", "websocket", "ws"] {
+        if let Ok(table) = globals.raw_get::<mlua::Table>(library) {
+            for key in ["connect", "Connect"] {
+                nativize(&table, key, "connect")?;
+            }
+        }
+    }
+    Ok(())
+}
 
 fn install_legacy_globals(lua: &mlua::Lua) -> mlua::Result<()> {
     let globals = lua.globals();

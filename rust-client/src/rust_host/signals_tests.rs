@@ -218,6 +218,41 @@ fn host_owned_connections_can_be_cleaned_up_without_touching_other_listeners() {
 }
 
 #[test]
+fn engine_owned_listeners_receive_fires_but_getconnections_lists_only_script_connections() {
+    // Rove keeps some engine work as owned Luau listeners (LogService's history on
+    // MessageOut, ContextActionService on UserInputService). Roblox does it in C++, so a
+    // real client's getconnections never shows them: MacSploit lists only Luau
+    // connections on LogService.MessageOut, where Rove listed an extra C function.
+    let (lua, world, sched) = fixture();
+    let callback: mlua::Function = lua.load("return function() owned += 1 end").eval().unwrap();
+    lua.globals().set("owned", 0).unwrap();
+    signals::connect_owned(&lua, &world, "log", "MessageOut", callback, "log-history", false).unwrap();
+    let signal = signals::signal(&lua, &world, "log", "MessageOut").unwrap();
+    lua.globals().set("event", signal).unwrap();
+    let (count, is_lua, mine): (i64, bool, bool) = lua
+        .load(
+            r#"
+            mine = function() script_hits = (script_hits or 0) + 1 end
+            event:Connect(mine)
+            local list = getconnections(event)
+            return #list, list[1].LuaConnection, list[1].Function == mine
+        "#,
+        )
+        .eval()
+        .unwrap();
+    assert_eq!((count, is_lua, mine), (1, true, true));
+    signals::fire(&lua, &world, "log", "MessageOut", MultiValue::new()).unwrap();
+    tick(&lua, &sched);
+    assert_eq!(lua.load("return owned, script_hits").eval::<(i64, i64)>().unwrap(), (1, 1));
+    // Disconnecting every listed connection leaves the engine's own listener working.
+    lua.load("for _, c in getconnections(event) do c:Disconnect() end").exec().unwrap();
+    assert_eq!(lua.load("return #getconnections(event)").eval::<i64>().unwrap(), 0);
+    signals::fire(&lua, &world, "log", "MessageOut", MultiValue::new()).unwrap();
+    tick(&lua, &sched);
+    assert_eq!(lua.load("return owned, script_hits").eval::<(i64, i64)>().unwrap(), (2, 1));
+}
+
+#[test]
 fn instance_cleanup_disconnects_callbacks_and_wakes_waiters() {
     let (lua, world, sched) = fixture();
     let signal = signals::signal(&lua, &world, "removed", "event").unwrap();
@@ -742,11 +777,10 @@ fn signal_and_replication_globals_are_executor_closures_and_excluded_from_getren
             assert(isourclosure(fn), name .. " failed isourclosure")
         end
 
-        -- Inner C closures wrapped by normalize_executor_lua_errors must also be marked.
-        local fire_inner = debug.getupvalue(firesignal, 1)
-        local conn_inner = debug.getupvalue(getconnections, 1)
-        assert(type(fire_inner) == "function" and iscclosure(fire_inner) and isexecutorclosure(fire_inner))
-        assert(type(conn_inner) == "function" and iscclosure(conn_inner) and isexecutorclosure(conn_inner))
+        -- All four are native, as on a real executor (firesignal and
+        -- getconnections are installed as named C closures).
+        assert(iscclosure(firesignal) and iscclosure(getconnections))
+        assert(debug.info(firesignal, "s") == "[C]" and debug.info(getconnections, "s") == "[C]")
         assert(iscclosure(replicatesignal) and iscclosure(cansignalreplicate))
 
         -- RBXScriptSignal methods remain ordinary engine closures.
@@ -765,7 +799,6 @@ fn signal_and_replication_globals_are_executor_closures_and_excluded_from_getren
         for _, fn in ipairs(non_exec_fns) do
             assert(fn ~= firesignal and fn ~= getconnections)
             assert(fn ~= replicatesignal and fn ~= cansignalreplicate)
-            assert(fn ~= fire_inner and fn ~= conn_inner)
         end
 
         -- cansignalreplicate behavior across live/inherited/missing/corrupt/local/destroyed/non-signal inputs.

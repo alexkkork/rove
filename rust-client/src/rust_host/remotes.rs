@@ -860,34 +860,54 @@ fn invoke_server(
     Ok(marker)
 }
 
+/// RemoteFunction.InvokeServer is one native method, as on Roblox: the same
+/// C function for every RemoteFunction (`a.InvokeServer == b.InvokeServer`,
+/// iscclosure true), acting on the `self` it is called with. Rove built a new
+/// Lua closure on every access, which a script can tell apart from Roblox's
+/// method and which a hookfunction on the method never reached.
 fn invoke_server_getter(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value>> {
-    let (class, owned, destroyed) = node_info(ctx, id)?;
+    const KEY: &str = "rove.remote_function_invoke_server";
+    // Reading the method never fails (Instance.new("RemoteFunction").InvokeServer
+    // is the same function); only calling it needs a received RemoteFunction.
+    let (class, _, _) = node_info(ctx, id)?;
     if class != "RemoteFunction" {
         return Ok(None);
     }
-    if !owned || destroyed {
-        return Err(error("received RemoteFunction receiver required"));
+    if let Ok(method) = lua.named_registry_value::<Function>(KEY) {
+        return Ok(Some(Value::Function(method)));
     }
     let weak = Rc::downgrade(ctx);
-    let instance_id = id.to_owned();
-    let begin = lua.create_function(move |lua, args: MultiValue| {
+    let begin = lua.create_function(move |lua, (target, args): (Value, MultiValue)| {
         let ctx = weak
             .upgrade()
             .ok_or_else(|| error("world has been released"))?;
-        invoke_server(lua, &ctx, &instance_id, args)
+        let not_method = || error("Expected ':' not '.' calling member function InvokeServer");
+        let id = world::instance_id(&target)
+            .filter(|_| world::instance_belongs_to(&target, &ctx))
+            .ok_or_else(not_method)?;
+        let (class, owned, destroyed) = node_info(&ctx, &id)?;
+        if class != "RemoteFunction" {
+            return Err(not_method());
+        }
+        if !owned || destroyed {
+            return Err(error("received RemoteFunction receiver required"));
+        }
+        invoke_server(lua, &ctx, &id, args)
     })?;
     let factory: Function = lua.load(
         "return function(begin)\n\
             return function(self, ...)\n\
                 if not coroutine.isyieldable() then error('RemoteFunction:InvokeServer must run in a yieldable coroutine', 2) end\n\
-                begin(...)\n\
+                begin(self, ...)\n\
                 local result = table.pack(coroutine.yield())\n\
                 if not result[1] then error(result[2] or 'InvokeServer failed', 0) end\n\
                 return table.unpack(result, 2, result.n)\n\
             end\n\
         end",
     ).eval()?;
-    Ok(Some(Value::Function(factory.call::<Function>(begin)?)))
+    let method = super::closures::wrap_builtin(lua, factory.call::<Function>(begin)?, "InvokeServer")?;
+    lua.set_named_registry_value(KEY, method.clone())?;
+    Ok(Some(Value::Function(method)))
 }
 
 pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {

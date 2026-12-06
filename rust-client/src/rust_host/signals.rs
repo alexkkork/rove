@@ -198,7 +198,7 @@ pub(crate) fn connection_descriptors(
         remove_key = records.is_empty();
         records
             .iter()
-            .filter(|record| record.connected || record.waiter.is_some())
+            .filter(|record| (record.connected || record.waiter.is_some()) && !record.engine_internal())
             .map(|record| ActorConnectionDescriptor {
                 id: record.id,
                 enabled: record.connected && record.enabled,
@@ -375,6 +375,14 @@ impl SignalHub {
 impl ConnectionRecord {
     fn is_live(&self, lua: &Lua) -> bool {
         self.waiter.as_ref().map_or(self.connected, |thread| scheduler::is_waiting(lua, thread))
+    }
+
+    /// A listener Rove's engine keeps with a Luau callback (`connect_owned`: the log
+    /// history behind LogService:GetLogHistory, ContextActionService's input listeners,
+    /// part mass watchers). Roblox does that work in C++, where no script can list it,
+    /// so getconnections leaves these out; they still receive fires.
+    fn engine_internal(&self) -> bool {
+        self.owner.is_some() && !self.native
     }
 }
 
@@ -1001,7 +1009,7 @@ fn getconnections(lua: &Lua, signal_value: Value) -> Result<mlua::Table> {
             .into_iter()
             .flatten()
             .rev()
-            .filter(|record| record.connected || record.waiter.is_some())
+            .filter(|record| (record.connected || record.waiter.is_some()) && !record.engine_internal())
             .map(|record| record.id)
             .collect::<Vec<_>>()
     };
@@ -1173,7 +1181,7 @@ impl UserData for SignalHandle {
                             .get(&key)
                             .into_iter()
                             .flatten()
-                            .filter(|r| r.connected)
+                            .filter(|r| r.connected && !r.engine_internal())
                             .map(|r| r.id)
                             .collect();
                         let result = lua.create_table_with_capacity(ids.len(), 0)?;

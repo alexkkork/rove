@@ -260,12 +260,18 @@ fn existing_actor_receives_a_late_catalog_after_ordinary_world_updates() {
 fn getconnections_exposes_real_foreign_actor_records_with_generation_fencing() {
     let (root, world, pool) = setup();
     ensure_actor(&root, &world, &pool, "worker").unwrap();
-    let actor_connection = with_actor(&root, "worker", |actor_lua, actor_world, _| {
-        let callback = actor_lua.load("return function() end").eval::<Function>()?;
-        signals::connect_owned(actor_lua, actor_world, "worker", "Event", callback, "test", false)
-    }).unwrap().unwrap();
+    // A script's connection in the Actor VM (engine-owned listeners are not listed).
+    let connect_in_actor = |actor_lua: &Lua, actor_world: &WorldRef| -> mlua::Result<()> {
+        let signal = signals::signal(actor_lua, actor_world, "worker", "Event")?;
+        actor_lua.globals().set("actor_event", signal)?;
+        actor_lua.load("actor_connection = actor_event:Connect(function() end)").exec()
+    };
+    with_actor(&root, "worker", |actor_lua, actor_world, _| connect_in_actor(actor_lua, actor_world)).unwrap().unwrap();
     with_actor(&root, "worker", |actor_lua, actor_world, _| {
         signals::connect_native(actor_lua, actor_world, "worker", "Event", "native-test")?;
+        // An engine-owned Luau listener in the Actor (like its log history) stays unlisted.
+        let callback = actor_lua.load("return function() end").eval::<Function>()?;
+        signals::connect_owned(actor_lua, actor_world, "worker", "Event", callback, "engine", false)?;
         Ok(())
     }).unwrap().unwrap();
     let signal = signals::signal(&root, &world, "worker", "Event").unwrap();
@@ -294,11 +300,7 @@ fn getconnections_exposes_real_foreign_actor_records_with_generation_fencing() {
         .exec().unwrap();
     world.borrow_mut().nodes.get_mut("worker").unwrap().destroyed = false;
     ensure_actor(&root, &world, &pool, "worker").unwrap();
-    with_actor(&root, "worker", |actor_lua, actor_world, _| {
-        let callback = actor_lua.load("return function() end").eval::<Function>()?;
-        signals::connect_owned(actor_lua, actor_world, "worker", "Event", callback, "new-incarnation", false)?;
-        Ok(())
-    }).unwrap().unwrap();
+    with_actor(&root, "worker", |actor_lua, actor_world, _| connect_in_actor(actor_lua, actor_world)).unwrap().unwrap();
     root.load(r#"
         assert(not foreign_connection.Connected)
         assert(not foreign_rows[2].Connected)
@@ -312,7 +314,6 @@ fn getconnections_exposes_real_foreign_actor_records_with_generation_fencing() {
         rows[1]:Disconnect()
         assert(not rows[1].Connected and #getconnections(foreign_event) == 0)
     "#).exec().unwrap();
-    let _ = actor_connection;
 }
 
 #[test]
