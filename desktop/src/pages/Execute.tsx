@@ -1,6 +1,6 @@
 import { motion } from "motion/react";
 import { useEffect, useState } from "react";
-import { cachedSource, dropModel, Editor } from "../components/Editor";
+import { cachedSource, dropModel, Editor, snapshot } from "../components/Editor";
 import { Check, StatusDot } from "../components/Controls";
 import { LogConsole } from "../components/LogConsole";
 import { Icon } from "../components/Icon";
@@ -38,7 +38,6 @@ export function Execute() {
   const [dirty, setDirty] = useState<string[]>([]);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
-  const [cursor, setCursor] = useState<[number, number]>([1, 1]);
   const [flash, setFlash] = useState(0);
   const [pane, setPane] = useState<Pane>("editor");
   const compact = useMedia(COMPACT);
@@ -137,7 +136,9 @@ export function Execute() {
   const runActive = () => {
     if (!tabs.active) return;
     const source = cachedSource(tabs.active);
-    if (source != null) run(source);
+    if (source == null) return;
+    snapshot(tabs.active, "run");
+    run(source);
   };
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
@@ -157,7 +158,7 @@ export function Execute() {
       <div className="exec-head">
         <div>
           <h1 className="page-title">execute<span className="accent">.</span></h1>
-          <div className="page-sub">Write Luau once and run it in any of your clients. <span className="mono faint">⌘↵ run · ⌘S save · ⌘N new</span></div>
+          <div className="page-sub">Write Luau once and run it in any of your clients. <span className="mono faint">⌘↵ run · ⌘⇧↵ run selection · ⌘S save · ⌘N new</span></div>
         </div>
         <div className="row">
           <button className="btn exec-open" onClick={openFile} aria-label="Open a file"><Icon name="upload" size={15} /> <span>open file</span></button>
@@ -233,12 +234,12 @@ export function Execute() {
                 );
               })}
             </div>
-          }
-          actions={<span className="mono faint" style={{ fontSize: 11.5, paddingRight: 8 }}>Ln {cursor[0]}, Col {cursor[1]} · Luau</span>}>
+          }>
           <Editor scriptId={active?.id ?? null} onRun={(src) => run(src)}
             onDirty={(id) => setDirty((d) => (d.includes(id) ? d : [...d, id]))}
             onSaved={(id) => setDirty((d) => d.filter((x) => x !== id))}
-            onCursor={(l, c) => setCursor([l, c])} />
+            tabs={tabs.open.flatMap((id) => scripts.filter((s) => s.id === id).map((s) => ({ id, name: s.name })))}
+            onOpen={(id) => setTabs((t) => ({ ...t, active: id }))} />
         </Window>
 
         <Window className="w-targets" title={<><b>clients</b> · {chosen.length}/{running.length}</>}

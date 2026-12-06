@@ -259,7 +259,30 @@ function answer(tool: string, a: Record<string, any>): unknown {
  * If `source` is one of Rove AI's explorer or test runs, the console lines a
  * client would print for it (with a delay in ms for each); otherwise null.
  */
+/** The editor's live autocomplete lookup (lib/editor/live.ts): the children at a path of steps. */
+function editorChildren(steps: [string, string][]): unknown {
+  let cur: Placed = ROOT;
+  for (const [kind, name] of steps) {
+    const kids = kidsOf(cur);
+    const hit = kids.find((p) => p.node.name === name) ?? (kind === "s" ? kids.find((p) => p.node.cls === name) : undefined);
+    if (!hit) {
+      // Properties that hold instances, as the mock world has them.
+      if (name === "LocalPlayer" && cur.node.cls === "Players") { cur = kidsOf(cur)[0]; continue; }
+      if (name === "Character" && cur.node.cls === "Player") { cur = resolve("Workspace.orbitfox"); continue; }
+      return null;
+    }
+    cur = hit;
+  }
+  return { c: cur.node.cls, k: kidsOf(cur).map((p) => [p.node.name, p.node.cls]) };
+}
+
 export function mockAiRun(source: string): { level: string; text: string; after: number }[] | null {
+  if (source.startsWith("-- Rove editor: lists children")) {
+    const m = /^local NONCE, STEPS = ("(?:\\.|[^"\\])*"), ("(?:\\.|[^"\\])*")$/m.exec(source);
+    if (!m) return [{ level: "error", text: "editor:2: malformed header", after: 100 }];
+    const body = editorChildren(JSON.parse(unluaString(m[2])));
+    return chunkLines(unluaString(m[1]), JSON.stringify(body), 3000).map((text, i) => ({ level: "print", text, after: 120 + i * 20 }));
+  }
   if (source.startsWith(EXPLORE_HEADER)) {
     const m = /^local NONCE, TOOL, ARGS_JSON = ("(?:\\.|[^"\\])*"), ("(?:\\.|[^"\\])*"), ("(?:\\.|[^"\\])*")$/m.exec(source);
     if (!m) return [{ level: "error", text: "explore:1: malformed header", after: 200 }];
