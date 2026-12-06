@@ -31,7 +31,175 @@ fn checked(command: &mut Command) {
     assert!(status.success(), "native build failed: {command:?}");
 }
 
+/// The reflection tables the engine reads from the pinned API dump, as plain
+/// integer arrays plus one string arena (see `rust_host::enums::api`). They sit
+/// in the binary's read-only data, so every worker process on a machine shares
+/// one copy, and nothing is parsed at startup. Each string is packed as
+/// `offset << 8 | len` into the arena; `u32::MAX` is "none".
+fn generate_api_tables(root: &Path) {
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    use std::fmt::Write as _;
+    let dump_path = root.join("vendor/roblox-player-scripts-745/API-Dump.json");
+    println!("cargo:rerun-if-changed={}", dump_path.display());
+    let text = fs::read_to_string(&dump_path).expect("pinned API dump unavailable");
+    let dump: serde_json::Value = serde_json::from_str(&text).expect("pinned API dump is not JSON");
+
+    #[derive(Default)]
+    struct Member {
+        kind: u32,
+        property_type: Option<(String, String)>,
+        enum_name: Option<String>,
+        parameters: Option<Vec<(String, String)>>,
+    }
+    #[derive(Default)]
+    struct Class {
+        service: bool,
+        members: BTreeMap<String, Member>,
+    }
+    // Merged the way the old per-table loaders did: a later declaration of the
+    // same class or member overwrites what each table took from an earlier one.
+    let mut classes: BTreeMap<String, Class> = BTreeMap::new();
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    let add_name = |names: &mut BTreeSet<String>, value: &serde_json::Value| {
+        if let Some(text) = value.as_str() {
+            names.insert(text.to_owned());
+        }
+    };
+    for class in dump["Classes"].as_array().into_iter().flatten() {
+        add_name(&mut names, &class["Name"]);
+        for member in class["Members"].as_array().into_iter().flatten() {
+            add_name(&mut names, &member["Name"]);
+            add_name(&mut names, &member["ValueType"]["Name"]);
+            add_name(&mut names, &member["ReturnType"]["Name"]);
+            for parameter in member["Parameters"].as_array().into_iter().flatten() {
+                add_name(&mut names, &parameter["Type"]["Name"]);
+            }
+        }
+        let Some(class_name) = class["Name"].as_str() else { continue };
+        let entry = classes.entry(class_name.to_owned()).or_default();
+        if class["Tags"].as_array().is_some_and(|tags| tags.iter().any(|t| t.as_str() == Some("Service"))) {
+            entry.service = true;
+        }
+        for member in class["Members"].as_array().into_iter().flatten() {
+            let Some(name) = member["Name"].as_str() else { continue };
+            let slot = entry.members.entry(name.to_owned()).or_default();
+            let read_only =
+                member["Tags"].as_array().is_some_and(|tags| tags.iter().any(|tag| tag == "ReadOnly"));
+            slot.kind = match member["MemberType"].as_str() {
+                Some("Function") => 2,
+                Some("Event") => 3,
+                Some("Callback") => 4,
+                _ if read_only => 1,
+                _ => 0,
+            };
+            let category = member.get("ValueType").and_then(|v| v.get("Category")).and_then(|v| v.as_str());
+            let type_name = member.get("ValueType").and_then(|v| v.get("Name")).and_then(|v| v.as_str());
+            if member["MemberType"] == "Property" {
+                if let (Some(category), Some(type_name)) = (category, type_name) {
+                    slot.property_type = Some((category.to_owned(), type_name.to_owned()));
+                }
+            }
+            if let (Some("Enum"), Some(type_name)) = (category, type_name) {
+                slot.enum_name = Some(type_name.to_owned());
+            }
+            if member["MemberType"] == "Event" {
+                slot.parameters = Some(
+                    member["Parameters"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|parameter| {
+                            (
+                                parameter["Name"].as_str().unwrap_or_default().to_owned(),
+                                parameter
+                                    .get("Type")
+                                    .and_then(|v| v.get("Name"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                            )
+                        })
+                        .collect(),
+                );
+            }
+        }
+    }
+    for item in dump["Enums"].as_array().into_iter().flatten() {
+        add_name(&mut names, &item["Name"]);
+        for entry in item["Items"].as_array().into_iter().flatten() {
+            add_name(&mut names, &entry["Name"]);
+        }
+    }
+
+    let mut arena = String::new();
+    let mut interned: HashMap<String, u32> = HashMap::new();
+    let mut pack = |text: &str| -> u32 {
+        if let Some(&packed) = interned.get(text) {
+            return packed;
+        }
+        assert!(text.len() < 255 && arena.len() < (1 << 24), "API dump string too long to pack");
+        let packed = (arena.len() as u32) << 8 | text.len() as u32;
+        arena.push_str(text);
+        interned.insert(text.to_owned(), packed);
+        packed
+    };
+    const NONE: u32 = u32::MAX;
+    let mut class_rows = String::new();
+    let mut member_rows = String::new();
+    let mut parameter_rows = String::new();
+    let (mut member_count, mut parameter_count) = (0u32, 0u32);
+    for (name, class) in &classes {
+        let start = member_count;
+        for (member_name, member) in &class.members {
+            let (category, type_name) = match &member.property_type {
+                Some((category, type_name)) => (pack(category), pack(type_name)),
+                None => (NONE, NONE),
+            };
+            let enum_name = member.enum_name.as_deref().map_or(NONE, &mut pack);
+            let (first, count) = match &member.parameters {
+                Some(list) => {
+                    let first = parameter_count;
+                    for (parameter, type_name) in list {
+                        let _ = write!(parameter_rows, "[{},{}],", pack(parameter), pack(type_name));
+                        parameter_count += 1;
+                    }
+                    (first, list.len() as u32)
+                }
+                None => (0, NONE),
+            };
+            let _ = write!(
+                member_rows,
+                "[{},{},{},{},{},{},{}],",
+                pack(member_name),
+                member.kind,
+                category,
+                type_name,
+                enum_name,
+                first,
+                count
+            );
+            member_count += 1;
+        }
+        let _ = write!(class_rows, "[{},{},{},{}],", pack(name), start, member_count, class.service as u32);
+    }
+    let name_rows: String = names.iter().map(|name| format!("{},", pack(name))).collect();
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    fs::write(out.join("api_strings.txt"), &arena).unwrap();
+    let source = format!(
+        "pub(super) static STRINGS: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/api_strings.txt\"));\n\
+         pub(super) static CLASSES: [[u32; 4]; {}] = [{class_rows}];\n\
+         pub(super) static MEMBERS: [[u32; 7]; {member_count}] = [{member_rows}];\n\
+         pub(super) static PARAMETERS: [[u32; 2]; {parameter_count}] = [{parameter_rows}];\n\
+         pub(super) static NAMES: [u32; {}] = [{name_rows}];\n",
+        classes.len(),
+        names.len(),
+    );
+    fs::write(out.join("api_tables.rs"), source).unwrap();
+}
+
 fn main() {
+    let workspace = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).parent().unwrap().to_path_buf();
+    generate_api_tables(&workspace);
     if env::var_os("CARGO_FEATURE_RUST_HOST").is_some() {
         // the rust host links only the pinned vm through rove-runtime-sys
         return;

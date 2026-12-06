@@ -50,6 +50,9 @@ rust-host = ["dep:hashbrown", "dep:foldhash", "allocator-mimalloc-native", "rove
 allocator-mimalloc = ["dep:mimalloc"]
 allocator-mimalloc-native = ["allocator-mimalloc", "mimalloc/override", "mimalloc/v2"]
 
+[build-dependencies]
+serde_json = "=1.0.154"
+
 [profile.release]
 lto = "thin"
 strip = true

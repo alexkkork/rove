@@ -712,33 +712,56 @@ pub(crate) fn catalog_items(name: &str) -> Option<Vec<(String, i32)>> {
         .map(|items| items.iter().map(|i| (i.name.to_owned(), i.value)).collect())
 }
 
-#[derive(Clone, Debug)]
-enum EnumNameRef {
-    Static(&'static str),
-    Owned(Box<str>),
-}
+/// The tables Roblox's member and type checks read from the pinned API dump.
+/// `build.rs` turns the dump into integer arrays and one string arena kept in
+/// the binary's read-only data: nothing is parsed or allocated at runtime, and
+/// all worker processes on a machine share the same pages. Classes are sorted
+/// by name, each class's members by name, so lookups are binary searches.
+mod api {
+    include!(concat!(env!("OUT_DIR"), "/api_tables.rs"));
 
-impl EnumNameRef {
-    fn as_str(&self) -> &str {
-        match self {
-            Self::Static(s) => s,
-            Self::Owned(s) => s,
-        }
+    pub(super) const NONE: u32 = u32::MAX;
+
+    #[inline]
+    pub(super) fn text(packed: u32) -> &'static str {
+        let start = (packed >> 8) as usize;
+        &STRINGS[start..start + (packed & 0xff) as usize]
     }
+
+    #[inline]
+    pub(super) fn optional(packed: u32) -> Option<&'static str> {
+        (packed != NONE).then(|| text(packed))
+    }
+
+    pub(super) fn class(name: &str) -> Option<&'static [u32; 4]> {
+        CLASSES
+            .binary_search_by(|row| text(row[0]).cmp(name))
+            .ok()
+            .map(|index| &CLASSES[index])
+    }
+
+    /// `[name, kind, category, type, enum, first parameter, parameter count]`
+    /// of `class.key` as declared directly on `class`.
+    pub(super) fn member(class_name: &str, key: &str) -> Option<&'static [u32; 7]> {
+        let row = class(class_name)?;
+        let members = &MEMBERS[row[1] as usize..row[2] as usize];
+        members
+            .binary_search_by(|member| text(member[0]).cmp(key))
+            .ok()
+            .map(|index| &members[index])
+    }
+
+    pub(super) fn name_known(name: &str) -> bool {
+        NAMES.binary_search_by(|&packed| text(packed).cmp(name)).is_ok()
+    }
+
+    pub(super) const KINDS: [&str; 5] = ["Property", "ReadOnly", "Function", "Event", "Callback"];
 }
 
-/// Build the tables read from the pinned API dump now, while the VM is being set up.
-/// Each is parsed from disk on first use (~30 ms in all); left lazy, the first script to
-/// assign a number property paid for it mid-run, long enough to be preempted, and a frame
-/// (physics included) then ran between two halves of a script that never yields.
+/// Kept for callers that prepared the tables before a script could run. The
+/// tables are now static data, so there is nothing left to load.
 pub(crate) fn warm_api_tables() {
     let _ = catalog();
-    let _ = api_declares("Instance", "Name");
-    let _ = api_property_type("Instance", "Name");
-    let _ = api_class_exists("Instance");
-    let _ = api_class_is_service("Workspace");
-    let _ = api_name_known("Workspace");
-    let _ = property_enum_ref("Part", "Material");
 }
 
 /// Canonical enum name for a class property from the pinned API dump.
@@ -749,130 +772,38 @@ pub(crate) fn property_enum_name(class: &str, key: &str) -> Option<String> {
 /// Whether the API dump declares any member (property, function, event,
 /// callback) named `key` directly on `class`.
 pub(crate) fn api_declares(class: &str, key: &str) -> bool {
-    api_member_kind(class, key).is_some()
+    api::member(class, key).is_some()
 }
 
 /// The API dump's MemberType ("Property", "Function", "Event", "Callback")
 /// of a member declared directly on `class`; a property tagged ReadOnly is
 /// "ReadOnly".
 pub(crate) fn api_member_kind(class: &str, key: &str) -> Option<&'static str> {
-    type Members = std::collections::HashMap<String, std::collections::HashMap<String, &'static str, foldhash::fast::FixedState>, foldhash::fast::FixedState>;
-    static MEMBERS: OnceLock<Members> = OnceLock::new();
-    MEMBERS
-        .get_or_init(|| {
-            let mut map: Members = Default::default();
-            let Ok(text) = std::fs::read_to_string(
-                crate::runtime_sources::data_root().join("vendor/roblox-player-scripts-745/API-Dump.json"),
-            ) else {
-                return map;
-            };
-            let Ok(dump) = serde_json::from_str::<Json>(&text) else {
-                return map;
-            };
-            for class in dump["Classes"].as_array().into_iter().flatten() {
-                let Some(name) = class["Name"].as_str() else { continue };
-                let members = map.entry(name.to_owned()).or_default();
-                for member in class["Members"].as_array().into_iter().flatten() {
-                    if let Some(member_name) = member["Name"].as_str() {
-                        let read_only = member["Tags"]
-                            .as_array()
-                            .is_some_and(|tags| tags.iter().any(|tag| tag == "ReadOnly"));
-                        let kind = match member["MemberType"].as_str() {
-                            Some("Function") => "Function",
-                            Some("Event") => "Event",
-                            Some("Callback") => "Callback",
-                            _ if read_only => "ReadOnly",
-                            _ => "Property",
-                        };
-                        members.insert(member_name.to_owned(), kind);
-                    }
-                }
-            }
-            map
-        })
-        .get(class)
-        .and_then(|members| members.get(key))
-        .copied()
+    api::member(class, key).map(|member| api::KINDS[member[1] as usize])
 }
 
 /// The API dump's declared ValueType (category, name) of `class.key`.
 pub(crate) fn api_property_type(class: &str, key: &str) -> Option<(&'static str, &'static str)> {
-    type Types = std::collections::HashMap<String, std::collections::HashMap<String, (&'static str, &'static str), foldhash::fast::FixedState>, foldhash::fast::FixedState>;
-    static TYPES: OnceLock<Types> = OnceLock::new();
-    TYPES
-        .get_or_init(|| {
-            let mut map: Types = Default::default();
-            let Ok(text) = std::fs::read_to_string(
-                crate::runtime_sources::data_root().join("vendor/roblox-player-scripts-745/API-Dump.json"),
-            ) else {
-                return map;
-            };
-            let Ok(dump) = serde_json::from_str::<Json>(&text) else { return map };
-            for class in dump["Classes"].as_array().into_iter().flatten() {
-                let Some(cname) = class["Name"].as_str() else { continue };
-                let props = map.entry(cname.to_owned()).or_default();
-                for member in class["Members"].as_array().into_iter().flatten() {
-                    if member["MemberType"] != "Property" {
-                        continue;
-                    }
-                    let (Some(name), Some(cat), Some(ty)) = (
-                        member["Name"].as_str(),
-                        member.get("ValueType").and_then(|v| v.get("Category")).and_then(Json::as_str),
-                        member.get("ValueType").and_then(|v| v.get("Name")).and_then(Json::as_str),
-                    ) else {
-                        continue;
-                    };
-                    let cat: &'static str = Box::leak(cat.to_owned().into_boxed_str());
-                    let ty: &'static str = Box::leak(ty.to_owned().into_boxed_str());
-                    props.insert(name.to_owned(), (cat, ty));
-                }
-            }
-            map
-        })
-        .get(class)
-        .and_then(|props| props.get(key))
-        .copied()
+    let member = api::member(class, key)?;
+    Some((api::optional(member[2])?, api::optional(member[3])?))
 }
 
 /// The parameters (name, type name) of event `event` declared directly on `class`, as
 /// the API dump lists them.
-pub(crate) fn api_event_parameters(class: &str, event: &str) -> Option<&'static [(String, String)]> {
-    type Events = std::collections::HashMap<(String, String), Vec<(String, String)>>;
-    static EVENTS: OnceLock<Events> = OnceLock::new();
-    EVENTS
-        .get_or_init(|| {
-            let mut map: Events = Default::default();
-            let Ok(text) = std::fs::read_to_string(
-                crate::runtime_sources::data_root().join("vendor/roblox-player-scripts-745/API-Dump.json"),
-            ) else {
-                return map;
-            };
-            let Ok(dump) = serde_json::from_str::<Json>(&text) else { return map };
-            for class in dump["Classes"].as_array().into_iter().flatten() {
-                let Some(class_name) = class["Name"].as_str() else { continue };
-                for member in class["Members"].as_array().into_iter().flatten() {
-                    if member["MemberType"] != "Event" {
-                        continue;
-                    }
-                    let Some(name) = member["Name"].as_str() else { continue };
-                    let parameters = member["Parameters"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(|parameter| {
-                            (
-                                parameter["Name"].as_str().unwrap_or_default().to_owned(),
-                                parameter.get("Type").and_then(|v| v.get("Name")).and_then(Json::as_str).unwrap_or_default().to_owned(),
-                            )
-                        })
-                        .collect();
-                    map.insert((class_name.to_owned(), name.to_owned()), parameters);
-                }
-            }
-            map
-        })
-        .get(&(class.to_owned(), event.to_owned()))
-        .map(Vec::as_slice)
+pub(crate) fn api_event_parameters(
+    class: &str,
+    event: &str,
+) -> Option<impl ExactSizeIterator<Item = (&'static str, &'static str)>> {
+    let member = api::member(class, event)?;
+    if member[6] == api::NONE {
+        return None;
+    }
+    let first = member[5] as usize;
+    Some(
+        api::PARAMETERS[first..first + member[6] as usize]
+            .iter()
+            .map(|&[name, type_name]| (api::text(name), api::text(type_name))),
+    )
 }
 
 /// Whether the API dump has been loaded (checks above are meaningful).
@@ -880,52 +811,14 @@ pub(crate) fn api_known() -> bool {
     api_declares("Instance", "Name")
 }
 
-/// Whether the API dump lists `class` with the Service tag.
 /// Whether the pinned API dump names `class` at all.
 pub(crate) fn api_class_exists(class: &str) -> bool {
-    static CLASSES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
-    CLASSES
-        .get_or_init(|| {
-            let Ok(text) = std::fs::read_to_string(
-                crate::runtime_sources::data_root().join("vendor/roblox-player-scripts-745/API-Dump.json"),
-            ) else {
-                return Default::default();
-            };
-            let Ok(dump) = serde_json::from_str::<Json>(&text) else { return Default::default() };
-            dump["Classes"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|class| class["Name"].as_str().map(ToOwned::to_owned))
-                .collect()
-        })
-        .contains(class)
+    api::class(class).is_some()
 }
 
+/// Whether the API dump lists `class` with the Service tag.
 pub(crate) fn api_class_is_service(class: &str) -> bool {
-    static SERVICES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
-    SERVICES
-        .get_or_init(|| {
-            let mut set = std::collections::HashSet::new();
-            let Ok(text) = std::fs::read_to_string(
-                crate::runtime_sources::data_root().join("vendor/roblox-player-scripts-745/API-Dump.json"),
-            ) else {
-                return set;
-            };
-            let Ok(dump) = serde_json::from_str::<Json>(&text) else { return set };
-            for class in dump["Classes"].as_array().into_iter().flatten() {
-                let tagged = class["Tags"]
-                    .as_array()
-                    .is_some_and(|tags| tags.iter().any(|t| t.as_str() == Some("Service")));
-                if tagged {
-                    if let Some(name) = class["Name"].as_str() {
-                        set.insert(name.to_owned());
-                    }
-                }
-            }
-            set
-        })
-        .contains(class)
+    api::class(class).is_some_and(|row| row[3] != 0)
 }
 
 /// Whether `name` is one of the names Roblox's reflection knows: a class, member,
@@ -934,41 +827,7 @@ pub(crate) fn api_class_is_service(class: &str) -> bool {
 /// Service name", a known one that is no service gives nil (checked on a Roblox
 /// server: "Part", "Position", "Plastic", "int" give nil, "Nope", "PLAYERS" fail).
 pub(crate) fn api_name_known(name: &str) -> bool {
-    static NAMES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
-    NAMES
-        .get_or_init(|| {
-            let mut set = std::collections::HashSet::new();
-            let Ok(text) = std::fs::read_to_string(
-                crate::runtime_sources::data_root().join("vendor/roblox-player-scripts-745/API-Dump.json"),
-            ) else {
-                return set;
-            };
-            let Ok(dump) = serde_json::from_str::<Json>(&text) else { return set };
-            let mut add = |value: &Json| {
-                if let Some(text) = value.as_str() {
-                    set.insert(text.to_owned());
-                }
-            };
-            for class in dump["Classes"].as_array().into_iter().flatten() {
-                add(&class["Name"]);
-                for member in class["Members"].as_array().into_iter().flatten() {
-                    add(&member["Name"]);
-                    add(&member["ValueType"]["Name"]);
-                    add(&member["ReturnType"]["Name"]);
-                    for parameter in member["Parameters"].as_array().into_iter().flatten() {
-                        add(&parameter["Type"]["Name"]);
-                    }
-                }
-            }
-            for item in dump["Enums"].as_array().into_iter().flatten() {
-                add(&item["Name"]);
-                for entry in item["Items"].as_array().into_iter().flatten() {
-                    add(&entry["Name"]);
-                }
-            }
-            set
-        })
-        .contains(name)
+    api::name_known(name)
 }
 
 /// Whether the API dump declares `class.key` an Enum property.
@@ -977,50 +836,7 @@ pub(crate) fn property_is_enum(class: &str, key: &str) -> bool {
 }
 
 fn property_enum_ref(class: &str, key: &str) -> Option<&'static str> {
-    static NAMES: OnceLock<BTreeMap<Box<str>, BTreeMap<Box<str>, EnumNameRef>>> = OnceLock::new();
-    NAMES
-        .get_or_init(|| {
-            let Ok(text) = std::fs::read_to_string(
-                crate::runtime_sources::data_root().join("vendor/roblox-player-scripts-745/API-Dump.json"),
-            ) else {
-                return Default::default();
-            };
-            let Ok(dump) = serde_json::from_str::<Json>(&text) else {
-                return Default::default();
-            };
-            let known_enums = catalog();
-            let mut map: BTreeMap<Box<str>, BTreeMap<Box<str>, EnumNameRef>> = BTreeMap::new();
-            for class in dump["Classes"].as_array().into_iter().flatten() {
-                let name = class["Name"].as_str().unwrap_or_default();
-                for member in class["Members"].as_array().into_iter().flatten() {
-                    let Some(enum_name) = member
-                        .get("ValueType").and_then(|v| v.get("Name"))
-                        .and_then(Json::as_str)
-                        .filter(|_| {
-                            member.get("ValueType").and_then(|v| v.get("Category")).and_then(Json::as_str)
-                                == Some("Enum")
-                        })
-                    else {
-                        continue;
-                    };
-                    if let Some(property) = member["Name"].as_str() {
-                        let target = match known_enums.get_key_value(enum_name) {
-                            Some((&static_name, _)) => EnumNameRef::Static(static_name),
-                            None => EnumNameRef::Owned(enum_name.into()),
-                        };
-                        let props = match map.get_mut(name) {
-                            Some(props) => props,
-                            None => map.entry(name.into()).or_default(),
-                        };
-                        props.insert(property.into(), target);
-                    }
-                }
-            }
-            map
-        })
-        .get(class)
-        .and_then(|props| props.get(key))
-        .map(|name| name.as_str())
+    api::optional(api::member(class, key)?[4])
 }
 
 fn catalog() -> &'static BTreeMap<&'static str, Vec<Item>> {
