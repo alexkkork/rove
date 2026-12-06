@@ -355,6 +355,9 @@ fn failure_reasons() {
     assert_eq!(classify("Kicked by the game: \"bye\" (code 267)").0, "kicked");
     assert_eq!(classify("Join rejected (status 6): The game is full").0, "full");
     assert_eq!(classify("Let's check if you can join this game.").0, "join_check");
+    // Roblox's own text, as a live join on 6 Dec 2026 got it (typographic apostrophe).
+    assert_eq!(classify("Roblox rejected this join: Let\u{2019}s check if you can join this game.").0, "join_check");
+    assert_eq!(release_for("join_check", 5), Release::Out);
     assert_eq!(classify("something odd").0, "other");
     assert_eq!(release_for("captcha", 5), Release::Out);
     assert_eq!(release_for("279", 5), Release::Rest(20_005));

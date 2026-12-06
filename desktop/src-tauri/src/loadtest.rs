@@ -460,7 +460,7 @@ impl Scheduler {
 
 /// Why a bot didn't join or left: (code, label for people).
 pub fn classify(reason: &str) -> (&'static str, &'static str) {
-    let r = reason.to_lowercase();
+    let r = reason.to_lowercase().replace('\u{2019}', "'");
     let has = |words: &[&str]| words.iter().any(|w| r.contains(w));
     if has(&["account_challenge", "captcha", "challenge"]) {
         ("captcha", "Roblox asked the account for a captcha")
@@ -476,7 +476,7 @@ pub fn classify(reason: &str) -> (&'static str, &'static str) {
         ("signin", "The account's sign-in doesn't work")
     } else if has(&["full", "status 6"]) {
         ("full", "The server was full")
-    } else if has(&["let's check if you can join", "status 30"]) {
+    } else if has(&["let's check if you can join", "status 30", "rejected this join"]) {
         ("join_check", "Roblox's join check stopped it")
     } else if has(&["unauthorized", "not authorized", "don't have permission", "do not have permission", "restricted", "status 12", "private"]) {
         ("access", "The account can't join this experience")
@@ -492,7 +492,7 @@ pub fn classify(reason: &str) -> (&'static str, &'static str) {
 /// How long an account rests after its bot ended this way.
 fn release_for(code: &str, now_ms: u64) -> Release {
     match code {
-        "captcha" | "signin" | "273" | "access" => Release::Out,
+        "captcha" | "signin" | "273" | "access" | "join_check" => Release::Out,
         "kicked" => Release::Rest(now_ms + 60_000),
         _ => Release::Rest(now_ms + 20_000),
     }

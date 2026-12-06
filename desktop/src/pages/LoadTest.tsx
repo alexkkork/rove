@@ -648,6 +648,8 @@ function Charts({ timeline, xMax, target }: { timeline: Sample[]; xMax: number; 
   })() : undefined;
   const hasNet = timeline.some((s) => s.in_pps != null);
   const hasRemotes = timeline.some((s) => s.remotes_out != null || s.fired > 0);
+  const anyIn = timeline.some((s) => s.connected > 0);
+  const noNet = anyIn ? "This Rove worker has no network inspector." : "No bot is in the game yet.";
   return (
     <div className="lt-charts">
       <ChartCard title="bots and players" legend={[["bots in game", "var(--accent)"], ["players", "var(--teal)"], ...(ramp ? [["target", "#6f6c66"] as [string, string]] : [])]}>
@@ -656,10 +658,10 @@ function Charts({ timeline, xMax, target }: { timeline: Sample[]; xMax: number; 
       <ChartCard title="ping" legend={[["average", "var(--accent)"], ["95th percentile", "var(--red)"]]}>
         <LoadChart xMax={xMax} unit=" ms" series={[series(timeline, "ping_avg", "average", "#ff9d2e"), series(timeline, "ping_p95", "95th percentile", "#ff5f52")]} />
       </ChartCard>
-      <ChartCard title="packets a second" legend={[["in", "var(--teal)"], ["out", "var(--accent)"]]} empty={!hasNet ? "This Rove worker has no network inspector." : undefined}>
+      <ChartCard title="packets a second" legend={[["in", "var(--teal)"], ["out", "var(--accent)"]]} empty={!hasNet ? noNet : undefined}>
         <LoadChart xMax={xMax} series={[series(timeline, "in_pps", "in", "#7fd6c8"), series(timeline, "out_pps", "out", "#ff9d2e")]} />
       </ChartCard>
-      <ChartCard title="remote calls a second" legend={[["out", "var(--accent)"], ["in", "var(--teal)"], ["fired by bots", "var(--amber)"]]} empty={!hasRemotes && !hasNet ? "No remote traffic measured yet." : undefined}>
+      <ChartCard title="remote calls a second" legend={[["out", "var(--accent)"], ["in", "var(--teal)"], ["fired by bots", "var(--amber)"]]} empty={!hasRemotes && !hasNet ? (anyIn ? "No remote traffic measured yet." : "No bot is in the game yet.") : undefined}>
         <LoadChart xMax={xMax} series={[series(timeline, "remotes_out", "out", "#ff9d2e"), series(timeline, "remotes_in", "in", "#7fd6c8"), series(timeline, "fired", "fired by bots", "#ffc24a", true)]} />
       </ChartCard>
     </div>
