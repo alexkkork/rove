@@ -1642,7 +1642,15 @@ fn received_surfaces_excluding(
 #[derive(Default)]
 pub(crate) struct ColliderMemo {
     parts: HashMap<Arc<str>, MemoEntry, foldhash::fast::RandomState>,
+    /// Weld offsets by weld, from the record they were read from.
+    welds: HashMap<Arc<str>, WeldMemo, foldhash::fast::RandomState>,
     class_is_part: HashMap<Box<str>, bool, foldhash::fast::RandomState>,
+    stamp: u32,
+}
+
+struct WeldMemo {
+    record: rove_client_core::world::RecordMark,
+    offset: Option<WeldOffset>,
     stamp: u32,
 }
 
@@ -1745,6 +1753,7 @@ fn part_collider_at(
 }
 
 /// A rigid weld as received: `part1 = part0 * offset`.
+#[derive(Clone)]
 struct WeldOffset {
     part0: String,
     part1: String,
@@ -1881,6 +1890,7 @@ fn received_surfaces_memo(
     memo.stamp = memo.stamp.wrapping_add(1);
     let stamp = memo.stamp;
     let parts = &mut memo.parts;
+    let memo_welds = &mut memo.welds;
     let class_is_part = &mut memo.class_is_part;
     let mut in_character_known = HashMap::with_hasher(foldhash::fast::RandomState::default());
     // Only parts in the Workspace collide (not ReplicatedStorage, Lighting, ...).
@@ -1900,8 +1910,20 @@ fn received_surfaces_memo(
             return;
         }
         if matches!(node.class_name(), "WeldConstraint" | "Weld" | "ManualWeld" | "Snap") {
-            if let Some(weld) = weld_offset(&node) {
-                welds.push(weld);
+            // A weld's offset comes from its own properties only: re-read it
+            // when its record changed.
+            let entry = memo_welds.entry(node.shared_id()).or_insert_with(|| WeldMemo {
+                record: node.record_mark(),
+                offset: weld_offset(&node),
+                stamp,
+            });
+            if !entry.record.is(&node) {
+                entry.offset = weld_offset(&node);
+                entry.record = node.record_mark();
+            }
+            entry.stamp = stamp;
+            if let Some(weld) = &entry.offset {
+                welds.push(weld.clone());
             }
             return;
         }
@@ -2017,6 +2039,7 @@ fn received_surfaces_memo(
     }
     // Parts that are gone (or no longer parts) were not visited this build.
     memo.parts.retain(|_, entry| entry.stamp == stamp);
+    memo.welds.retain(|_, entry| entry.stamp == stamp);
     (surfaces, terrain_owner)
 }
 
