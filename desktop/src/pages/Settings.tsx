@@ -1,5 +1,6 @@
 import { motion } from "motion/react";
 import { useState, type ReactNode } from "react";
+import { ApiKeys } from "../components/ApiKeys";
 import { Modal, Range, Segmented, Switch } from "../components/Controls";
 import { Icon, type IconName } from "../components/Icon";
 import { ParticleR } from "../components/ParticleR";
@@ -9,12 +10,14 @@ import { useStore } from "../lib/store";
 import type { Accent, ServerMode } from "../lib/types";
 import { startTour } from "../tour/state";
 
-type Section = "launch" | "execution" | "appearance" | "security" | "about";
+type Section = "launch" | "execution" | "appearance" | "security" | "api" | "about";
 const SECTIONS: { id: Section; label: string; icon: IconName }[] = [
   { id: "launch", label: "Launching", icon: "play" },
   { id: "execution", label: "Execution", icon: "code" },
   { id: "appearance", label: "Appearance", icon: "sparkles" },
   { id: "security", label: "Security & data", icon: "shield" },
+  // Rove on the web only: keys act on the web session.
+  ...(inWeb ? [{ id: "api" as const, label: "API keys", icon: "key" as const }] : []),
   { id: "about", label: "About", icon: "eye" },
 ];
 const ACCENTS: { id: Accent; color: string }[] = [
@@ -153,6 +156,7 @@ export function Settings() {
               </Group>
             </>
           )}
+          {section === "api" && inWeb && <ApiKeys />}
           {section === "about" && (
             <div className="about">
               <ParticleR size={200} />
