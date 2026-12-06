@@ -299,10 +299,6 @@ pub struct World {
     pub(crate) ray_cache: std::cell::RefCell<super::geometry::RayCache>,
     /// MaterialVariant receipt positions for material captures.
     pub(crate) variant_order: std::cell::RefCell<super::material_history::VariantOrder>,
-    /// (parent id, "$Attribute<name>") -> synthetic holder id, built lazily.
-    /// Attribute receipts look holders up per attribute; without this every
-    /// lookup was a whole-world child scan.
-    attribute_holders: std::cell::RefCell<Option<HashMap<(Box<str>, Box<str>), Box<str>>>>,
     /// Actor forks: (root node epoch, root order length, own node epoch, own
     /// order length) right after the last node merge. When neither side has
     /// changed, the merge would rebuild an identical map, so it is skipped.
@@ -562,7 +558,6 @@ impl World {
             received_removal_topology: false,
             received_removal_runnable: false,
             variant_order: Default::default(),
-            attribute_holders: std::cell::RefCell::new(None),
             actor_sync_stamp: None,
             actor_sync: None,
             snapshot_revision: 0,
@@ -1038,7 +1033,6 @@ impl World {
             received_removal_topology: false,
             received_removal_runnable: false,
             variant_order: Default::default(),
-            attribute_holders: std::cell::RefCell::new(None),
             actor_sync_stamp: None,
             actor_sync: None,
             snapshot_revision: 0,
@@ -2297,22 +2291,6 @@ fn allocate_local_instance_id(world: &mut World) -> mlua::Result<String> {
     }
 }
 
-fn allocate_attribute_holder_id(world: &mut World) -> mlua::Result<String> {
-    loop {
-        let id = format!("{}:attr:{}", world.local_namespace, world.next_local_id);
-        world.next_local_id = world
-            .next_local_id
-            .checked_add(1)
-            .ok_or_else(|| mlua::Error::RuntimeError("local instance ID exhausted".into()))?;
-        if !world.nodes.contains_key(&id) {
-            return Ok(id);
-        }
-    }
-}
-
-pub(crate) fn is_synthetic_attribute_holder_id(id: &str) -> bool {
-    id.contains(":attr:")
-}
 fn ref_id(value: &Json) -> Option<String> {
     value.as_str().map(ToOwned::to_owned).or_else(|| {
         value
@@ -2493,66 +2471,6 @@ pub fn apply_delta_with_lua(
         }
         player_events.publish(lua, ctx, action_index)?;
         collection_events.publish(lua, ctx, action_index)?;
-        // Materialize `$Attribute*` holders before AttributeChanged fires, so
-        // handlers already see the child and the value.
-        if let Some(update) = action.get("attribute_update") {
-            if let (Some(id), Some(name)) = (
-                action.get("id").and_then(Json::as_str),
-                update.get("name").and_then(Json::as_str),
-            ) {
-                let value = if update.get("known").and_then(Json::as_bool) == Some(true) {
-                    update.get("value")
-                } else {
-                    None
-                };
-                sync_attribute_child(lua, ctx, id, name, value)?;
-            }
-        }
-        if let Some(snapshot) = action.get("attribute_snapshot") {
-            if let (Some(id), Some(attrs)) = (
-                action.get("id").and_then(Json::as_str),
-                snapshot.get("attributes").and_then(Json::as_object),
-            ) {
-                let stale_holders: Vec<String> = {
-                    let world = ctx.borrow();
-                    world
-                        .nodes
-                        .children(id, &world.node_order)
-                        .into_iter()
-                        .filter(|child_id| is_synthetic_attribute_holder_id(child_id))
-                        .filter_map(|child_id| {
-                            let child_name = world.nodes.header_name(&child_id)?;
-                            let attr_name = child_name.strip_prefix("$Attribute")?.to_owned();
-                            (!attrs.contains_key(&attr_name)).then_some(attr_name)
-                        })
-                        .collect()
-                };
-                for name in stale_holders {
-                    sync_attribute_child(lua, ctx, id, &name, None)?;
-                }
-                for (name, value) in attrs {
-                    if name.starts_with("RBX") {
-                        continue;
-                    }
-                    sync_attribute_child(lua, ctx, id, name, Some(value))?;
-                }
-            }
-        }
-        if action["kind"] == "create" {
-            if let (Some(id), Some(attrs)) = (
-                action.get("node").and_then(|v| v.get("id")).and_then(Json::as_str),
-                action
-                    .get("node").and_then(|v| v.get("attributes"))
-                    .and_then(Json::as_object),
-            ) {
-                for (name, value) in attrs {
-                    if name.starts_with("RBX") {
-                        continue;
-                    }
-                    sync_attribute_child(lua, ctx, id, name, Some(value))?;
-                }
-            }
-        }
         attribute_events.publish(lua, ctx, action_index)?;
         let destroyed = hierarchy_events.publish(lua, ctx, action_index)?;
         property_events.publish(lua, ctx, action_index)?;
@@ -2921,7 +2839,6 @@ pub fn sync_actor_fork_with_lua(
     super::geometry::mass_events::synchronize(lua, actor_world, &property_events)?;
     resolve_instance_handle_waiters(lua, actor_world)?;
     super::camera::refresh_after_actor_sync(lua, actor_world, camera_before, journal)?;
-    refresh_attribute_holders(lua, actor_world, journal)?;
     for (row_index, row) in journal.iter().enumerate() {
         player_events.publish(lua, actor_world, row_index)?;
         collection_events.publish(lua, actor_world, row_index)?;
@@ -2937,40 +2854,6 @@ pub fn sync_actor_fork_with_lua(
         }
     }
     refresh_derived_properties(lua)
-}
-
-/// An Actor's attribute holders follow the attributes a sync brought from the
-/// root world, before AttributeChanged fires. Holders are built on lookup, so
-/// an Actor's holder is its own node, not a copy of a root one that the merge
-/// keeps current.
-fn refresh_attribute_holders(lua: &Lua, ctx: &WorldRef, journal: &[Json]) -> mlua::Result<()> {
-    let mut parents: Vec<&str> = journal
-        .iter()
-        .filter(|row| super::attribute_events::relevant(row))
-        .filter_map(|row| row["id"].as_str())
-        .collect();
-    parents.sort_unstable();
-    parents.dedup();
-    for parent in parents {
-        let names: Vec<String> = {
-            let world = ctx.borrow();
-            world
-                .nodes
-                .children(parent, &world.node_order)
-                .into_iter()
-                .filter(|child| is_synthetic_attribute_holder_id(child))
-                .filter_map(|child| {
-                    let name = world.nodes.header_name(&child)?;
-                    name.strip_prefix("$Attribute").map(str::to_owned)
-                })
-                .collect()
-        };
-        for name in names {
-            let current = ctx.borrow().nodes.attribute(parent, &name);
-            sync_attribute_child(lua, ctx, parent, &name, current.as_ref())?;
-        }
-    }
-    Ok(())
 }
 
 pub(super) fn fire_attribute_changed(
@@ -2989,264 +2872,6 @@ pub(super) fn fire_attribute_changed(
         &format!("attribute:{name}"),
         MultiValue::new(),
     )
-}
-
-/// Value-holder class the engine uses to expose an attribute as a child.
-fn attribute_child_class(value: &Json) -> Option<&'static str> {
-    // Vector2 attributes are exposed as a Vector3Value with z = 0. Client code
-    // (Roblox's own GridPosition consumer) reads `.Z` and only branches on
-    // Vector3Value/NumberValue holders.
-    if value.get("$vector2").is_some() {
-        return Some("Vector3Value");
-    }
-    if value.get("$vector3").is_some() {
-        return Some("Vector3Value");
-    }
-    if value.get("$color3").is_some() {
-        return Some("Color3Value");
-    }
-    if value.get("$cframe").is_some() {
-        return Some("CFrameValue");
-    }
-    if value.get("$brickcolor").is_some() {
-        return Some("BrickColorValue");
-    }
-    if value.get("$ray").is_some() {
-        return Some("RayValue");
-    }
-    if value.get("$instance_handle").is_some() || value.get("$ref").is_some() {
-        return Some("ObjectValue");
-    }
-    match value {
-        Json::Bool(_) => Some("BoolValue"),
-        Json::Number(_) => Some("NumberValue"),
-        Json::String(_) => Some("StringValue"),
-        _ => None,
-    }
-}
-
-/// The engine exposes every attribute as a `$Attribute<name>` child holding
-/// the value. The holders are no children a script lists (GetChildren and
-/// descendants skip them): only a lookup by that name finds one, so a holder is
-/// built when it is first looked up (`ensure_attribute_holder`) instead of for
-/// every attribute; a game with 30k attributes kept 30k such nodes. This keeps
-/// an existing holder in sync with its attribute (value, class, removal).
-pub(crate) fn sync_attribute_child(
-    lua: &Lua,
-    ctx: &WorldRef,
-    id: &str,
-    name: &str,
-    value: Option<&Json>,
-) -> mlua::Result<()> {
-    if !ctx.borrow().nodes.is_live(id) {
-        return Ok(());
-    }
-    let child_name = format!("$Attribute{name}");
-    let existing = attribute_holder(&ctx.borrow(), id, &child_name);
-    let Some(value) = value else {
-        if let Some(child) = existing.filter(|c| is_synthetic_attribute_holder_id(c)) {
-            let mut world = ctx.borrow_mut();
-            world.nodes.remove(&child);
-            if let Some(index) = world.attribute_holders.get_mut().as_mut() {
-                index.remove(&(Box::<str>::from(id), Box::<str>::from(child_name.as_str())));
-            }
-        }
-        return Ok(());
-    };
-    let class = match attribute_child_class(value) {
-        Some(class) => class,
-        None => {
-            // A known null attribute keeps an existing holder on its own class
-            // with its typed empty value so `.Value.X` style reads do not fault.
-            let Some(child) = existing else { return Ok(()) };
-            let Some(class) = ctx
-                .borrow()
-                .nodes
-                .class_name(&child)
-                .map(interned_or_owned_class)
-            else {
-                return Ok(());
-            };
-            let fallback = value_object_default(&class, "Value").unwrap_or(Json::Null);
-            if is_synthetic_attribute_holder_id(&child) {
-                if let Some(node) = ctx.borrow_mut().nodes.get_mut(&child) {
-                    node.properties.insert("Value".into(), fallback);
-                    node.local_overrides.remove("Value");
-                    compact_node_data(node);
-                }
-                return Ok(());
-            }
-            return set_property(lua, ctx, &child, "Value", fallback);
-        }
-    };
-    let encoded = attribute_holder_value(class, value);
-    match existing {
-        Some(child) => {
-            // Retype in place rather than destroy+recreate: a script that just
-            // resolved the child keeps a live reference and `.Value` never
-            // reads as nil mid-swap.
-            if is_synthetic_attribute_holder_id(&child) {
-                // Already up to date (an Actor fork's holders, made by root, at
-                // install): leave the record shared instead of copying it.
-                let current = ctx.borrow().nodes.peek(&child).is_some_and(|node| {
-                    node.class_name == class
-                        && node.properties.get("Value") == Some(&encoded)
-                        && !node.local_overrides.contains_key("Value")
-                });
-                if current {
-                    return Ok(());
-                }
-                let changed = {
-                    let mut world = ctx.borrow_mut();
-                    if let Some(node) = world.nodes.get_mut(&child) {
-                        node.class_name = class.to_owned();
-                        let old = node.properties.insert("Value".into(), encoded.clone());
-                        node.local_overrides.remove("Value");
-                        compact_node_data(node);
-                        old.as_ref() != Some(&encoded)
-                    } else {
-                        false
-                    }
-                };
-                if changed && super::signals::has_receivers(lua, ctx, &child, "Changed")? {
-                    emit_property_changed_direct(lua, ctx, &child, "Value")?;
-                }
-            } else {
-                let mut world = ctx.borrow_mut();
-                if let Some(node) = world.nodes.get_mut(&child) {
-                    node.class_name = class.to_owned();
-                }
-                drop(world);
-                set_property(lua, ctx, &child, "Value", encoded)?;
-            }
-        }
-        // No holder yet: it is built from the current value when looked up.
-        None => {}
-    }
-    Ok(())
-}
-
-/// The `Value` a holder of `class` keeps for an attribute value.
-fn attribute_holder_value(class: &str, value: &Json) -> Json {
-    let mut encoded = match value.get("$instance_handle").and_then(Json::as_str) {
-        Some(target) => json!({"$ref":target}),
-        None => match value.get("$vector2").and_then(Json::as_array) {
-            Some(xy) if xy.len() == 2 => json!({"$vector3":[xy[0], xy[1], 0]}),
-            _ => value.clone(),
-        },
-    };
-    // A null attribute still owns a holder; the holder keeps its typed empty
-    // value so `.X` style reads never see nil.
-    if encoded.is_null() {
-        if let Some(default) = value_object_default(class, "Value") {
-            encoded = default;
-        }
-    }
-    encoded
-}
-
-/// The child named `child_name` (`$Attribute<name>`) under `parent`: an
-/// existing one, else the holder of that attribute, built now from its current
-/// value. None when there is no such child or attribute (or a null one).
-pub(crate) fn ensure_attribute_holder(
-    ctx: &WorldRef,
-    parent: &str,
-    child_name: &str,
-) -> mlua::Result<Option<String>> {
-    {
-        let world = ctx.borrow();
-        if let Some(found) = world.nodes.child_named(parent, child_name, &world.node_order) {
-            return Ok(Some(found));
-        }
-    }
-    let attribute = match child_name.strip_prefix("$Attribute") {
-        Some(name) if !name.is_empty() && !name.starts_with("RBX") => name,
-        _ => return Ok(None),
-    };
-    let Some(value) = ctx.borrow().nodes.attribute(parent, attribute) else {
-        return Ok(None);
-    };
-    let Some(class) = attribute_child_class(&value) else {
-        return Ok(None);
-    };
-    let encoded = attribute_holder_value(class, &value);
-    create_attribute_child(ctx, parent, child_name, class, encoded)?;
-    let world = ctx.borrow();
-    Ok(world.nodes.child_named(parent, child_name, &world.node_order))
-}
-
-/// The synthetic holder for `child_name` under `parent`, from the lazily built
-/// index (checked against the live world on every hit).
-fn attribute_holder(world: &World, parent: &str, child_name: &str) -> Option<String> {
-    let mut slot = world.attribute_holders.borrow_mut();
-    let index = slot.get_or_insert_with(|| {
-        let mut index = HashMap::new();
-        for id in world.nodes.ids() {
-            if !is_synthetic_attribute_holder_id(id) || !world.nodes.is_live(id) {
-                continue;
-            }
-            if let (Some(Some(owner)), Some(name)) = (world.nodes.parent(id), world.nodes.header_name(id)) {
-                index.insert((owner.into_boxed_str(), name.into_owned().into_boxed_str()), id.into());
-            }
-        }
-        index
-    });
-    let key = (Box::<str>::from(parent), Box::<str>::from(child_name));
-    let id = index.get(&key)?.to_string();
-    let valid = world.nodes.is_live(&id)
-        && world.nodes.parent(&id).flatten().as_deref() == Some(parent)
-        && world.nodes.name_matches(&id, child_name);
-    if valid {
-        Some(id)
-    } else {
-        index.remove(&key);
-        None
-    }
-}
-
-fn create_attribute_child(
-    ctx: &WorldRef,
-    parent: &str,
-    name: &str,
-    class: &str,
-    value: Json,
-) -> mlua::Result<()> {
-    // Build the holder directly in the world so it exists synchronously:
-    // a Lua `Instance.new` round-trip can lag behind the attribute read.
-    let mut world = ctx.borrow_mut();
-    if !world.nodes.is_live(parent) {
-        return Ok(());
-    }
-    let id = allocate_attribute_holder_id(&mut world)?;
-    if let Some(index) = world.attribute_holders.get_mut().as_mut() {
-        index.insert((parent.into(), name.into()), id.as_str().into());
-    }
-    let mut properties = JsonMap::new();
-    properties.insert("Value".into(), value);
-    let node = Node {
-        id: id.clone(),
-        class_name: class.to_owned(),
-        name: name.to_owned(),
-        parent: Some(parent.to_owned()),
-        destroyed: false,
-        server_owned: false,
-        received_creation_complete: true,
-        attributes_known: true,
-        collection_tags_known: true,
-        projected: None,
-        data: NodeData {
-            properties: properties.into(),
-            local_overrides: Default::default(),
-            attributes: JsonMap::new().into(),
-            revisions: Default::default(),
-            local_revision: 0,
-            collection_tags: Vec::new(),
-        }
-        .pack(),
-    };
-    world.record_order(&id);
-    world.nodes.insert(id, node);
-    Ok(())
 }
 
 pub fn register_method(ctx: &WorldRef, class: &'static str, name: &'static str, method: Method) {
@@ -4013,13 +3638,6 @@ fn begin_instance_handle_wait(
 }
 
 fn wait_target(ctx: &WorldRef, id: &str, child_name: Option<&str>) -> Option<String> {
-    // `WaitForChild("$AttributeX")` finds the attribute's holder (built when
-    // first looked up), also once the attribute is set while it waits.
-    if let Some(name) = child_name.filter(|name| name.starts_with("$Attribute")) {
-        if let Ok(Some(holder)) = ensure_attribute_holder(ctx, id, name) {
-            return Some(holder);
-        }
-    }
     let world = ctx.borrow();
     if let Some(name) = child_name {
         // A destroyed instance can still hold children (Instance.new parents
@@ -5171,10 +4789,7 @@ fn get_property_from_projected(
 
 /// Engine defaults for client-side properties that replication omits.
 fn client_omitted_default(class: &str, key: &str, complete: bool, local: bool) -> Option<Json> {
-    // Local value holders (`$AttributeFoo` children) always need their typed
-    // empty `Value`; replicated ones only once the creation completes, so a
-    // partial capture still reports the property as unknown.
-    // Value holders always answer their typed empty `Value`.
+    // Value objects always answer their typed empty `Value`.
     if let Some(default) = value_object_default(class, key) {
         return Some(default);
     }
@@ -6041,12 +5656,7 @@ pub fn is_a(ctx: &WorldRef, id: &str, class: &str) -> bool {
 }
 pub fn children(ctx: &WorldRef, id: &str) -> Vec<String> {
     let world = ctx.borrow();
-    world
-        .nodes
-        .children(id, &world.node_order)
-        .into_iter()
-        .filter(|child_id| !is_synthetic_attribute_holder_id(child_id))
-        .collect()
+    world.nodes.children(id, &world.node_order)
 }
 
 pub fn descendants(ctx: &WorldRef, id: &str) -> Vec<String> {
@@ -6055,12 +5665,7 @@ pub fn descendants(ctx: &WorldRef, id: &str) -> Vec<String> {
 
 /// `children` for a World already borrowed.
 pub(crate) fn world_children(world: &World, id: &str) -> Vec<String> {
-    world
-        .nodes
-        .children(id, &world.node_order)
-        .into_iter()
-        .filter(|child_id| !is_synthetic_attribute_holder_id(child_id))
-        .collect()
+    world.nodes.children(id, &world.node_order)
 }
 
 /// `IsA` on class names.
@@ -6072,12 +5677,7 @@ pub(crate) fn class_is_a_pub(node_class: &str, class: &str) -> bool {
 pub(crate) fn world_descendants(world: &World, id: &str) -> Vec<String> {
     // The shared child index walks only this subtree; repeated calls on many
     // models (one per character, tool, ...) are no longer O(world) each.
-    if let Some(result) = world.nodes.indexed_descendants(
-        id,
-        &world.node_order,
-        is_synthetic_attribute_holder_id,
-        400_000,
-    ) {
+    if let Some(result) = world.nodes.indexed_descendants(id, &world.node_order, |_| false, 400_000) {
         return result;
     }
     // Temporary headers only: one world pass, then breadth-first traversal.
@@ -6085,9 +5685,6 @@ pub(crate) fn world_descendants(world: &World, id: &str) -> Vec<String> {
     let mut by_parent = HashMap::<String, Vec<&str>>::new();
     for key in &world.node_order {
         let key: &str = key.as_ref();
-        if is_synthetic_attribute_holder_id(key) {
-            continue;
-        }
         if let Some(parent) = world.nodes.live_parent_str(key) {
             match by_parent.get_mut(parent.as_ref()) {
                 Some(children) => children.push(key),
@@ -6126,8 +5723,8 @@ pub fn ordered_ids(ctx: &WorldRef) -> Vec<String> {
         .collect()
 }
 
-/// Every live descendant of `root` from the shared child index (no synthetic-holder
-/// filtering), or None when the index cannot answer.
+/// Every live descendant of `root` from the shared child index, or None when the
+/// index cannot answer.
 pub(crate) fn indexed_subtree(world: &World, root: &str, limit: usize) -> Option<Vec<String>> {
     world.nodes.indexed_descendants(root, &world.node_order, |_| false, limit)
 }
@@ -7673,19 +7270,6 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
     // Preserve the old ancestry until every descendant's removal event has
     // been queued; detaching the root first loses its ancestors for children.
     for id in &selected {
-        let attr_holders = {
-            let world = ctx.borrow();
-            world
-                .nodes
-                .children(id, &world.node_order)
-                .into_iter()
-                .filter(|child_id| is_synthetic_attribute_holder_id(child_id))
-                .collect::<Vec<_>>()
-        };
-        for holder_id in attr_holders {
-            cleanup_destroyed_bindings(lua, ctx, &holder_id);
-            ctx.borrow_mut().nodes.remove(&holder_id);
-        }
         cleanup_destroyed_bindings(lua, ctx, id);
         if let Some(node) = ctx.borrow_mut().nodes.get_mut(id) {
             node.destroyed = true;
@@ -8164,10 +7748,6 @@ impl UserData for InstanceHandle {
             let raw_key = raw_key.to_str()?;
             let raw_key: &str = &raw_key;
             let ctx = this.ctx()?;
-            // `instance["$AttributeX"]` finds the attribute's holder.
-            if raw_key.starts_with("$Attribute") {
-                ensure_attribute_holder(&ctx, &this.id, raw_key)?;
-            }
             // Deprecated spellings (`:clone()`, `:destroy()`, `:getService()`)
             // resolve exactly like the canonical member, including built-in
             // methods that are found before this metamethod runs.
@@ -8830,44 +8410,23 @@ impl UserData for InstanceHandle {
             |lua, this, (name, recursive): (String, Option<bool>)| {
                 let ctx = this.ctx()?;
                 let recursive = recursive.unwrap_or(false);
-                if name.starts_with("$Attribute") {
-                    let check_or_materialize = |parent_id: &str| -> mlua::Result<Option<String>> {
-                        ensure_attribute_holder(&ctx, parent_id, &name)
-                    };
-                    if let Some(found) = check_or_materialize(&this.id)? {
-                        return instance(lua, &ctx, &found);
-                    }
-                    if recursive {
-                        for desc_id in descendants(&ctx, &this.id) {
-                            if let Some(found) = check_or_materialize(&desc_id)? {
-                                return instance(lua, &ctx, &found);
-                            }
-                        }
-                    }
-                    return Ok(Value::Nil);
-                }
+                // Roblox (checked): attributes are no children, so
+                // `FindFirstChild("$AttributeX")` finds only a real child of
+                // that name, like any other name.
                 // The first child of that name, without listing the children
-                // (the lookup is remembered until the hierarchy changes). An
-                // attribute holder is no child a script can find.
+                // (the lookup is remembered until the hierarchy changes).
                 if !recursive {
                     let found = {
                         let world = ctx.borrow();
                         world.nodes.child_named(&this.id, &name, &world.node_order)
                     };
-                    match found {
-                        None => return Ok(Value::Nil),
-                        Some(found) if !is_synthetic_attribute_holder_id(&found) => {
-                            return instance(lua, &ctx, &found)
-                        }
-                        Some(_) => {}
-                    }
+                    return match found {
+                        Some(found) => instance(lua, &ctx, &found),
+                        None => Ok(Value::Nil),
+                    };
                 }
-                let candidates = if recursive {
-                    descendants(&ctx, &this.id)
-                } else {
-                    children(&ctx, &this.id)
-                };
                 let id = {
+                    let candidates = descendants(&ctx, &this.id);
                     let world = ctx.borrow();
                     candidates
                         .into_iter()
@@ -9094,23 +8653,8 @@ impl UserData for InstanceHandle {
             if let Some(value) = value {
                 return value_from_json(lua, &ctx, &value);
             }
-            // Fall back to a replicated `$Attribute*` holder: a delta can land
-            // the holder child before the attribute map entry. Synthetic local
-            // `:attr:` mirrors derive from `node.attributes` and must not revive
-            // removed or unknown keys.
-            let child = format!("$Attribute{name}");
-            let holder = {
-                let world = ctx.borrow();
-                world
-                    .nodes
-                    .child_named(&this.id, &child, &world.node_order)
-                    .filter(|holder_id| !is_synthetic_attribute_holder_id(holder_id))
-            };
-            if let Some(holder) = holder {
-                if let Ok(value) = get_property(&ctx, &holder, "Value") {
-                    return value_from_json(lua, &ctx, &value);
-                }
-            }
+            // Roblox (checked): a `$Attribute<name>` value object a game made
+            // is just a child; GetAttribute never reads it.
             if !known && !tolerate_unknown_sets {
                 return Err(mlua::Error::RuntimeError(format!(
                     "attributes unavailable in snapshot for {}",
@@ -9287,20 +8831,6 @@ impl UserData for InstanceHandle {
                 }
                 emit(&ctx, "mutations", mutation);
                 if changed {
-                    // Actor VMs journal only the attribute action; the holder
-                    // create would need its own fencing, so it is built when
-                    // the write reaches the root world instead.
-                    if !actor_internal_revision {
-                        let current = {
-                            let world = ctx.borrow();
-                            world
-                                .nodes
-                                .get(&this.id)
-                                .and_then(|n| n.attributes.get(&name))
-                                .cloned()
-                        };
-                        sync_attribute_child(lua, &ctx, &this.id, &name, current.as_ref())?;
-                    }
                     fire_attribute_changed(lua, &ctx, &this.id, &name)?;
                 }
                 Ok(())

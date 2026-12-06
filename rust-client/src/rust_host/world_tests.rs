@@ -2637,55 +2637,63 @@ fn clones_share_source_values_and_stay_independent() {
 }
 
 #[test]
-fn attribute_holders_are_built_on_first_lookup_and_then_kept_in_sync() {
+fn attributes_are_no_children_a_script_can_find() {
+    // Roblox (checked with oc-luau on a live server): an attribute is never a
+    // `$Attribute<name>` child. FindFirstChild (also recursive) and
+    // WaitForChild find nothing, indexing errors as for any missing member,
+    // and GetAttribute ignores a real value object of that name. Crossroads'
+    // BrickBattle.Attributes module tells its own NumberValue/Vector3Value
+    // children from plain attributes this way: a StringValue "holder" for the
+    // character's string attribute ToolAnimation made it error ("Unexpected
+    // attribute instance value: StringValue") on every simulation step.
     let lua = Lua::new();
     let world = fixture();
+    super::signals::install(&lua, &world).unwrap();
     super::world::install(&lua, &world).unwrap();
-    let holders = |world: &WorldRef| {
-        let w = world.borrow();
-        w.nodes.iter().filter(|(id, _)| super::world::is_synthetic_attribute_holder_id(id)).count()
-    };
+    super::numeric::install(&lua).unwrap();
     lua.load(
         r#"
-        local part = workspace.Part
-        for i = 1, 50 do part:SetAttribute("a" .. i, i) end
-        part:SetAttribute("Owner", "player1")
-        part:SetAttribute("Pos", true)
-        part:SetAttribute("Gone", true)
-        part:SetAttribute("Gone", nil)
-        assert(#part:GetChildren() == 0)
+        local part = Instance.new("Part")
+        part.Parent = workspace
+        part:SetAttribute("S", "toolnone")
+        part:SetAttribute("N", 5)
+        part:SetAttribute("B", true)
+        part:SetAttribute("V", Vector3.new(1, 2, 3))
+        part:SetAttribute("V2", Vector2.new(1, 2))
+        part:SetAttribute("C", Color3.new(1, 0, 0))
+        for _, n in {"S", "N", "B", "V", "V2", "C"} do
+            assert(part:FindFirstChild("$Attribute" .. n) == nil, n)
+            local ok, err = pcall(function() return part["$Attribute" .. n] end)
+            assert(not ok and string.find(err, "$Attribute" .. n .. " is not a valid member of Part", 1, true), tostring(err))
+        end
+        assert(workspace:FindFirstChild("$AttributeS", true) == nil)
+        assert(#part:GetChildren() == 0 and #part:GetDescendants() == 0)
+
+        -- A value object the game made is an ordinary child, and GetAttribute
+        -- does not read it.
+        local nv = Instance.new("NumberValue")
+        nv.Name = "$AttributeT"
+        nv.Value = 3
+        nv.Parent = part
+        assert(part:FindFirstChild("$AttributeT") == nv and part["$AttributeT"] == nv)
+        assert(part:GetAttribute("T") == nil)
+
+        -- BrickBattle.Attributes.getAttribute, as Crossroads runs it.
+        local function getAttribute(instance, name)
+            local holder = instance:FindFirstChild("$Attribute" .. name)
+            if holder ~= nil then
+                if holder:IsA("Vector3Value") then return holder.Value
+                elseif holder:IsA("NumberValue") then return holder.Value
+                else error("Unexpected attribute instance value: " .. holder.ClassName) end
+            end
+            return instance:GetAttribute(name)
+        end
+        assert(getAttribute(part, "S") == "toolnone")
+        assert(getAttribute(part, "T") == 3)
+        part:SetAttribute("S", nil)
+        assert(getAttribute(part, "S") == nil)
     "#,
     )
     .exec()
     .unwrap();
-    assert_eq!(holders(&world), 0, "setting attributes builds no holder nodes");
-    lua.load(
-        r#"
-        local part = workspace.Part
-        local h = part:FindFirstChild("$Attributea7")
-        assert(h and h.ClassName == "NumberValue" and h.Value == 7 and h.Name == "$Attributea7")
-        assert(part:FindFirstChild("$Attributea7") == h, "the same holder each time")
-        assert(part["$AttributeOwner"].Value == "player1" and part["$AttributeOwner"].ClassName == "StringValue")
-        local pos = part:WaitForChild("$AttributePos")
-        assert(pos.ClassName == "BoolValue" and pos.Value == true)
-        assert(part:FindFirstChild("$AttributeGone") == nil and part:FindFirstChild("$AttributeMissing") == nil)
-        assert(workspace:FindFirstChild("$Attributea9", true).Value == 9)
-        assert(#part:GetChildren() == 0, "holders are still no listed children")
-        -- A holder that exists follows its attribute.
-        part:SetAttribute("a7", 70)
-        assert(h.Value == 70)
-        part:SetAttribute("a7", "seventy")
-        assert(h.ClassName == "StringValue" and h.Value == "seventy")
-        -- Removing the attribute keeps a holder that exists, with its typed
-        -- empty value (as before holders were built lazily).
-        part:SetAttribute("a7", nil)
-        assert(part:GetAttribute("a7") == nil)
-        assert(part:FindFirstChild("$Attributea7") == h and h.Value == "")
-        part:SetAttribute("Late", 1)
-        assert(part:WaitForChild("$AttributeLate").Value == 1)
-    "#,
-    )
-    .exec()
-    .unwrap();
-    assert_eq!(holders(&world), 5, "only the holders that were looked up exist (a7, a9, Owner, Pos, Late)");
 }

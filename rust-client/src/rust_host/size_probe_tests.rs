@@ -517,11 +517,11 @@ fn stub_fast_paths_preserve_hidden_property_scriptability_and_projected_metadata
         "QueryDescendants over projected tags and attributes must keep tagged_stub unmaterialized"
     );
 
-    let holder_val: i64 = lua
-        .load(r#"return workspace.TaggedStub:FindFirstChild("$Attributescore").Value"#)
+    let score: i64 = lua
+        .load(r#"assert(workspace.TaggedStub:FindFirstChild("$Attributescore") == nil) return workspace.TaggedStub:GetAttribute("score")"#)
         .eval()
         .unwrap();
-    assert_eq!(holder_val, 9);
+    assert_eq!(score, 9);
 }
 
 #[test]
