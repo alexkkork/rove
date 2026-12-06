@@ -1,0 +1,126 @@
+/* The script editor: Monaco, the tool strip under it, and the history and
+   find-in-tabs panels that open over it. Same materials as the windows:
+   the black well, hairlines, mono labels and one lit accent. */
+
+.editor-host { display: flex; flex-direction: column; }
+.ed-main { position: relative; flex: 1; min-height: 0; }
+.ed-monaco { position: absolute; inset: 0; }
+
+/* ---------- tool strip ---------- */
+.ed-bar {
+  flex: none; display: flex; align-items: center; gap: 2px; height: 32px; padding: 0 6px 0 8px;
+  border-top: 1px solid var(--line); background: #0c0c0b; font-size: 11.5px; color: var(--muted); min-width: 0;
+}
+.ed-bar .grow { flex: 1; min-width: 4px; }
+.ed-bar button { display: inline-flex; align-items: center; gap: 6px; height: 24px; border-radius: 8px; white-space: nowrap; transition: color .2s, background .2s; }
+.ed-bar button:disabled { cursor: default; }
+.ed-problems { padding: 0 8px; color: var(--muted); }
+.ed-problems:not(:disabled):hover { background: var(--bg-3); color: var(--text); }
+.ed-problems.ok { color: var(--faint); }
+.ed-problems .sq + * { margin-left: 0; }
+.ed-problems > .sq:not(:first-child) { margin-left: 8px; }
+.sq { display: inline-block; width: 6px; height: 6px; border-radius: 2px; background: #33312e; flex: none; }
+.sq.err { background: var(--red); box-shadow: 0 0 8px color-mix(in srgb, var(--red) 70%, transparent); }
+.sq.warn, .sq.on { background: var(--accent); box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 70%, transparent); }
+.sq.ok { background: color-mix(in srgb, var(--green) 55%, #33312e); }
+.ed-chip { padding: 0 10px; margin-left: 4px; border: 1px solid var(--line-strong); border-radius: 999px !important; color: var(--text); background: var(--well); }
+.ed-chip:hover { border-color: var(--accent); color: var(--accent); }
+.ed-chip .faint { font-size: 10.5px; }
+.ed-pos { padding: 0 6px; font-variant-numeric: tabular-nums; }
+.ed-sep { width: 1px; height: 14px; background: var(--line-2); margin: 0 4px; }
+.ed-tool { justify-content: center; min-width: 26px; padding: 0 6px; color: var(--faint); }
+.ed-tool:not(:disabled):hover { color: var(--text); background: var(--bg-3); }
+.ed-tool.on { color: var(--accent); }
+.ed-tool.lit { color: var(--text); }
+.ed-tool:disabled { opacity: .35; }
+.ed-tool-text { font-size: 11px; }
+.ed-font { display: inline-flex; align-items: center; margin-left: 2px; padding: 0 2px; border-radius: 999px; background: var(--well); border: 1px solid var(--line); }
+.ed-font .ed-tool { min-width: 22px; height: 22px; border-radius: 999px; padding: 0; }
+.ed-size { min-width: 30px; justify-content: center; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.ed-size:hover { color: var(--text); }
+
+/* ---------- panels over the editor ---------- */
+.ed-panel { position: absolute; z-index: 6; display: flex; flex-direction: column; background: #0b0b0a; animation: ed-in .18s var(--ease-out); }
+@keyframes ed-in { from { opacity: 0; transform: translateY(4px); } }
+.ed-panel-head { flex: none; display: flex; align-items: center; gap: 8px; height: 42px; padding: 0 8px 0 12px; border-bottom: 1px solid var(--line); }
+.ed-panel-head .grow { flex: 1; }
+.ed-panel-head .ed-tool { height: 28px; min-width: 28px; border-radius: 50%; display: inline-grid; place-items: center; }
+.ed-panel-title { min-width: 0; flex: 0 1 auto; font-family: var(--mono); font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ed-panel-title b { color: var(--text); font-weight: 500; }
+.ed-panel-sub { font-family: var(--mono); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.ed-note { padding: 16px; font-size: 12.5px; line-height: 1.55; }
+.ed-restore { height: 28px; padding: 0 12px; font-size: 12px; gap: 6px; }
+
+/* history: the versions on the left, the diff on the right */
+.ed-history { inset: 0; background: var(--well); }
+.ed-history-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 248px minmax(0, 1fr); }
+.ed-versions { overflow-y: auto; border-right: 1px solid var(--line); padding: 6px; display: flex; flex-direction: column; gap: 2px; }
+.ed-version { display: flex; flex-direction: column; gap: 3px; padding: 8px 10px; border-radius: 10px; text-align: left; font-family: var(--mono); font-size: 12px; color: var(--muted); transition: background .15s, color .15s; }
+.ed-version:hover { background: var(--bg-3); color: var(--text); }
+.ed-version.on { background: var(--raised); color: var(--text); box-shadow: inset 0 1px 0 #ffffff10; }
+.ed-version-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ed-version-meta { font-size: 10.5px; }
+.ed-version-meta .add { color: var(--green); }
+.ed-version-meta .del { color: var(--red); }
+.ed-kind { font-size: 10px; letter-spacing: .06em; text-transform: uppercase; color: var(--faint); }
+.ed-kind.k-save { color: var(--accent); }
+.ed-kind.k-run { color: var(--teal); }
+.ed-diff { position: relative; min-width: 0; }
+.ed-diff-host { position: absolute; inset: 0; }
+
+/* find in tabs: a drawer on the right */
+.ed-search { top: 0; right: 0; bottom: 0; width: min(360px, 100%); border-left: 1px solid var(--line-strong); box-shadow: -24px 0 44px -26px #000000cc; }
+.ed-search-fields { flex: none; display: flex; flex-direction: column; gap: 6px; padding: 10px 10px 8px; border-bottom: 1px solid var(--line); }
+.ed-field { display: flex; align-items: center; gap: 2px; height: 32px; padding: 0 3px 0 10px; border-radius: 10px; background: var(--well); border: 1px solid var(--line-strong); transition: border-color .2s; }
+.ed-field:focus-within { border-color: color-mix(in srgb, var(--accent) 55%, transparent); }
+.ed-field.bad { border-color: color-mix(in srgb, var(--red) 70%, transparent); }
+.ed-field input { flex: 1; min-width: 0; height: 100%; background: none; border: 0; outline: none; color: var(--text); font-size: 12.5px; }
+.ed-field input::placeholder { color: var(--faint); }
+.ed-field button { height: 24px; min-width: 26px; padding: 0 6px; border-radius: 7px; font-family: var(--mono); font-size: 11px; color: var(--faint); }
+.ed-field button:hover { color: var(--text); background: var(--bg-3); }
+.ed-field button.on { color: var(--ink); background: var(--accent); }
+.ed-field button.wide { padding: 0 10px; color: var(--muted); }
+.ed-field button:disabled { opacity: .4; }
+.ed-search-count { font-family: var(--mono); font-size: 11px; padding: 2px 2px 0; }
+.ed-search-results { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 0 10px; }
+.ed-search-file { display: flex; align-items: center; gap: 7px; padding: 8px 12px 4px; font-family: var(--mono); font-size: 11.5px; color: var(--text); }
+.ed-search-file .grow { flex: 1; }
+.ed-hit { display: flex; align-items: baseline; gap: 10px; padding: 3px 10px 3px 14px; font-family: var(--mono); font-size: 12px; color: var(--muted); cursor: pointer; }
+.ed-hit:hover, .ed-hit:focus-visible { background: var(--bg-3); color: var(--text); outline: none; }
+.ed-hit-line { flex: none; width: 34px; text-align: right; font-size: 10.5px; font-variant-numeric: tabular-nums; }
+.ed-hit-text { flex: 1; min-width: 0; white-space: pre; overflow: hidden; text-overflow: ellipsis; }
+.ed-hit mark { background: color-mix(in srgb, var(--accent) 28%, transparent); color: var(--hot); border-radius: 3px; padding: 0 1px; }
+.ed-hit mark.del { background: color-mix(in srgb, var(--red) 22%, transparent); text-decoration: line-through; color: var(--muted); }
+.ed-hit mark.add { background: color-mix(in srgb, var(--green) 22%, transparent); color: var(--text); }
+.ed-mini { flex: none; height: 20px; padding: 0 7px; border-radius: 6px; font-family: var(--mono); font-size: 10.5px; color: var(--faint); border: 1px solid var(--line-strong); }
+.ed-mini:hover { color: var(--text); border-color: var(--line-hover); }
+
+/* ---------- Monaco's widgets in the same materials ---------- */
+.ed-main .monaco-editor .suggest-widget,
+.ed-main .monaco-editor .monaco-hover,
+.ed-main .monaco-editor .parameter-hints-widget,
+.monaco-editor-overlaymessage .message { border-radius: 10px; overflow: hidden; box-shadow: 0 18px 40px -18px #000000e6; }
+.monaco-hover .hover-contents, .parameter-hints-widget .docs { font-family: var(--font); font-size: 12.5px; }
+.monaco-hover .hover-row.status-bar { font-size: 12px; }
+.parameter-hints-widget .signature .parameter.active { color: var(--accent); font-weight: 500; }
+.monaco-editor .squiggly-error { filter: drop-shadow(0 0 2px color-mix(in srgb, var(--red) 60%, transparent)); }
+
+/* ---------- phones ---------- */
+@media (max-width: 720px) {
+  .ed-bar { height: 46px; padding: 0 4px 0 6px; gap: 0; }
+  .ed-bar button { height: 40px; }
+  .ed-tool { min-width: 40px; }
+  .ed-wide, .ed-pos, .ed-sep { display: none !important; }
+  .ed-chip { height: 30px !important; }
+  .ed-chip .faint { display: none; }
+  .ed-history-body { grid-template-columns: minmax(0, 1fr); }
+  .ed-versions { border-right: 0; }
+  .ed-version { padding: 12px; }
+  .ed-panel-head { height: 50px; }
+  .ed-panel-sub { display: none; }
+  .ed-panel-head .ed-tool { height: 40px; min-width: 40px; }
+  .ed-search { width: 100%; border-left: 0; }
+  .ed-field { height: 42px; }
+  .ed-field button { height: 34px; min-width: 34px; }
+  .ed-hit { padding: 8px 10px 8px 12px; }
+}
