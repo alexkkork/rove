@@ -3495,6 +3495,31 @@ fn select_packed_path(value: &PackedValue, path: &[&str]) -> Option<Value> {
     }
 }
 
+/// Whether an overflow map may hold `key`. `false` is exact: the map is
+/// compact JSON from `serde_json`, which writes a key without quotes,
+/// backslashes or control characters as `"key":`.
+fn small_may_contain(map: &PackedValue, key: &str) -> bool {
+    if key.bytes().any(|b| b == b'"' || b == b'\\' || b < 0x20) {
+        return true;
+    }
+    let find = |bytes: &[u8]| {
+        let key = key.as_bytes();
+        bytes.windows(key.len() + 3).any(|window| {
+            window[0] == b'"'
+                && window[key.len() + 1] == b'"'
+                && window[key.len() + 2] == b':'
+                && &window[1..=key.len()] == key
+        })
+    };
+    match &map.storage {
+        ValueStorage::Raw(bytes) => find(&bytes.read()),
+        ValueStorage::Compressed(bytes) => DECODED_PATH_CACHE.with(|cache| {
+            find(&cache.borrow_mut().get_or_decode(bytes.read(), map.expanded))
+        }),
+        ValueStorage::SharedText(_) | ValueStorage::SharedHex(_) => true,
+    }
+}
+
 fn packed_value(value: &PackedValue) -> Value {
     if let ValueStorage::Compressed(bytes) = &value.storage {
         let decoded = DECODED_PATH_CACHE.with(|cache| {
@@ -3880,15 +3905,18 @@ impl PackedProperties {
         Ok(())
     }
 
+    /// Instance metadata (attribute and tag snapshots, property revisions): it
+    /// is built again on every update of a tracked property, so its overflow map
+    /// stays uncompressed like one rewritten by an update.
     pub(crate) fn new_validated(map: &Map<String, Value>) -> Result<Self, String> {
-        Self::new_validated_with_shared(map, None)
+        Self::new_validated_filtered(map, None, |_| true, PackedValue::updated)
     }
 
     fn new_validated_with_shared(
         map: &Map<String, Value>,
         resolver: Option<&SharedPayloadResolver<'_>>,
     ) -> Result<Self, String> {
-        Self::new_validated_filtered(map, resolver, |_| true)
+        Self::new_validated_filtered(map, resolver, |_| true, PackedValue::new)
     }
 
     pub(crate) fn new_filtered_with_shared(
@@ -3901,13 +3929,14 @@ impl PackedProperties {
                 check(value, 0)?;
             }
         }
-        Self::new_validated_filtered(map, resolver, keep)
+        Self::new_validated_filtered(map, resolver, keep, PackedValue::new)
     }
 
     fn new_validated_filtered(
         map: &Map<String, Value>,
         resolver: Option<&SharedPayloadResolver<'_>>,
         keep: impl Fn(&str) -> bool,
+        small_value: fn(Vec<u8>) -> PackedValue,
     ) -> Result<Self, String> {
         if map.is_empty() {
             return Ok(Self::empty());
@@ -3963,7 +3992,7 @@ impl PackedProperties {
             let count = small_entries.len();
             let raw = serde_json::to_vec(&BorrowedSmallEntries(&small_entries))
                 .map_err(|_| "property serialization failed")?;
-            Some((PackedValue::new(raw), count))
+            Some((small_value(raw), count))
         };
         Ok(Self {
             shape,
@@ -4570,11 +4599,14 @@ impl PackedProperties {
             // Fast path: when overflow is absent (99%+ of nodes), update typed directly.
             if let Some(ov) = self.overflow.clone() {
                 let in_large = ov.large.iter().any(|(k, _)| k.as_ref() == key);
-                let mut small = if ov.small.is_some() {
-                    self.small_map()
-                } else {
-                    Map::new()
-                };
+                // Reading the whole overflow map on every typed update of a
+                // node that has one (a part's ReplicationPV, an Animator's
+                // track states) cost more than the update.
+                let maybe_small = ov
+                    .small
+                    .as_ref()
+                    .is_some_and(|(pv, _)| small_may_contain(pv, key));
+                let mut small = if maybe_small { self.small_map() } else { Map::new() };
                 let in_small = small.remove(key).is_some();
                 if in_large || in_small {
                     let blobs: Vec<(Arc<str>, Arc<PackedValue>)> = ov
@@ -4688,7 +4720,7 @@ impl PackedProperties {
         } else {
             let n = small.len();
             Some((
-                PackedValue::new(
+                PackedValue::updated(
                     serde_json::to_vec(&small).map_err(|_| "property serialization failed")?,
                 ),
                 n,
@@ -6032,5 +6064,43 @@ mod tests {
         ov_key_refs.push("MissingOverflowKey");
         assert_typed_getters_bit_exact_parity(&packed_ov, &ov_key_refs);
         let _ = raw_shared_str;
+    }
+}
+
+#[cfg(test)]
+mod overflow_update_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Typed updates of a node with an overflow map, on keys in it and not in
+    /// it (including one that appears only inside another value), keep every
+    /// value as a full rebuild from the map would.
+    #[test]
+    fn typed_updates_beside_an_overflow_map_match_a_rebuild() {
+        let nan = json!({"$vector3":[{"$number":"nan"},0,0]});
+        let mut expected = Map::new();
+        expected.insert("Odd".into(), json!({"Size":[1, {"x": 2}], "Name": "inner"}));
+        expected.insert("Pv".into(), nan.clone());
+        expected.insert("Size".into(), json!({"$vector3":[1,2,3]}));
+        let mut props = PackedProperties::new(&expected).unwrap();
+        for (key, value) in [
+            ("Size", json!({"$vector3":[4,5,6]})),
+            ("Name", json!("outer")),
+            ("x", json!(7)),
+            ("Odd", json!(true)),
+            ("Pv", json!({"$vector3":[{"$number":"nan"},1,0]})),
+            ("Pv", json!(3)),
+            ("Late", nan.clone()),
+            ("Late", json!(1.5)),
+            ("Fresh", json!(2)),
+            ("Fresh", json!("two")),
+        ] {
+            props.set(key, value.clone()).unwrap();
+            expected.insert(key.into(), value);
+            assert_eq!(props.unpack(), PackedProperties::new(&expected).unwrap().unpack(), "after {key}");
+            for (k, v) in &expected {
+                assert_eq!(props.get(k).as_ref(), Some(v), "{k} after {key}");
+            }
+        }
     }
 }
