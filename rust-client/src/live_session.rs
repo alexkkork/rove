@@ -1030,7 +1030,7 @@ struct ReceivedWorld {
     user_id: u64,
     events: u64,
     regions: u64,
-    region_records: Vec<Value>,
+    region_records: ReceivedRegions,
     property_changes: u64,
     skip_decode_errors: bool,
     /// Why skipped world packets were rejected (bounded), for the session report.
@@ -1158,7 +1158,7 @@ impl ReceivedWorld {
             user_id,
             events: 0,
             regions: 0,
-            region_records: Vec::new(),
+            region_records: ReceivedRegions::default(),
             property_changes: 0,
             skip_decode_errors: false,
             rejected_packet_reasons: BTreeMap::new(),
@@ -2491,12 +2491,13 @@ impl ReceivedWorld {
             }
         }
         let new_region_count = record.regions.len().saturating_add(pinned_regions.len());
-        if self.region_records.len().saturating_add(new_region_count) > 100_000 {
+        let had_regions = self.regions;
+        for region in record.regions.iter().chain(&pinned_regions) {
+            self.region_records.observe(region);
+        }
+        if self.region_records.len() > 100_000 {
             return Err("streaming-region-history-limit");
         }
-        let had_regions = self.regions;
-        self.region_records.extend(record.regions.clone());
-        self.region_records.extend(pinned_regions);
         self.events += record.events.len() as u64;
         self.regions += new_region_count as u64;
         self.property_changes += record.property_changes.len() as u64;
@@ -2505,18 +2506,10 @@ impl ReceivedWorld {
         // spawn region never materializes. Echo the latest region center
         // back with a generous radius until the character arrives.
         if new_region_count != 0 || (had_regions == 0 && self.regions != 0) {
-            if let Some(center) = self
-                .region_records
-                .iter()
-                .rev()
-                .find_map(|region| region["coordinate"].as_array())
-                .filter(|values| values.len() == 3)
-            {
+            if let Some(center) = self.region_records.last_coordinate() {
                 // Region coordinates are 64-stud cell indices; focus centers
                 // are world studs, so use the cell center in studs.
-                let to_f32 = |index: usize| {
-                    (center[index].as_f64().unwrap_or(0.0) * 64.0 + 32.0) as f32
-                };
+                let to_f32 = |index: usize| (center[index] * 64.0 + 32.0) as f32;
                 self.focus_id = self.focus_id.wrapping_add(1);
                 if let Ok(packet) = replication_focus(
                     self.focus_id,
@@ -3252,45 +3245,76 @@ fn locate_character(
     found
 }
 
-fn region_contains(position: [f64; 3], regions: &[Value]) -> bool {
-    let coordinate = position.map(|value| (value / 64.0).floor() as i64);
-    let coordinate_received = regions.iter().any(|region| {
-        region["coordinate"]
-            .as_array()
-            .is_some_and(|values| coordinate_matches(values, coordinate))
-    });
-    coordinate_received
-        && regions.iter().any(|region| {
-            let Some(radius) = region["radius"].as_i64() else {
-                return false;
-            };
-            if radius < 1 {
-                return false;
-            }
-            let Some(center) = region["coordinate"].as_array() else {
-                return false;
-            };
-            if center.len() != 3 {
-                return false;
-            }
-            (0..3)
-                .map(|axis| {
-                    center[axis]
-                        .as_i64()
-                        .map(|value| (value - coordinate[axis]).abs())
-                        .unwrap_or(i64::MAX)
-                })
-                .max()
-                .unwrap_or(i64::MAX)
-                < radius
-        })
+/// What the session keeps of the streamed regions it received: every
+/// distinct cell, the largest radius announced around each center, and the
+/// newest cell (for the streaming focus). It used to keep each region record
+/// as JSON, duplicates included, which grew with every streaming packet and
+/// ended the session at 100,000 records.
+#[derive(Debug, Default)]
+struct ReceivedRegions {
+    cells: std::collections::HashSet<[i64; 3]>,
+    radii: HashMap<[i64; 3], i64>,
+    last: Option<[f64; 3]>,
+}
+
+impl ReceivedRegions {
+    fn observe(&mut self, region: &Value) {
+        let Some(values) = region["coordinate"].as_array() else {
+            return;
+        };
+        self.last = (values.len() == 3)
+            .then(|| [0, 1, 2].map(|axis| values[axis].as_f64().unwrap_or(0.0)));
+        if values.len() != 3 {
+            return;
+        }
+        let Some(cell) = (|| Some([values[0].as_i64()?, values[1].as_i64()?, values[2].as_i64()?]))()
+        else {
+            return;
+        };
+        self.cells.insert(cell);
+        // Only a radius of at least one can cover a cell.
+        if let Some(radius) = region["radius"].as_i64().filter(|radius| *radius >= 1) {
+            let kept = self.radii.entry(cell).or_insert(radius);
+            *kept = (*kept).max(radius);
+        }
+    }
+
+    #[cfg(test)]
+    fn from_records(records: &[Value]) -> Self {
+        let mut regions = Self::default();
+        for record in records {
+            regions.observe(record);
+        }
+        regions
+    }
+
+    fn len(&self) -> usize {
+        self.cells.len() + self.radii.len()
+    }
+
+    fn last_coordinate(&self) -> Option<[f64; 3]> {
+        self.last
+    }
+
+    /// The position's cell was received and lies inside an announced radius.
+    fn contains(&self, position: [f64; 3]) -> bool {
+        let coordinate = position.map(|value| (value / 64.0).floor() as i64);
+        self.cells.contains(&coordinate)
+            && self.radii.iter().any(|(center, radius)| {
+                (0..3)
+                    .map(|axis| (center[axis] - coordinate[axis]).abs())
+                    .max()
+                    .unwrap_or(i64::MAX)
+                    < *radius
+            })
+    }
 }
 
 fn evaluate_spawn_evidence(
     schema: &rove_client_core::schema::Schema,
     view: &rove_client_core::world::WorldView,
     player_id: String,
-    regions: &[Value],
+    regions: &ReceivedRegions,
 ) -> SpawnEvidence {
     let pause_property_id = schema
         .classes
@@ -3370,7 +3394,7 @@ fn evaluate_spawn_evidence(
         trace_gate("no-root-position");
         return evidence;
     };
-    evidence.spawn_region_received = region_contains(position, regions);
+    evidence.spawn_region_received = regions.contains(position);
     evidence.player_spawned = true;
     evidence
 }
@@ -3404,14 +3428,6 @@ fn root_position(view: &rove_client_core::world::WorldView, root: &str) -> Optio
         return Some(out);
     }
     None
-}
-
-fn coordinate_matches(values: &[Value], coordinate: [i64; 3]) -> bool {
-    values.len() == 3
-        && values
-            .iter()
-            .zip(coordinate)
-            .all(|(value, expected)| value.as_i64() == Some(expected))
 }
 
 fn parse_instance_guid(id: &str) -> Result<(u32, u32), &'static str> {
@@ -5650,11 +5666,74 @@ mod runtime_tests {
         ]})
     }
 
+    /// The region check as it was over the full list of region records.
+    fn old_region_contains(position: [f64; 3], regions: &[Value]) -> bool {
+        let coordinate = position.map(|value| (value / 64.0).floor() as i64);
+        let matches = |values: &Vec<Value>| {
+            values.len() == 3
+                && values.iter().zip(coordinate).all(|(value, expected)| value.as_i64() == Some(expected))
+        };
+        regions.iter().any(|region| region["coordinate"].as_array().is_some_and(matches))
+            && regions.iter().any(|region| {
+                let Some(radius) = region["radius"].as_i64() else { return false };
+                let Some(center) = region["coordinate"].as_array() else { return false };
+                radius >= 1
+                    && center.len() == 3
+                    && (0..3)
+                        .map(|axis| center[axis].as_i64().map_or(i64::MAX, |v| (v - coordinate[axis]).abs()))
+                        .max()
+                        .unwrap_or(i64::MAX)
+                        < radius
+            })
+    }
+
+    #[test]
+    fn received_regions_keep_one_entry_per_cell_and_answer_like_the_record_list() {
+        let mut records = Vec::new();
+        let mut state = 7u64;
+        let mut next = |modulo: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 33) % modulo) as i64
+        };
+        for _ in 0..4000 {
+            let cell = [next(9) - 4, next(5) - 2, next(9) - 4];
+            records.push(match next(4) {
+                0 => json!({"flags": 4}),
+                1 => json!({"coordinate": cell, "radius": next(4) - 1, "version": 1}),
+                _ => json!({"flags": 8, "coordinate": cell}),
+            });
+        }
+        let regions = ReceivedRegions::from_records(&records);
+        assert!(regions.len() <= 2 * 9 * 5 * 9, "one entry per cell, not per record");
+        for x in -6..6 {
+            for y in -4..4 {
+                for z in -6..6 {
+                    let position = [x as f64 * 64.0 + 3.5, y as f64 * 64.0 - 0.25, z as f64 * 64.0];
+                    assert_eq!(regions.contains(position), old_region_contains(position, &records), "{position:?}");
+                }
+            }
+        }
+        // The focus follows the newest record that had a coordinate.
+        let last = records.iter().rev().find_map(|r| r["coordinate"].as_array()).unwrap();
+        let expected = [0, 1, 2].map(|axis| last[axis].as_f64().unwrap());
+        assert_eq!(regions.last_coordinate(), Some(expected));
+        let mut regions = regions;
+        regions.observe(&json!({"flags": 4}));
+        assert_eq!(regions.last_coordinate(), Some(expected));
+        // Repeats of a known cell cost nothing.
+        let before = regions.len();
+        for _ in 0..10_000 {
+            regions.observe(&json!({"flags": 8, "coordinate": [0, 0, 0]}));
+        }
+        assert!(regions.len() <= before + 1);
+    }
+
     #[test]
     fn spawn_and_region_evidence_gate_the_native_resume_packet() {
         let schema = spawn_schema();
         let world = rove_client_core::world::WorldStore::from_snapshot(&spawn_snapshot()).unwrap();
-        let regions = vec![json!({"coordinate":[1,2,-1],"radius":1,"version":1})];
+        let regions =
+            ReceivedRegions::from_records(&[json!({"coordinate":[1,2,-1],"radius":1,"version":1})]);
         let evidence = evaluate_spawn_evidence(&schema, &world.view(), "1:2".into(), &regions);
         assert!(evidence.player_spawned);
         assert!(evidence.spawn_region_received);
@@ -5671,7 +5750,7 @@ mod runtime_tests {
         .unwrap();
         assert_eq!(packet, [131, 3, 1, 2, 0, 0, 0, 2, 0, 0, 0, 0]);
 
-        let uncovered = evaluate_spawn_evidence(&schema, &world.view(), "1:2".into(), &[]);
+        let uncovered = evaluate_spawn_evidence(&schema, &world.view(), "1:2".into(), &ReceivedRegions::default());
         assert!(uncovered.player_spawned);
         assert!(!uncovered.spawn_region_received);
         assert!(streaming_ready(
