@@ -38,6 +38,12 @@ fn err(s: impl Into<String>) -> mlua::Error {
     mlua::Error::RuntimeError(s.into())
 }
 fn prop(ctx: &WorldRef, id: &str, key: &str, default: Json) -> Json {
+    {
+        let world = ctx.borrow();
+        if let Some(styled) = world.styling.applied_value(&world, id, key) {
+            return styled;
+        }
+    }
     world::get_property(ctx, id, key).unwrap_or(default)
 }
 fn number(v: &Json, d: f64) -> f64 {
@@ -464,6 +470,9 @@ fn read_prop_parsed<T>(
     key: &str,
     parse: impl FnOnce(&Json) -> Option<T>,
 ) -> Option<T> {
+    if let Some(styled) = world.styling.applied_value(world, id, key) {
+        return parse(&styled);
+    }
     if !world.nodes.is_materialized(id) {
         if let Some(projected) = world.nodes.projected(id) {
             if let Ok(Some(v)) = projected.property(key) {
@@ -509,6 +518,44 @@ fn read_vec2(ctx: &WorldRef, id: &str, key: &str) -> Option<[f64; 2]> {
 }
 
 fn read_gui_object_props(world: &world::World, id: &str) -> GuiObjectLayoutProps {
+    let mut props = read_unstyled_gui_object_props(world, id);
+    // Styles (StyleRule) apply to properties still at their defaults.
+    let styled = |key: &str| world.styling.applied_value(world, id, key);
+    if let Some(v) = styled("Size").as_ref().and_then(udim2) {
+        props.size = Some(v);
+    }
+    if let Some(v) = styled("Position").as_ref().and_then(udim2) {
+        props.position = Some(v);
+    }
+    if let Some(v) = styled("AnchorPoint").as_ref().and_then(vector2) {
+        props.anchor = v;
+    }
+    let number = |key: &str| styled(key).and_then(|v| v.as_f64().filter(|n| n.is_finite()));
+    if let Some(v) = number("Rotation") {
+        props.rotation = v;
+    }
+    if let Some(v) = styled("SizeConstraint").as_ref().and_then(enum_value) {
+        props.size_constraint = v;
+    }
+    if let Some(v) = styled("AutomaticSize").as_ref().and_then(enum_value) {
+        props.automatic_size = v;
+    }
+    if let Some(v) = styled("Visible").and_then(|v| v.as_bool()) {
+        props.visible = v;
+    }
+    if let Some(v) = number("ZIndex") {
+        props.z_index = v.floor() as i64;
+    }
+    if let Some(v) = styled("ClipsDescendants").and_then(|v| v.as_bool()) {
+        props.clips_descendants = v;
+    }
+    if let Some(v) = number("LayoutOrder") {
+        props.layout_order = v;
+    }
+    props
+}
+
+fn read_unstyled_gui_object_props(world: &world::World, id: &str) -> GuiObjectLayoutProps {
     if !world.nodes.is_materialized(id) {
         if let Some(projected) = world.nodes.projected(id) {
             let raw = projected.raw();
@@ -5631,6 +5678,7 @@ pub fn render(ctx: &WorldRef) -> mlua::Result<Json> {
 /// The same frame; `parts: false` leaves `parts` empty for a GUI-only view
 /// (the app's UI preview), skipping the 3D projection's cost.
 pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
+    super::styling::refresh(ctx);
     let world = ctx.borrow();
     // With no display update yet, lay out on the same default surface the
     // GUI layer and AbsoluteSize use (1920x1080 desktop with its topbar).
@@ -5808,8 +5856,16 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
                     gui["interactive"] = json!(true)
                 }
             }
-            if let Some(corner) = component(ctx, &id, "UICorner") {
-                let radius = prop(ctx, &corner, "CornerRadius", json!({"$udim":[0,8]}));
+            // A `::UICorner` style rule gives the element a corner without a child.
+            let styled_corner = || {
+                let world = ctx.borrow();
+                world.styling.modifier_value(&world, &id, "UICorner", "CornerRadius")
+            };
+            let radius = match component(ctx, &id, "UICorner") {
+                Some(corner) => Some(prop(ctx, &corner, "CornerRadius", json!({"$udim":[0,8]}))),
+                None => styled_corner(),
+            };
+            if let Some(radius) = radius {
                 if let Some(radius) = udim(&radius, b.w.min(b.h), b.scale) {
                     gui["cornerRadius"] = json!(radius.clamp(0., b.w.min(b.h) * 0.5));
                 }
