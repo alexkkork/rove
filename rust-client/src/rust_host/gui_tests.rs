@@ -1267,3 +1267,21 @@ fn nested_automatic_size_grows_with_content() {
     .unwrap();
 }
 
+
+#[test]
+fn haptic_service_takes_motor_calls_without_a_device() {
+    let lua = mlua::Lua::new();
+    let data = json!({"version":1,"sequence":0,"display":{"size":[1920,1080]},
+        "services":{"HapticService":"hap"},"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"hap","class_name":"HapticService","name":"HapticService","parent":"game"}
+        ]});
+    let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&data, None).unwrap()));
+    world::install(&lua, &ctx).unwrap();
+    let out: (bool, bool, f64) = lua.load(r#"
+        local H = game:GetService("HapticService")
+        H:SetMotor(nil, nil, 0.5)
+        return H:IsMotorSupported(nil, nil), H:IsVibrationSupported(nil), H:GetMotor(nil, nil)
+    "#).eval().unwrap();
+    assert_eq!(out, (false, false, 0.0));
+}
