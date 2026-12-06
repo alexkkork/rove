@@ -746,3 +746,46 @@ fn deferred_callbacks_have_no_queue_limit() {
     }
     panic!("deferred work did not finish");
 }
+
+#[test]
+fn loggers_and_prompt_holds_answer_as_roblox_does() {
+    // Roblox (checked): GetLogger hands out one Logger per name whose writes
+    // reach LogService and its own MessageOut; a client's InputHoldBegin on
+    // a prompt without a HoldDuration triggers it, and InputHoldEnd ends it.
+    let mut session = Session::new();
+    command(&mut session, json!({"op":"init","memory_mb":64,"snapshot":{
+        "version":1,"sequence":0,"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"log","class_name":"LogService","name":"LogService","parent":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"}
+        ]}}));
+    let result = command(&mut session, json!({"op":"execute","source":r#"
+        r = {}
+        local logs = game:GetService('LogService')
+        logs.MessageOut:Connect(function(m, t) if m:find('lgr') then table.insert(r, 'log|' .. t.Name .. '|' .. m) end end)
+        local logger = logs:GetLogger('nb')
+        logger.MessageOut:Connect(function(m, t, c) table.insert(r, 'logger|' .. t.Name .. '|' .. m .. '|' .. typeof(c)) end)
+        assert(rawequal(logger, logs:GetLogger('nb')) and typeof(logger) == 'Object')
+        assert(logger:GetLogger('sub').FullPath == 'nb.sub')
+        assert(select(2, pcall(logs.GetLogger, logs, '')) == 'Logger name cannot be empty')
+        logger:Warn('lgr-warn')
+        logger:Error('lgr-err')
+        local prompt = Instance.new('ProximityPrompt', Instance.new('Part', workspace))
+        prompt.HoldDuration = 0
+        prompt.Triggered:Connect(function() table.insert(r, 'Triggered') end)
+        prompt.TriggerEnded:Connect(function() table.insert(r, 'TriggerEnded') end)
+        prompt:InputHoldBegin()
+        prompt:InputHoldBegin()
+        prompt:InputHoldEnd()
+        prompt:InputHoldEnd()
+        function results() table.sort(r) return table.concat(r, ',') end
+    "#}));
+    assert_eq!(result["ok"], true, "{result}");
+    for _ in 0..20 { command(&mut session, json!({"op":"poll","timeout_ms":10})); }
+    let result = command(&mut session, json!({"op":"execute","source":"return results()"}));
+    assert_eq!(
+        result["values"][0],
+        "TriggerEnded,Triggered,logger|MessageError|lgr-err|table,logger|MessageWarning|lgr-warn|table,log|MessageError|lgr-err,log|MessageWarning|lgr-warn",
+        "{result}"
+    );
+}

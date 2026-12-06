@@ -427,7 +427,12 @@ pub fn clipboard_text(lua: &Lua) -> Option<String> {
 /// under "Stack Begin": (source, line, function name). Native frames and
 /// mlua's own member helpers are left out.
 pub(crate) fn current_frames(lua: &Lua) -> Vec<(String, i64, String)> {
-    let state = lua.current_state_ptr();
+    thread_frames(lua.current_state_ptr())
+}
+
+/// `current_frames` for any thread's state, such as a suspended coroutine
+/// (a thread's pointer is its lua_State).
+pub(crate) fn thread_frames(state: *mut mlua::ffi::lua_State) -> Vec<(String, i64, String)> {
     let mut frames = Vec::new();
     let text = |ptr: *const std::os::raw::c_char| {
         if ptr.is_null() {

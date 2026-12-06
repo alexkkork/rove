@@ -1145,3 +1145,26 @@ fn a_running_thread_may_defer_itself_without_arguments() {
         "true|Cannot call task.defer on a thread that is already 'deferred' in the task library|cannot defer non-suspended coroutine with arguments;resumed 0"
     );
 }
+
+#[test]
+fn a_task_that_never_yields_times_out_with_roblox_message() {
+    // Roblox stops a script that runs too long without yielding with
+    // "Script timeout: exhausted allowed execution time".
+    let (lua, scheduler) = runtime();
+    let function = lua.load("while true do end").into_function().unwrap();
+    let mut policy = TaskPolicy::default();
+    policy.non_yielding_limit = Duration::from_millis(40);
+    let thread = scheduler::enqueue_with_policy(&lua, function, MultiValue::new(), policy).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(5));
+        if let Some(outcome) = scheduler::take_outcome(&scheduler, &thread) {
+            assert!(
+                matches!(&outcome, TaskOutcome::TimedOut(message) if message == scheduler::SCRIPT_TIMEOUT),
+                "{outcome:?}"
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "the task never timed out");
+    }
+}

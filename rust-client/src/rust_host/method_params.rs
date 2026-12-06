@@ -113,7 +113,10 @@ pub(crate) fn spec(class: &str, name: &str) -> Option<Spec> {
     // (no argument, a number: checked) and checks the table itself.
     if matches!(
         (class, name),
-        ("CollectionService", "HasTag") | ("AudioEmitter" | "AudioListener", "SetDistanceAttenuation")
+        ("CollectionService", "HasTag")
+            | ("AudioEmitter" | "AudioListener", "SetDistanceAttenuation")
+            // A Luau string check (checked: "invalid argument #2 (string expected, got nil)").
+            | ("LogService", "GetLogger")
     ) {
         return None;
     }

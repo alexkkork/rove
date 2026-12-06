@@ -407,6 +407,189 @@ fn user_id_from_name(_: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::
 }
 
 
+/// `Players:GetHumanoidDescriptionFromUserId(userId)`: the avatar Roblox
+/// has on record (avatar.roblox.com, the public v2 avatar endpoint) as a new
+/// unparented HumanoidDescription, with its scales, body colors, body parts,
+/// clothing, animations and accessories, and the BodyPartDescription and
+/// AccessoryDescription children Roblox gives it (checked on a server).
+fn humanoid_description_from_user_id(_: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<Start> {
+    let user = integer(&args, 0, "GetHumanoidDescriptionFromUserId", "userId")?;
+    if user <= 0 {
+        return Err(err("Players:GetHumanoidDescriptionFromUserId() got invalid userId"));
+    }
+    let weak = Rc::downgrade(ctx);
+    Ok(Start::Fetch(
+        Request::Get(format!("https://avatar.roblox.com/v2/avatar/users/{user}/avatar")),
+        Rc::new(move |lua, json| {
+            let ctx = weak.upgrade().ok_or_else(|| err("world was released"))?;
+            Ok(values(vec![humanoid_description(lua, &ctx, json)?]))
+        }),
+    ))
+}
+
+/// The HumanoidDescription property, or the accessory type, an avatar asset
+/// type fills (Roblox's AssetType ids).
+enum AvatarSlot {
+    Property(&'static str),
+    Accessory(&'static str, &'static str, bool),
+}
+
+fn avatar_slot(asset_type: i64) -> Option<AvatarSlot> {
+    use AvatarSlot::*;
+    Some(match asset_type {
+        2 => Property("GraphicTShirt"),
+        11 => Property("Shirt"),
+        12 => Property("Pants"),
+        17 | 79 => Property("Head"),
+        18 => Property("Face"),
+        27 => Property("Torso"),
+        28 => Property("RightArm"),
+        29 => Property("LeftArm"),
+        30 => Property("LeftLeg"),
+        31 => Property("RightLeg"),
+        48 => Property("ClimbAnimation"),
+        50 => Property("FallAnimation"),
+        51 => Property("IdleAnimation"),
+        52 => Property("JumpAnimation"),
+        53 => Property("RunAnimation"),
+        54 => Property("SwimAnimation"),
+        55 => Property("WalkAnimation"),
+        78 => Property("MoodAnimation"),
+        8 => Accessory("Hat", "HatAccessory", false),
+        41 => Accessory("Hair", "HairAccessory", false),
+        42 => Accessory("Face", "FaceAccessory", false),
+        43 => Accessory("Neck", "NeckAccessory", false),
+        44 => Accessory("Shoulder", "ShouldersAccessory", false),
+        45 => Accessory("Front", "FrontAccessory", false),
+        46 => Accessory("Back", "BackAccessory", false),
+        47 => Accessory("Waist", "WaistAccessory", false),
+        64 => Accessory("TShirt", "", true),
+        65 => Accessory("Shirt", "", true),
+        66 => Accessory("Pants", "", true),
+        67 => Accessory("Jacket", "", true),
+        68 => Accessory("Sweater", "", true),
+        69 => Accessory("Shorts", "", true),
+        70 => Accessory("LeftShoe", "", true),
+        71 => Accessory("RightShoe", "", true),
+        72 => Accessory("DressSkirt", "", true),
+        76 => Accessory("Eyebrow", "", false),
+        77 => Accessory("Eyelash", "", false),
+        _ => return None,
+    })
+}
+
+fn enum_json(kind: &str, name: &str) -> Json {
+    let value = super::enums::catalog_items(kind)
+        .and_then(|items| items.into_iter().find(|(item, _)| item == name).map(|(_, value)| value))
+        .unwrap_or(0);
+    serde_json::json!({"$enum": {"type": kind, "name": name, "value": value}})
+}
+
+fn color3_hex(text: Option<&str>) -> Option<Json> {
+    let text = text?.trim_start_matches('#');
+    if text.len() != 6 {
+        return None;
+    }
+    let channel = |i: usize| u8::from_str_radix(&text[i..i + 2], 16).ok().map(|v| v as f64 / 255.0);
+    Some(serde_json::json!({"$color3": [channel(0)?, channel(2)?, channel(4)?]}))
+}
+
+fn vector3_json(value: Option<&Json>, default: f64) -> Json {
+    let axis = |key: &str| value.and_then(|v| v.get(key)).and_then(Json::as_f64).unwrap_or(default);
+    serde_json::json!({"$vector3": [axis("X"), axis("Y"), axis("Z")]})
+}
+
+fn humanoid_description(lua: &Lua, ctx: &WorldRef, json: &Json) -> mlua::Result<Value> {
+    let description = world::create_instance(lua, ctx, "HumanoidDescription", None)?;
+    let id = world::instance_id(&description).ok_or_else(|| err("HumanoidDescription was not created"))?;
+    let set = |id: &str, key: &str, value: Json| world::set_property(lua, ctx, id, key, value);
+    for (key, field) in [
+        ("HeightScale", "height"),
+        ("WidthScale", "width"),
+        ("HeadScale", "head"),
+        ("DepthScale", "depth"),
+        ("ProportionScale", "proportion"),
+        ("BodyTypeScale", "bodyType"),
+    ] {
+        if let Some(value) = json.pointer(&format!("/scales/{field}")).and_then(Json::as_f64) {
+            set(&id, key, Json::from(value))?;
+        }
+    }
+    // Roblox's order of the BodyPartDescription children (checked).
+    let parts = [
+        ("Head", "HeadColor", "headColor3"),
+        ("LeftArm", "LeftArmColor", "leftArmColor3"),
+        ("RightArm", "RightArmColor", "rightArmColor3"),
+        ("Torso", "TorsoColor", "torsoColor3"),
+        ("LeftLeg", "LeftLegColor", "leftLegColor3"),
+        ("RightLeg", "RightLegColor", "rightLegColor3"),
+    ];
+    let mut colors = HashMap::new();
+    for (part, key, field) in parts {
+        if let Some(color) = color3_hex(json.pointer(&format!("/bodyColor3s/{field}")).and_then(Json::as_str)) {
+            set(&id, key, color.clone())?;
+            colors.insert(part, color);
+        }
+    }
+    let mut part_assets: HashMap<&str, i64> = HashMap::new();
+    let mut rigid: HashMap<&str, Vec<String>> = HashMap::new();
+    let mut accessories = Vec::new();
+    for asset in json.get("assets").and_then(Json::as_array).into_iter().flatten() {
+        let (Some(asset_id), Some(kind)) = (
+            asset.get("id").and_then(Json::as_i64),
+            asset.pointer("/assetType/id").and_then(Json::as_i64),
+        ) else {
+            continue;
+        };
+        match avatar_slot(kind) {
+            Some(AvatarSlot::Property(key)) => {
+                set(&id, key, Json::from(asset_id))?;
+                if matches!(key, "Head" | "Torso" | "RightArm" | "LeftArm" | "LeftLeg" | "RightLeg") {
+                    part_assets.insert(key, asset_id);
+                }
+            }
+            Some(AvatarSlot::Accessory(kind, key, layered)) => {
+                if !key.is_empty() {
+                    rigid.entry(key).or_default().push(asset_id.to_string());
+                }
+                accessories.push((asset_id, kind, layered, asset.get("meta").cloned()));
+            }
+            None => {}
+        }
+    }
+    for (key, ids) in rigid {
+        set(&id, key, Json::from(ids.join(",")))?;
+    }
+    for (part, _, _) in parts {
+        let child = world::create_instance(lua, ctx, "BodyPartDescription", None)?;
+        let child_id = world::instance_id(&child).ok_or_else(|| err("BodyPartDescription was not created"))?;
+        set(&child_id, "BodyPart", enum_json("BodyPart", part))?;
+        set(&child_id, "AssetId", Json::from(part_assets.get(part).copied().unwrap_or(0)))?;
+        if let Some(color) = colors.get(part) {
+            set(&child_id, "Color", color.clone())?;
+        }
+        set(&child_id, "Parent", serde_json::json!({"$ref": id}))?;
+    }
+    for (asset_id, kind, layered, meta) in accessories {
+        let child = world::create_instance(lua, ctx, "AccessoryDescription", None)?;
+        let child_id = world::instance_id(&child).ok_or_else(|| err("AccessoryDescription was not created"))?;
+        set(&child_id, "AssetId", Json::from(asset_id))?;
+        set(&child_id, "AccessoryType", enum_json("AccessoryType", kind))?;
+        set(&child_id, "IsLayered", Json::from(layered))?;
+        let meta = meta.as_ref();
+        // Roblox (checked) numbers a rigid accessory's Order 1.
+        let order = meta.and_then(|m| m.get("order")).and_then(Json::as_i64).unwrap_or(1);
+        set(&child_id, "Order", Json::from(order))?;
+        if let Some(puffiness) = meta.and_then(|m| m.get("puffiness")).and_then(Json::as_f64) {
+            set(&child_id, "Puffiness", Json::from(puffiness))?;
+        }
+        set(&child_id, "Position", vector3_json(meta.and_then(|m| m.get("position")), 0.0))?;
+        set(&child_id, "Rotation", vector3_json(meta.and_then(|m| m.get("rotation")), 0.0))?;
+        set(&child_id, "Scale", vector3_json(meta.and_then(|m| m.get("scale")), 1.0))?;
+        set(&child_id, "Parent", serde_json::json!({"$ref": id}))?;
+    }
+    Ok(description)
+}
 
 // ---------- wiring ----------
 
@@ -416,6 +599,7 @@ const METHODS: &[(&str, &str, Starter)] = &[
     ("Player", "GetRoleInGroup", role_in_group),
     ("Players", "GetNameFromUserIdAsync", name_from_user_id),
     ("Players", "GetUserIdFromNameAsync", user_id_from_name),
+    ("Players", "GetHumanoidDescriptionFromUserId", humanoid_description_from_user_id),
 ];
 
 macro_rules! getter {
@@ -434,6 +618,7 @@ getter!(get_1, 1);
 getter!(get_2, 2);
 getter!(get_3, 3);
 getter!(get_4, 4);
+getter!(get_5, 5);
 
 /// True for methods answered here; plain method registrations for these are
 /// skipped so the yielding version is the one scripts get.
@@ -442,7 +627,7 @@ pub(super) fn handles(class: &str, name: &str) -> bool {
 }
 
 pub(super) fn install(ctx: &WorldRef) {
-    let getters: [world::Getter; 5] = [get_0, get_1, get_2, get_3, get_4];
+    let getters: [world::Getter; 6] = [get_0, get_1, get_2, get_3, get_4, get_5];
     for ((_, name, _), getter) in METHODS.iter().zip(getters) {
         world::register_getter(ctx, name, getter);
     }
