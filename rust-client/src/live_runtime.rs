@@ -419,7 +419,7 @@ impl FramePacing {
 /// InvokeServer reply or an InvokeClient request arrives, or an event of a remote
 /// this client answers (one whose events were followed by remote traffic in at
 /// least a quarter of the frames that handled them), the character moves or its
-/// Move direction changes, the local player changes, a submitted script runs, or
+/// movement intents change, the local player changes, a submitted script runs, or
 /// the user acts (console, GUI or display input). Other server events and the
 /// client's own remotes wait for the next frame, as on a slow device. A sleeping task (task.wait, task.delay) due
 /// later than `TIMER_MIN` after the last frame gets a frame at its own time, so
@@ -542,7 +542,8 @@ impl AfkPacing {
     /// What a frame sent on. Remotes count as answers to the events that frame
     /// handled but do not wake it: games fire remotes every few seconds on their
     /// own (Brookhaven), and a reply the client waits for wakes it when it comes.
-    /// A changed Move direction or any other movement intent wakes it.
+    /// A movement intent that differs from the last one of its kind for its
+    /// instance wakes it (a Move direction, a Facing, a Jump ...).
     fn forwarded(&mut self, forwarded: &Forwarded, now: Instant, pacing: &mut FramePacing, normal: Duration) {
         if !self.enabled() {
             return;
@@ -565,7 +566,7 @@ impl AfkPacing {
                 if self.last_moves.len() < 64 || self.last_moves.contains_key(id) {
                     self.last_moves.insert(id.clone(), vector.clone());
                 }
-                self.wake("move_changed", now, pacing, normal);
+                self.wake("intent_changed", now, pacing, normal);
             }
         }
     }
@@ -1718,7 +1719,16 @@ fn forward_movement_intents(
     let mut summary = (Vec::new(), 0usize);
     for intent in &taken {
         match (intent["kind"].as_str(), intent["instance_id"].as_str()) {
-            (Some("Move"), Some(id)) => summary.0.push((id.to_owned(), intent["vector"].clone())),
+            (Some("Move"), Some(id)) => summary.0.push((format!("Move:{id}"), intent["vector"].clone())),
+            (Some(kind), Some(id)) => {
+                // The intent's content without its queue bookkeeping.
+                let mut content = intent.clone();
+                if let Some(fields) = content.as_object_mut() {
+                    fields.remove("sequence");
+                    fields.remove("mutation_cursor");
+                }
+                summary.0.push((format!("{kind}:{id}"), content));
+            }
             _ => summary.1 += 1,
         }
     }
@@ -1748,9 +1758,11 @@ fn forward_remote_server_calls(
 #[derive(Default)]
 struct Forwarded {
     remotes: usize,
-    /// Humanoid:Move directions, by Humanoid (control scripts send one every frame).
+    /// Movement intents by kind and instance, with what they ask for: a Move's
+    /// direction, the whole intent for other kinds. Control and camera scripts
+    /// send the same Move and Facing every frame.
     moves: Vec<(String, Value)>,
-    /// Every other movement intent (MoveTo, Jump, ChangeState, PivotTo, ...).
+    /// Intents for no instance.
     other_intents: usize,
 }
 
@@ -2905,7 +2917,7 @@ mod tests {
         let mut afk = AfkPacing::new(Some(Duration::from_millis(100)));
         let still = Forwarded { moves: vec![("h".into(), json!([0.0, 0.0, 0.0]))], ..Default::default() };
         afk.forwarded(&still, start, &mut pacing, normal);
-        assert_eq!(afk.wakes.get("move_changed"), Some(&1));
+        assert_eq!(afk.wakes.get("intent_changed"), Some(&1));
         afk.awake_until = None;
         afk.forwarded(&still, start, &mut pacing, normal);
         assert!(afk.idle(start));
