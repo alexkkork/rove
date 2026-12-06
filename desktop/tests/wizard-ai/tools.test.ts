@@ -152,6 +152,24 @@ test("wait_for on several clients: any finishes with the first, all waits for ev
   assert.match(all, /Only some clients met it/);
 });
 
+test("wait_for still reads its answer when a game floods the console", async () => {
+  const plan = planWait({ conditions: [{ kind: "character" }], timeout_seconds: 30 });
+  const rove = fakeRove({ instances: () => [client()], answer: (_n, t) => (t >= 2 ? { outcome: "met", waited: 2, conditions: [{ index: 1, kind: "character", met: true, detail: "the character is there" }] } : null) });
+  let spam = 0;
+  const shown = new Set<number>();
+  const call = rove.deps.call;
+  rove.deps.call = async <T,>(cmd: string, args: Record<string, unknown> = {}): Promise<T> => {
+    if (cmd !== "logs_get") return call<T>(cmd, args);
+    // a script erroring every frame between polls: only the newest lines are in the window
+    const lines = (await call<LogLine[]>(cmd, args));
+    const fresh = lines.filter((l) => l.text.startsWith("[rove-ai"));
+    const window = [...Array.from({ length: 5 }, () => ({ seq: -1 - spam++, instance: 1, level: "error", text: "Humanoid is not a valid member" } as LogLine)), ...fresh.filter((l) => !shown.has(l.seq))];
+    for (const l of fresh) shown.add(l.seq);
+    return window as T;
+  };
+  assert.match(await runWait(plan, [client()], rove.deps), /^Met after/);
+});
+
 // ---------- click_gui ----------
 
 const gui = (id: string, text: string, over: Partial<UiGuiObject> = {}): UiGuiObject =>
