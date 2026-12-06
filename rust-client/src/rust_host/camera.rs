@@ -1610,8 +1610,14 @@ fn parse_cframe_json(v: &Json) -> Option<([f64; 3], [f64; 9], bool)> {
         }
         pos[i] = n;
     }
-    let Some(r_val) = inner.get("rotation") else {
-        return Some((pos, IDENTITY_ROT, true));
+    // A received CFrame may carry a rotation id (24 axis-aligned rotations,
+    // 2 is the identity) or a packed quaternion instead of nine numbers.
+    let Some(r_val) = inner.get("rotation").filter(|value| value.is_array()) else {
+        let Some(rot) = inner.as_object().and_then(super::cframe::wire_rotation) else {
+            return Some((pos, IDENTITY_ROT, true));
+        };
+        let is_id = validate_part_rot(&rot)?;
+        return Some((pos, rot, is_id));
     };
     let r = r_val.as_array()?;
     if r.len() != 9 {
@@ -1676,7 +1682,9 @@ fn read_projected_part_pose(
                     return None;
                 }
                 match opt_rot {
-                    None => (pos, IDENTITY_ROT, true),
+                    // A rotation id or packed quaternion stays undecoded in
+                    // the packed read: read the CFrame itself.
+                    None => parse_cframe_json(&proj.property("CFrame").ok().flatten()?)?,
                     Some(r) => {
                         let is_id = validate_part_rot(&r)?;
                         (pos, r, is_id)

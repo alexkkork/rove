@@ -814,3 +814,78 @@ fn endpoints_snap_to_walkable_ground_and_characters_never_block_like_roblox() ->
     )
     .exec()
 }
+
+/// A wall turned 90 degrees about Y, received the way Roblox sends it: a
+/// rotation id (32: right axis toward Front, up axis Top) instead of nine
+/// numbers. Raycasts and paths must see it along X, as `wall.CFrame` reads.
+fn turned_wall_world(projected: bool) -> (Lua, WorldRef, Rc<RefCell<Scheduler>>) {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    let part = |id: &str, size: [f64; 3], position: [f64; 3], rotation_id: u64| {
+        json!({"id": id, "class_name": "Part", "name": id, "parent": "ws", "properties": {
+            "Size": {"$vector3": size},
+            "CFrame": {"$cframe": {"position": position, "rotation_id": rotation_id}},
+            "Anchored": true, "CanCollide": true
+        }, "received_creation_complete": true})
+    };
+    let nodes = vec![
+        json!({"id": "game", "class_name": "DataModel", "name": "game", "parent": null}),
+        json!({"id": "ws", "class_name": "Workspace", "name": "Workspace", "parent": "game", "properties": {}}),
+        part("Floor", [120.0, 1.0, 120.0], [0.0, -0.5, 0.0], 2),
+        // Size 2 x 12 x 40 turned 90 degrees: x in [-20, 20], z in [-1, 1].
+        part("Wall", [2.0, 12.0, 40.0], [0.0, 6.0, 0.0], 32),
+    ];
+    let world = if projected {
+        let store = WorldStore::from_snapshot(&json!({"version": 1, "sequence": 1, "nodes": nodes})).unwrap();
+        let schema = Schema { version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![], events: vec![],
+            strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0 };
+        let mut roots = std::collections::HashMap::new();
+        roots.insert("ws".into(), ("Workspace".into(), "game".into()));
+        let view = SharedWorldView::projected(store.view(), ProjectionContext::new(&schema, roots).unwrap());
+        let snapshot = json!({"version": 1, "sequence": 1, "services": {"Workspace": "ws"}, "nodes": []});
+        World::from_snapshot(&snapshot, Some(&view)).unwrap()
+    } else {
+        World::from_snapshot(&json!({"version": 1, "sequence": 1, "services": {"Workspace": "ws"}, "nodes": nodes}), None).unwrap()
+    };
+    let world = Rc::new(RefCell::new(world));
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(Scheduler::new()));
+    scheduler::install(&lua, &sched).unwrap();
+    install_bindings(&lua, &world).unwrap();
+    (lua, world, sched)
+}
+
+#[test]
+fn raycasts_and_paths_see_parts_turned_by_a_received_rotation_id() -> mlua::Result<()> {
+    for projected in [true, false] {
+        let (lua, _world, _sched) = turned_wall_world(projected);
+        lua.load(
+            r#"
+            local function len(path)
+                local w, total = path:GetWaypoints(), 0
+                for i = 2, #w do total += (w[i].Position - w[i - 1].Position).Magnitude end
+                return total
+            end
+            -- The rays touch only the wall's and floor's geometry, never their
+            -- Lua properties, so a projected world keeps them unmaterialized.
+            local top = workspace:Raycast(Vector3.new(-10, 20, 0), Vector3.new(0, -30, 0))
+            assert(top and math.abs(top.Position.Y - 12) < 1e-3, "ray onto the turned wall: " .. tostring(top and top.Position))
+            local beside = workspace:Raycast(Vector3.new(0, 20, 10), Vector3.new(0, -30, 0))
+            assert(beside and math.abs(beside.Position.Y) < 1e-3, "ray beside the turned wall: " .. tostring(beside and beside.Position))
+            local pfs = game:GetService("PathfindingService")
+            local along = pfs:CreatePath({ AgentCanJump = false })
+            along:ComputeAsync(Vector3.new(-10, 3, -6), Vector3.new(10, 3, -6))
+            assert(along.Status == Enum.PathStatus.Success and len(along) < 20.5, "along the wall: " .. tostring(along.Status) .. " " .. len(along))
+            local across = pfs:CreatePath({ AgentCanJump = false })
+            across:ComputeAsync(Vector3.new(-10, 3, -6), Vector3.new(-10, 3, 6))
+            assert(across.Status == Enum.PathStatus.Success and len(across) > 20, "around the wall's end: " .. tostring(across.Status) .. " " .. len(across))
+            -- And the wall reads back turned.
+            local wall = workspace.Wall
+            assert((wall.CFrame.RightVector - Vector3.new(0, 0, -1)).Magnitude < 1e-5, tostring(wall.CFrame.RightVector))
+            "#,
+        )
+        .exec()
+        .map_err(|e| mlua::Error::RuntimeError(format!("projected={projected}: {e}")))?;
+    }
+    Ok(())
+}

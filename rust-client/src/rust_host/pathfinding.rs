@@ -602,6 +602,15 @@ fn parse_cframe(value: &Json) -> Option<CFrameValue> {
         pos[i] = v;
     }
     let mut rot = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    // A received part's CFrame often names its rotation (a rotation id for
+    // the 24 axis-aligned rotations, or a packed quaternion) instead of
+    // listing nine numbers. Read as unrotated, weird strict dad's house walls
+    // (turned 90 degrees) lay across its rooms and closed every path.
+    if !cf.get("rotation").is_some_and(Json::is_array) {
+        if let Some(wire) = cf.as_object().and_then(super::cframe::wire_rotation) {
+            rot = wire;
+        }
+    }
     if let Some(rot_arr) = cf.get("rotation").and_then(Json::as_array) {
         if rot_arr.len() != 9 {
             return None;

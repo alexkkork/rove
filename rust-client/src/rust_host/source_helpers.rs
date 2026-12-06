@@ -1830,7 +1830,12 @@ mod rbx_xml {
                 json_f64(&r[8])?,
             ]
         } else {
-            IDENTITY_ROT
+            // A received rotation id (axis-aligned) or packed quaternion;
+            // writing it out as the identity saved turned parts unturned.
+            inner
+                .as_object()
+                .and_then(crate::rust_host::cframe::wire_rotation)
+                .unwrap_or(IDENTITY_ROT)
         };
         Some((pos, rot))
     }
