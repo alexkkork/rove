@@ -406,8 +406,9 @@ impl FramePacing {
     }
 }
 
-/// AFK (low-power) mode, a launch option: the worker's `--afk`, or `ROVE_AFK=1`
-/// (10 frames a second while idle) or `ROVE_AFK=<fps>` (2 to 30).
+/// AFK (low-power) mode, a launch option: the worker's `--afk` (`--afk-fps N`), or
+/// `ROVE_AFK=1`, 10 frames a second while idle unless `ROVE_AFK_FPS` gives 2 to 30
+/// (`ROVE_AFK_FPS=0` keeps the rest of the AFK profile at the normal frame rate).
 ///
 /// While nothing happens, the root VM runs frames at the AFK rate instead of 60 a
 /// second, as a client on a slow device would; each frame still runs in full and
@@ -423,11 +424,13 @@ impl FramePacing {
 pub(crate) fn afk_frame_interval() -> Option<Duration> {
     static INTERVAL: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     *INTERVAL.get_or_init(|| {
-        let text = std::env::var("ROVE_AFK").ok()?;
-        let fps = match text.trim() {
-            "" | "0" | "off" | "false" => return None,
-            "1" | "on" | "true" => 10.0,
-            other => other.parse::<f64>().ok().filter(|fps| (2.0..=30.0).contains(fps))?,
+        if !matches!(std::env::var("ROVE_AFK").as_deref().map(str::trim), Ok("1" | "on" | "true")) {
+            return None;
+        }
+        let fps = match std::env::var("ROVE_AFK_FPS").as_deref().map(str::trim) {
+            Err(_) | Ok("") => 10.0,
+            Ok("0" | "off" | "false") => return None,
+            Ok(other) => other.parse::<f64>().ok().filter(|fps| (2.0..=30.0).contains(fps))?,
         };
         Some(Duration::from_secs_f64(1.0 / fps))
     })
@@ -442,7 +445,20 @@ struct AfkPacing {
     frames_idle: u64,
     frames_awake: u64,
     timer_frames: u64,
+    /// Idle frames a received delta ran before the idle frame was due, by cause.
+    early_frames: std::collections::BTreeMap<&'static str, u64>,
+    /// Wake-ups from idle, by cause.
     wakes: std::collections::BTreeMap<&'static str, u64>,
+    /// Every activity seen (also while already awake), by cause.
+    activity_seen: std::collections::BTreeMap<&'static str, u64>,
+    /// The last Humanoid:Move direction per Humanoid.
+    last_moves: HashMap<String, Value>,
+    /// Per remote: frames that handled its events, and how many of those sent
+    /// remote traffic. A remote answered in at least a quarter of them is one
+    /// this client answers: its events get a frame at the normal cadence.
+    answers: HashMap<String, (u32, u32)>,
+    /// Remotes whose events arrived since the last frame.
+    pending_events: HashSet<String>,
 }
 impl AfkPacing {
     /// How long the normal frame rate holds after the last activity.
@@ -458,7 +474,12 @@ impl AfkPacing {
             frames_idle: 0,
             frames_awake: 0,
             timer_frames: 0,
+            early_frames: Default::default(),
             wakes: Default::default(),
+            activity_seen: Default::default(),
+            last_moves: HashMap::new(),
+            answers: HashMap::new(),
+            pending_events: HashSet::new(),
         }
     }
     fn enabled(&self) -> bool {
@@ -479,11 +500,69 @@ impl AfkPacing {
         if !self.enabled() {
             return;
         }
+        *self.activity_seen.entry(why).or_default() += 1;
         if self.idle(now) {
             *self.wakes.entry(why).or_default() += 1;
         }
         self.awake_until = Some(now + Self::HOLD);
         pacing.pull_in(normal);
+    }
+    /// A received delta: InvokeClient requests, and events of remotes this client
+    /// answers, wake it; other server events wait for the next frame, as on a
+    /// slow client.
+    fn received(&mut self, delta: &Value, now: Instant, pacing: &mut FramePacing, normal: Duration) {
+        if !self.enabled() {
+            return;
+        }
+        let Some(actions) = delta["actions"].as_array() else { return };
+        for action in actions.iter().filter(|a| a.get("kind").and_then(Value::as_str) == Some("event")) {
+            let id = action["id"].as_str().unwrap_or("");
+            if action["name"] == "RemoteOnInvokeClient" {
+                self.wake("invoke_client", now, pacing, normal);
+                continue;
+            }
+            // Every handled event keeps counting, so a remote stops waking
+            // frames once its events mostly go unanswered.
+            if self.pending_events.len() < 256 {
+                self.pending_events.insert(id.to_owned());
+            }
+            if self.answered(id) {
+                self.wake("answered_remote_event", now, pacing, normal);
+            } else {
+                *self.activity_seen.entry("remote_event_deferred").or_default() += 1;
+            }
+        }
+    }
+    fn answered(&self, id: &str) -> bool {
+        self.answers.get(id).is_some_and(|&(handled, answered)| answered >= 2 && answered * 4 >= handled)
+    }
+    /// What a frame sent on: remotes wake it (and count as answers to the events
+    /// that frame handled), so does a changed Move direction or any other intent.
+    fn forwarded(&mut self, forwarded: &Forwarded, now: Instant, pacing: &mut FramePacing, normal: Duration) {
+        if !self.enabled() {
+            return;
+        }
+        for id in std::mem::take(&mut self.pending_events) {
+            if self.answers.len() < 1024 || self.answers.contains_key(&id) {
+                let entry = self.answers.entry(id).or_default();
+                entry.0 = entry.0.saturating_add(1);
+                entry.1 = entry.1.saturating_add(u32::from(forwarded.remotes > 0));
+            }
+        }
+        if forwarded.remotes > 0 {
+            self.wake("remote_sent", now, pacing, normal);
+        }
+        if forwarded.other_intents > 0 {
+            self.wake("movement_intent", now, pacing, normal);
+        }
+        for (id, vector) in &forwarded.moves {
+            if self.last_moves.get(id) != Some(vector) {
+                if self.last_moves.len() < 64 || self.last_moves.contains_key(id) {
+                    self.last_moves.insert(id.clone(), vector.clone());
+                }
+                self.wake("move_changed", now, pacing, normal);
+            }
+        }
     }
     /// How long the owner may wait for data before the next frame.
     fn wait(&self, now: Instant, pacing: &FramePacing, normal: Duration, timer: Option<Instant>) -> Duration {
@@ -511,12 +590,14 @@ impl AfkPacing {
         json!({"enabled":self.enabled(),
             "idle_frame_interval_ms":self.idle_interval.map(|i| i.as_secs_f64() * 1000.0),
             "frames_idle":self.frames_idle,"frames_awake":self.frames_awake,
-            "timer_frames":self.timer_frames,"wakes":self.wakes})
+            "timer_frames":self.timer_frames,"early_frames":self.early_frames,
+            "wakes":self.wakes,"activity_seen":self.activity_seen})
     }
 }
 
 /// Whether a received delta carries a server event for scripts (OnClientEvent,
 /// OnClientInvoke and the like).
+#[cfg_attr(not(test), allow(dead_code))]
 fn delta_has_server_event(delta: &Value) -> bool {
     delta["actions"].as_array().is_some_and(|actions| {
         actions.iter().any(|action| action.get("kind").and_then(Value::as_str) == Some("event"))
@@ -1621,16 +1702,23 @@ fn forward_remote_server_events(
 fn forward_movement_intents(
     vm: &mut Runtime,
     movement_intents: &Arc<Mutex<Vec<Value>>>,
-) -> Result<usize, String> {
+) -> Result<(Vec<(String, Value)>, usize), String> {
     let mut pending = movement_intents
         .lock()
         .map_err(|_| "Movement intent queue poisoned")?;
     // Leave overflow on the VM owner until the physics thread makes room.
     // Draining first and then checking capacity would lose accepted commands.
     let available = crate::movement_queue::PENDING_LIMIT.saturating_sub(pending.len());
-    let before = pending.len();
-    pending.extend(vm.take_movement_intents_up_to(available));
-    Ok(pending.len() - before)
+    let taken = vm.take_movement_intents_up_to(available);
+    let mut summary = (Vec::new(), 0usize);
+    for intent in &taken {
+        match (intent["kind"].as_str(), intent["instance_id"].as_str()) {
+            (Some("Move"), Some(id)) => summary.0.push((id.to_owned(), intent["vector"].clone())),
+            _ => summary.1 += 1,
+        }
+    }
+    pending.extend(taken);
+    Ok(summary)
 }
 
 fn forward_remote_server_calls(
@@ -1652,10 +1740,13 @@ fn forward_remote_server_calls(
 }
 
 /// What one reply sent on: remote traffic for the server and movement intents.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct Forwarded {
     remotes: usize,
-    movement: usize,
+    /// Humanoid:Move directions, by Humanoid (control scripts send one every frame).
+    moves: Vec<(String, Value)>,
+    /// Every other movement intent (MoveTo, Jump, ChangeState, PivotTo, ...).
+    other_intents: usize,
 }
 
 fn forward_remote_io(
@@ -1668,12 +1759,12 @@ fn forward_remote_io(
 ) -> Result<Forwarded, String> {
     let mut remotes = forward_remote_client_replies(vm, remote_client_replies)?;
     remotes += forward_remote_server_events(vm, remote_server_events)?;
-    let movement = forward_movement_intents(vm, movement_intents)?;
+    let (moves, other_intents) = forward_movement_intents(vm, movement_intents)?;
     if let Some(actions) = vm.take_input_actions() {
         *input_actions.lock().map_err(|_| "Input action state poisoned")? = Some(actions);
     }
     remotes += forward_remote_server_calls(vm, remote_server)?;
-    Ok(Forwarded { remotes, movement })
+    Ok(Forwarded { remotes, moves, other_intents })
 }
 
 fn deliver_remote_server_results(
@@ -2450,12 +2541,7 @@ fn vm_loop(
                         input_actions,
                         remote_server,
                     )?;
-                    if forwarded.remotes > 0 {
-                        afk.wake("remote_sent", now, &mut pacing, normal);
-                    }
-                    if forwarded.movement > 0 {
-                        afk.wake("movement_intent", now, &mut pacing, normal);
-                    }
+                    afk.forwarded(&forwarded, now, &mut pacing, normal);
                     successful(&response)?;
                 }
                 continue;
@@ -2480,6 +2566,8 @@ fn vm_loop(
             let continuable_shared =
                 matches!(&frame, Frame::SharedDelta(..)) && frame_charge < LARGE_SHARED_BYTES;
             let (initialization, mut value, view) = frame.into_parts()?;
+            // Any received delta with its world view, large or packed included.
+            let shared_delta = !initialization && view.is_some();
             if let Some(view) = view.as_ref() {
                 if let Some(catalog) = script_catalog.update(view, &value, initialization)? {
                     value["script_sources"] = catalog;
@@ -2524,9 +2612,7 @@ fn vm_loop(
                     .ok_or("VM delta sequence missing")?;
                 if afk.enabled() {
                     let normal = vm.as_ref().map_or(Duration::from_micros(16_667), Runtime::idle_poll_interval);
-                    if delta_has_server_event(&delta) {
-                        afk.wake("remote_event", Instant::now(), &mut pacing, normal);
-                    }
+                    afk.received(&delta, Instant::now(), &mut pacing, normal);
                     if delta.get("local_player").is_some() {
                         afk.wake("local_player", Instant::now(), &mut pacing, normal);
                     }
@@ -2536,8 +2622,10 @@ fn vm_loop(
                     && (!final_frame || queue.next_shared_compatible(&delta)?);
                 // Received data between two frames is applied now and seen by
                 // scripts at the next frame, as a Roblox client processes it once
-                // per frame: a delta must not run a frame of its own.
-                let between_frames = continuable_shared
+                // per frame: a delta must not run a frame of its own, however large
+                // (the VM still runs the frame when the receipts it would hold for
+                // the next one pass their bound).
+                let between_frames = shared_delta
                     && delta.get("local_player").is_none()
                     && vm.as_ref().is_some_and(|vm| {
                         let now = Instant::now();
@@ -2548,6 +2636,7 @@ fn vm_loop(
                 {
                     command["defer_script_step"] = json!(true);
                 }
+                let command_deferred = command["defer_script_step"] == true;
                 command["delta"] = delta;
                 let runtime = vm.as_mut().ok_or("VM update before initialization")?;
                 let stage = Instant::now();
@@ -2561,6 +2650,11 @@ fn vm_loop(
                 if !deferred_pending {
                     let runtime = vm.as_ref().unwrap();
                     let now = Instant::now();
+                    if afk.idle(now) && !pacing.due(now, afk.interval(now, runtime.idle_poll_interval())) {
+                        let why = if !shared_delta { "unshared" }
+                            else if command_deferred { "vm_declined" } else { "other" };
+                        *afk.early_frames.entry(why).or_default() += 1;
+                    }
                     afk.stepped(now, &pacing, None);
                     pacing.stepped(now, afk.interval(now, runtime.idle_poll_interval()));
                 }
@@ -2578,10 +2672,9 @@ fn vm_loop(
                     input_actions,
                     remote_server,
                 )?;
-                if afk.enabled() && (forwarded.remotes > 0 || forwarded.movement > 0) {
+                if afk.enabled() && !deferred_pending {
                     let normal = vm.as_ref().unwrap().idle_poll_interval();
-                    let why = if forwarded.remotes > 0 { "remote_sent" } else { "movement_intent" };
-                    afk.wake(why, Instant::now(), &mut pacing, normal);
+                    afk.forwarded(&forwarded, Instant::now(), &mut pacing, normal);
                 }
                 successful(&response)?;
                 batches += 1;
@@ -2760,6 +2853,62 @@ mod tests {
         assert_eq!(afk.interval(later, normal), idle);
         // An FPS cap slower than the idle rate keeps the cap.
         assert_eq!(afk.interval(later, Duration::from_millis(200)), Duration::from_millis(200));
+    }
+
+    #[test]
+    fn afk_broadcast_events_wait_but_invokes_and_answered_remotes_wake() {
+        use super::*;
+        let normal = Duration::from_micros(16_667);
+        let mut pacing = FramePacing::new();
+        let start = pacing.last;
+        let mut afk = AfkPacing::new(Some(Duration::from_millis(100)));
+        pacing.stepped(start, afk.interval(start, normal));
+        let event = |id: &str, name: &str| json!({"actions":[{"kind":"event","id":id,"name":name,"sequence":5}]});
+        // A broadcast event waits for the next idle frame.
+        afk.received(&event("vr", "OnClientEvent"), start, &mut pacing, normal);
+        assert!(afk.idle(start));
+        assert_eq!(pacing.next, start + Duration::from_millis(100));
+        // The frame that handled it sent nothing: still idle, not learned.
+        afk.forwarded(&Forwarded::default(), start, &mut pacing, normal);
+        assert!(afk.idle(start) && !afk.answered("vr"));
+        // An event whose frames sent a remote twice is learned as answered...
+        afk.received(&event("ping", "OnClientEvent"), start, &mut pacing, normal);
+        afk.forwarded(&Forwarded { remotes: 1, ..Default::default() }, start, &mut pacing, normal);
+        assert!(!afk.answered("ping"));
+        afk.received(&event("ping", "OnClientEvent"), start, &mut pacing, normal);
+        afk.forwarded(&Forwarded { remotes: 1, ..Default::default() }, start, &mut pacing, normal);
+        assert!(afk.answered("ping"));
+        // A broadcast that coincided with one remote among many frames is not answered.
+        for frame in 0..8 {
+            afk.received(&event("vr", "OnClientEvent"), start, &mut pacing, normal);
+            afk.forwarded(&Forwarded { remotes: usize::from(frame == 0), ..Default::default() }, start, &mut pacing, normal);
+        }
+        assert!(!afk.answered("vr"));
+        let later = start + AfkPacing::HOLD * 2;
+        pacing.stepped(later, afk.interval(later, normal));
+        assert!(afk.idle(later));
+        // ...and its next event gets a frame at the normal cadence.
+        afk.received(&event("ping", "OnClientEvent"), later, &mut pacing, normal);
+        assert!(!afk.idle(later));
+        assert_eq!(pacing.next, later + normal);
+        // InvokeClient always wakes.
+        let mut afk = AfkPacing::new(Some(Duration::from_millis(100)));
+        afk.received(&event("rf", "RemoteOnInvokeClient"), start, &mut pacing, normal);
+        assert_eq!(afk.wakes.get("invoke_client"), Some(&1));
+        // The same Move direction every frame does not wake; a changed one does.
+        let mut afk = AfkPacing::new(Some(Duration::from_millis(100)));
+        let still = Forwarded { moves: vec![("h".into(), json!([0.0, 0.0, 0.0]))], ..Default::default() };
+        afk.forwarded(&still, start, &mut pacing, normal);
+        assert_eq!(afk.wakes.get("move_changed"), Some(&1));
+        afk.awake_until = None;
+        afk.forwarded(&still, start, &mut pacing, normal);
+        assert!(afk.idle(start));
+        let walk = Forwarded { moves: vec![("h".into(), json!([1.0, 0.0, 0.0]))], ..Default::default() };
+        afk.forwarded(&walk, start, &mut pacing, normal);
+        assert!(!afk.idle(start));
+        afk.awake_until = None;
+        afk.forwarded(&Forwarded { other_intents: 1, ..Default::default() }, start, &mut pacing, normal);
+        assert!(!afk.idle(start));
     }
 
     #[test]
