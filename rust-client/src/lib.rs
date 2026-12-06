@@ -58,6 +58,7 @@ mod memory_maintenance;
 pub mod memory_budget;
 pub mod physics_codec;
 pub mod physics_properties;
+pub(crate) mod physical_config;
 pub mod physics_sender;
 mod owned_part_poses;
 mod owned_part_dynamics;

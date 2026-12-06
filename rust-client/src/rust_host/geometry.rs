@@ -3786,6 +3786,41 @@ pub(crate) fn primitives_overlap(a: &PosedPrimitive, b: &PosedPrimitive) -> Opti
     Some(closest.distance <= 1e-7 * reach.max(1.))
 }
 
+/// Whether a convex point set (world space; a decoded collision hull) shares
+/// volume with a posed primitive, like `primitives_overlap`.
+pub(crate) fn hull_overlaps_primitive(points: &[[f64; 3]], b: &PosedPrimitive) -> Option<bool> {
+    if points.is_empty()
+        || !points.iter().flatten().all(|v| v.is_finite())
+        || !b.position.iter().chain(&b.rotation).chain(&b.size).all(|v| v.is_finite())
+        || b.size.iter().any(|v| *v <= 0.)
+        || !(0..=4).contains(&b.shape)
+    {
+        return None;
+    }
+    let hb = b.support_half();
+    let mut center = [0.; 3];
+    for p in points {
+        center = add3(center, *p);
+    }
+    center = scale3(center, 1. / points.len() as f64);
+    let radius = points.iter().map(|p| length3(sub3(*p, center))).fold(0., f64::max);
+    let reach = radius + length3(hb);
+    if length3(sub3(center, b.position)) > reach {
+        return Some(false);
+    }
+    let support = |axis: [f64; 3]| {
+        let a = *points
+            .iter()
+            .max_by(|p, q| dot3(**p, axis).total_cmp(&dot3(**q, axis)))
+            .expect("points are not empty");
+        let target = b.world_support(hb, scale3(axis, -1.));
+        CastVertex { delta: sub3(a, target), target }
+    };
+    let mut work = 0usize;
+    let closest = cast_distance(support, &mut work).ok()?;
+    Some(closest.distance <= 1e-7 * reach.max(1.))
+}
+
 fn sphere_box(center: [f64; 3], radius: f64, frame: &CFrameValue, half: [f64; 3]) -> bool {
     let d = [
         center[0] - frame.position[0],

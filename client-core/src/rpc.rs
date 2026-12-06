@@ -263,6 +263,63 @@ pub(crate) fn typed_property_value(
     typed_signal_value(schema, type_id, value, view)
 }
 
+/// A property value as a client's New Instance item writes it. A
+/// SharedString-typed value is its 16-byte key; its bytes follow the property
+/// lists (returned second). A type-27 CFrame is its position and the id of its
+/// axis-aligned rotation.
+pub(crate) fn new_instance_value(
+    schema: &Schema,
+    type_id: u8,
+    value: &Value,
+    view: &WorldView,
+) -> Result<(Vec<u8>, Option<([u8; 16], Vec<u8>)>), RpcError> {
+    match type_id {
+        46 => {
+            let bytes = text_or_bytes(value, "Expected a string")?;
+            let key = crate::shared_payload::digest_raw(&bytes);
+            Ok((key.to_vec(), Some((key, bytes))))
+        }
+        // A name (Instance.Name): an index into the schema's name table when
+        // the string is there (marker 128 + index, 255 + varuint past 126),
+        // else its bytes behind a length marker (127 + varuint from 127).
+        49 => {
+            let text = text_or_bytes(value, "Expected a string")?;
+            if let Some(i) = schema.names.iter().position(|n| n.as_bytes() == text.as_slice()) {
+                if i < 127 {
+                    return Ok((vec![0x80 | i as u8], None));
+                }
+                let mut out = vec![0xff];
+                out.extend(varuint((i - 127) as u64));
+                return Ok((out, None));
+            }
+            let mut out = if text.len() < 127 {
+                vec![text.len() as u8]
+            } else {
+                let mut out = vec![127];
+                out.extend(varuint(text.len() as u64));
+                out
+            };
+            out.extend(text);
+            Ok((out, None))
+        }
+        27 => {
+            let inner = value
+                .get("$cframe")
+                .ok_or_else(|| RpcError::Invalid("Expected a CFrame".into()))?;
+            // Position, rotation id, and the packed quaternion when the
+            // rotation is not axis-aligned (without the variant's type byte).
+            let mut out = encode_cframe(inner)?;
+            out.remove(0);
+            Ok((out, None))
+        }
+        _ => Ok((typed_signal_value(schema, type_id, value, view)?, None)),
+    }
+}
+
+pub(crate) fn encode_varuint(v: u64) -> Vec<u8> {
+    varuint(v)
+}
+
 pub(crate) fn encode_guid(node: &str) -> Result<Vec<u8>, RpcError> {
     guid(Some(parse_guid(node)?)).map_err(|e| RpcError::Invalid(e.to_string()))
 }
