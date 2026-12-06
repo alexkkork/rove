@@ -90,6 +90,10 @@ impl ReliableSender {
             .write_all(&message)
             .await
             .map_err(|_| TransportError::StreamFailure)?;
+        super::capture::record(
+            super::capture::Direction::Sent,
+            super::capture::Message::Reliable { application, channel, payload: payload.as_ref() },
+        );
         Ok(true)
     }
 
@@ -149,10 +153,22 @@ impl ReliableReceiver {
         self.channel
     }
 
+    fn observe(&self, payload: &[u8]) {
+        super::capture::record(
+            super::capture::Direction::Received,
+            super::capture::Message::Reliable {
+                application: self.application,
+                channel: self.channel,
+                payload,
+            },
+        );
+    }
+
     /// Return the next complete message. `None` means the stream ended cleanly;
     /// an EOF in a partial frame is reported as malformed input.
     pub async fn next(&mut self) -> Result<Option<Vec<u8>>, TransportError> {
         if let Some(message) = self.pending.pop_front() {
+            self.observe(&message);
             return Ok(Some(message));
         }
         if self.ended {
@@ -174,6 +190,7 @@ impl ReliableReceiver {
                 Some(count) if count != 0 => {
                     self.pending.extend(self.decoder.feed(&scratch[..count])?);
                     if let Some(message) = self.pending.pop_front() {
+                        self.observe(&message);
                         return Ok(Some(message));
                     }
                 }
@@ -241,7 +258,12 @@ pub fn send_unreliable(
     let packet = encode_datagram(wire_id, sequence, payload)?;
     connection
         .send_datagram(packet)
-        .map_err(|_| TransportError::DatagramFailure)
+        .map_err(|_| TransportError::DatagramFailure)?;
+    super::capture::record(
+        super::capture::Direction::Sent,
+        super::capture::Message::Datagram { wire_id, sequence, total: payload.len() as u64, offset: 0, payload },
+    );
+    Ok(())
 }
 
 /// Receive and parse one application datagram. Fragment metadata is preserved
@@ -255,6 +277,16 @@ pub async fn receive_unreliable(
         .map_err(|_| TransportError::DatagramFailure)?;
     let payload = datagram.payload();
     let packet = parse_datagram(&payload)?;
+    super::capture::record(
+        super::capture::Direction::Received,
+        super::capture::Message::Datagram {
+            wire_id: packet.wire_id,
+            sequence: packet.sequence,
+            total: packet.total,
+            offset: packet.offset,
+            payload: packet.payload,
+        },
+    );
     Ok(UnreliablePacket {
         wire_id: packet.wire_id,
         sequence: packet.sequence,

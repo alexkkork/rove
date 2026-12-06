@@ -32,6 +32,8 @@ pub struct Options {
     pub lightweight: bool,
     /// A specific public server (job id) of the target place.
     pub job_id: Option<String>,
+    /// Save-game session: record and save everything into this folder.
+    pub save_game: Option<PathBuf>,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -42,6 +44,7 @@ impl Default for Options {
             physics: true,
             lightweight: false,
             job_id: None,
+            save_game: None,
         }
     }
 }
@@ -373,7 +376,9 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
         let clips = headless_luau::session_control::take_clipboard()
             .into_iter()
             .map(|text| json!({"kind":"clipboard","text":text}));
-        for event in control.drain_events().into_iter().chain(clips) {
+        let save_progress = headless_luau::save_game::take_progress()
+            .map(|progress| json!({"kind":"save_progress","progress":progress}));
+        for event in control.drain_events().into_iter().chain(clips).chain(save_progress) {
             if send_stdout(&event).is_err() {
                 control.request_leave();
                 cancellation.cancel();
@@ -399,6 +404,9 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
             Ok(result) => {
                 for event in control.drain_events() {
                     let _ = send_stdout(&event);
+                }
+                if let Some(progress) = headless_luau::save_game::take_progress() {
+                    let _ = send_stdout(&json!({"kind":"save_progress","progress":progress}));
                 }
                 let mut report = result.unwrap_or_else(|e| json!({"ok":false,"error":e}));
                 ram_budget.observe(peak);
@@ -460,6 +468,22 @@ fn join(
     control: &DashboardControl,
     cancel: &CancellationToken,
 ) -> Result<Value, String> {
+    let Some(dir) = options.save_game.clone() else {
+        return join_session(request, options, control, cancel);
+    };
+    crate::save_game::begin(&dir, options.credential_file.as_deref())?;
+    let result = join_session(request, options, control, cancel);
+    crate::save_game::end(result, control)
+}
+
+#[cfg(feature = "embedded-worker")]
+fn join_session(
+    request: JoinRequest,
+    options: Options,
+    control: &DashboardControl,
+    cancel: &CancellationToken,
+) -> Result<Value, String> {
+    let saving = options.save_game.is_some();
     control.update(json!({"phase":"authenticating"}));
     control.emit(json!({"kind":"notice","message":"Checking the saved Roblox session…"}));
     let mut account = match options.credential_file {
@@ -503,6 +527,9 @@ fn join(
                 "user_id":allocation.user_id,"user_name":allocation.user_name,"display_name":allocation.display_name,
                 "private":invite.is_some()}));
             control.update(json!({"phase":"connecting","place_id":allocation.place_id,"job_id":allocation.game_id}));
+            if saving {
+                crate::save_game::joined(&allocation, &account, control, cancel);
+            }
             let started = std::time::Instant::now();
             let mut allocation = allocation;
             let mut teleports = Vec::new();
@@ -520,7 +547,8 @@ fn join(
                 // players into a round's reserved server): join the
                 // destination, as Roblox does, while the session time lasts.
                 let Some(request) = headless_luau::session_control::take_teleport() else { break report };
-                if teleports.len() >= 4 || cancel.is_cancelled() || started.elapsed().as_secs() + 10 > options.seconds {
+                // A save stays with the server it saved.
+                if saving || teleports.len() >= 4 || cancel.is_cancelled() || started.elapsed().as_secs() + 10 > options.seconds {
                     break report;
                 }
                 control.emit(json!({"kind":"notice","message":format!("The game is teleporting you to place {}…", request.place_id)}));

@@ -779,6 +779,28 @@ fn effect_bytes(ctx: &WorldRef, key: &str) -> usize {
                 .fold(0usize, usize::saturating_add)
         })
 }
+/// A save-game session's log of the remote calls this client sent.
+fn log_outgoing(ctx: &WorldRef, method: &str, id: &str, arguments: &Json) {
+    let path = {
+        let world = ctx.borrow();
+        let mut parts = Vec::new();
+        let mut at = Some(id.to_owned());
+        while let Some(node) = at.take() {
+            if parts.len() >= 64 {
+                break;
+            }
+            let Some(name) = world.nodes.header_name(&node) else { break };
+            if world.nodes.class_name(&node) == Some("DataModel") {
+                break;
+            }
+            parts.push(name.into_owned());
+            at = world.nodes.parent_str(&node).flatten().map(|p| p.into_owned());
+        }
+        parts.reverse();
+        parts.join(".")
+    };
+    crate::save_game::log_remote(json!({"dir": "out", "method": method, "remote": path, "arguments": arguments}));
+}
 fn fire_server(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     received_node(ctx, id, &["RemoteEvent", "UnreliableRemoteEvent"])?;
     let queued = effect_len(ctx, "remote_server_events");
@@ -800,6 +822,9 @@ fn fire_server(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::R
     {
         return Err(error("RemoteEvent byte queue limit exceeded"));
     }
+    if crate::save_game::enabled() {
+        log_outgoing(ctx, "FireServer", id, &event["arguments"]);
+    }
     world::emit(ctx, "remote_server_events", event);
     Ok(MultiValue::new())
 }
@@ -815,6 +840,9 @@ fn invoke_server(
         return Err(error("RemoteFunction argument or pending limit exceeded"));
     }
     let encoded = encode_args(lua, ctx, &args).map_err(|e|error(format!("InvokeServer arguments: {e}")))?;
+    if crate::save_game::enabled() {
+        log_outgoing(ctx, "InvokeServer", id, &Json::from(encoded.clone()));
+    }
     let state = app_state(lua)?;
     let (request_id, thread) = {
         let mut state = state.borrow_mut();

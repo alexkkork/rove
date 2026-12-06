@@ -72,6 +72,7 @@ pub mod render_projection;
 mod roblox_content;
 pub mod runtime_owner;
 pub mod runtime_sources;
+pub mod save_game;
 #[cfg(feature = "rust-host")]
 pub mod rust_host;
 pub mod session_integrity;

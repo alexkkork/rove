@@ -1562,6 +1562,7 @@ impl ReceivedWorld {
     fn observe_cluster_packet(&mut self, payload: &[u8]) {
         match decode_received_cluster_packet(payload) {
             Ok(cluster) => {
+                crate::save_game::terrain::observe_cluster(payload);
                 self.received_cluster_packets = self.received_cluster_packets.saturating_add(1);
                 self.received_cluster_bytes =
                     self.received_cluster_bytes.saturating_add(payload.len() as u64);
@@ -1749,6 +1750,14 @@ impl ReceivedWorld {
             .filter(|entry| entry.sequence == sequence)
             .ok_or("world-receipt-order-invalid")?;
         self.observe(&entry.value)?;
+        if crate::save_game::enabled() {
+            crate::save_game::log_replication(
+                sequence,
+                payload.first().copied().unwrap_or(0),
+                entry.value.world_delta.lifecycle_actions().unwrap_or(&[]),
+                &entry.value.events,
+            );
+        }
         let mut note = inbound_note(&entry.value, &self.core, before.as_ref());
         if payload.first() == Some(&161) {
             // Instance state: the server's physics for the parts it simulates.
@@ -4223,6 +4232,16 @@ pub fn run_with_options(
     let packets = issued
         .game_login_packets(Some((13, 14)))
         .map_err(|e| e.to_string())?;
+    if crate::save_game::enabled() {
+        // A save's packet log keeps these only as zeroed bytes, and never any
+        // ticket or session value anywhere else.
+        for packet in &packets {
+            crate::save_game::redact_exact(packet);
+        }
+        for secret in issued.secret_values() {
+            crate::save_game::add_secret(secret.as_bytes());
+        }
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
