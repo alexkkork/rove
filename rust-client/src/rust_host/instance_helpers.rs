@@ -295,6 +295,13 @@ fn hidden_get(lua: &Lua, ctx: &WorldRef, args: MultiValue) -> mlua::Result<Multi
         .map(ToOwned::to_owned)
         .unwrap_or_default();
     let key = canonical_hidden_property(&class, &raw_key);
+    if class == "Terrain" && raw_key == "SmoothGrid" {
+        // The voxels received so far, encoded as a place file stores them, so
+        // saveinstance keeps the terrain.
+        if let Some(grid) = crate::save_game::terrain::smooth_grid() {
+            return Ok(MultiValue::from_vec(vec![Value::String(lua.create_string(&grid)?), Value::Boolean(true)]));
+        }
+    }
     if let Some(value) = described_hidden_value(lua, ctx, &instance, &class, &raw_key)? {
         let hidden = reported_hidden(ctx, &class, &raw_key);
         return Ok(MultiValue::from_vec(vec![value, Value::Boolean(hidden)]));

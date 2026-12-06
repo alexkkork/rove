@@ -320,6 +320,31 @@ impl NodeEntry {
     pub fn overlay_data(&self) -> Option<&NodeData> {
         self.node.overlay()
     }
+    /// Whether the instance may have an attribute (a save reads them only for these).
+    pub fn has_any_attribute(&self) -> bool {
+        if let Some(node) = self.node.full() {
+            if !node.attributes.is_empty() {
+                return true;
+            }
+            if node.local_revision != 0 || node.data.is_some() {
+                return false;
+            }
+        }
+        if let Some(data) = self.node.overlay() {
+            return !data.attributes.is_empty();
+        }
+        let Some(projected) = self.projected() else {
+            return false;
+        };
+        let any = |value: &serde_json::Value| value.as_object().is_some_and(|map| !map.is_empty());
+        match projected.raw().metadata_section("attributes") {
+            ReadOnlyField::Value(value) => any(&value),
+            _ => match projected.section("attributes") {
+                Ok(ReadOnlyField::Value(value)) => any(&value),
+                _ => false,
+            },
+        }
+    }
     /// Whether `has_tag` holds for some tag (true for every record it holds for).
     pub fn has_any_tag(&self) -> bool {
         if let Some(node) = self.node.full() {

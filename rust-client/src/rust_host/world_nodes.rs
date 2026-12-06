@@ -685,6 +685,10 @@ impl NodeMap {
         let entry = self.entry(id)?;
         Some((entry.class_name(), entry.header_name(), entry.parent_str(), entry.destroyed()))
     }
+    /// Whether the instance may have attributes or tags (a save reads them only for these).
+    pub(crate) fn may_have_attributes_or_tags(&self, id: &str) -> bool {
+        self.entry(id).is_some_and(|entry| entry.has_any_attribute() || entry.has_any_tag())
+    }
     pub(super) fn entry(&self, id: &str) -> Option<&NodeEntry> {
         self.records
             .find(self.hashes.hash_one(id), |entry| entry.id() == id)
