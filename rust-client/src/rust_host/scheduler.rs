@@ -28,6 +28,8 @@ const MAX_WAIT_SECONDS: f64 = 86_400.0;
 // timeout: exhausted allowed execution time". Long work is still split into
 // 5 ms slices across frames, so the client stays responsive meanwhile.
 const NONYIELDING_LIMIT: Duration = Duration::from_secs(10);
+/// Roblox's message for a script stopped at that limit.
+pub(crate) const SCRIPT_TIMEOUT: &str = "Script timeout: exhausted allowed execution time";
 /// CPU a task may use between yields (game scripts, callbacks, spawns).
 pub(super) const DEFAULT_TASK_TOTAL: Duration = Duration::from_secs(10);
 
@@ -2550,8 +2552,11 @@ fn step_with_limits_for(
                 || cpu_elapsed >= policy.total
                 || (!policy.resume_across_frames && uninterrupted >= policy.slice)
             {
-                let message = if uninterrupted >= policy.non_yielding_limit {
-                    "local Luau task exceeded its non-yielding limit"
+                let non_yielding = uninterrupted >= policy.non_yielding_limit;
+                // Roblox's text for a script that runs too long without
+                // yielding; the total CPU budget is Rove's own limit.
+                let message = if non_yielding {
+                    SCRIPT_TIMEOUT
                 } else {
                     "local Luau task exceeded its execution budget"
                 }
@@ -2577,6 +2582,17 @@ fn step_with_limits_for(
                 report.errors.push(message);
                 state.remove_task(key);
                 report.completed += 1;
+                // A game script's timeout reaches LogService and
+                // ScriptContext.Error as Roblox logs it: the message with
+                // the stack where the thread was stopped.
+                drop(state);
+                if non_yielding && super::script_threads::script_for_thread(lua, &item.thread).is_some() {
+                    let frames = super::source_helpers::thread_frames(
+                        item.thread.to_pointer() as *mut mlua::ffi::lua_State,
+                    );
+                    let error = ScriptError { message: SCRIPT_TIMEOUT.as_bytes().to_vec(), frames };
+                    queue_error_report(lua, item.thread.clone(), error);
+                }
                 continue;
             }
             state.set_diagnostic_state(key, TaskStateKind::Ready);

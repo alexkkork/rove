@@ -9333,6 +9333,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_method(ctx, "LogService", "Warn", log_write_warn);
     world::register_method(ctx, "LogService", "Output", log_write_output);
     world::register_method(ctx, "LogService", "Error", log_write_error);
+    world::register_method(ctx, "LogService", "GetLogger", super::loggers::log_service_get_logger);
     world::register_method(
         ctx,
         "PolicyService",

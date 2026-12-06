@@ -368,8 +368,114 @@ pub(crate) fn click_local_detector(lua: &Lua, ctx: &WorldRef, id: &str) -> Resul
     signals::fire(lua, ctx, id, "MouseClick", MultiValue::from_vec(vec![player]))
 }
 
+/// Prompts the local player is holding through InputHoldBegin: prompt id ->
+/// (hold number, whether the hold has triggered).
+#[derive(Default)]
+struct PromptHolds {
+    next: u64,
+    held: std::collections::HashMap<String, (u64, bool)>,
+}
+
+fn with_holds<R>(lua: &Lua, f: impl FnOnce(&mut PromptHolds) -> R) -> R {
+    if lua.app_data_ref::<std::cell::RefCell<PromptHolds>>().is_none() {
+        lua.set_app_data(std::cell::RefCell::new(PromptHolds::default()));
+    }
+    let holds = lua.app_data_ref::<std::cell::RefCell<PromptHolds>>().unwrap();
+    let mut holds = holds.borrow_mut();
+    f(&mut holds)
+}
+
+/// Fire a prompt event locally (prompt and ProximityPromptService) and, for
+/// a prompt received from the server, send its replicated action the way the
+/// client does.
+fn prompt_action(lua: &Lua, ctx: &WorldRef, id: &str, local: &str, service: &str, replicated: &str) -> Result<()> {
+    let received = ctx.borrow().nodes.get(id).is_some_and(|node| node.server_owned && !node.destroyed);
+    let (player, encoded) = player(lua, ctx)?;
+    if received {
+        reflected(ctx, id, replicated, vec![encoded])?;
+    }
+    signals::fire(lua, ctx, id, local, MultiValue::from_vec(vec![player.clone()]))?;
+    fire_prompt_service_signal(lua, ctx, id, service, player)
+}
+
+fn prompt_hold_trigger(lua: &Lua, ctx: &WorldRef, id: &str, hold: u64) -> Result<()> {
+    let current = with_holds(lua, |holds| match holds.held.get_mut(id) {
+        Some((number, triggered)) if *number == hold && !*triggered => {
+            *triggered = true;
+            true
+        }
+        _ => false,
+    });
+    if current {
+        prompt_action(lua, ctx, id, "Triggered", "PromptTriggered", "TriggeredActionReplicated")?;
+    }
+    Ok(())
+}
+
+/// ProximityPrompt:InputHoldBegin, as a client's own button press: an
+/// enabled prompt with a HoldDuration fires PromptButtonHoldBegan and
+/// triggers once the hold has lasted that long; one without triggers at
+/// once. A server ignores both methods (checked), and so does a prompt that
+/// is already held.
+fn prompt_input_hold_begin(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> Result<MultiValue> {
+    let enabled = world::get_property(ctx, id, "Enabled").ok().and_then(|v| v.as_bool()).unwrap_or(true);
+    if !ctx.borrow().nodes.is_live(id) || !enabled || is_prompt_service_enabled(ctx).is_none() {
+        return Ok(MultiValue::new());
+    }
+    let hold = with_holds(lua, |holds| {
+        if holds.held.contains_key(id) {
+            return None;
+        }
+        holds.next += 1;
+        let hold = holds.next;
+        holds.held.insert(id.to_owned(), (hold, false));
+        Some(hold)
+    });
+    let Some(hold) = hold else {
+        return Ok(MultiValue::new());
+    };
+    let duration = prompt_duration(ctx, id, None)?;
+    if duration <= 0. {
+        prompt_hold_trigger(lua, ctx, id, hold)?;
+        return Ok(MultiValue::new());
+    }
+    prompt_action(lua, ctx, id, "PromptButtonHoldBegan", "PromptButtonHoldBegan", "ButtonHoldBeganActionReplicated")?;
+    let weak = Rc::downgrade(ctx);
+    let prompt = id.to_owned();
+    let callback = lua.create_function(move |lua, ()| {
+        let Some(ctx) = weak.upgrade() else {
+            return Ok(());
+        };
+        prompt_hold_trigger(lua, &ctx, &prompt, hold)
+    })?;
+    let delay: mlua::Function = lua.globals().get::<mlua::Table>("task")?.get("delay")?;
+    delay.call::<Value>((duration, callback))?;
+    Ok(MultiValue::new())
+}
+
+/// ProximityPrompt:InputHoldEnd: releases a hold begun with InputHoldBegin
+/// (PromptButtonHoldEnded for a held prompt, then TriggerEnded once it had
+/// triggered).
+fn prompt_input_hold_end(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> Result<MultiValue> {
+    let Some((_, triggered)) = with_holds(lua, |holds| holds.held.remove(id)) else {
+        return Ok(MultiValue::new());
+    };
+    if !ctx.borrow().nodes.is_live(id) {
+        return Ok(MultiValue::new());
+    }
+    if prompt_duration(ctx, id, None).is_ok_and(|duration| duration > 0.) {
+        prompt_action(lua, ctx, id, "PromptButtonHoldEnded", "PromptButtonHoldEnded", "ButtonHoldEndedActionReplicated")?;
+    }
+    if triggered {
+        prompt_action(lua, ctx, id, "TriggerEnded", "PromptTriggerEnded", "TriggerEndedActionReplicated")?;
+    }
+    Ok(MultiValue::new())
+}
+
 pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
     let _ = ensure_proximity_prompt_service(ctx);
+    world::register_method(ctx, "ProximityPrompt", "InputHoldBegin", prompt_input_hold_begin);
+    world::register_method(ctx, "ProximityPrompt", "InputHoldEnd", prompt_input_hold_end);
     for key in ["ProximityPromptService", "Enabled", "MaxPromptsVisible", "MaxIndicatorsVisible"] {
         world::register_keyed_getter(ctx, key, prompt_service_getter);
     }
