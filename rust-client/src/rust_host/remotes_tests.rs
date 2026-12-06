@@ -893,3 +893,116 @@ fn invoke_server_is_one_native_method_for_every_remote_function() {
     assert_eq!(calls[0]["arguments"][0], json!("via method"));
     assert_eq!(calls[1]["arguments"][0], json!("via namecall"));
 }
+
+#[test]
+fn many_arguments_with_tables_fail_in_the_call_as_roblox_converts_them() {
+    let (lua, ctx, sched) = runtime();
+    let _ = crate::session_control::take_send_error();
+    // sUNC's poooop call: 2,109 arguments, 2,100 of them a table holding a
+    // table of 2,100 strings of 476 newlines. A Roblox client fails it as it
+    // converts the arguments (2,110 values are on the stack before the first
+    // table item is pushed; the limit is 301), so InvokeServer errors at once
+    // and nothing is sent.
+    lua.load(
+        r#"
+        local s = string.rep("\n", 476)
+        local args = {}
+        for i = 1, 2100 do args[i] = {table.create(2100, s)} end
+        for i = 2101, 2109 do args[i] = {} end
+        result = nil
+        task.spawn(function()
+            result = table.pack(pcall(workspace.Function.InvokeServer, workspace.Function, table.unpack(args)))
+        end)
+        "#,
+    )
+    .exec()
+    .unwrap();
+    let report = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let checks: (bool, String) = lua
+        .load("return result[1], result[2]")
+        .eval()
+        .unwrap();
+    assert_eq!(checks, (false, "Max lua stack size reached".to_owned()));
+    assert_eq!(super::active_requests(&lua).unwrap().as_array().unwrap().len(), 0);
+    assert_eq!(super::drain_outbound(&ctx)["remote_server_calls"], json!([]));
+
+    // The thresholds measured on a Roblox server (self + arguments + one
+    // slot per array level, two per dictionary level, failing at 301).
+    let error = |code: &str| -> String {
+        lua.load(format!(
+            "local function mk(n, v) local a = table.create(n) for i = 1, n do a[i] = v() end return a end \
+             local ok, e = pcall(function() {code} end) return ok and 'ok' or tostring(e)"
+        ))
+        .eval()
+        .unwrap()
+    };
+    let stack = "Max lua stack size reached";
+    assert_eq!(error("workspace.Event:FireServer(table.unpack(mk(299, function() return {1} end)))"), stack);
+    assert_eq!(error("workspace.Event:FireServer(table.unpack(mk(298, function() return {x = 1} end)))"), stack);
+    assert_eq!(error("workspace.Event:FireServer(table.unpack(mk(298, function() return {{1}} end)))"), stack);
+    assert_eq!(error("workspace.Event:FireServer(table.unpack(mk(297, function() return {{{1}}} end)))"), stack);
+    assert_eq!(error("local t = {1} for i = 1, 298 do t = {t} end workspace.Event:FireServer(t)"), stack);
+    assert_eq!(error("workspace.Event.FireServer(workspace.Event, table.unpack(mk(299, function() return {1} end)))"), stack);
+    // Below the thresholds, or with only plain values and empty tables,
+    // Roblox sends; Rove's own transport limits still refuse these.
+    for code in [
+        "workspace.Event:FireServer(table.unpack(mk(298, function() return {1} end)))",
+        "workspace.Event:FireServer(table.unpack(mk(2109, function() return {} end)))",
+        "workspace.Event:FireServer(table.unpack(mk(400, function() return 1 end)))",
+        "local t = {1} for i = 1, 297 do t = {t} end workspace.Event:FireServer(t)",
+    ] {
+        let message = error(code);
+        assert!(message != "ok" && message != stack, "{code}: {message}");
+    }
+    assert_eq!(crate::session_control::take_send_error(), None);
+}
+
+#[test]
+fn a_call_over_roblox_send_limits_waits_and_ends_the_session_with_the_replicator_error() {
+    let (lua, ctx, sched) = runtime();
+    let _ = crate::session_control::take_send_error();
+    // Roblox converts these and queues the call (InvokeServer waits, FireServer
+    // returns); its replicator throws once the strings written pass
+    // 100,000,000 bytes or the values 5,000,000, and the client disconnects.
+    lua.load(
+        r#"
+        local s = string.rep("a", 40000000)
+        resumed = false
+        task.spawn(function()
+            pcall(workspace.Function.InvokeServer, workspace.Function, {s, s, s})
+            resumed = true
+        end)
+        "#,
+    )
+    .exec()
+    .unwrap();
+    let report = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(!lua.globals().get::<bool>("resumed").unwrap());
+    assert_eq!(super::active_requests(&lua).unwrap().as_array().unwrap().len(), 1);
+    assert_eq!(super::drain_outbound(&ctx)["remote_server_calls"], json!([]));
+    assert_eq!(
+        crate::session_control::take_send_error().as_deref(),
+        Some("Replicator send variant: Total string data size exceed limit! (120000000)")
+    );
+
+    lua.load("workspace.Event:FireServer(table.create(5000000, true))").exec().unwrap();
+    assert_eq!(super::drain_outbound(&ctx)["remote_server_events"], json!([]));
+    assert_eq!(
+        crate::session_control::take_send_error().as_deref(),
+        Some("Replicator send variant: Variant count exceeded limit! (5000001)")
+    );
+
+    // Within Roblox's limits Rove's own transport errors stay and end nothing.
+    assert!(lua
+        .load("return not pcall(function() workspace.Event:FireServer(string.rep('a', 70000)) end)")
+        .eval::<bool>()
+        .unwrap());
+    // Cyclic tables still fail as the call is made.
+    assert!(lua
+        .load("local t = {}; t[1] = t; return not pcall(function() workspace.Event:FireServer(t) end)")
+        .eval::<bool>()
+        .unwrap());
+    assert_eq!(crate::session_control::take_send_error(), None);
+}

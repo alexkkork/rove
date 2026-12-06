@@ -4303,6 +4303,9 @@ pub fn run_with_options(
         let mut teleport_seen: Option<Instant>=None;
         let mut teleport_failures: Vec<String>=Vec::new();
         let mut kicked: Option<String>=None;
+        // A remote call Roblox's replicator refuses to write ends the session
+        // as on Roblox (`session_control::request_send_error`).
+        let mut send_error: Option<String>=None;
         let mut dashboard_at=Instant::now();
         let mut data_rates=crate::live_runtime::DataRateMeter::default();
         let mut transport_ping_at=Instant::now();
@@ -4370,6 +4373,7 @@ pub fn run_with_options(
                             }
                         }
                         if let Some(message)=crate::session_control::take_kick() { kicked=Some(message); user_left=true; return Ok(()); }
+                        if let Some(message)=crate::session_control::take_send_error() { send_error=Some(message); user_left=true; return Ok(()); }
                         // The game server teleports this client: the caller joins
                         // the destination (`session_control::take_teleport`).
                         if crate::session_control::teleport_pending() {
@@ -4854,10 +4858,14 @@ pub fn run_with_options(
             report["owned_part_physics"]["queue_policy"]=json!("bounded_ordered_physical_batches");
         }
         report["stage"]=json!(if user_left {"user_left"} else if teleporting {"teleport_requested"} else if completed {"receive_duration_complete"} else {"receive_session_ended"});
-        report["stopped_by_user"]=json!(user_left && kicked.is_none());
+        report["stopped_by_user"]=json!(user_left && kicked.is_none() && send_error.is_none());
         if let Some(message)=&kicked {
             report["stage"]=json!("kicked_by_script");
             report["kick_message"]=json!(format!("You were kicked from this experience: {message}"));
+        }
+        if let Some(message)=&send_error {
+            report["stage"]=json!("send_packet_error");
+            report["client_disconnect"]=json!({"reason_code":262,"reason":"DisconnectSendPacketError","sender":"SendData","message":message});
         }
         report["stayed_open_for_requested_duration"]=json!(duration_reached);
         if !teleport_failures.is_empty() { report["teleports_refused"]=json!(teleport_failures); }
