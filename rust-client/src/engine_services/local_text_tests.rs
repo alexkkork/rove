@@ -174,3 +174,24 @@ fn a_family_that_is_not_installed_measures_in_the_default_family() {
     let default = backend.bounds(&request("Hello", 0.0)).unwrap();
     assert_eq!(missing, default);
 }
+
+/// Faces are mapped rather than read, with the same size checks, and the
+/// mapping holds exactly the file's bytes.
+#[test]
+fn font_bytes_map_the_whole_file_and_keep_the_size_checks() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/fonts/NotoSans-Regular.ttf");
+    let raw = include_bytes!("../../../tests/fixtures/fonts/NotoSans-Regular.ttf");
+    let mapped = font_bytes(&path, MAX_FONT_BYTES).unwrap();
+    assert_eq!(&mapped[..], &raw[..]);
+    #[cfg(unix)]
+    assert!(matches!(mapped, harfrust::font::Blob::Shared(_)));
+    assert!(Font::new(mapped.clone(), 0).is_some_and(|font| font.num_glyphs() > 0));
+    assert!(font_bytes(&path, raw.len() - 1).is_err(), "over the size bound");
+    let dir = std::env::temp_dir().join(format!("rove-font-bytes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("empty.ttf"), b"").unwrap();
+    assert!(font_bytes(&dir.join("empty.ttf"), MAX_FONT_BYTES).is_err(), "empty file");
+    assert!(font_bytes(&dir.join("missing.ttf"), MAX_FONT_BYTES).is_err(), "missing file");
+    assert!(font_bytes(&dir, MAX_FONT_BYTES).is_err(), "a directory");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
