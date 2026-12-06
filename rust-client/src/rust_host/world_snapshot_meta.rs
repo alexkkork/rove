@@ -13,10 +13,20 @@ use std::rc::Rc;
 
 static NULL: Json = Json::Null;
 
+/// Source of `SnapshotMeta::generation`: every change takes a fresh number, so
+/// two copies share one only while neither changed since one was made from the other.
+static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_generation() -> u64 {
+    NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Clone, Default)]
 pub struct SnapshotMeta {
     small: JsonMap<String, Json>,
     large: Rc<JsonMap<String, Json>>,
+    /// Changes with every write (see `NEXT_GENERATION`); 0 only when empty and new.
+    generation: u64,
 }
 
 /// Values worth sharing between copies instead of cloning.
@@ -48,6 +58,7 @@ impl SnapshotMeta {
     /// Mutable access to `key`'s value, like `Json`'s `IndexMut` (a missing key
     /// starts as null). A shared large value is copied for this world first.
     pub fn get_mut_or_null(&mut self, key: &str) -> &mut Json {
+        self.generation = next_generation();
         if self.large.contains_key(key) {
             return Rc::make_mut(&mut self.large).get_mut(key).unwrap();
         }
@@ -55,6 +66,7 @@ impl SnapshotMeta {
     }
 
     pub fn insert(&mut self, key: String, value: Json) -> Option<Json> {
+        self.generation = next_generation();
         if large_value(&value) {
             let old = self.small.remove(&key);
             let previous = Rc::make_mut(&mut self.large).insert(key, value);
@@ -70,6 +82,7 @@ impl SnapshotMeta {
     }
 
     pub fn remove(&mut self, key: &str) -> Option<Json> {
+        self.generation = next_generation();
         let small = self.small.remove(key);
         if self.large.contains_key(key) {
             return Rc::make_mut(&mut self.large).remove(key).or(small);
@@ -93,6 +106,10 @@ impl SnapshotMeta {
     /// Make this copy equal to `other`, sharing its large values: small values are
     /// compared one by one, the large map by pointer.
     pub fn sync_from(&mut self, other: &SnapshotMeta) {
+        if self.generation == other.generation {
+            return;
+        }
+        self.generation = other.generation;
         self.small.retain(|key, _| other.small.contains_key(key));
         for (key, value) in &other.small {
             if self.small.get(key) != Some(value) {

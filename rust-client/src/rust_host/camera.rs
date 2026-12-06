@@ -434,6 +434,13 @@ fn current(ctx: &WorldRef) -> Option<String> {
         .map(str::to_owned)
 }
 fn observe(ctx: &WorldRef, extra: impl IntoIterator<Item = String>) -> CameraObservation {
+    observe_where(ctx, extra, |_| true)
+}
+fn observe_where(
+    ctx: &WorldRef,
+    extra: impl IntoIterator<Item = String>,
+    keep: impl Fn(&str) -> bool,
+) -> CameraObservation {
     let mut ids = ctx
         .borrow()
         .camera_state
@@ -447,7 +454,7 @@ fn observe(ctx: &WorldRef, extra: impl IntoIterator<Item = String>) -> CameraObs
         sequence: ctx.borrow().sequence,
         cameras: ids
             .into_iter()
-            .filter(|id| camera(ctx, id).is_ok())
+            .filter(|id| keep(id) && camera(ctx, id).is_ok())
             .map(|id| {
                 let surface = surface(ctx, &id);
                 let fov = vertical(ctx, &id).ok();
@@ -481,7 +488,18 @@ pub(crate) fn observe_delta(ctx: &WorldRef, delta: &Json) -> CameraObservation {
         .map(str::to_owned);
     observe(ctx, extra)
 }
-pub(crate) fn observe_actor(ctx: &WorldRef, root: &WorldRef) -> CameraObservation {
+/// The cameras an Actor VM can see change during a refresh from root. Only cameras
+/// with a listener in that VM (`listened`) are observed: the comparison only feeds
+/// their property events, and observing every camera on each refresh of each Actor
+/// was a quarter of the VM thread with busy Actors.
+pub(crate) fn observe_actor(
+    ctx: &WorldRef,
+    root: &WorldRef,
+    listened: &std::collections::HashSet<std::sync::Arc<str>>,
+) -> CameraObservation {
+    if listened.is_empty() {
+        return CameraObservation { sequence: ctx.borrow().sequence, cameras: Vec::new() };
+    }
     let extra = root
         .borrow()
         .camera_state
@@ -489,7 +507,7 @@ pub(crate) fn observe_actor(ctx: &WorldRef, root: &WorldRef) -> CameraObservatio
         .keys()
         .cloned()
         .collect::<Vec<_>>();
-    observe(ctx, extra.into_iter().chain(current(root)))
+    observe_where(ctx, extra.into_iter().chain(current(root)), |id| listened.contains(id))
 }
 pub(crate) fn refresh_after_actor_sync(
     lua: &Lua,

@@ -2397,10 +2397,29 @@ pub(super) fn step_with_received(
         start
     };
     let mut statuses_by_actor = HashMap::new();
+    // Rows other Actors committed to root this step that a VM has not seen yet. A VM
+    // takes them in one refresh just before its own turn (and the rest after the
+    // round), instead of one refresh per committing Actor: with every Actor writing
+    // each frame that was N*(N-1) refreshes a frame, most of the VM thread.
+    // Each entry keeps the root journal length after the last commit it holds: the
+    // VM's cursor moves there, as it did when it was refreshed right after that commit.
+    let mut unseen: HashMap<String, (Vec<Json>, usize)> = HashMap::new();
+    let catch_up = |actor_id: &str, (rows, cursor): (Vec<Json>, usize)| -> Result<()> {
+        let peer = &actor_map[actor_id];
+        {
+            let peer_ref = peer.borrow();
+            super::actor_shadow::sync_peer(&peer_ref.lua, &peer_ref.world, root_world, &rows)?;
+        }
+        peer.borrow_mut().last_synced_root_mutation_cursor = cursor;
+        Ok(())
+    };
     for offset in 0..vm_order.len() {
         let index = (start + offset) % vm_order.len();
         let actor_id = &vm_order[index];
         let actor = &actor_map[actor_id];
+        if let Some(rows) = unseen.remove(actor_id) {
+            catch_up(actor_id, rows)?;
+        }
         {
             let state = runtime.borrow();
             let actor_ref = actor.borrow();
@@ -2452,17 +2471,9 @@ pub(super) fn step_with_received(
                         if peer_id == actor_id {
                             continue;
                         }
-                        let peer = &actor_map[peer_id];
-                        {
-                            let peer_ref = peer.borrow();
-                            super::actor_shadow::sync_peer(
-                                &peer_ref.lua,
-                                &peer_ref.world,
-                                root_world,
-                                &committed,
-                            )?;
-                        }
-                        peer.borrow_mut().last_synced_root_mutation_cursor = new_root_len;
+                        let (rows, cursor) = unseen.entry(peer_id.clone()).or_default();
+                        rows.extend(committed.iter().cloned());
+                        *cursor = new_root_len;
                     }
                 }
                 Err(error) => {
@@ -2476,6 +2487,11 @@ pub(super) fn step_with_received(
         }
         super::actor_shadow::strip_internal_fields(&mut status);
         statuses_by_actor.insert(actor_id.clone(), status);
+    }
+    for actor_id in &vm_order {
+        if let Some(rows) = unseen.remove(actor_id) {
+            catch_up(actor_id, rows)?;
+        }
     }
     pump_comm_channels_from_root(root_lua, root_world)?;
     runtime.borrow_mut().stage_timings.entry("advance").or_default().observe(stage);

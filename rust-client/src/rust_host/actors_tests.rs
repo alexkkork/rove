@@ -918,6 +918,62 @@ fn bench_actor_vm_memory_and_sync() {
     );
 }
 
+#[test]
+fn actors_see_every_commit_of_their_peers_in_order() {
+    // Two Actors each write their own part every frame and listen to the other's.
+    // A peer's commits reach a VM before its next turn (batched per step): each
+    // commit still fires one event there, none is lost and values never go back.
+    let (lua, world, pool) = setup();
+    lua.load(
+        r#"
+        for _, name in {"PA", "PB"} do
+            local p = Instance.new("Part"); p.Name = name; p.Parent = workspace
+        end
+        local source = [[
+            local mine, theirs = ...
+            local seen, backwards, last = 0, 0, 0
+            theirs:GetAttributeChangedSignal("N"):Connect(function()
+                seen += 1
+                local value = theirs:GetAttribute("N")
+                if value < last then backwards += 1 end
+                last = value
+            end)
+            local n = 0
+            game:GetService("RunService").Heartbeat:Connect(function()
+                n += 1
+                mine:SetAttribute("N", n)
+                mine:SetAttribute("Seen", seen)
+                mine:SetAttribute("Last", last)
+                mine:SetAttribute("Backwards", backwards)
+            end)
+        ]]
+        run_on_actor(workspace.worker, source, workspace.PA, workspace.PB)
+        run_on_actor(workspace.other, source, workspace.PB, workspace.PA)
+        "#,
+    )
+    .exec()
+    .unwrap();
+    for _ in 0..6 {
+        advance(&lua, &world, &pool);
+        // A session hands root's journal to the host after every pump.
+        world.borrow_mut().effects.clear();
+    }
+    let (n_a, n_b, seen_a, seen_b, last_a, last_b, backwards): (i64, i64, i64, i64, i64, i64, i64) = lua
+        .load(
+            r#"local a, b = workspace.PA, workspace.PB
+            return a:GetAttribute("N"), b:GetAttribute("N"), a:GetAttribute("Seen"), b:GetAttribute("Seen"),
+                a:GetAttribute("Last"), b:GetAttribute("Last"), a:GetAttribute("Backwards") + b:GetAttribute("Backwards")"#,
+        )
+        .eval()
+        .unwrap();
+    assert_eq!((n_a, n_b), (6, 6), "both Actors ran every frame");
+    assert_eq!(backwards, 0, "a peer's value went back");
+    // When a VM last ran it had one event per peer commit made before its turn and
+    // the newest value: the peer's last write is at most one turn behind.
+    assert!(seen_a >= n_b - 1 && seen_b >= n_a - 1, "events {seen_a}/{n_b} and {seen_b}/{n_a}");
+    assert!(last_a == seen_a && last_b == seen_b, "values {last_a}/{seen_a} and {last_b}/{seen_b}");
+}
+
 /// Run with `--ignored --nocapture`: where one Actor VM's heap goes, stage by
 /// stage, in a world of root-script-made parts.
 #[test]
