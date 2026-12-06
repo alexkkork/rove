@@ -1080,6 +1080,9 @@ fn game_get_objects_getter(
 }
 
 mod rbx_xml {
+    pub(super) mod save_full {
+        include!("save_full.rs");
+    }
     use super::studio_schema::{self, Kind, SharedStrings, StudioSchema};
     use super::{err, Json};
     use crate::rust_host::world::{self, World, WorldRef};
@@ -2181,6 +2184,47 @@ mod rbx_xml {
         schema: &StudioSchema,
         shared: &mut SharedStrings,
     ) -> mlua::Result<()> {
+        emit_item_open(out, indent, world, node.id.as_deref(), &node.class_name, &node.name, &node.referent, referent_map, decompiled, schema, shared)?;
+        if node.class_name == "Terrain" {
+            // The voxels this session received (packet 141), as a place file stores them.
+            if let Some(grid) = crate::save_game::terrain::smooth_grid() {
+                emit_tag(out, indent + 1, "BinaryString", "SmoothGrid", &studio_schema::base64(&grid))?;
+            }
+        }
+        push_indent(out, indent + 1)?;
+        push_checked(out, "</Properties>\n")?;
+
+        for child in &node.children {
+            emit_serial_node(out, indent + 1, world, child, referent_map, decompiled, schema, shared)?;
+        }
+
+        push_indent(out, indent)?;
+        push_checked(out, "</Item>\n")
+    }
+
+    /// `<Item ...>`, `<Properties>` and every property of one instance, leaving
+    /// `<Properties>` open for the caller.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn emit_item_open(
+        out: &mut String,
+        indent: usize,
+        world: &World,
+        node_id: Option<&str>,
+        class_name: &str,
+        node_name: &str,
+        node_referent: &str,
+        referent_map: &HashMap<String, String>,
+        decompiled: &HashMap<String, String>,
+        schema: &StudioSchema,
+        shared: &mut SharedStrings,
+    ) -> mlua::Result<()> {
+        struct Head<'a> {
+            id: Option<String>,
+            class_name: &'a str,
+            name: &'a str,
+            referent: &'a str,
+        }
+        let node = Head { id: node_id.map(ToOwned::to_owned), class_name, name: node_name, referent: node_referent };
         push_indent(out, indent)?;
         push_checked(out, "<Item class=\"")?;
         push_escaped(out, &node.class_name)?;
@@ -2197,7 +2241,7 @@ mod rbx_xml {
         push_checked(out, "</string>\n")?;
 
         if let Some(id) = &node.id {
-            let class_name = node.class_name.as_str();
+            let class_name = node.class_name;
             let cframe_pose = if class_has_ancestor(class_name, "BasePart")
                 || class_has_ancestor(class_name, "Attachment")
             {
@@ -2278,16 +2322,7 @@ mod rbx_xml {
                 }
             }
         }
-
-        push_indent(out, indent + 1)?;
-        push_checked(out, "</Properties>\n")?;
-
-        for child in &node.children {
-            emit_serial_node(out, indent + 1, world, child, referent_map, decompiled, schema, shared)?;
-        }
-
-        push_indent(out, indent)?;
-        push_checked(out, "</Item>\n")
+        Ok(())
     }
 
     /// The XML for an instance and its descendants. The flag is true when SharedString data
@@ -4282,6 +4317,9 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
     globals.set("saveinstance", routed.clone())?;
     globals.set("saveplace", routed)?;
     globals.set("synsaveinstance", synsave)?;
+    if crate::save_game::enabled() {
+        register_save_game(lua, world, &set_executor_global)?;
+    }
 
     let get_obj_world = Rc::downgrade(world);
     let get_obj_state = state.clone();
@@ -4450,3 +4488,250 @@ pub(super) fn set_thread_environment(
 #[cfg(test)]
 #[path = "source_helpers_tests.rs"]
 mod tests;
+
+
+thread_local! {
+    static FULL_SAVE: RefCell<Option<rbx_xml::save_full::FullSave>> = const { RefCell::new(None) };
+}
+
+/// A path inside the save folder: relative, no `..`, only plain characters.
+fn save_relative_path(text: &str) -> Option<PathBuf> {
+    let dir = crate::save_game::dir()?;
+    let mut path = dir.clone();
+    let mut parts = 0;
+    for part in text.split('/') {
+        if part.is_empty() || part == "." || part == ".." || part.len() > 200 {
+            return None;
+        }
+        if !part.chars().all(|c| c.is_alphanumeric() || " _-.,()[]#@+=".contains(c)) {
+            return None;
+        }
+        path.push(part);
+        parts += 1;
+    }
+    (parts > 0 && parts <= 12).then_some(path)
+}
+
+fn table_by_instance<T>(
+    table: Option<Table>,
+    convert: impl Fn(mlua::LuaString) -> Option<T>,
+) -> mlua::Result<HashMap<String, T>> {
+    let mut out = HashMap::new();
+    if let Some(table) = table {
+        for pair in table.pairs::<Value, Value>() {
+            let (key, value) = pair?;
+            let (Some(id), Value::String(text)) = (super::world::instance_id(&key), value) else { continue };
+            if let Some(item) = convert(text) {
+                out.insert(id, item);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Globals of a save-game session's script (only defined in those sessions):
+/// progress, streaming focus, files in the save folder, and the place writer.
+fn register_save_game(
+    lua: &Lua,
+    world: &WorldRef,
+    set_executor_global: &dyn Fn(&str, Function) -> mlua::Result<()>,
+) -> mlua::Result<()> {
+    use mlua::LuaSerdeExt;
+    set_executor_global(
+        "__rove_savegame_progress",
+        lua.create_function(|lua, (stage, message, extra): (String, String, Option<Value>)| {
+            let extra = match extra {
+                Some(value @ Value::Table(_)) => lua.from_value::<Json>(value).unwrap_or(Json::Null),
+                _ => Json::Null,
+            };
+            crate::save_game::set_progress(&stage, &message, extra);
+            Ok(())
+        })?,
+    )?;
+    set_executor_global(
+        "__rove_savegame_write",
+        lua.create_function(|_, (relative, data): (String, mlua::LuaString)| {
+            let path = save_relative_path(&relative).ok_or_else(|| err("invalid save file path"))?;
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| err(&e.to_string()))?;
+            }
+            std::fs::write(&path, &data.as_bytes()[..]).map_err(|e| err(&e.to_string()))?;
+            Ok(())
+        })?,
+    )?;
+    set_executor_global(
+        "__rove_savegame_stats",
+        lua.create_function(|lua, ()| {
+            let (creates, last_create_ms) = crate::save_game::creates();
+            let (clusters, cluster_bytes, _) = crate::save_game::terrain::stats();
+            let table = lua.create_table()?;
+            table.set("creates", creates)?;
+            table.set("last_create_ms", last_create_ms)?;
+            table.set("elapsed_ms", crate::save_game::elapsed_ms())?;
+            table.set("packets", crate::save_game::packets_seen())?;
+            table.set("clusters", clusters)?;
+            table.set("cluster_bytes", cluster_bytes)?;
+            Ok(table)
+        })?,
+    )?;
+    set_executor_global(
+        "__rove_savegame_done",
+        lua.create_function(|lua, result: Value| {
+            let value = lua.from_value::<Json>(result).unwrap_or(Json::Null);
+            crate::save_game::write_json("meta/save.json", &value);
+            crate::save_game::mark_saved(value);
+            Ok(())
+        })?,
+    )?;
+    let scripts_world = Rc::downgrade(world);
+    set_executor_global(
+        "__rove_savegame_scripts",
+        lua.create_function(move |lua, list: Table| {
+            // {{script, file}, ...}: bytecode is read here, the rest runs on
+            // background threads. Returns how many had no bytecode.
+            let ctx = scripts_world.upgrade().ok_or_else(|| err("world has been released"))?;
+            let mut jobs = Vec::new();
+            let mut missing = 0usize;
+            for entry in list.sequence_values::<Table>() {
+                let entry = entry?;
+                let script: Value = entry.get(1)?;
+                let file: String = entry.get(2)?;
+                if save_relative_path(&format!("scripts/{file}")).is_none() {
+                    missing += 1;
+                    continue;
+                }
+                let Some(id) = super::world::instance_id(&script) else {
+                    missing += 1;
+                    continue;
+                };
+                match super::script_bytes::bytes(lua, &ctx, script, true) {
+                    Ok(bytecode) if !bytecode.is_empty() => {
+                        jobs.push(crate::save_game::scripts::Job { id, file, bytecode })
+                    }
+                    _ => missing += 1,
+                }
+            }
+            crate::save_game::scripts::queue(jobs);
+            Ok(missing)
+        })?,
+    )?;
+    set_executor_global(
+        "__rove_savegame_scripts_status",
+        lua.create_function(|lua, ()| {
+            let (done, total, decompiled, failed) = crate::save_game::scripts::status();
+            let reasons = lua.create_table()?;
+            for (reason, count) in failed {
+                reasons.set(reason, count)?;
+            }
+            Ok((done, total, decompiled, reasons))
+        })?,
+    )?;
+    let marked_world = Rc::downgrade(world);
+    set_executor_global(
+        "__rove_savegame_marked",
+        lua.create_function(move |lua, kind: Option<String>| {
+            // Instances that have attributes or tags, or ("scripts") every
+            // script, live or nil-parented: what the save script reads.
+            let ctx = marked_world.upgrade().ok_or_else(|| err("world has been released"))?;
+            let ids: Vec<String> = {
+                let world = ctx.borrow();
+                world
+                    .header_order()
+                    .filter(|id| !id.starts_with("local:engine:") && world.nodes.is_live(id))
+                    .filter(|id| match kind.as_deref() {
+                        Some("scripts") => matches!(
+                            world.nodes.class_name(id),
+                            Some("LocalScript" | "ModuleScript" | "Script" | "CoreScript")
+                        ),
+                        _ => world.nodes.may_have_attributes_or_tags(id),
+                    })
+                    .map(ToOwned::to_owned)
+                    .collect()
+            };
+            let list = lua.create_table_with_capacity(ids.len(), 0)?;
+            for id in ids {
+                if let Ok(value @ Value::UserData(_)) = super::world::instance(lua, &ctx, &id) {
+                    list.raw_push(value)?;
+                }
+            }
+            Ok(list)
+        })?,
+    )?;
+    let begin_world = Rc::downgrade(world);
+    set_executor_global(
+        "__rove_savegame_begin",
+        lua.create_function(move |lua, options: Option<Table>| {
+            let ctx = begin_world.upgrade().ok_or_else(|| err("world has been released"))?;
+            let dir = crate::save_game::dir().ok_or_else(|| err("no save in progress"))?;
+            let get = |key: &str| -> mlua::Result<Option<Table>> {
+                Ok(match &options {
+                    Some(t) => match t.get::<Value>(key)? {
+                        Value::Table(t) => Some(t),
+                        _ => None,
+                    },
+                    None => None,
+                })
+            };
+            let mut decompiled = crate::save_game::scripts::sources();
+            decompiled.extend(table_by_instance(get("decompiled")?, |s| s.to_str().ok().map(|s| s.to_owned()))?);
+            let attributes = table_by_instance(get("attributes")?, |s| Some(s.as_bytes().to_vec()))?;
+            let tags = table_by_instance(get("tags")?, |s| Some(s.as_bytes().to_vec()))?;
+            let terrain_info = lua.create_table()?;
+            let packets = crate::save_game::terrain::packets();
+            let smooth_grid = if packets.is_empty() {
+                None
+            } else {
+                match crate::save_game::terrain::decode_clusters(&packets) {
+                    Ok(grid) => {
+                        terrain_info.set("chunks", grid.chunks.len())?;
+                        terrain_info.set("voxels", grid.solid_voxels())?;
+                        let materials = lua.create_table()?;
+                        for (material, count) in grid.materials() {
+                            let name = crate::save_game::terrain::MATERIAL_NAMES.get(material as usize).copied().unwrap_or("?");
+                            materials.set(name, count)?;
+                        }
+                        terrain_info.set("materials", materials)?;
+                        Some(crate::save_game::terrain::encode_smooth_grid(&grid))
+                    }
+                    Err(error) => {
+                        terrain_info.set("error", error)?;
+                        None
+                    }
+                }
+            };
+            terrain_info.set("cluster_packets", packets.len())?;
+            let save = rbx_xml::save_full::FullSave::begin(
+                &ctx.borrow(),
+                dir.join("place.rbxlx"),
+                rbx_xml::save_full::Extras { decompiled, attributes, tags, smooth_grid },
+            )?;
+            let (_, total) = save.progress();
+            FULL_SAVE.with(|slot| *slot.borrow_mut() = Some(save));
+            Ok((total, terrain_info))
+        })?,
+    )?;
+    let step_world = Rc::downgrade(world);
+    set_executor_global(
+        "__rove_savegame_step",
+        lua.create_function(move |_, budget_ms: Option<u64>| {
+            let ctx = step_world.upgrade().ok_or_else(|| err("world has been released"))?;
+            let budget = std::time::Duration::from_millis(budget_ms.unwrap_or(150).clamp(5, 2000));
+            FULL_SAVE.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                let save = slot.as_mut().ok_or_else(|| err("no place save in progress"))?;
+                let done = save.step(&ctx.borrow(), budget)?;
+                let (written, total) = save.progress();
+                Ok((done, written, total))
+            })
+        })?,
+    )?;
+    set_executor_global(
+        "__rove_savegame_end",
+        lua.create_function(|lua, ()| {
+            let save = FULL_SAVE.with(|slot| slot.borrow_mut().take()).ok_or_else(|| err("no place save in progress"))?;
+            let info = save.end()?;
+            lua.to_value(&info)
+        })?,
+    )?;
+    Ok(())
+}

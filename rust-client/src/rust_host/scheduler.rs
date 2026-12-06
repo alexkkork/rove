@@ -838,6 +838,11 @@ pub(super) fn enqueue_module(
     let context = current_context(lua, &thread).ok_or_else(|| {
         mlua::Error::RuntimeError("scheduled ModuleScript context is unavailable".into())
     })?;
+    let contexts = lua
+        .app_data_ref::<SchedulerRef>()
+        .and_then(|scheduler| scheduler.borrow().contexts.clone())
+        .ok_or_else(|| mlua::Error::RuntimeError("scheduled ModuleScript context is unavailable".into()))?;
+    let context = private_context(lua, &contexts, &thread, &context)?;
     // Keep the identity assigned by enqueue() from the requiring coroutine.
     // Only replace source ownership with the ModuleScript whose environment
     // the compiled function actually uses.
@@ -860,6 +865,44 @@ fn context_owner_arc(context: &Table) -> Arc<str> {
         .flatten()
         .and_then(|value| value.to_str().ok().map(|text| arc_owner_from_str(&text)))
         .unwrap_or_else(empty_owner)
+}
+
+/// Whether a parent's context table holds exactly this identity, owner and
+/// script and nothing else that a child must not inherit (`parallel`).
+fn context_matches(context: &Table, identity: i64, owner: &str, script: Option<&Value>) -> Result<bool> {
+    if context.raw_get::<Option<i64>>("identity")? != Some(identity) {
+        return Ok(false);
+    }
+    if !context.raw_get::<Value>("parallel")?.is_nil() {
+        return Ok(false);
+    }
+    let same_owner = match context.raw_get::<Option<mlua::LuaString>>("owner")? {
+        Some(value) => value.as_bytes() == owner.as_bytes(),
+        None => owner.is_empty(),
+    };
+    if !same_owner {
+        return Ok(false);
+    }
+    let parent_script = context.raw_get::<Value>("script")?;
+    Ok(match script {
+        Some(script) => parent_script == *script,
+        None => parent_script.is_nil(),
+    })
+}
+
+/// The thread's own context table, ready to change: context tables can be
+/// shared between a thread and the threads it started, so a change goes to a
+/// fresh copy that only this thread uses.
+fn private_context(lua: &Lua, contexts: &Table, thread: &Thread, context: &Table) -> Result<Table> {
+    let copy = lua.create_table_with_capacity(0, 4)?;
+    for key in ["identity", "owner", "script", "parallel"] {
+        let value = context.raw_get::<Value>(key)?;
+        if !value.is_nil() {
+            copy.raw_set(key, value)?;
+        }
+    }
+    contexts.raw_set(thread.clone(), copy.clone())?;
+    Ok(copy)
 }
 
 fn inherit_parent_metadata(
@@ -967,17 +1010,27 @@ fn enqueue_inner(
         let depth = depth_u8(depth.unwrap_or(state.current_depth as u32));
         state.enqueue(thread.clone(), args, None, policy, depth)?;
         let contexts = state.ensure_contexts(lua)?;
-        let hash_slots =
-            1 + usize::from(!child_owner.is_empty()) + usize::from(script.is_some());
-        let context = lua.create_table_with_capacity(0, hash_slots)?;
-        context.set("identity", child_identity)?;
-        if !child_owner.is_empty() {
-            context.set("owner", child_owner.as_ref())?;
-        }
-        if let Some(script) = &script {
-            context.set("script", script.clone())?;
-        }
-        contexts.set(thread.clone(), context)?;
+        // Most new threads (every event handler call, task.spawn, task.defer)
+        // carry exactly their parent's context: share the parent's table
+        // instead of making one per thread. Contexts are copied before any
+        // change (`private_context`), so sharing is never visible.
+        let context = match contexts.raw_get::<Option<Table>>(parent_thread.clone())? {
+            Some(parent) if context_matches(&parent, child_identity, &child_owner, script.as_ref())? => parent,
+            _ => {
+                let hash_slots =
+                    1 + usize::from(!child_owner.is_empty()) + usize::from(script.is_some());
+                let context = lua.create_table_with_capacity(0, hash_slots)?;
+                context.raw_set("identity", child_identity)?;
+                if !child_owner.is_empty() {
+                    context.raw_set("owner", child_owner.as_ref())?;
+                }
+                if let Some(script) = &script {
+                    context.raw_set("script", script.clone())?;
+                }
+                context
+            }
+        };
+        contexts.raw_set(thread.clone(), context)?;
         if let Some(task) = state.tasks.get_mut(&thread_key(&thread)) {
             task.retain_outcome = retain_outcome;
             task.interactive_eligible = retain_outcome;
@@ -1049,6 +1102,7 @@ pub fn set_thread_identity(lua: &Lua, identity: i64) -> Result<()> {
     let context: Option<Table> = contexts.get(current.clone())?;
     let context = context
         .ok_or_else(|| mlua::Error::RuntimeError("thread security context unavailable".into()))?;
+    let context = private_context(lua, &contexts, &current, &context)?;
     context.set("identity", identity)?;
     if let Some(task) = state.tasks.get_mut(&thread_key(&current)) {
         task.identity = identity;
@@ -1111,6 +1165,7 @@ pub fn set_parallel(lua: &Lua, parallel: bool) -> Result<()> {
     };
     if let Some(contexts) = state.contexts.clone() {
         if let Some(ctx) = contexts.get::<Option<Table>>(current.clone())? {
+            let ctx = private_context(lua, &contexts, &current, &ctx)?;
             ctx.set("parallel", parallel)?;
             return Ok(());
         }
@@ -2091,7 +2146,9 @@ pub fn step_with_limits(
     now: Instant,
     budget: Duration,
 ) -> StepReport {
-    step_with_limits_for(lua, scheduler, now, budget, None)
+    let report = step_with_limits_for(lua, scheduler, now, budget, None);
+    super::signals::end_frame(lua);
+    report
 }
 
 fn step_specific_thread(

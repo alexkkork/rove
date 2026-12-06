@@ -289,16 +289,10 @@ impl Eval<'_> {
             Ok(())
         }
     }
-    /// A node's parent in the live hierarchy: neither may be destroyed or an
-    /// attribute holder.
+    /// A node's parent in the live hierarchy: neither may be destroyed.
     fn parent(&self, id: &str) -> Option<String> {
-        if super::is_synthetic_attribute_holder_id(id) {
-            return None;
-        }
         let w = self.ctx.borrow();
-        w.nodes
-            .live_parent(id)
-            .filter(|p| !super::is_synthetic_attribute_holder_id(p) && w.nodes.is_live(p))
+        w.nodes.live_parent(id).filter(|p| w.nodes.is_live(p))
     }
     /// The live children of `id`, in world order.
     fn children(&self, id: &str) -> Vec<String> {
@@ -513,7 +507,7 @@ pub(super) fn query(lua: &Lua, ctx: &WorldRef, root: &str, selector: &str) -> ml
         .map_err(|e| mlua::Error::RuntimeError(format!("QueryDescendants failed: {e}")))?;
     let (work, root_live) = {
         let w = ctx.borrow();
-        let root_live = !super::is_synthetic_attribute_holder_id(root) && w.nodes.is_live(root);
+        let root_live = w.nodes.is_live(root);
         (w.node_order.len(), root_live)
     };
     if work > 2_000_000 {

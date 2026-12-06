@@ -36,6 +36,36 @@ pub type NodeValuesMut<'a> = std::iter::Map<
 /// so two maps share an epoch only when one is an unmodified copy of the other.
 static NEXT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// A position in a map's header log: `header_changes_since` lists the ids
+/// whose header changed after it, so a cache that depends on a few subtrees can
+/// tell whether a change in the rest of the world concerns it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct HeaderMark {
+    instance: u64,
+    position: u64,
+}
+
+/// The last header changes of one map. A copy starts a new log (a new
+/// `instance`), and a change that names no id clears it, so a mark from
+/// before either answers "unknown".
+struct HeaderLog {
+    instance: u64,
+    start: u64,
+    ids: std::collections::VecDeque<Box<str>>,
+}
+
+impl Default for HeaderLog {
+    fn default() -> Self {
+        Self {
+            instance: NEXT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            start: 0,
+            ids: std::collections::VecDeque::new(),
+        }
+    }
+}
+
+const MAX_HEADER_LOG: usize = 8192;
+
 #[derive(Default)]
 pub struct NodeMap {
     /// Changes on every mutation (see `NEXT_EPOCH`); copied by `clone`.
@@ -49,6 +79,8 @@ pub struct NodeMap {
     /// such writes change only properties, so `header_epoch` compares them when
     /// read instead of moving on every received property set.
     header_pending: RefCell<std::collections::HashMap<Box<str>, u64, foldhash::fast::RandomState>>,
+    /// The ids whose header changed, in order (see `header_mark`).
+    header_log: RefCell<HeaderLog>,
     // Node IDs never change while inserted. Hash by that existing ID instead
     // of allocating a second copy in every hash-table entry.
     // Actor snapshots share immutable wrappers; the first mutation detaches
@@ -288,14 +320,70 @@ impl NodeMap {
     /// See `header_epoch`: equal values mean no header or membership change between.
     pub(crate) fn header_epoch(&self) -> u64 {
         let pending = std::mem::take(&mut *self.header_pending.borrow_mut());
-        if pending.iter().any(|(id, before)| self.header_hash(id) != *before) {
+        let mut changed = false;
+        for (id, before) in &pending {
+            if self.header_hash(id) != *before {
+                self.log_header(id);
+                changed = true;
+            }
+        }
+        if changed {
             self.header_epoch
                 .set(NEXT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         }
         self.header_epoch.get()
     }
+    /// The current end of the header log.
+    pub(crate) fn header_mark(&self) -> HeaderMark {
+        self.header_epoch();
+        let log = self.header_log.borrow();
+        HeaderMark { instance: log.instance, position: log.start + log.ids.len() as u64 }
+    }
+    /// Whether an id whose header changed since `mark` is `relevant`; `None`
+    /// when that is unknown (another map, or the log moved past the mark).
+    pub(crate) fn header_changes_since(
+        &self,
+        mark: HeaderMark,
+        mut relevant: impl FnMut(&str) -> bool,
+    ) -> Option<bool> {
+        self.header_epoch();
+        let log = self.header_log.borrow();
+        if mark.instance != log.instance || mark.position < log.start {
+            return None;
+        }
+        let skip = usize::try_from(mark.position - log.start).ok()?;
+        if skip > log.ids.len() {
+            return None;
+        }
+        Some(log.ids.range(skip..).any(|id| relevant(id)))
+    }
+    fn log_header(&self, id: &str) {
+        let mut log = self.header_log.borrow_mut();
+        if log.ids.len() >= MAX_HEADER_LOG {
+            let half = log.ids.len() / 2;
+            log.ids.drain(..half);
+            log.start += half as u64;
+        }
+        log.ids.push_back(id.into());
+    }
+    /// A header change that names no single id: every mark becomes unknown.
     fn bump_header(&mut self) {
+        let log = self.header_log.get_mut();
+        log.start += log.ids.len() as u64 + 1;
+        log.ids.clear();
         self.header_pending.get_mut().clear();
+        self.header_epoch
+            .set(NEXT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    }
+    /// A change to `id`'s header (or whether it exists).
+    fn bump_header_for(&mut self, id: &str) {
+        let pending = std::mem::take(self.header_pending.get_mut());
+        for (pending_id, before) in &pending {
+            if self.header_hash(pending_id) != *before {
+                self.log_header(pending_id);
+            }
+        }
+        self.log_header(id);
         self.header_epoch
             .set(NEXT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     }
@@ -597,6 +685,10 @@ impl NodeMap {
         let entry = self.entry(id)?;
         Some((entry.class_name(), entry.header_name(), entry.parent_str(), entry.destroyed()))
     }
+    /// Whether the instance may have attributes or tags (a save reads them only for these).
+    pub(crate) fn may_have_attributes_or_tags(&self, id: &str) -> bool {
+        self.entry(id).is_some_and(|entry| entry.has_any_attribute() || entry.has_any_tag())
+    }
     pub(super) fn entry(&self, id: &str) -> Option<&NodeEntry> {
         self.records
             .find(self.hashes.hash_one(id), |entry| entry.id() == id)
@@ -610,7 +702,7 @@ impl NodeMap {
         )
     }
     pub(super) fn restore_entry(&mut self, id: &str, saved: SavedEntry) {
-        self.bump_header();
+        self.bump_header_for(id);
         self.bump_epoch_for(id);
         self.tracked_classes.get_mut().clear();
         self.tracked_version.set(self.tracked_version.get() + 1);
@@ -666,7 +758,7 @@ impl NodeMap {
             }
             return;
         };
-        self.bump_header();
+        self.bump_header_for(id);
         if !self.tracked_classes.get_mut().is_empty() {
             let old = self.class_name(id).map(str::to_owned);
             self.track_class_change(id, old.as_deref(), Some(entry.class_name()));
@@ -714,7 +806,7 @@ impl NodeMap {
         projected: crate::engine_world_projection::ProjectedNode,
         flags: u8,
     ) {
-        self.bump_header();
+        self.bump_header_for(projected.id());
         self.bump_epoch_for(projected.id());
         if !self.tracked_classes.get_mut().is_empty() {
             let old = self.class_name(projected.id()).map(str::to_owned);
@@ -735,7 +827,7 @@ impl NodeMap {
         projected: crate::engine_world_projection::ProjectedNode,
         flags: u8,
     ) {
-        self.bump_header();
+        self.bump_header_for(projected.id());
         self.bump_epoch_for(projected.id());
         if self.contains_key(projected.id()) {
             self.mark_child_index_dirty(projected.id());
@@ -999,7 +1091,7 @@ impl NodeMap {
         }
     }
     pub fn insert(&mut self, id: String, node: Node) -> Option<Node> {
-        self.bump_header();
+        self.bump_header_for(&id);
         self.bump_epoch_for(&id);
         // A brand-new id joins the child index when the order slice grows
         // (`ensure_child_index` extends it); a replacement may move parents.
@@ -1105,6 +1197,42 @@ impl NodeMap {
         pruned
     }
 
+    /// Turn up to `budget` expanded received wrappers whose header still is
+    /// their record's back into the record (plus a write overlay when they
+    /// hold local data); see `NodeEntry::compact_wrapper`. A wrapper read
+    /// again is rebuilt on that read. Returns how many were compacted.
+    ///
+    /// Only entries this map alone holds: an entry shared with a fork (an
+    /// Actor's world) or a saved copy would be copied, not freed.
+    pub fn compact_wrappers(&mut self, budget: usize) -> usize {
+        let candidates: Vec<String> = self
+            .records
+            .iter()
+            .filter(|entry| Rc::strong_count(entry) == 1 && Rc::weak_count(entry) == 0)
+            .filter(|entry| entry.can_compact_wrapper())
+            .take(budget)
+            .map(|entry| entry.id().to_owned())
+            .collect();
+        let mut compacted = 0;
+        for id in candidates {
+            let hash = self.hashes.hash_one(id.as_str());
+            let Some(entry) = self
+                .records
+                .find_mut(hash, |candidate| candidate.id() == id.as_str())
+            else {
+                continue;
+            };
+            let Some(entry) = Rc::get_mut(entry) else {
+                continue;
+            };
+            if entry.compact_wrapper() {
+                compacted += 1;
+                self.bump_epoch_for(&id);
+            }
+        }
+        compacted
+    }
+
     pub fn compact_destroyed(&mut self, id: &str) {
         self.note_header_write(id);
         self.bump_epoch_for(id);
@@ -1122,7 +1250,7 @@ impl NodeMap {
             .map(|entry| Rc::unwrap_or_clone(entry).into_node())
     }
     fn remove_entry(&mut self, id: &str) -> Option<Rc<NodeEntry>> {
-        self.bump_header();
+        self.bump_header_for(id);
         self.bump_epoch_for(id);
         if !self.tracked_classes.get_mut().is_empty() {
             let old = self.class_name(id).map(str::to_owned);
@@ -1481,6 +1609,23 @@ impl NodeMap {
     /// Entries holding only a write overlay over their shared record.
     pub fn overlay_count(&self) -> usize {
         self.records.iter().filter(|entry| entry.has_overlay()).count()
+    }
+    /// Live instances with collection tags in their local data (full or
+    /// overlay), as `materialized_values` would list them, without expanding
+    /// overlays into full wrappers.
+    pub fn live_local_tags(&self) -> Vec<(String, Vec<String>)> {
+        self.records
+            .iter()
+            .filter_map(|entry| {
+                let tags = if let Some(node) = entry.full_node() {
+                    &node.collection_tags
+                } else {
+                    &entry.overlay_data()?.collection_tags
+                };
+                (!entry.destroyed() && entry.collection_tags_known() && !tags.is_empty())
+                    .then(|| (entry.id().to_owned(), tags.clone()))
+            })
+            .collect()
     }
     pub fn materialized_values(&self) -> impl Iterator<Item = &Node> {
         self.records.iter().filter_map(|entry| entry.peek_node())

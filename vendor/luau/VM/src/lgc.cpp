@@ -540,8 +540,8 @@ static void shrinkstack(lua_State* L)
     // again on demand if the thread is ever reset and reused.
     if (L->status == LUA_OK && ci_used == 0 && L->top == L->base && !L->isactive && L != L->global->mainthread)
     {
-        if (L->size_ci > 2)
-            luaD_reallocCI(L, 2);
+        if (L->size_ci > 1)
+            luaD_reallocCI(L, 1);
         if (L->stacksize > s_used + EXTRA_STACK)
             luaD_reallocstack(L, s_used, 0);
         return;

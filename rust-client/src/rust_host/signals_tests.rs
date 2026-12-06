@@ -506,6 +506,69 @@ fn connection_thread_is_the_creator_and_callbacks_inherit_its_context() {
 }
 
 #[test]
+fn connections_from_one_thread_share_its_handle_and_still_let_it_go() {
+    let (lua, world, sched) = fixture();
+    for (name, id) in [("a", "share-a"), ("b", "share-b"), ("c", "share-c")] {
+        let signal = signals::signal(&lua, &world, id, "Changed").unwrap();
+        lua.globals().set(name, signal).unwrap();
+    }
+    lua.load(
+        r#"
+        weak = setmetatable({}, { __mode = "k" })
+        connections = {}
+        local function hook()
+            local me = coroutine.running()
+            weak[me] = true
+            for _ = 1, 20 do
+                for _, event in { a, b, c } do
+                    table.insert(connections, { event:Connect(function() end), me })
+                end
+            end
+        end
+        task.spawn(hook)
+        task.spawn(hook)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    tick(&lua, &sched);
+    lua.load(
+        r#"
+        local threads = {}
+        for _, row in connections do
+            assert(rawequal(row[1].Thread, row[2]), "Thread is the creator")
+            threads[row[2]] = true
+        end
+        local n = 0
+        for _ in threads do n += 1 end
+        assert(n == 2, "two creator threads, got " .. n)
+        for _, event in { a, b, c } do
+            for _, connection in getconnections(event) do
+                assert(threads[connection.Thread], "getconnections Thread is a creator")
+            end
+        end
+    "#,
+    )
+    .exec()
+    .unwrap();
+
+    // While connected, the creators stay alive (as on Roblox); once every
+    // connection is gone they can be collected.
+    lua.gc_collect().unwrap();
+    lua.gc_collect().unwrap();
+    assert_eq!(lua.load("local n = 0 for _ in weak do n += 1 end return n").eval::<i64>().unwrap(), 2);
+    lua.load("for _, row in connections do row[1]:Disconnect() end connections = nil").exec().unwrap();
+    tick(&lua, &sched);
+    for id in ["share-a", "share-b", "share-c"] {
+        signals::fire(&lua, &world, id, "Changed", MultiValue::new()).unwrap();
+    }
+    tick(&lua, &sched);
+    lua.gc_collect().unwrap();
+    lua.gc_collect().unwrap();
+    assert_eq!(lua.load("local n = 0 for _ in weak do n += 1 end return n").eval::<i64>().unwrap(), 0);
+}
+
+#[test]
 fn connection_fire_resumes_now_while_defer_and_nested_tasks_stay_queued() {
     let (lua, world, sched) = fixture();
     let signal = signals::signal(&lua, &world, "connection-fire", "Event").unwrap();

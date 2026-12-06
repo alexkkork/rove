@@ -2637,55 +2637,181 @@ fn clones_share_source_values_and_stay_independent() {
 }
 
 #[test]
-fn attribute_holders_are_built_on_first_lookup_and_then_kept_in_sync() {
+fn attributes_are_no_children_a_script_can_find() {
+    // Roblox (checked with oc-luau on a live server): an attribute is never a
+    // `$Attribute<name>` child. FindFirstChild (also recursive) and
+    // WaitForChild find nothing, indexing errors as for any missing member,
+    // and GetAttribute ignores a real value object of that name. Crossroads'
+    // BrickBattle.Attributes module tells its own NumberValue/Vector3Value
+    // children from plain attributes this way: a StringValue "holder" for the
+    // character's string attribute ToolAnimation made it error ("Unexpected
+    // attribute instance value: StringValue") on every simulation step.
     let lua = Lua::new();
     let world = fixture();
+    super::signals::install(&lua, &world).unwrap();
     super::world::install(&lua, &world).unwrap();
-    let holders = |world: &WorldRef| {
-        let w = world.borrow();
-        w.nodes.iter().filter(|(id, _)| super::world::is_synthetic_attribute_holder_id(id)).count()
+    super::numeric::install(&lua).unwrap();
+    lua.load(
+        r#"
+        local part = Instance.new("Part")
+        part.Parent = workspace
+        part:SetAttribute("S", "toolnone")
+        part:SetAttribute("N", 5)
+        part:SetAttribute("B", true)
+        part:SetAttribute("V", Vector3.new(1, 2, 3))
+        part:SetAttribute("V2", Vector2.new(1, 2))
+        part:SetAttribute("C", Color3.new(1, 0, 0))
+        for _, n in {"S", "N", "B", "V", "V2", "C"} do
+            assert(part:FindFirstChild("$Attribute" .. n) == nil, n)
+            local ok, err = pcall(function() return part["$Attribute" .. n] end)
+            assert(not ok and string.find(err, "$Attribute" .. n .. " is not a valid member of Part", 1, true), tostring(err))
+        end
+        assert(workspace:FindFirstChild("$AttributeS", true) == nil)
+        assert(#part:GetChildren() == 0 and #part:GetDescendants() == 0)
+
+        -- A value object the game made is an ordinary child, and GetAttribute
+        -- does not read it.
+        local nv = Instance.new("NumberValue")
+        nv.Name = "$AttributeT"
+        nv.Value = 3
+        nv.Parent = part
+        assert(part:FindFirstChild("$AttributeT") == nv and part["$AttributeT"] == nv)
+        assert(part:GetAttribute("T") == nil)
+
+        -- BrickBattle.Attributes.getAttribute, as Crossroads runs it.
+        local function getAttribute(instance, name)
+            local holder = instance:FindFirstChild("$Attribute" .. name)
+            if holder ~= nil then
+                if holder:IsA("Vector3Value") then return holder.Value
+                elseif holder:IsA("NumberValue") then return holder.Value
+                else error("Unexpected attribute instance value: " .. holder.ClassName) end
+            end
+            return instance:GetAttribute(name)
+        end
+        assert(getAttribute(part, "S") == "toolnone")
+        assert(getAttribute(part, "T") == 3)
+        part:SetAttribute("S", nil)
+        assert(getAttribute(part, "S") == nil)
+    "#,
+    )
+    .exec()
+    .unwrap();
+}
+
+#[test]
+fn expanded_received_wrappers_compact_back_to_records_with_the_same_reads() {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    use std::collections::HashMap;
+
+    let mut nodes = vec![
+        json!({"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{}}),
+        json!({"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{}}),
+    ];
+    for i in 0..6 {
+        let mut node = json!({"id":format!("p{i}"),"class_name":"Part","name":format!("P{i}"),"parent":"ws",
+            "received_creation_complete":true,
+            "properties":{"Size":{"$vector3":[1.0,2.0,i as f64]},"Transparency":0.25}});
+        // Received attributes and tags are kept as the node's own data.
+        if i == 1 || i == 2 {
+            node["attributes"] = json!({"Hp":i});
+            node["collection_tags"] = json!(["Tagged"]);
+        }
+        nodes.push(node);
+    }
+    let snapshot = json!({"version":1,"sequence":1,"nodes":nodes});
+    let schema = Schema {
+        version: 3,
+        flags: 0,
+        enums: vec![],
+        classes: vec![],
+        properties: vec![],
+        events: vec![],
+        strings: vec![],
+        names: vec![],
+        lr_types: vec![],
+        parent_property_id: 0,
+        decoded_bytes: 0,
     };
-    lua.load(
-        r#"
-        local part = workspace.Part
-        for i = 1, 50 do part:SetAttribute("a" .. i, i) end
-        part:SetAttribute("Owner", "player1")
-        part:SetAttribute("Pos", true)
-        part:SetAttribute("Gone", true)
-        part:SetAttribute("Gone", nil)
-        assert(#part:GetChildren() == 0)
-    "#,
-    )
-    .exec()
-    .unwrap();
-    assert_eq!(holders(&world), 0, "setting attributes builds no holder nodes");
-    lua.load(
-        r#"
-        local part = workspace.Part
-        local h = part:FindFirstChild("$Attributea7")
-        assert(h and h.ClassName == "NumberValue" and h.Value == 7 and h.Name == "$Attributea7")
-        assert(part:FindFirstChild("$Attributea7") == h, "the same holder each time")
-        assert(part["$AttributeOwner"].Value == "player1" and part["$AttributeOwner"].ClassName == "StringValue")
-        local pos = part:WaitForChild("$AttributePos")
-        assert(pos.ClassName == "BoolValue" and pos.Value == true)
-        assert(part:FindFirstChild("$AttributeGone") == nil and part:FindFirstChild("$AttributeMissing") == nil)
-        assert(workspace:FindFirstChild("$Attributea9", true).Value == 9)
-        assert(#part:GetChildren() == 0, "holders are still no listed children")
-        -- A holder that exists follows its attribute.
-        part:SetAttribute("a7", 70)
-        assert(h.Value == 70)
-        part:SetAttribute("a7", "seventy")
-        assert(h.ClassName == "StringValue" and h.Value == "seventy")
-        -- Removing the attribute keeps a holder that exists, with its typed
-        -- empty value (as before holders were built lazily).
-        part:SetAttribute("a7", nil)
-        assert(part:GetAttribute("a7") == nil)
-        assert(part:FindFirstChild("$Attributea7") == h and h.Value == "")
-        part:SetAttribute("Late", 1)
-        assert(part:WaitForChild("$AttributeLate").Value == 1)
-    "#,
-    )
-    .exec()
-    .unwrap();
-    assert_eq!(holders(&world), 5, "only the holders that were looked up exist (a7, a9, Owner, Pos, Late)");
+    let projection = ProjectionContext::new(&schema, HashMap::new()).unwrap();
+    let store = WorldStore::from_snapshot(&snapshot).unwrap();
+    let view = SharedWorldView::projected(store.view(), projection);
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, Some(&view)).unwrap()));
+    let ids: Vec<String> = (0..6).map(|i| format!("p{i}")).collect();
+    let reads = |world: &Rc<RefCell<World>>| {
+        ids.iter()
+            .map(|id| {
+                let w = world.borrow();
+                (
+                    ["Size", "Transparency", "Name"]
+                        .map(|key| get_property(world, id, key).ok()),
+                    w.nodes.parent(id),
+                    w.nodes.attribute(id, "Hp"),
+                    w.nodes.has_tag(id, "Tagged"),
+                    w.nodes.with_node(id, |n| (n.destroyed, n.local_revision)),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    {
+        let mut w = world.borrow_mut();
+        // Reads expand records into cached wrappers.
+        for id in &ids {
+            assert!(w.nodes.get(id).is_some());
+            assert!(w.nodes.peek(id).is_some());
+        }
+        // p1 keeps a local value, p2 a local header (a new name), p3 is
+        // destroyed (Parent nil) and p4 detached by a script.
+        w.nodes.data_mut("p1").unwrap().local_overrides.insert("Transparency".into(), json!(0.75));
+        w.nodes.get_mut("p2").unwrap().name = "Renamed".into();
+        {
+            let node = w.nodes.get_mut("p3").unwrap();
+            node.destroyed = true;
+            node.parent = None;
+            node.local_overrides.insert("Parent".into(), Json::Null);
+        }
+        {
+            let node = w.nodes.get_mut("p4").unwrap();
+            node.parent = None;
+            node.local_overrides.insert("Parent".into(), Json::Null);
+        }
+        for id in &ids {
+            assert!(w.nodes.get(id).is_some());
+        }
+    }
+    // Only the parts are of interest: compact the services' wrappers first.
+    world.borrow_mut().nodes.compact_wrappers(usize::MAX);
+    for id in &ids {
+        assert!(world.borrow().nodes.get(id).is_some());
+    }
+    let before = reads(&world);
+    let compacted = world.borrow_mut().nodes.compact_wrappers(usize::MAX);
+    // p0 and p5 become records, p1 a record plus its local data (value,
+    // attributes, tags), p3 and p4 records marked destroyed or detached;
+    // p2 (its own name) stays.
+    assert_eq!(compacted, 5);
+    {
+        let w = world.borrow();
+        for id in ["p0", "p3", "p4", "p5"] {
+            assert!(!w.nodes.is_materialized(id), "{id}");
+        }
+        assert_eq!(w.nodes.overlay_count(), 1);
+        assert!(w.nodes.is_materialized("p1") && w.nodes.is_materialized("p2"));
+    }
+    assert_eq!(reads(&world), before);
+    assert_eq!(get_property(&world, "p1", "Transparency").unwrap(), json!(0.75));
+    assert_eq!(get_property(&world, "p2", "Name").unwrap(), json!("Renamed"));
+    // Nothing is left to compact; a wrapper read again is rebuilt and can go again.
+    assert_eq!(world.borrow_mut().nodes.compact_wrappers(usize::MAX), 0);
+    assert!(world.borrow().nodes.get("p0").is_some());
+    assert_eq!(world.borrow_mut().nodes.compact_wrappers(usize::MAX), 1);
+    assert_eq!(reads(&world), before);
+    // An entry shared with a fork (an Actor's world) stays: compacting it
+    // would copy it rather than free it.
+    assert!(world.borrow().nodes.get("p0").is_some());
+    let fork = world.borrow().fork_for_vm();
+    assert_eq!(world.borrow_mut().nodes.compact_wrappers(usize::MAX), 0);
+    drop(fork);
+    assert_eq!(world.borrow_mut().nodes.compact_wrappers(usize::MAX), 1);
+    assert_eq!(reads(&world), before);
 }

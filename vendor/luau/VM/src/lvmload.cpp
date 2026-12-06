@@ -828,6 +828,23 @@ static int loadsafe(
                     LUAU_ASSERT(!"unknown feedback slot type");
                 }
             }
+
+            // Rove: call-target slots only feed the inliner (luaF_recordhit
+            // returns before touching them when no inlinefunction callback is
+            // set, and Rove sets none), so a function with nothing else in its
+            // feedback vector does not keep one.
+            if (p->feedbackvecsize > 0 && L->global->ecb.inlinefunction == nullptr)
+            {
+                bool needed = false;
+                for (uint32_t j = 0; j < p->feedbackvecsize; j++)
+                    needed |= p->feedbackvec[j].kind != CALL_TARGET;
+                if (!needed)
+                {
+                    luaM_freearray(L, p->feedbackvec, p->feedbackvecsize, FeedbackVectorSlot, p->memcat);
+                    p->feedbackvec = NULL;
+                    p->feedbackvecsize = 0;
+                }
+            }
         }
 
         if (version >= 12)

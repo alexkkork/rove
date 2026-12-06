@@ -101,6 +101,59 @@ impl Box3 {
     }
 }
 
+/// A MeshPart or union touches with the hulls in its PhysicalConfigData when
+/// they decode (as the touches the server gets, `owned_part_scene`), else its
+/// box. `hulls` caches the listener's hulls in world space across its parts.
+fn within_hulls(
+    ctx: &world::WorldRef,
+    listener: &str,
+    shape: &Box3,
+    part: &Box3,
+    hulls: &mut Option<Option<Vec<Vec<[f64; 3]>>>>,
+) -> bool {
+    let world_hulls = hulls.get_or_insert_with(|| {
+        if !world::is_a(ctx, listener, "TriangleMeshPart") {
+            return None;
+        }
+        let data = world::get_property(ctx, listener, "PhysicalConfigData").ok()?;
+        let decoded = crate::physical_config::hulls(&data)?;
+        let size = shape.half.map(|h| h * 2.);
+        Some(
+            decoded
+                .scaled_to(size)
+                .into_iter()
+                .map(|hull| {
+                    hull.into_iter()
+                        .map(|p| {
+                            std::array::from_fn(|i| {
+                                shape.center[i]
+                                    + shape.axes[0][i] * p[0]
+                                    + shape.axes[1][i] * p[1]
+                                    + shape.axes[2][i] * p[2]
+                            })
+                        })
+                        .collect()
+                })
+                .collect(),
+        )
+    });
+    let Some(world_hulls) = world_hulls else { return true };
+    let rotation = [
+        part.axes[0][0], part.axes[1][0], part.axes[2][0],
+        part.axes[0][1], part.axes[1][1], part.axes[2][1],
+        part.axes[0][2], part.axes[1][2], part.axes[2][2],
+    ];
+    let posed = crate::rust_host::geometry::PosedPrimitive {
+        position: part.center,
+        rotation,
+        size: part.half.map(|h| h * 2.),
+        shape: 1,
+    };
+    world_hulls
+        .iter()
+        .any(|hull| crate::rust_host::geometry::hull_overlaps_primitive(hull, &posed) == Some(true))
+}
+
 fn can_touch(ctx: &world::WorldRef, id: &str) -> bool {
     world::is_a(ctx, id, "BasePart")
         && !world::is_a(ctx, id, "Terrain")
@@ -175,8 +228,12 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
             if !shape.bounds_overlap(min, max) {
                 continue;
             }
+            let mut hulls = None;
             for (part, part_shape) in &parts {
-                if current.len() < MAX_PAIRS && shape.overlaps(part_shape) {
+                if current.len() < MAX_PAIRS
+                    && shape.overlaps(part_shape)
+                    && within_hulls(ctx, listener, &shape, part_shape, &mut hulls)
+                {
                     current.insert((listener.clone(), part.clone()));
                 }
             }

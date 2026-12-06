@@ -34,6 +34,8 @@ mod move_to_target;
 pub(crate) use move_to_target::flush as flush_move_to_target;
 #[path = "model_pivots.rs"]
 mod pivots;
+#[path = "tool_grip.rs"]
+mod tool_grip;
 pub(crate) use pivots::scaling::scale_or_one as model_scale_or_one;
 #[path = "part_transform_aliases.rs"]
 mod part_aliases;
@@ -1447,6 +1449,19 @@ fn sync_tool_equip_parent(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<(
     };
     if old_char == new_char {
         return Ok(());
+    }
+    if old_char.is_some() {
+        tool_grip::release(lua, ctx, id)?;
+    }
+    // The client that holds the character welds the tool into its hand,
+    // whoever moved the tool there (the server waits for that weld).
+    if let Some(new_c) = new_char.as_deref().filter(|c| is_local_player_character(ctx, c)) {
+        let humanoid = world::children(ctx, new_c)
+            .into_iter()
+            .find(|c| ctx.borrow().nodes.is_live(c) && world::is_a(ctx, c, "Humanoid"));
+        if let Some(humanoid) = humanoid {
+            tool_grip::build(lua, ctx, &humanoid, id)?;
+        }
     }
     // Tool.Equipped / Unequipped follow the tool into and out of a
     // character; Equipped carries the local player's Mouse, nil for an NPC.

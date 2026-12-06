@@ -1041,6 +1041,13 @@ struct ReceivedWorld {
     property_acks: PropertyAcknowledgments,
     client_property_versions: rove_client_core::client_properties::ClientPropertyVersions,
     client_properties_sent: u64,
+    /// Instances this client made and replicated (a tool's RightGrip), by
+    /// local id: their GUIDs in the client's scope.
+    client_instances: HashMap<String, String>,
+    client_instance_next: u32,
+    client_instances_sent: u64,
+    client_instance_failures: u64,
+    last_client_instance_failure: Option<String>,
     simulation_clock: SimulationStepClock,
     ready_property_ack: Option<PreparedPropertyAcks>,
     streaming_ready_sent: bool,
@@ -1174,6 +1181,11 @@ impl ReceivedWorld {
             property_acks: PropertyAcknowledgments::new(),
             client_property_versions: Default::default(),
             client_properties_sent: 0,
+            client_instances: HashMap::new(),
+            client_instance_next: 0,
+            client_instances_sent: 0,
+            client_instance_failures: 0,
+            last_client_instance_failure: None,
             simulation_clock: SimulationStepClock::new(),
             ready_property_ack: None,
             streaming_ready_sent: false,
@@ -1571,6 +1583,7 @@ impl ReceivedWorld {
     fn observe_cluster_packet(&mut self, payload: &[u8]) {
         match decode_received_cluster_packet(payload) {
             Ok(cluster) => {
+                crate::save_game::terrain::observe_cluster(payload);
                 self.received_cluster_packets = self.received_cluster_packets.saturating_add(1);
                 self.received_cluster_bytes =
                     self.received_cluster_bytes.saturating_add(payload.len() as u64);
@@ -1758,6 +1771,14 @@ impl ReceivedWorld {
             .filter(|entry| entry.sequence == sequence)
             .ok_or("world-receipt-order-invalid")?;
         self.observe(&entry.value)?;
+        if crate::save_game::enabled() {
+            crate::save_game::log_replication(
+                sequence,
+                payload.first().copied().unwrap_or(0),
+                entry.value.world_delta.lifecycle_actions().unwrap_or(&[]),
+                &entry.value.events,
+            );
+        }
         let mut note = inbound_note(&entry.value, &self.core, before.as_ref());
         if payload.first() == Some(&161) {
             // Instance state: the server's physics for the parts it simulates.
@@ -2111,16 +2132,9 @@ impl ReceivedWorld {
             return Ok(());
         }
         let scope = self.core.scope().ok_or("remote-session-scope-missing")?;
-        let local_owner = match (self.local_player(), self.core.world_view()) {
-            (Ok(Some(player)), Some(view)) => local_network_owner(
-                &view,
-                &player,
-                &mut self.own_character_children,
-                &self.rpc_class_parents,
-                &mut self.server_network_owner,
-            ),
-            _ => None,
-        };
+        // The own root's network owner, which touch requests need: found on the
+        // first touch of this flush (it walks the character), not on every flush.
+        let mut local_owner: Option<Option<u64>> = None;
         let schema = self.core.schema().ok_or("world-schema-unavailable")?;
         let view = self.core.world_view().ok_or("world-view-unavailable")?;
         let rpc = self.rpc.as_mut().ok_or("remote-session-missing")?;
@@ -2183,12 +2197,75 @@ impl ReceivedWorld {
                     }
                     // A touch the server wouldn't accept from this client is
                     // dropped (and counted), never a reason to end the session.
+                    let local_owner = *local_owner.get_or_insert_with(|| {
+                        local_player_id(&view, &self.player_ids, self.user_id).ok().flatten().and_then(|player| {
+                            local_network_owner(
+                                &view,
+                                &player,
+                                &mut self.own_character_children,
+                                &self.rpc_class_parents,
+                                &mut self.server_network_owner,
+                            )
+                        })
+                    });
                     match touch_request(touch, &view, scope, local_owner, &self.rpc_class_parents) {
                         Ok(contact) => contacts.push(contact),
                         Err(reason) => {
                             self.touch_requests_rejected += 1;
                             self.last_touch_request_rejection = Some(reason);
                         }
+                    }
+                } else if let Some(local) = event.get("new_instance").and_then(Value::as_str) {
+                    // An instance the client makes and replicates itself (a
+                    // tool's RightGrip): a GUID in this client's scope.
+                    let Ok(client_scope) = u32::try_from(scope) else { continue };
+                    self.client_instance_next = self.client_instance_next.wrapping_add(1).max(1);
+                    let guid = format!("{client_scope}:{}", self.client_instance_next);
+                    let properties: Vec<(String, Value)> = event["properties"]
+                        .as_array()
+                        .map(|rows| {
+                            rows.iter()
+                                .filter_map(|row| Some((row[0].as_str()?.to_owned(), row[1].clone())))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let class = event["class"].as_str().unwrap_or("");
+                    let parent = event["parent"]["$ref"].as_str().unwrap_or("");
+                    let encoded = rove_client_core::client_properties::encode_new_instance(
+                        schema, &view, &guid, class, &properties, parent,
+                    );
+                    match encoded {
+                        Ok(payload) => {
+                            if self.client_instances.len() >= 4096 {
+                                self.client_instances.clear();
+                            }
+                            self.client_instances.insert(local.to_owned(), guid.clone());
+                            self.client_instances_sent += 1;
+                            let summary = log.then(|| format!("New {class} {guid} in {}", path_of(parent)));
+                            self.ready_rpc_outbound.push(EncodedRpcPacket {
+                                channel: 1,
+                                kind: RpcOutboundKind::ServerEvent,
+                                payload,
+                                category: Category::Replication,
+                                summary,
+                            });
+                        }
+                        Err(error) => {
+                            self.client_instance_failures += 1;
+                            self.last_client_instance_failure = Some(format!("{class}: {error}"));
+                        }
+                    }
+                } else if let Some(local) = event.get("remove_instance").and_then(Value::as_str) {
+                    let Some(guid) = self.client_instances.remove(local) else { continue };
+                    if let Ok(payload) = rove_client_core::client_properties::encode_removal(&guid) {
+                        let summary = log.then(|| format!("Removed {guid}"));
+                        self.ready_rpc_outbound.push(EncodedRpcPacket {
+                            channel: 1,
+                            kind: RpcOutboundKind::ServerEvent,
+                            payload,
+                            category: Category::Replication,
+                            summary,
+                        });
                     }
                 } else if let Some(property) = event.get("property").and_then(Value::as_str) {
                     // The local Humanoid's own client-replicated properties. One
@@ -2748,6 +2825,9 @@ impl ReceivedWorld {
         report["input_clock_late_reports"] = json!({"count":late,"max_steps_behind":behind});
         report["last_physics_warning"] = json!(self.last_physics_warning);
         report["client_property_changes_sent"] = json!(self.client_properties_sent);
+        report["client_instances_sent"] = json!(self.client_instances_sent);
+        report["client_instance_failures"] = json!(self.client_instance_failures);
+        report["last_client_instance_failure"] = json!(self.last_client_instance_failure);
         report["physics_warnings"] = json!(self.physics_warnings);
         report["remote_client_callback_successes"] = json!(self.remote_client_callback_successes);
         report["remote_client_callback_errors"] = json!(self.remote_client_callback_errors);
@@ -2801,16 +2881,7 @@ impl ReceivedWorld {
         let Some(world) = self.core.world_view() else {
             return Ok(None);
         };
-        let mut matches = self.player_ids.iter().filter(|id| {
-            world.class_name(id) == Some("Player")
-                && world.get_property(id, "UserId").and_then(|v| v.as_f64())
-                    == Some(self.user_id as f64)
-        });
-        let result = matches.next().cloned();
-        if matches.next().is_some() {
-            return Err("ambiguous-session-player");
-        }
-        Ok(result)
+        local_player_id(&world, &self.player_ids, self.user_id)
     }
     fn finish_engine(&mut self) -> Option<Value> {
         self.engine.take().map(|engine| {
@@ -3177,6 +3248,23 @@ fn locate_character_root(
 /// whose name matches the player when the reference has not arrived yet.
 /// This client's session-local network id: the owner the server gave its own
 /// character root, unless that is the server itself (Terrain's owner).
+/// The session's own Player among the known player ids (by UserId).
+fn local_player_id<'a>(
+    world: &rove_client_core::world::WorldView,
+    player_ids: impl IntoIterator<Item = &'a String>,
+    user_id: u64,
+) -> Result<Option<String>, &'static str> {
+    let mut matches = player_ids.into_iter().filter(|id| {
+        world.class_name(id) == Some("Player")
+            && world.get_property(id, "UserId").and_then(|v| v.as_f64()) == Some(user_id as f64)
+    });
+    let result = matches.next().cloned();
+    if matches.next().is_some() {
+        return Err("ambiguous-session-player");
+    }
+    Ok(result)
+}
+
 fn local_network_owner(
     view: &rove_client_core::world::WorldView,
     player: &str,
@@ -4264,6 +4352,16 @@ pub fn run_with_options(
     let packets = issued
         .game_login_packets(Some((13, 14)))
         .map_err(|e| e.to_string())?;
+    if crate::save_game::enabled() {
+        // A save's packet log keeps these only as zeroed bytes, and never any
+        // ticket or session value anywhere else.
+        for packet in &packets {
+            crate::save_game::redact_exact(packet);
+        }
+        for secret in issued.secret_values() {
+            crate::save_game::add_secret(secret.as_bytes());
+        }
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

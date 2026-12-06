@@ -1274,9 +1274,6 @@ fn ensure_modifiers(ctx: &WorldRef, id: &str, shared_id: &Arc<str>, scratch: &mu
     let mut mods = NodeModifiers::default();
     let start = scratch.gui_children_arena.len() as u32;
     for child in raw_children {
-        if world::is_synthetic_attribute_holder_id(&child) {
-            continue;
-        }
         let child_shared = shared_id_for(ctx, &child);
         let child_cls_opt = {
             let world = ctx.borrow();
@@ -4001,9 +3998,6 @@ fn gui_objects_at_position(
     with_layout_scratch(|scratch| -> mlua::Result<()> {
         let mut screen_order = 0usize;
         for screen_gui in root_children {
-            if world::is_synthetic_attribute_holder_id(&screen_gui) {
-                continue;
-            }
             let current_order = screen_order;
             screen_order += 1;
             let is_sg = class_is(ctx, &screen_gui, "ScreenGui")
@@ -4174,7 +4168,7 @@ fn resolve_page_layout_pages(ctx: &WorldRef, layout_id: &str) -> Result<(Vec<Str
     let raw_children = ctx.borrow().live_children(&container);
     let mut pages: Vec<(String, String, f64)> = Vec::new();
     for child in raw_children {
-        if world::is_synthetic_attribute_holder_id(&child) || !fast_is_gui_object(ctx, &child) {
+        if !fast_is_gui_object(ctx, &child) {
             continue;
         }
         if !read_bool(ctx, &child, "Visible", true) {

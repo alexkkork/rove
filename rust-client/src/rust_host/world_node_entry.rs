@@ -320,6 +320,31 @@ impl NodeEntry {
     pub fn overlay_data(&self) -> Option<&NodeData> {
         self.node.overlay()
     }
+    /// Whether the instance may have an attribute (a save reads them only for these).
+    pub fn has_any_attribute(&self) -> bool {
+        if let Some(node) = self.node.full() {
+            if !node.attributes.is_empty() {
+                return true;
+            }
+            if node.local_revision != 0 || node.data.is_some() {
+                return false;
+            }
+        }
+        if let Some(data) = self.node.overlay() {
+            return !data.attributes.is_empty();
+        }
+        let Some(projected) = self.projected() else {
+            return false;
+        };
+        let any = |value: &serde_json::Value| value.as_object().is_some_and(|map| !map.is_empty());
+        match projected.raw().metadata_section("attributes") {
+            ReadOnlyField::Value(value) => any(&value),
+            _ => match projected.section("attributes") {
+                Ok(ReadOnlyField::Value(value)) => any(&value),
+                _ => false,
+            },
+        }
+    }
     /// Whether `has_tag` holds for some tag (true for every record it holds for).
     pub fn has_any_tag(&self) -> bool {
         if let Some(node) = self.node.full() {
@@ -685,6 +710,75 @@ impl NodeEntry {
                 .flatten()
                 .is_some_and(|shared| shared == *value)
         })
+    }
+    /// The entry flags under which `build_node` rebuilds this full wrapper
+    /// exactly from its shared record plus the wrapper's local data, if it
+    /// can: the ID, class, name and creation flag are the record's, and the
+    /// parent is either the record's or nil through a local `Parent = nil`
+    /// (a destroyed or detached instance). Reads expand records into cached
+    /// wrappers (`node()`), and those otherwise stay for the whole session.
+    fn compact_wrapper_flags(&self) -> Option<u8> {
+        let node = self.node.full()?;
+        let projected = node.projected.as_ref()?;
+        if node.id != projected.id()
+            || node.class_name != projected.class_name()
+            || !projected_name_matches(projected, &node.name)
+            || node.received_creation_complete
+                != (projected.raw().record_field("received_creation_complete")
+                    == Some(serde_json::Value::Bool(true)))
+        {
+            return None;
+        }
+        let detached = if projected_parent_matches_opt(projected, node.parent.as_deref()) {
+            false
+        } else if node.parent.is_none()
+            && node.local_overrides.get("Parent") == Some(&serde_json::Value::Null)
+        {
+            true
+        } else {
+            return None;
+        };
+        // A received parent that is itself nil needs no detached flag.
+        let detached = detached && !projected_parent_matches_opt(projected, None);
+        Some(
+            u8::from(node.destroyed)
+                | (u8::from(node.server_owned) << 1)
+                | (u8::from(node.attributes_known) << 2)
+                | (u8::from(node.collection_tags_known) << 3)
+                | if detached { PARENT_DETACHED } else { 0 },
+        )
+    }
+    pub fn can_compact_wrapper(&self) -> bool {
+        self.compact_wrapper_flags().is_some()
+    }
+    /// Turn a wrapper that `can_compact_wrapper` accepts back into its shared
+    /// record (no local data beyond a detached `Parent = nil`) or the record
+    /// plus a write overlay holding its data. Every read answers the same
+    /// afterwards. Returns true iff compacted.
+    pub fn compact_wrapper(&mut self) -> bool {
+        let Some(flags) = self.compact_wrapper_flags() else {
+            return false;
+        };
+        let mut node = self.node.take_full().unwrap();
+        self.projected = node.projected.take();
+        NodeData::compact_slot(&mut node.data);
+        let data = node.data.take();
+        // `build_node` adds exactly this data for a detached record.
+        let only_detached = |data: &NodeData| {
+            data.local_overrides.len() == 1
+                && data.properties.is_empty()
+                && data.attributes.is_empty()
+                && data.revisions.is_empty()
+                && data.collection_tags.is_empty()
+                && data.local_revision == 0
+        };
+        match data {
+            Some(data) if !(flags & PARENT_DETACHED != 0 && only_detached(&data)) => {
+                self.node.set_overlay(*data, flags)
+            }
+            _ => self.node.clear(flags),
+        }
+        true
     }
     /// Drop a pristine far node back to its shared record. Anything the script
     /// layer may have touched (local overrides, attributes, revisions, tags,

@@ -135,8 +135,8 @@ pub(crate) fn is_box(view: &WorldView, id: &str) -> bool {
 
 /// The solid a BasePart touches with, as Enum.PartType numbers (Ball 0,
 /// Block 1, Cylinder 2, Wedge 3, CornerWedge 4). MeshPart, UnionOperation and
-/// every other class use the oriented box of Size: Rove has no collision-
-/// fidelity hulls (an approximation; Roblox uses the part's CollisionFidelity).
+/// every other class use the oriented box of Size; a listener narrows that to
+/// the hulls in its PhysicalConfigData when they decode (`touch_hulls`).
 /// A Part whose Shape was never received is a Block only when its creation
 /// was complete (the constructor default).
 pub(crate) fn touch_shape(view: &WorldView, id: &str) -> Option<i64> {
@@ -154,6 +154,18 @@ fn touch_shape_node(view: &WorldView, node: &ReadOnlyNode) -> Option<i64> {
         },
         _ => Some(1),
     }
+}
+
+/// The collision hulls a MeshPart or union replicates (PhysicalConfigData),
+/// when they decode; otherwise it touches with its box.
+fn touch_hulls(
+    node: &ReadOnlyNode,
+    parents: &HashMap<String, String>,
+) -> Option<Arc<crate::physical_config::Hulls>> {
+    if !isa(node.class_name(), "TriangleMeshPart", parents) {
+        return None;
+    }
+    crate::physical_config::hulls(&node.property("PhysicalConfigData")?)
 }
 
 fn node_bounds(view: &WorldView, node: &ReadOnlyNode) -> Option<OrientedBox> {
@@ -340,6 +352,9 @@ pub(crate) struct Item {
     pub anchored: bool,
     /// The touch solid (`touch_shape`); listeners only.
     pub shape: Option<i64>,
+    /// A MeshPart's or union's decoded collision hulls (PhysicalConfigData),
+    /// used instead of its box; listeners only.
+    pub hulls: Option<Arc<crate::physical_config::Hulls>>,
 }
 impl Item {
     /// Whether `source` shares volume with this listener's real solid.
@@ -353,7 +368,24 @@ impl Item {
             size: bounds.half_size.map(|v| v * 2.),
             shape,
         };
-        primitives_overlap(source, &target) == Some(true)
+        if primitives_overlap(source, &target) != Some(true) {
+            return false;
+        }
+        let Some(hulls) = &self.hulls else { return true };
+        // Inside the box: a union or MeshPart touches with its hulls (a
+        // house-shaped hitbox does not reach into the garage cut out of it).
+        let r = bounds.rotation;
+        hulls.scaled_to(target.size).iter().any(|hull| {
+            let world: Vec<[f64; 3]> = hull
+                .iter()
+                .map(|p| {
+                    [0, 1, 2].map(|i| {
+                        bounds.center[i] + r[i * 3] * p[0] + r[i * 3 + 1] * p[1] + r[i * 3 + 2] * p[2]
+                    })
+                })
+                .collect();
+            crate::rust_host::geometry::hull_overlaps_primitive(&world, source) == Some(true)
+        })
     }
 }
 
@@ -381,6 +413,7 @@ fn listener_item(view: &WorldView, parents: &HashMap<String, String>, id: &str) 
         supported: shape.is_some(),
         anchored: true,
         shape,
+        hulls: touch_hulls(&node, parents),
     })
 }
 
@@ -626,6 +659,7 @@ impl Scene {
                     supported: shape.is_some(),
                     anchored,
                     shape,
+                    hulls: touch_hulls(&n, parents),
                 });
             }
             if field(view, n.id(), "CanCollide") == Some(json!(true)) {
@@ -640,6 +674,7 @@ impl Scene {
                     supported: supported && default_group_node(view, &n),
                     anchored,
                     shape: None,
+                    hulls: None,
                 });
             }
         });
@@ -877,5 +912,57 @@ mod tests {
         let servo = scene.servo(&view, "1:5", [4., 1.2, 2.]).unwrap().unwrap();
         assert_eq!(servo.target, [0., 2., 0.]);
         assert_eq!(servo.max_force, [4000., 4000., 4000.]);
+    }
+
+    #[test]
+    fn a_union_listener_touches_with_its_replicated_hulls() {
+        // weird strict dad's house hitbox (a union, CanCollide false): its box
+        // holds the garage, its hulls leave the garage out, so walking from
+        // the garage into the house begins the touch the objective waits for.
+        // The server leaves CanTouch out when it is the default (true): the
+        // union is a listener from its class's constructor default.
+        let nodes = vec![
+            json!({"id":"workspace","class_name":"Workspace","received_creation_complete":true,"properties":{}}),
+            json!({"id":"1:7","class_name":"UnionOperation","parent":"workspace","received_creation_complete":true,
+                "properties":{"Anchored":true,"CanCollide":false,
+                "Size":{"$vector3":[69.13855743408203,25.416210174560547,58.92287063598633]},
+                "CFrame":{"$cframe":{"position":[-134.9,14.95,43.5],"rotation":[1.,0.,0.,0.,1.,0.,0.,0.,1.]}},
+                "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::HOUSE_HITBOX}}}),
+            json!({"id":"2:7","class_name":"TouchTransmitter","parent":"1:7","properties":{}}),
+        ];
+        let store = WorldStore::from_snapshot(&json!({"version":1,"nodes":nodes})).unwrap();
+        let view = store.view();
+        let parents = HashMap::from([
+            ("UnionOperation".into(), "PartOperation".into()),
+            ("PartOperation".into(), "TriangleMeshPart".into()),
+            ("TriangleMeshPart".into(), "BasePart".into()),
+        ]);
+        let scene = Scene::build(&view, &parents);
+        assert_eq!(scene.listeners.len(), 1);
+        let hitbox = &scene.listeners[0];
+        assert_eq!(hitbox.hulls.as_ref().map(|h| h.hulls.len()), Some(6));
+        let torso = |x: f64, z: f64| PosedPrimitive {
+            position: [x, 5.25, z],
+            rotation: [1., 0., 0., 0., 1., 0., 0., 0., 1.],
+            size: [2., 2., 1.],
+            shape: 1,
+        };
+        // In the garage (inside the box, outside the hulls): no touch.
+        assert!(!hitbox.overlaps(&torso(-110., 63.)));
+        // Through the garage door into the house: touching.
+        assert!(hitbox.overlaps(&torso(-117., 45.)));
+        // Outside the box entirely.
+        assert!(!hitbox.overlaps(&torso(-85., 67.)));
+        // Without hulls the box decides, as before.
+        let boxed = Item {
+            id: hitbox.id.clone(),
+            workspace: Arc::clone(&hitbox.workspace),
+            bounds: hitbox.bounds,
+            supported: true,
+            anchored: true,
+            shape: hitbox.shape,
+            hulls: None,
+        };
+        assert!(boxed.overlaps(&torso(-110., 63.)));
     }
 }

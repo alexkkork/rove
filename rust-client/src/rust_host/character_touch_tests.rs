@@ -204,3 +204,44 @@ fn oriented_boxes_separate_on_a_diagonal_gap_their_bounds_miss() {
     let c = rotated(quarter, [0.9 * quarter.sin(), 0.0, 0.9 * quarter.cos()]);
     assert!(a.overlaps(&c));
 }
+
+#[test]
+fn a_union_touches_the_character_with_its_replicated_hulls() {
+    // weird strict dad's house hitbox: standing in the garage (inside the
+    // union's box, outside its hulls) is no touch; inside the house is.
+    let (lua, ctx, sched) = setup(true);
+    lua.load(
+        r#"
+        touched = {}
+        local u = Instance.new("UnionOperation")
+        u.Name = "HouseHitbox"
+        u.Anchored = true
+        u.CanCollide = false
+        u.Size = Vector3.new(69.13855743408203, 25.416210174560547, 58.92287063598633)
+        -- The character's root (0, 3, 0) sits at (30.9, -9.7, 15.5) in the union: the garage.
+        u.CFrame = CFrame.new(-30.9, 12.7, -15.5)
+        u.Parent = workspace
+        u.Touched:Connect(function(other) table.insert(touched, other.Name) end)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    let union = world::children(&ctx, "ws")
+        .into_iter()
+        .find(|id| ctx.borrow().nodes.get(id).is_some_and(|n| n.name == "HouseHitbox"))
+        .unwrap();
+    world::set_engine_property(
+        &ctx,
+        &union,
+        "PhysicalConfigData",
+        json!({"$bytes_hex": crate::physical_config::tests::HOUSE_HITBOX}),
+        None,
+    )
+    .unwrap();
+    pump(&lua, &ctx, &sched, 2);
+    assert_eq!(eval::<usize>(&lua, "return #touched"), 0, "the garage is outside the hulls");
+    // Into the house: the root at (25, -9, 4) in the union.
+    lua.load("workspace.HouseHitbox.CFrame = CFrame.new(-25, 12, -4)").exec().unwrap();
+    pump(&lua, &ctx, &sched, 1);
+    assert!(eval::<usize>(&lua, "return #touched") > 0, "inside a hull");
+}

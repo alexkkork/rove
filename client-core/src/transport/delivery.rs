@@ -121,7 +121,12 @@ pub fn send_tracked(
     tracker.register(bytes, step)?;
     connection
         .send_datagram(packet)
-        .map_err(|_| "delivery-submission-failed")
+        .map_err(|_| "delivery-submission-failed")?;
+    super::capture::record(
+        super::capture::Direction::Sent,
+        super::capture::Message::Datagram { wire_id: wire, sequence, total: payload.len() as u64, offset: 0, payload },
+    );
+    Ok(())
 }
 #[cfg(test)]
 mod tests {

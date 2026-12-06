@@ -1642,7 +1642,17 @@ fn received_surfaces_excluding(
 #[derive(Default)]
 pub(crate) struct ColliderMemo {
     parts: HashMap<Arc<str>, MemoEntry, foldhash::fast::RandomState>,
+    /// Weld offsets by weld, from the record they were read from.
+    welds: HashMap<Arc<str>, WeldMemo, foldhash::fast::RandomState>,
     class_is_part: HashMap<Box<str>, bool, foldhash::fast::RandomState>,
+    stamp: u32,
+    /// The last build's surface, unanchored and weld counts, to size this one.
+    counts: [usize; 3],
+}
+
+struct WeldMemo {
+    record: rove_client_core::world::RecordMark,
+    offset: Option<WeldOffset>,
     stamp: u32,
 }
 
@@ -1720,31 +1730,8 @@ fn part_collider(view: &WorldView, node: &rove_client_core::world::ReadOnlyNode)
         .map(|collider| (collider, anchored))
 }
 
-/// A part's collider at a given pose instead of its received CFrame.
-fn part_collider_at(
-    view: &WorldView,
-    node: &rove_client_core::world::ReadOnlyNode,
-    position: [f64; 3],
-    rotation: [f64; 9],
-) -> Option<(Collider, bool)> {
-    if read_node_bool_with_default(view, node, "CanCollide") != Some(true) {
-        return None;
-    }
-    let anchored = read_node_bool_with_default(view, node, "Anchored") == Some(true);
-    let size = read_node_vec3_with_default(view, node, "Size")?;
-    let class = node.class_name();
-    let part_type = (class == "Part")
-        .then(|| {
-            let value = node.property("Shape").or_else(|| node.property("shape"))
-                .or_else(|| received::property(view, node.id(), "Shape"))?;
-            value.as_i64().or_else(|| value["$enum"].as_i64()).or_else(|| value["$enum"]["value"].as_i64())
-        })
-        .flatten();
-    Collider::new(ShapeKind::of(class, part_type), position, rotation, size, class == "TrussPart")
-        .map(|collider| (collider, anchored))
-}
-
 /// A rigid weld as received: `part1 = part0 * offset`.
+#[derive(Clone)]
 struct WeldOffset {
     part0: String,
     part1: String,
@@ -1876,11 +1863,12 @@ fn received_surfaces_memo(
     terrain_floor_top: Option<f64>,
     memo: &mut ColliderMemo,
 ) -> (Vec<Collider>, Option<u64>) {
-    let mut surfaces = Vec::new();
+    let mut surfaces = Vec::with_capacity(memo.counts[0]);
     let mut terrain_owner = None;
     memo.stamp = memo.stamp.wrapping_add(1);
     let stamp = memo.stamp;
     let parts = &mut memo.parts;
+    let memo_welds = &mut memo.welds;
     let class_is_part = &mut memo.class_is_part;
     let mut in_character_known = HashMap::with_hasher(foldhash::fast::RandomState::default());
     // Only parts in the Workspace collide (not ReplicatedStorage, Lighting, ...).
@@ -1889,9 +1877,9 @@ fn received_surfaces_memo(
     // Unanchored parts collide too (Natural Disaster Survival's maps are mostly
     // unanchored), except those of characters: a Model holding a Humanoid.
     let mut humanoid_models = std::collections::HashSet::<Arc<str>, foldhash::fast::RandomState>::default();
-    let mut unanchored: Vec<(Collider, Arc<str>)> = Vec::new();
+    let mut unanchored: Vec<(Collider, Arc<str>)> = Vec::with_capacity(memo.counts[1]);
     // Welds holding an unanchored part to another (see `welded_part_frames`).
-    let mut welds: Vec<WeldOffset> = Vec::new();
+    let mut welds: Vec<WeldOffset> = Vec::with_capacity(memo.counts[2]);
     view.for_each_node(|node| {
         if node.class_name() == "Humanoid" {
             if let rove_client_core::world::ReadOnlyField::Value(parent) = node.parent() {
@@ -1900,8 +1888,20 @@ fn received_surfaces_memo(
             return;
         }
         if matches!(node.class_name(), "WeldConstraint" | "Weld" | "ManualWeld" | "Snap") {
-            if let Some(weld) = weld_offset(&node) {
-                welds.push(weld);
+            // A weld's offset comes from its own properties only: re-read it
+            // when its record changed.
+            let entry = memo_welds.entry(node.shared_id()).or_insert_with(|| WeldMemo {
+                record: node.record_mark(),
+                offset: weld_offset(&node),
+                stamp,
+            });
+            if !entry.record.is(&node) {
+                entry.offset = weld_offset(&node);
+                entry.record = node.record_mark();
+            }
+            entry.stamp = stamp;
+            if let Some(weld) = &entry.offset {
+                welds.push(weld.clone());
             }
             return;
         }
@@ -1992,13 +1992,13 @@ fn received_surfaces_memo(
         }
     });
     let welded = welded_part_frames(view, &welds);
+    memo.counts = [surfaces.len() + unanchored.len(), unanchored.len(), welds.len()];
     for (mut bounds, id) in unanchored {
         if let Some((position, rotation)) = welded.get(id.as_ref()) {
-            if let Some((moved, _)) = view
-                .read_only_node(&id)
-                .and_then(|node| part_collider_at(view, &node, *position, *rotation))
-            {
-                bounds = moved;
+            // The same part at its welded pose: its shape, size and flags are
+            // the ones just read from its record.
+            if position.iter().chain(rotation.iter()).all(|v| v.is_finite()) {
+                bounds = Collider::from_half(bounds.kind, *position, *rotation, bounds.half, bounds.climbable);
             }
         }
         let mut current = view.parent(&id);
@@ -2017,6 +2017,7 @@ fn received_surfaces_memo(
     }
     // Parts that are gone (or no longer parts) were not visited this build.
     memo.parts.retain(|_, entry| entry.stamp == stamp);
+    memo.welds.retain(|_, entry| entry.stamp == stamp);
     (surfaces, terrain_owner)
 }
 

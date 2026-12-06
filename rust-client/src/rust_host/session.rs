@@ -272,6 +272,7 @@ struct Vm {
     nodes_pruned: u64,
     /// When the reply last carried the diagnostic-only fields (see `pump`).
     last_diagnostics: Option<Instant>,
+    wrappers_compacted: u64,
 }
 
 impl Drop for Vm {
@@ -353,6 +354,10 @@ fn luau_heap_report(lua: &Lua, label: &str) {
         let _ = unsafe { lua.exec_raw::<()>((), |state| rove_vm_heap_report(state, label.as_ptr())) };
     };
     report(lua, label);
+    let (records, with_creator, distinct, finished, errored) = super::signals::creator_thread_stats(lua);
+    eprintln!(
+        "MEMORY_DIAG_SIGNALS {{\"label\":\"{label}\",\"records\":{records},\"with_creator\":{with_creator},\"creator_threads\":{distinct},\"finished_creator_threads\":{finished},\"errored_creator_threads\":{errored}}}"
+    );
     let _ = super::actors::for_each_actor(lua, |id, actor_lua, _, _| {
         report(actor_lua, &format!("{label} actor {id}"));
         Ok(())
@@ -409,6 +414,7 @@ impl Vm {
             last_prune: Instant::now(),
             last_diagnostics: None,
             nodes_pruned: 0,
+            wrappers_compacted: 0,
         })
     }
 
@@ -723,6 +729,7 @@ impl Vm {
         let received_changes = pending.iter().chain(received_changes).collect::<Vec<_>>();
         let mut response = self.pump(budget, &received_changes)?;
         response["far_nodes_pruned"] = json!(self.nodes_pruned);
+        response["wrappers_compacted"] = json!(self.wrappers_compacted);
         if op == "gui_action" {
             let world = self.world.borrow();
             response["textFocus"] = json!({"id":world.focused_textbox.as_deref().unwrap_or(""),"revision":world.focused_text_revision});
@@ -821,6 +828,12 @@ impl Vm {
             return;
         }
         self.last_prune = now;
+        // Reads expand received records into cached wrappers that otherwise
+        // stay for the session (Grow a Garden: ~40k, ~0.45 KB each); turn
+        // those whose header is still their record's back into the record
+        // (plus their local data). One that is read again is rebuilt then.
+        const COMPACT_PER_CALL: usize = 4096;
+        self.wrappers_compacted += self.world.borrow_mut().nodes.compact_wrappers(COMPACT_PER_CALL) as u64;
         let Some(origin) = self.own_position() else { return };
         let pruned = self.world.borrow_mut().nodes.prune_far(Some(origin), KEEP_RADIUS, PER_CALL);
 
@@ -983,6 +996,7 @@ impl Vm {
                 }
             }
         }
+        super::signals::end_frame(&self.lua);
         super::gc_pacing::after_frame(&self.lua, root_frame_budget, report.execution_time);
         let actor_memory = super::actors::memory_used(&self.lua);
         super::movement::flush_move_to_target(&self.lua, &self.world).map_err(|e| e.to_string())?;

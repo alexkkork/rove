@@ -480,6 +480,84 @@ pub struct IssuedJoinAllocation {
     game_join_ticket: Option<Value>,
 }
 impl IssuedJoinAllocation {
+    /// The join's plain numbers and flags (place version, universe, data
+    /// center ...), with every field that could hold a secret left out.
+    pub fn public_join_fields(&self) -> Value {
+        let secrets = self.secret_values();
+        let mut out = serde_json::Map::new();
+        if let Value::Object(map) = &self.game_join_fields {
+            for (key, value) in map {
+                let lower = key.to_ascii_lowercase();
+                if ["ticket", "session", "token", "signature", "secret", "cookie", "key", "auth", "address", "ip", "port", "url"]
+                    .iter()
+                    .any(|word| lower.contains(word))
+                {
+                    continue;
+                }
+                match value {
+                    Value::Number(_) | Value::Bool(_) => {
+                        out.insert(key.clone(), value.clone());
+                    }
+                    Value::String(text) if text.len() <= 64 && !secrets.iter().any(|s| text.contains(s.as_str())) => {
+                        out.insert(key.clone(), value.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Value::Object(out)
+    }
+
+    /// Every secret this join carries (tickets, session id, private server
+    /// routing id, and the join fields that hold tickets or signatures), for
+    /// logs that must never contain them.
+    pub fn secret_values(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push = |text: &str| {
+            if text.len() >= 8 && !out.iter().any(|s: &String| s == text) {
+                out.push(text.to_owned());
+            }
+        };
+        push(self.session_id.expose());
+        if let Some(ticket) = self.tickets.client_ticket() {
+            push(ticket);
+        }
+        if let Some(ticket) = self.tickets.join_ticket() {
+            push(ticket);
+        }
+        if let Some(id) = &self.private_server_routing_id {
+            push(id.expose());
+        }
+        fn walk(value: &Value, key: &str, push: &mut dyn FnMut(&str)) {
+            match value {
+                Value::Object(map) => {
+                    for (k, v) in map {
+                        walk(v, k, push);
+                    }
+                }
+                Value::Array(items) => {
+                    for item in items {
+                        walk(item, key, push);
+                    }
+                }
+                Value::String(text) => {
+                    let lower = key.to_ascii_lowercase();
+                    if ["ticket", "session", "token", "signature", "secret", "cookie", "key", "auth"]
+                        .iter()
+                        .any(|word| lower.contains(word))
+                    {
+                        push(text);
+                    }
+                }
+                _ => {}
+            }
+        }
+        walk(&self.game_join_fields, "", &mut push);
+        if let Some(ticket) = &self.game_join_ticket {
+            walk(ticket, "ticket", &mut push);
+        }
+        out
+    }
     pub fn session_id(&self) -> &str {
         self.session_id.expose()
     }

@@ -14,6 +14,8 @@ pub use wtransport::Connection;
 #[cfg(feature = "transport")]
 pub mod delivery;
 
+pub mod capture;
+
 pub const MAX_UDP_DATAGRAM: usize = 65_535;
 pub const DEFAULT_MAX_SESSION_BYTES: u64 = u64::MAX;
 pub const DEFAULT_MAX_SESSION_DATAGRAMS: u64 = u64::MAX;

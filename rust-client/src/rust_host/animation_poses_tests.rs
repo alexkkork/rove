@@ -371,3 +371,36 @@ fn scaled_rigs_play_with_scaled_translations() {
         .exec()
         .unwrap();
 }
+#[test]
+fn rigs_stay_cached_while_other_models_change_and_follow_their_own_changes() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (lua, ctx) = setup();
+    complete(&lua, "test", clip(4.));
+    lua.load("track:Play(0,1,0);track.TimePosition=1").exec().unwrap();
+    step(&lua, &ctx, 0.);
+    let builds = RIG_BUILDS.load(Relaxed);
+    lua.load("other=Instance.new('Model',workspace);for i=1,5 do Instance.new('Part',other).Name='P'..i end;other.Name='Other';other:Destroy()")
+        .exec()
+        .unwrap();
+    step(&lua, &ctx, 0.);
+    assert_eq!(RIG_BUILDS.load(Relaxed), builds, "a change in another model rebuilt the rig");
+    lua.load("assert(joint.Transform.X==2)").exec().unwrap();
+    // A joint and part built elsewhere are bound once they move into the rig.
+    lua.load(
+        "holder=Instance.new('Model',workspace);arm2=Instance.new('Part',holder);arm2.Name='Arm'
+        joint2=Instance.new('Motor6D',holder);joint2.Part0=root;joint2.Part1=arm2",
+    )
+    .exec()
+    .unwrap();
+    step(&lua, &ctx, 0.);
+    lua.load("assert(joint2.Transform.X==0);arm2.Parent=rig;joint2.Parent=root").exec().unwrap();
+    step(&lua, &ctx, 0.);
+    lua.load("assert(joint2.Transform.X==2)").exec().unwrap();
+    // An ancestor leaving the Workspace takes the rig out.
+    lua.load("folder=Instance.new('Folder',workspace);rig.Parent=folder").exec().unwrap();
+    step(&lua, &ctx, 0.);
+    let builds = RIG_BUILDS.load(Relaxed);
+    lua.load("folder.Parent=nil").exec().unwrap();
+    step(&lua, &ctx, 0.);
+    assert!(RIG_BUILDS.load(Relaxed) > builds, "an ancestor leaving the Workspace kept the rig");
+}
