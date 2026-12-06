@@ -53,6 +53,9 @@ allocator-mimalloc-native = ["allocator-mimalloc", "mimalloc/override", "mimallo
 # allocation goes through the system malloc that the profiler intercepts.
 system-allocator = []
 
+[build-dependencies]
+serde_json = "=1.0.154"
+
 [profile.release]
 lto = "thin"
 strip = true

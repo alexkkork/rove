@@ -176,6 +176,75 @@ fn read_bounded(path: &Path, max: usize) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// A font file mapped read-only. The kernel's page cache keeps one copy of an
+/// installed face for every worker process on the machine, and only the pages
+/// shaping reads become resident; reading the file instead gave each process
+/// its own heap copy (up to ~5 MB with the fallback faces).
+#[cfg(unix)]
+struct MappedFont {
+    start: std::ptr::NonNull<u8>,
+    len: usize,
+}
+
+// SAFETY: the mapping is read-only and owned by this value until drop.
+#[cfg(unix)]
+unsafe impl Send for MappedFont {}
+#[cfg(unix)]
+unsafe impl Sync for MappedFont {}
+
+#[cfg(unix)]
+impl AsRef<[u8]> for MappedFont {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: `start..start + len` is a live PROT_READ mapping of the file.
+        unsafe { std::slice::from_raw_parts(self.start.as_ptr(), self.len) }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for MappedFont {
+    fn drop(&mut self) {
+        // SAFETY: unmapping exactly the range `mmap` returned.
+        unsafe { libc::munmap(self.start.as_ptr().cast(), self.len) };
+    }
+}
+
+/// A font face's bytes, with the same checks as `read_bounded`: a regular,
+/// non-empty file no larger than `max`. Installed font files must be replaced
+/// by rename (as package updates and rsync do), never rewritten in place.
+fn font_bytes(path: &Path, max: usize) -> Result<harfrust::font::Blob, String> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let file = File::open(path).map_err(|_| "Installed Roblox font asset is unavailable")?;
+        let metadata = file
+            .metadata()
+            .map_err(|_| "Installed Roblox font asset is unavailable")?;
+        if !metadata.is_file() || metadata.len() == 0 || metadata.len() > max as u64 {
+            return Err("Invalid or oversized font asset".into());
+        }
+        let len = metadata.len() as usize;
+        // SAFETY: a fresh private read-only mapping of an open regular file.
+        let start = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if start != libc::MAP_FAILED {
+            if let Some(start) = std::ptr::NonNull::new(start.cast::<u8>()) {
+                let mapped: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync> =
+                    std::sync::Arc::new(MappedFont { start, len });
+                return Ok(mapped.into());
+            }
+        }
+    }
+    read_bounded(path, max).map(Into::into)
+}
+
 impl LocalTextBackend {
     pub fn new(content_root: impl Into<PathBuf>) -> Self {
         Self {
@@ -306,7 +375,7 @@ impl LocalTextBackend {
         {
             return Ok(font);
         }
-        let raw = read_bounded(path, MAX_FONT_BYTES)?;
+        let raw = font_bytes(path, MAX_FONT_BYTES)?;
         validate_font_bytes(&raw).map_err(str::to_owned)?;
         let bytes = raw.len();
         let font = Font::new(raw, 0).ok_or("Font shaping engine could not open this font")?;
@@ -338,7 +407,7 @@ impl LocalTextBackend {
             if slot.is_none() {
                 let font = self
                     .checked_local_path(&format!("fonts/{file}"))
-                    .and_then(|path| read_bounded(&path, MAX_FONT_BYTES))
+                    .and_then(|path| font_bytes(&path, MAX_FONT_BYTES))
                     .ok()
                     .filter(|raw| validate_font_bytes(raw).is_ok())
                     .and_then(|raw| Font::new(raw, 0))

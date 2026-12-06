@@ -550,17 +550,16 @@ pub(super) fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             let class = ctx.borrow().nodes.class_name(&id).unwrap_or_default().to_owned();
             let parameters = super::world::class_chain(&class)
                 .iter()
-                .find_map(|ancestor| super::enums::api_event_parameters(ancestor, &event))
-                .unwrap_or_default();
-            let list = lua.create_table_with_capacity(parameters.len(), 0)?;
-            for (parameter, type_name) in parameters {
+                .find_map(|ancestor| super::enums::api_event_parameters(ancestor, &event));
+            let list = lua.create_table_with_capacity(parameters.as_ref().map_or(0, |p| p.len()), 0)?;
+            for (parameter, type_name) in parameters.into_iter().flatten() {
                 if with_names {
                     let entry = lua.create_table_with_capacity(0, 2)?;
-                    entry.set("Name", parameter.as_str())?;
-                    entry.set("Type", type_name.as_str())?;
+                    entry.set("Name", parameter)?;
+                    entry.set("Type", type_name)?;
                     list.raw_push(entry)?;
                 } else {
-                    list.raw_push(type_name.as_str())?;
+                    list.raw_push(type_name)?;
                 }
             }
             Ok(list)

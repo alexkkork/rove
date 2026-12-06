@@ -55,6 +55,11 @@ impl Class {
         self.members.split('\t').filter_map(Property::parse)
     }
 
+    /// `properties`, each with its member text in the table.
+    fn property_fields(&self) -> impl Iterator<Item = (&'static str, Property)> {
+        self.members.split('\t').filter_map(|field| Some((field, Property::parse(field)?)))
+    }
+
     fn declares_method(&self, name: &str) -> bool {
         self.members
             .split('\t')
@@ -227,9 +232,11 @@ fn parent_index(at: usize) -> Option<usize> {
 }
 
 /// Every property class `at` has, its own and inherited (the nearest
-/// declaration wins), built on first use.
-fn inherited_properties(at: usize) -> &'static Fast<&'static str, (Class, Property)> {
-    static FLAT: OnceLock<Box<[OnceLock<Fast<&'static str, (Class, Property)>>]>> = OnceLock::new();
+/// declaration wins), built on first use. Each name maps to the declaring
+/// class's position and the property's slot in its `own_properties`: 4 bytes
+/// instead of a copy of both (~150), for every property of every class used.
+fn inherited_properties(at: usize) -> &'static Fast<&'static str, (u16, u16)> {
+    static FLAT: OnceLock<Box<[OnceLock<Fast<&'static str, (u16, u16)>>]>> = OnceLock::new();
     let slots = FLAT.get_or_init(|| (0..classes().len()).map(|_| OnceLock::new()).collect());
     slots[at].get_or_init(|| {
         let mut all = Fast::default();
@@ -237,13 +244,14 @@ fn inherited_properties(at: usize) -> &'static Fast<&'static str, (Class, Proper
         // Same bound as `lineage`.
         let mut left = 64;
         while let Some(index) = next {
-            let class = classes()[index];
-            for property in own_properties(index) {
-                all.entry(property.name).or_insert((class, *property));
+            for (slot, property) in own_properties(index).iter().enumerate() {
+                // The pinned table has ~1000 classes, each declaring well under 65536.
+                all.entry(property.name).or_insert((index as u16, slot as u16));
             }
             left -= 1;
             next = if left > 0 { parent_index(index) } else { None };
         }
+        all.shrink_to_fit();
         all
     })
 }
@@ -278,7 +286,8 @@ fn lineage(name: &str) -> impl Iterator<Item = Class> {
 
 /// The property `key` of `class_name`, with the class that declares it.
 pub(super) fn property(class_name: &str, key: &str) -> Option<(Class, Property)> {
-    inherited_properties(class_index(class_name)?).get(key).copied()
+    let &(class, slot) = inherited_properties(class_index(class_name)?).get(key)?;
+    Some((classes()[class as usize], own_properties(class as usize)[slot as usize]))
 }
 
 /// A property scripts read with no rule beyond "return the value": declared
@@ -343,20 +352,24 @@ type ByName<T> = std::collections::HashMap<&'static str, Vec<(&'static str, T)>>
 
 /// Properties scripts may not simply use, by name, with their declaring classes: those
 /// the API marks not scriptable and those that need a capability to read or write. Keyed
-/// by name so the common read (a name not in it) costs one lookup.
-fn guarded_properties() -> &'static ByName<Property> {
-    static GUARDED: OnceLock<ByName<Property>> = OnceLock::new();
+/// by name so the common read (a name not in it) costs one lookup. Each keeps its
+/// member text from the table, parsed again when used (only guarded names get there).
+fn guarded_properties() -> &'static ByName<&'static str> {
+    static GUARDED: OnceLock<ByName<&'static str>> = OnceLock::new();
     GUARDED.get_or_init(|| {
         let mut map = ByName::new();
         for class in classes() {
-            for property in class.properties() {
+            for (field, property) in class.property_fields() {
                 if !property.scriptable()
                     || level_capability(property.read).is_some()
                     || level_capability(property.write).is_some()
                 {
-                    map.entry(property.name).or_insert_with(Vec::new).push((class.name, property));
+                    map.entry(property.name).or_insert_with(Vec::new).push((class.name, field));
                 }
             }
+        }
+        for declared in map.values_mut() {
+            declared.shrink_to_fit();
         }
         map
     })
@@ -374,7 +387,7 @@ fn guarded(class_name: &str, key: &str) -> Option<Property> {
     if !guarded_names().contains(key) {
         return None;
     }
-    static FLAT: OnceLock<Box<[OnceLock<Fast<&'static str, Property>>]>> = OnceLock::new();
+    static FLAT: OnceLock<Box<[OnceLock<Fast<&'static str, &'static str>>]>> = OnceLock::new();
     let at = class_index(class_name)?;
     let slots = FLAT.get_or_init(|| (0..classes().len()).map(|_| OnceLock::new()).collect());
     slots[at]
@@ -383,15 +396,16 @@ fn guarded(class_name: &str, key: &str) -> Option<Property> {
             let mut all = Fast::default();
             for class in lineage(classes()[at].name) {
                 for (name, declared) in guarded_properties() {
-                    if let Some((_, property)) = declared.iter().find(|(owner, _)| *owner == class.name) {
-                        all.entry(*name).or_insert(*property);
+                    if let Some((_, field)) = declared.iter().find(|(owner, _)| *owner == class.name) {
+                        all.entry(*name).or_insert(*field);
                     }
                 }
             }
+            all.shrink_to_fit();
             all
         })
         .get(key)
-        .copied()
+        .and_then(|field| Property::parse(*field))
 }
 
 fn guarded_names() -> &'static std::collections::HashSet<&'static str, foldhash::fast::FixedState> {
