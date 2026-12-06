@@ -63,6 +63,7 @@ mod material_service;
 mod material_history;
 mod assembly_history;
 pub mod session;
+pub(crate) mod gc_pacing;
 pub mod shared_tables;
 pub mod signals;
 pub mod source_helpers;
@@ -88,6 +89,7 @@ pub(crate) mod web_lookup;
 pub(crate) mod world_aliases;
 
 pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
+    gc_pacing::configure(lua);
     runtime_identity::install(lua, ctx)?;
     errors::install(lua)?;
     integrity::install(lua)?;

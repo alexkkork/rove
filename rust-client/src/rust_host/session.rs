@@ -314,8 +314,40 @@ impl Drop for Vm {
             }));
             eprintln!("MEMORY_DIAG_VM {}", json!({"node_count":w.nodes.len(),"materialized_node_count":w.nodes.materialized_count(),"counts_nodes_data_properties_overrides_attributes_revisions_tags":counts,"map_json_and_header_string_bytes":bytes,"vm_bytes":self.lua.used_memory(),"snapshot_bytes":serde_json::to_vec(&w.snapshot).map_or(0,|v|v.len()),"rss":rove_client_core::memory::current_process_rss_bytes().ok()}));
         }
+        luau_heap_report(&self.lua, "vm_before_drop");
+        if std::env::var_os("ROVE_MEMORY_DIAGNOSTICS").is_some() {
+            // What is live: the same report after a full collection.
+            let _ = self.lua.gc_collect();
+            luau_heap_report(&self.lua, "vm_before_drop_after_full_gc");
+        }
         super::host_io_bindings::close(&self.lua);
     }
+}
+
+fn memory_diagnostics_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("ROVE_MEMORY_DIAGNOSTICS").is_some())
+}
+
+/// Opt-in (ROVE_MEMORY_DIAGNOSTICS): this VM's Luau heap by object kind, and
+/// each live Actor VM's.
+fn luau_heap_report(lua: &Lua, label: &str) {
+    if !memory_diagnostics_enabled() {
+        return;
+    }
+    unsafe extern "C-unwind" {
+        fn rove_vm_heap_report(state: *mut mlua::ffi::lua_State, label: *const std::ffi::c_char);
+    }
+    let report = |lua: &Lua, label: &str| {
+        let Ok(label) = std::ffi::CString::new(label) else { return };
+        // SAFETY: walks the VM's own heap on its owning thread without allocating in it.
+        let _ = unsafe { lua.exec_raw::<()>((), |state| rove_vm_heap_report(state, label.as_ptr())) };
+    };
+    report(lua, label);
+    let _ = super::actors::for_each_actor(lua, |id, actor_lua, _, _| {
+        report(actor_lua, &format!("{label} actor {id}"));
+        Ok(())
+    });
 }
 
 impl Vm {
@@ -769,6 +801,14 @@ impl Vm {
 
     fn pump(&mut self, budget: u64, received_changes: &[&Json]) -> Result<Json, String> {
         self.reserve_root_memory()?;
+        if memory_diagnostics_enabled() {
+            thread_local! { static LAST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) }; }
+            let now = Instant::now();
+            if LAST.with(|last| last.get().is_none_or(|t| now.duration_since(t) >= Duration::from_secs(30))) {
+                LAST.with(|last| last.set(Some(now)));
+                luau_heap_report(&self.lua, &format!("pump {:.0}s", now.duration_since(self.started).as_secs_f64()));
+            }
+        }
         self.prune_far_nodes();
         let total_budget = Duration::from_millis(budget);
         let has_actor_vm = super::actors::has_planned_vm(&self.lua, &self.world);
@@ -915,6 +955,7 @@ impl Vm {
                 }
             }
         }
+        super::gc_pacing::after_frame(&self.lua, root_frame_budget, report.execution_time);
         let actor_memory = super::actors::memory_used(&self.lua);
         super::movement::flush_move_to_target(&self.lua, &self.world).map_err(|e| e.to_string())?;
         super::movement::discard_invalid_owned_part_intents(&self.lua,&self.world).map_err(|e|e.to_string())?;

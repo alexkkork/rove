@@ -520,3 +520,269 @@ int rove_vm_live_thread_scripts(lua_State* L) {
     return 1;
 }
 }
+
+// Opt-in memory diagnostics (ROVE_MEMORY_DIAGNOSTICS): totals of this VM's
+// heap by object kind, printed to stderr. Reads sizes only, never contents
+// beyond Proto layout and userdata type names.
+#include "lstring.h"
+#include "ludata.h"
+#include "lbuffer.h"
+#include <cstdio>
+#include <map>
+#include <unordered_map>
+namespace {
+struct HeapTotals {
+    lua_State* state;
+    uint64_t count[32] = {};
+    uint64_t bytes[32] = {};
+    uint64_t proto_code = 0, proto_k = 0, proto_p = 0, proto_lineinfo = 0, proto_locvars = 0,
+             proto_upvalues = 0, proto_typeinfo = 0, proto_debuginsn = 0, proto_feedback = 0;
+    uint64_t table_array = 0, table_node = 0, table_meta = 0, table_empty = 0;
+    uint64_t lclosures = 0, cclosures = 0, lclosure_bytes = 0, cclosure_bytes = 0;
+    uint64_t big_strings = 0, big_string_bytes = 0;
+    uint64_t thread_stack = 0, thread_ci = 0;
+    uint64_t thread_yielded[2] = {}, thread_finished[2] = {}, thread_other[2] = {};
+    std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> code_hashes;
+    std::map<std::string, std::pair<uint64_t, uint64_t>> udata_types;
+    std::map<std::string, uint64_t> thread_sites;
+};
+uint64_t proto_bytes(Proto* p) {
+    return sizeof(Proto) + sizeof(Instruction) * p->sizecode + sizeof(Proto*) * p->sizep + sizeof(TValue) * p->sizek +
+           p->sizelineinfo + sizeof(LocVar) * p->sizelocvars + sizeof(TString*) * p->sizeupvalues + p->sizetypeinfo +
+           (p->debuginsn ? p->sizecode : 0) + sizeof(FeedbackVectorSlot) * p->feedbackvecsize;
+}
+bool heap_visit(void* context, lua_Page*, GCObject* o) {
+    HeapTotals& t = *static_cast<HeapTotals*>(context);
+    if (isdead(t.state->global, o))
+        return false;
+    uint8_t tt = o->gch.tt;
+    uint64_t size = 0;
+    switch (tt) {
+    case LUA_TSTRING: {
+        TString* ts = gco2ts(o);
+        size = sizestring(ts->len);
+        if (ts->len >= 1024) { t.big_strings++; t.big_string_bytes += size; }
+        break;
+    }
+    case LUA_TTABLE: {
+        LuaTable* h = gco2h(o);
+        uint64_t node = h->node == &luaH_dummynode ? 0 : sizenode(h) * sizeof(LuaNode);
+        uint64_t arr = h->sizearray * sizeof(TValue);
+        size = sizeof(LuaTable) + node + arr;
+        t.table_array += arr; t.table_node += node;
+        if (h->metatable) t.table_meta++;
+        if (!node && !arr) t.table_empty++;
+        break;
+    }
+    case LUA_TFUNCTION: {
+        Closure* cl = gco2cl(o);
+        if (cl->isC) { size = sizeCclosure(cl->nupvalues); t.cclosures++; t.cclosure_bytes += size; }
+        else { size = sizeLclosure(cl->nupvalues); t.lclosures++; t.lclosure_bytes += size; }
+        break;
+    }
+    case LUA_TUSERDATA: {
+        Udata* u = gco2u(o);
+        size = sizeudata(u->len);
+        const char* name = "?";
+        if (LuaTable* h = u->metatable) {
+            if (h->node != &luaH_dummynode)
+                for (int i = 0; i < sizenode(h); ++i) {
+                    const LuaNode& n = h->node[i];
+                    if (ttisstring(&n.key) && ttisstring(&n.val) && strcmp(svalue(&n.key), "__type") == 0) { name = svalue(&n.val); break; }
+                }
+        } else name = "nometa";
+        auto& e = t.udata_types[name]; e.first++; e.second += size;
+        break;
+    }
+    case LUA_TTHREAD: {
+        lua_State* th = gco2th(o);
+        t.thread_stack += sizeof(TValue) * th->stacksize; t.thread_ci += sizeof(CallInfo) * th->size_ci;
+        size = sizeof(lua_State) + sizeof(TValue) * th->stacksize + sizeof(CallInfo) * th->size_ci;
+        uint64_t* bucket = th->status == LUA_YIELD ? t.thread_yielded
+                           : (th->status == LUA_OK && th->ci == th->base_ci && th->top == th->base) ? t.thread_finished
+                                                                                                  : t.thread_other;
+        bucket[0]++; bucket[1] += size;
+        if (bucket != t.thread_finished) {
+            // Where the thread waits: its innermost Luau function.
+            const char* where = "?";
+            int line = 0;
+            for (CallInfo* ci = th->ci; ci >= th->base_ci; --ci)
+                if (ci->func >= th->stack && ci->func < th->top && ttisfunction(ci->func) && !clvalue(ci->func)->isC) {
+                    Proto* p = clvalue(ci->func)->l.p;
+                    where = p->source ? getstr(p->source) : "?";
+                    line = p->linedefined;
+                    break;
+                }
+            char key[180];
+            snprintf(key, sizeof(key), "%.150s:%d", where, line);
+            t.thread_sites[key]++;
+        }
+        break;
+    }
+    case LUA_TBUFFER: size = sizebuffer(gco2buf(o)->len); break;
+    case LUA_TPROTO: {
+        Proto* p = gco2p(o);
+        size = proto_bytes(p);
+        t.proto_code += sizeof(Instruction) * p->sizecode; t.proto_k += sizeof(TValue) * p->sizek;
+        t.proto_p += sizeof(Proto*) * p->sizep; t.proto_lineinfo += p->sizelineinfo;
+        t.proto_locvars += sizeof(LocVar) * p->sizelocvars; t.proto_upvalues += sizeof(TString*) * p->sizeupvalues;
+        t.proto_typeinfo += p->sizetypeinfo; t.proto_debuginsn += p->debuginsn ? p->sizecode : 0;
+        t.proto_feedback += sizeof(FeedbackVectorSlot) * p->feedbackvecsize;
+        uint64_t h = 1469598103934665603ull;
+        const unsigned char* b = reinterpret_cast<const unsigned char*>(p->code);
+        for (size_t i = 0; i < sizeof(Instruction) * size_t(p->sizecode); ++i) { h ^= b[i]; h *= 1099511628211ull; }
+        h ^= uint64_t(p->sizek) << 32 ^ uint64_t(p->sizep) << 16 ^ uint64_t(p->linedefined);
+        auto& e = t.code_hashes[h]; e.first++; e.second = size;
+        break;
+    }
+    case LUA_TUPVAL: size = sizeof(UpVal); break;
+    default: break;
+    }
+    if (tt < 32) { t.count[tt]++; t.bytes[tt] += size; }
+    return false;
+}
+} // namespace
+
+extern "C" void rove_vm_heap_report(lua_State* L, const char* label) {
+    HeapTotals t;
+    t.state = L;
+    luaM_visitgco(L, &t, heap_visit);
+    uint64_t dup_protos = 0, dup_bytes = 0;
+    for (auto& [h, e] : t.code_hashes)
+        if (e.first > 1) { dup_protos += e.first - 1; dup_bytes += (e.first - 1) * e.second; }
+    std::string ud;
+    std::vector<std::pair<uint64_t, std::string>> rows;
+    for (auto& [k, e] : t.udata_types) rows.push_back({e.second, k});
+    std::sort(rows.rbegin(), rows.rend());
+    for (size_t i = 0; i < rows.size() && i < 12; ++i) {
+        char buf[200];
+        snprintf(buf, sizeof(buf), "%s[\"%.60s\",%llu,%llu]", i ? "," : "", rows[i].second.c_str(),
+                 (unsigned long long)t.udata_types[rows[i].second].first, (unsigned long long)rows[i].first);
+        ud += buf;
+    }
+    std::string sites;
+    {
+        std::vector<std::pair<uint64_t, std::string>> top;
+        for (auto& [k, n] : t.thread_sites) top.push_back({n, k});
+        std::sort(top.rbegin(), top.rend());
+        for (size_t i = 0; i < top.size() && i < 10; ++i) {
+            std::string k;
+            for (char c : top[i].second) if (c != '"' && c != '\\' && (unsigned char)c >= 32) k += c;
+            char buf[240];
+            snprintf(buf, sizeof(buf), "%s[\"%s\",%llu]", i ? "," : "", k.c_str(), (unsigned long long)top[i].first);
+            sites += buf;
+        }
+    }
+    const char* names[32] = {};
+    names[LUA_TSTRING] = "string"; names[LUA_TTABLE] = "table"; names[LUA_TFUNCTION] = "function";
+    names[LUA_TUSERDATA] = "userdata"; names[LUA_TTHREAD] = "thread"; names[LUA_TBUFFER] = "buffer";
+    names[LUA_TPROTO] = "proto"; names[LUA_TUPVAL] = "upval";
+    std::string kinds;
+    for (int i = 0; i < 32; ++i)
+        if (names[i]) {
+            char buf[120];
+            snprintf(buf, sizeof(buf), "%s\"%s\":[%llu,%llu]", kinds.empty() ? "" : ",", names[i],
+                     (unsigned long long)t.count[i], (unsigned long long)t.bytes[i]);
+            kinds += buf;
+        }
+    fprintf(stderr,
+            "MEMORY_DIAG_LUAU {\"label\":\"%s\",\"totalbytes\":%llu,\"cycle_end_bytes\":%llu,\"gcstate\":%d,\"gcgoal\":%d,\"kinds\":{%s},"
+            "\"proto\":{\"code\":%llu,\"k\":%llu,\"p\":%llu,\"lineinfo\":%llu,\"locvars\":%llu,\"upvalues\":%llu,"
+            "\"typeinfo\":%llu,\"debuginsn\":%llu,\"feedback\":%llu,\"duplicate_protos\":%llu,\"duplicate_bytes\":%llu},"
+            "\"table\":{\"array\":%llu,\"node\":%llu,\"with_meta\":%llu,\"empty\":%llu},"
+            "\"closure\":{\"lua\":[%llu,%llu],\"c\":[%llu,%llu]},\"big_strings\":[%llu,%llu],"
+            "\"thread\":{\"stack\":%llu,\"ci\":%llu,\"yielded\":[%llu,%llu],\"finished\":[%llu,%llu],\"other\":[%llu,%llu],\"sites\":[%s]},\"userdata_types\":[%s]}\n",
+            label, (unsigned long long)L->global->totalbytes, (unsigned long long)L->global->gcstats.endtotalsizebytes,
+            int(L->global->gcstate), L->global->gcgoal, kinds.c_str(),
+            (unsigned long long)t.proto_code, (unsigned long long)t.proto_k, (unsigned long long)t.proto_p,
+            (unsigned long long)t.proto_lineinfo, (unsigned long long)t.proto_locvars, (unsigned long long)t.proto_upvalues,
+            (unsigned long long)t.proto_typeinfo, (unsigned long long)t.proto_debuginsn, (unsigned long long)t.proto_feedback,
+            (unsigned long long)dup_protos, (unsigned long long)dup_bytes, (unsigned long long)t.table_array,
+            (unsigned long long)t.table_node, (unsigned long long)t.table_meta, (unsigned long long)t.table_empty,
+            (unsigned long long)t.lclosures, (unsigned long long)t.lclosure_bytes, (unsigned long long)t.cclosures,
+            (unsigned long long)t.cclosure_bytes, (unsigned long long)t.big_strings, (unsigned long long)t.big_string_bytes,
+            (unsigned long long)t.thread_stack, (unsigned long long)t.thread_ci,
+            (unsigned long long)t.thread_yielded[0], (unsigned long long)t.thread_yielded[1],
+            (unsigned long long)t.thread_finished[0], (unsigned long long)t.thread_finished[1],
+            (unsigned long long)t.thread_other[0], (unsigned long long)t.thread_other[1], sites.c_str(), ud.c_str());
+}
+
+// Idle-time collection. Luau's collector only advances when scripts
+// allocate, so a VM that goes quiet keeps every object that died since its
+// last cycle (up to the heap goal, twice the live heap) for as long as it
+// stays quiet. Between frames the host lends the collector a little time:
+// it finishes a cycle already under way, and starts one early when the heap
+// has grown well past what the last cycle kept, or when no cycle has run for
+// a while. It is the same incremental
+// work allocation would trigger later; only its timing changes, as it would
+// on a client with spare frame time.
+//
+// Returns 1 when a cycle finished during this call, else 0.
+extern "C" int rove_vm_gc_idle(
+    lua_State* L, double budget_seconds, int start_percent, size_t start_floor_bytes, double revisit_seconds) {
+    global_State* g = L->global;
+    if (g->GCthreshold == SIZE_MAX)
+        return 0; // collector stopped by the host (debug inspection)
+    if (g->gcstate == GCSpause) {
+        const size_t kept = g->gcstats.endtotalsizebytes;
+        if (kept == 0)
+            return 0; // no cycle has finished yet: leave start-up to the allocator's pacing
+        const size_t start_at = kept / 100 * size_t(start_percent) + start_floor_bytes;
+        // Data can also die without the heap growing (a script drops a big
+        // table and goes quiet): look again once in a while.
+        const bool stale = lua_clock() - g->gcstats.endtimestamp >= revisit_seconds && g->totalbytes >= start_floor_bytes;
+        if (g->totalbytes < start_at && !stale)
+            return 0;
+    }
+    const double deadline = lua_clock() + budget_seconds;
+    do {
+        // 32 KB of allocation credit per step: about 64 KB of traversal at
+        // the default step multiplier.
+        if (lua_gc(L, LUA_GCSTEP, 32))
+            return 1;
+    } while (lua_clock() < deadline);
+    return 0;
+}
+
+// Keep the collector's heap goal inside the VM's memory cap. Luau aims for
+// twice what the last cycle kept, so a game whose live data is past half the
+// cap fails with "not enough memory" although its data fits. When the cap is
+// that close, aim lower (never under 110%) and run the collector
+// proportionally faster, so each cycle still finishes before the heap
+// reaches its goal. Far from the cap the configured settings apply as is.
+//
+// The cap counts what the allocator handed out (whole pages for small
+// objects); the collector counts object bytes. `allocated_bytes` is the
+// former now, so the cap is scaled to object bytes by the current ratio.
+extern "C" void rove_vm_gc_fit(lua_State* L, size_t limit_bytes, size_t allocated_bytes, int base_goal, int base_stepmul) {
+    global_State* g = L->global;
+    int goal = base_goal;
+    int stepmul = base_stepmul;
+    const size_t kept = g->gcstats.endtotalsizebytes;
+    if (limit_bytes > 0 && kept > 0) {
+        if (allocated_bytes > g->totalbytes && g->totalbytes > 0)
+            limit_bytes = size_t(double(limit_bytes) * double(g->totalbytes) / double(allocated_bytes));
+        const size_t room = limit_bytes / 100 * 85;
+        const size_t fit = room / (kept / 100 + 1);
+        if (fit < size_t(base_goal)) {
+            goal = fit < 110 ? 110 : int(fit);
+            const int scaled = base_stepmul * (base_goal - 100) / (goal - 100);
+            stepmul = scaled > 2000 ? 2000 : (scaled < base_stepmul ? base_stepmul : scaled);
+            // The next cycle's start was placed for the old goal; between
+            // cycles, move it to halfway between what was kept and the new
+            // goal when it lies beyond that goal.
+            const size_t heapgoal = kept / 100 * size_t(goal);
+            if (g->gcstate == GCSpause && g->GCthreshold != SIZE_MAX && g->GCthreshold > heapgoal) {
+                const size_t start = kept + (heapgoal - kept) / 2;
+                g->GCthreshold = start > g->totalbytes ? start : g->totalbytes;
+            }
+        }
+    }
+    g->gcgoal = goal;
+    g->gcstepmul = stepmul;
+}
+
+// Test hook for the idle collector: pretend the last cycle ended `seconds` ago.
+extern "C" void rove_vm_gc_rewind_cycle_end(lua_State* L, double seconds) {
+    L->global->gcstats.endtimestamp -= seconds;
+}

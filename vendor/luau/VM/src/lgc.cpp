@@ -532,6 +532,21 @@ static void shrinkstack(lua_State* L)
     if (L->size_ci > LUAI_MAXCALLS)             // handling overflow?
         return;                                 // do not touch the stacks
 
+    // Rove: a finished thread (nothing on its stack, no frame) can stay alive
+    // for a long time: an event connection keeps the thread that made it
+    // (getconnections' Thread). It needs only what a fresh thread guarantees
+    // to C code (its base frame's LUA_MINSTACK slots), so give back the rest,
+    // the same sizes hard stack tests shrink every thread to. Both arrays grow
+    // again on demand if the thread is ever reset and reused.
+    if (L->status == LUA_OK && ci_used == 0 && L->top == L->base && !L->isactive && L != L->global->mainthread)
+    {
+        if (L->size_ci > 2)
+            luaD_reallocCI(L, 2);
+        if (L->stacksize > s_used + EXTRA_STACK)
+            luaD_reallocstack(L, s_used, 0);
+        return;
+    }
+
     if (3 * size_t(ci_used) < size_t(L->size_ci) && 2 * BASIC_CI_SIZE < L->size_ci)
         luaD_reallocCI(L, L->size_ci / 2); // still big enough...
     condhardstacktests(luaD_reallocCI(L, ci_used + 1));
