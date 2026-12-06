@@ -149,7 +149,7 @@ try {
   const client = await until(async () => (await api('GET', '/clients')).data.clients.find((c) => c.state === 'ready'), 'sandbox ready', 30_000);
   ok(!!client, `client ${client?.id} is ready (${client?.status})`);
   const id = client?.id;
-  ok(events.some((e) => e.type === 'client' && e.client.id === id), 'events: the client appeared');
+  ok(!!await until(() => events.some((e) => e.type === 'client' && e.client.id === id), 'the client event', 5_000), 'events: the client appeared');
 
   // 7. Run Luau.
   const run = await api('POST', '/execute', { source: "print('hello from the API')\nwarn('careful')\nreturn 1 + 1, 'two', nil, Vector3.new(1, 2, 3)", clients: 'all' });
@@ -184,6 +184,10 @@ try {
   // 9. Logs, paged; and the app's console never shows the result lines.
   const logs = await api('GET', `/logs?client=${id}&limit=1000`);
   ok(logs.data.lines.some((l) => l.text === 'hello from the API') && !logs.text.includes('@@rove-api@@'), `logs: ${logs.data.lines.length} lines, no result lines`);
+  // Search, where the server has the console's log search (logs_search).
+  const found = await api('GET', `/logs?q=${encodeURIComponent('hello from the API')}&limit=10`);
+  if (found.status === 501) console.log('skip log search: not on this server');
+  else ok(found.status === 200 && found.data.search && found.data.lines.some((l) => l.text === 'hello from the API'), `log search: ${found.data?.lines?.length} hits`);
   const page = await api('GET', `/logs?client=${id}&limit=2`);
   const rest = await api('GET', `/logs?client=${id}&after=${page.data.next}&limit=1000`);
   ok(page.data.more === true && rest.data.lines.every((l) => l.seq > page.data.next), 'paging with after');
