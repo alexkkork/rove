@@ -10,9 +10,13 @@
     "tauri": "tauri",
     "api-data": "node scripts/api-data.mjs",
     "voice": "node scripts/voice.mjs",
-    "sounds": "node scripts/sounds.mjs"
+    "sounds": "node scripts/sounds.mjs",
+    "test:editor": "node --test tests/editor/*.test.ts",
+    "luau-check": "scripts/luau-check/build.sh",
+    "executor-docs": "node scripts/executor-docs.mjs"
   },
   "dependencies": {
+    "@johnnymorganz/stylua": "^2.6.0",
     "@tauri-apps/api": "^2.5.0",
     "@tauri-apps/plugin-dialog": "^2.2.2",
     "monaco-editor": "^0.52.2",

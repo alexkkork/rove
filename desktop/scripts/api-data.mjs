@@ -11,19 +11,32 @@ const dump = JSON.parse(readFileSync(join(here, "../../vendor/roblox-player-scri
 const env = readFileSync(join(here, "env-globals.txt"), "utf8").trim().split("\n").map((l) => l.split("|"));
 
 const tags = (x) => new Set((x.Tags || []).filter((t) => typeof t === "string"));
+// Types as Luau writes them, for hover and parameter hints.
+const PRIMITIVE = { bool: "boolean", double: "number", float: "number", int: "number", int64: "number", null: "()", void: "()", string: "string" };
+const GROUP = { Objects: "{Instance}", Instances: "{Instance}", Array: "{any}", Dictionary: "{[string]: any}", Map: "{[string]: any}", Tuple: "...any", Variant: "any", Function: "(...any) -> ...any" };
+const typeName = (t) => {
+  if (!t) return "any";
+  if (t.Category === "Enum") return `Enum.${t.Name}`;
+  if (t.Category === "Primitive") return PRIMITIVE[t.Name] ?? t.Name;
+  if (t.Category === "Group") return GROUP[t.Name] ?? t.Name;
+  return t.Name;
+};
+const params = (m) => (m.Parameters || []).map((p) => `${p.Name}: ${typeName(p.Type)}${p.Default !== undefined && !typeName(p.Type).endsWith("?") ? "?" : ""}`).join(", ");
 const security = (m) => (typeof m.Security === "string" ? m.Security : m.Security?.Read) || "None";
 const classes = {};
 const services = [];
 for (const c of dump.Classes) {
   const t = tags(c);
   if (t.has("Service")) services.push(c.Name);
-  const members = { s: c.Superclass, p: [], f: [], e: [] };
+  // n: 1 when Instance.new can't make one (abstract classes and services).
+  const members = t.has("NotCreatable") || t.has("Service") ? { s: c.Superclass, n: 1, p: [], f: [], e: [] } : { s: c.Superclass, p: [], f: [], e: [] };
   for (const m of c.Members) {
     const mt = tags(m);
     if (security(m) !== "None" || mt.has("Deprecated") || mt.has("Hidden") || mt.has("NotScriptable")) continue;
-    if (m.MemberType === "Property") members.p.push([m.Name, m.ValueType?.Name || ""]);
-    else if (m.MemberType === "Function") members.f.push([m.Name, m.ReturnType?.Name || "", (m.Parameters || []).map((p) => p.Name).join(", ")]);
-    else if (m.MemberType === "Event") members.e.push(m.Name);
+    // p: [name, class or type name, read-only?]; f: [name, return type, "a: T, b: U?", yields?]; e: [name, parameters]
+    if (m.MemberType === "Property") members.p.push(mt.has("ReadOnly") ? [m.Name, m.ValueType?.Category === "Class" ? m.ValueType.Name : typeName(m.ValueType), 1] : [m.Name, m.ValueType?.Category === "Class" ? m.ValueType.Name : typeName(m.ValueType)]);
+    else if (m.MemberType === "Function") members.f.push(mt.has("Yields") || mt.has("CanYield") ? [m.Name, m.ReturnType?.Category === "Class" ? m.ReturnType.Name : typeName(m.ReturnType), params(m), 1] : [m.Name, m.ReturnType?.Category === "Class" ? m.ReturnType.Name : typeName(m.ReturnType), params(m)]);
+    else if (m.MemberType === "Event") members.e.push([m.Name, params(m)]);
   }
   classes[c.Name] = members;
 }
