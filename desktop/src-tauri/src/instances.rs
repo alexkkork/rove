@@ -379,6 +379,47 @@ fn send(stdin: &mut ChildStdin, value: &Value) -> std::io::Result<()> {
     stdin.flush()
 }
 
+/// The start of a Rove API run's result line (rove-web's api_jobs.rs prints
+/// it at the end of every script run through /api/v1/execute).
+pub const API_MARK: &str = "@@rove-api@@ ";
+
+/// A worker reply without its Rove API result lines, and those lines. None
+/// when there are none (the usual case, no copy made).
+fn take_api_marks(reply: &Value) -> (Option<Value>, Vec<String>) {
+    let event_text = |e: &Value| e["text"].as_str().or(e["message"].as_str()).map(str::to_owned);
+    let in_output = reply["output"].as_str().is_some_and(|o| o.contains(API_MARK));
+    let in_events = reply["console_events"]
+        .as_array()
+        .is_some_and(|list| list.iter().any(|e| event_text(e).is_some_and(|t| t.starts_with(API_MARK))));
+    if !in_output && !in_events {
+        return (None, Vec::new());
+    }
+    let mut marks: Vec<String> = Vec::new();
+    let mut cleaned = reply.clone();
+    if let Some(output) = reply["output"].as_str().filter(|_| in_output) {
+        let mut kept = Vec::new();
+        for line in output.lines() {
+            match line.starts_with(API_MARK) {
+                true => marks.push(line.to_owned()),
+                false => kept.push(line),
+            }
+        }
+        cleaned["output"] = json!(kept.join("\n"));
+    }
+    if let Some(list) = cleaned["console_events"].as_array_mut().filter(|_| in_events) {
+        list.retain(|e| match event_text(e).filter(|t| t.starts_with(API_MARK)) {
+            Some(text) => {
+                if !marks.contains(&text) {
+                    marks.push(text);
+                }
+                false
+            }
+            None => true,
+        });
+    }
+    (Some(cleaned), marks)
+}
+
 fn format_value(v: &Value) -> String {
     match v {
         Value::String(s) => format!("\"{s}\""),
@@ -918,6 +959,12 @@ impl Manager {
     }
 
     fn runtime(&self, inner: &mut Inner, id: u32, reply: &Value) {
+        // A Rove API run (rove-web's /api/v1/execute) ends with one tagged
+        // line. It isn't console output: it goes out as rove://api-mark,
+        // after the lines that came before it.
+        let (cleaned, marks) = take_api_marks(reply);
+        let reply = cleaned.as_ref().unwrap_or(reply);
+
         if let Some(output) = reply["output"].as_str() {
             for line in output.lines().filter(|l| !l.is_empty()) {
                 if let Some(rest) = line.strip_prefix("WARN: ") {
@@ -954,6 +1001,12 @@ impl Manager {
         }
         if reply["output_truncated"] == true || reply["details_omitted"] == true {
             inner.log(id, "warn", "Some large script output was omitted");
+        }
+
+        for text in marks {
+            // `seq`: the last line logged so far, so the API knows when it
+            // has every line the run printed before this.
+            (self.emit)("rove://api-mark", json!({"id": id, "text": text, "seq": inner.next_seq.saturating_sub(1)}));
         }
     }
 
@@ -1428,6 +1481,22 @@ fn find_key<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_result_lines_leave_the_console() {
+        // Ordinary replies are left alone (and not copied).
+        let plain = json!({"output": "hello\nWARN: careful", "console_events": [{"text": "x"}]});
+        assert!(take_api_marks(&plain).0.is_none());
+        let reply = json!({"output": "hello\n@@rove-api@@ j1 ok number:1\nbye",
+            "console_events": [{"text": "@@rove-api@@ j1 ok number:1"}, {"text": "kept"}]});
+        let (cleaned, marks) = take_api_marks(&reply);
+        let cleaned = cleaned.unwrap();
+        assert_eq!(cleaned["output"], "hello\nbye");
+        assert_eq!(cleaned["console_events"], json!([{"text": "kept"}]));
+        assert_eq!(marks, vec!["@@rove-api@@ j1 ok number:1".to_owned()], "the same line twice is one result");
+        // Only at the start of a line.
+        assert!(take_api_marks(&json!({"output": "say @@rove-api@@ x"})).1.is_empty());
+    }
 
     #[test]
     fn game_kicks_stop_auto_rejoin_but_drops_and_shutdowns_do_not() {
