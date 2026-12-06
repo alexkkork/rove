@@ -1646,6 +1646,8 @@ pub(crate) struct ColliderMemo {
     welds: HashMap<Arc<str>, WeldMemo, foldhash::fast::RandomState>,
     class_is_part: HashMap<Box<str>, bool, foldhash::fast::RandomState>,
     stamp: u32,
+    /// The last build's surface, unanchored and weld counts, to size this one.
+    counts: [usize; 3],
 }
 
 struct WeldMemo {
@@ -1715,30 +1717,6 @@ fn part_collider(view: &WorldView, node: &rove_client_core::world::ReadOnlyNode)
     let frame = read_node_frame(node)?;
     let rotation = parse_frame_rotation(&frame)?;
     let position = received_vector_ref(frame.get("position"))?;
-    let size = read_node_vec3_with_default(view, node, "Size")?;
-    let class = node.class_name();
-    let part_type = (class == "Part")
-        .then(|| {
-            let value = node.property("Shape").or_else(|| node.property("shape"))
-                .or_else(|| received::property(view, node.id(), "Shape"))?;
-            value.as_i64().or_else(|| value["$enum"].as_i64()).or_else(|| value["$enum"]["value"].as_i64())
-        })
-        .flatten();
-    Collider::new(ShapeKind::of(class, part_type), position, rotation, size, class == "TrussPart")
-        .map(|collider| (collider, anchored))
-}
-
-/// A part's collider at a given pose instead of its received CFrame.
-fn part_collider_at(
-    view: &WorldView,
-    node: &rove_client_core::world::ReadOnlyNode,
-    position: [f64; 3],
-    rotation: [f64; 9],
-) -> Option<(Collider, bool)> {
-    if read_node_bool_with_default(view, node, "CanCollide") != Some(true) {
-        return None;
-    }
-    let anchored = read_node_bool_with_default(view, node, "Anchored") == Some(true);
     let size = read_node_vec3_with_default(view, node, "Size")?;
     let class = node.class_name();
     let part_type = (class == "Part")
@@ -1885,7 +1863,7 @@ fn received_surfaces_memo(
     terrain_floor_top: Option<f64>,
     memo: &mut ColliderMemo,
 ) -> (Vec<Collider>, Option<u64>) {
-    let mut surfaces = Vec::new();
+    let mut surfaces = Vec::with_capacity(memo.counts[0]);
     let mut terrain_owner = None;
     memo.stamp = memo.stamp.wrapping_add(1);
     let stamp = memo.stamp;
@@ -1899,9 +1877,9 @@ fn received_surfaces_memo(
     // Unanchored parts collide too (Natural Disaster Survival's maps are mostly
     // unanchored), except those of characters: a Model holding a Humanoid.
     let mut humanoid_models = std::collections::HashSet::<Arc<str>, foldhash::fast::RandomState>::default();
-    let mut unanchored: Vec<(Collider, Arc<str>)> = Vec::new();
+    let mut unanchored: Vec<(Collider, Arc<str>)> = Vec::with_capacity(memo.counts[1]);
     // Welds holding an unanchored part to another (see `welded_part_frames`).
-    let mut welds: Vec<WeldOffset> = Vec::new();
+    let mut welds: Vec<WeldOffset> = Vec::with_capacity(memo.counts[2]);
     view.for_each_node(|node| {
         if node.class_name() == "Humanoid" {
             if let rove_client_core::world::ReadOnlyField::Value(parent) = node.parent() {
@@ -2014,13 +1992,13 @@ fn received_surfaces_memo(
         }
     });
     let welded = welded_part_frames(view, &welds);
+    memo.counts = [surfaces.len() + unanchored.len(), unanchored.len(), welds.len()];
     for (mut bounds, id) in unanchored {
         if let Some((position, rotation)) = welded.get(id.as_ref()) {
-            if let Some((moved, _)) = view
-                .read_only_node(&id)
-                .and_then(|node| part_collider_at(view, &node, *position, *rotation))
-            {
-                bounds = moved;
+            // The same part at its welded pose: its shape, size and flags are
+            // the ones just read from its record.
+            if position.iter().chain(rotation.iter()).all(|v| v.is_finite()) {
+                bounds = Collider::from_half(bounds.kind, *position, *rotation, bounds.half, bounds.climbable);
             }
         }
         let mut current = view.parent(&id);
