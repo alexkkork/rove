@@ -1,5 +1,6 @@
 // ROVE_SELFTEST=1 only: exercise the real IPC paths the interface uses.
 import { call } from "./ipc";
+import { logStore } from "./logs";
 import { useStore } from "./store";
 import type { Instance, LogLine } from "./types";
 
@@ -29,9 +30,9 @@ export async function selftest() {
     const inst = await until<Instance>("a ready sandbox", () => useStore.getState().instances.find((i) => i.sandbox && i.luau_ready));
     steps.instance = { id: inst.id, status: inst.status, rss: inst.rss };
     await useStore.getState().execute("print('selftest ' .. _VERSION); return 6 * 7", [inst.id]);
-    const result = await until<LogLine>("the script result", () => useStore.getState().logs.find((l) => l.instance === inst.id && l.level === "result"));
+    const result = await until<LogLine>("the script result", () => logStore.snapshot().find((l) => l.instance === inst.id && l.level === "result"));
     steps.result = result.text;
-    steps.printed = useStore.getState().logs.filter((l) => l.instance === inst.id && l.level === "print").map((l) => l.text);
+    steps.printed = logStore.snapshot().filter((l) => l.instance === inst.id && l.level === "print").map((l) => l.text);
     steps.history = (await call<unknown[]>("instance_history", { id: inst.id })).length;
     await useStore.getState().stop([inst.id]);
     await until("the sandbox to end", () => useStore.getState().instances.find((i) => i.id === inst.id && i.ended_at));

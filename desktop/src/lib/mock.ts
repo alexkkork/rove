@@ -59,9 +59,19 @@ const logs: LogLine[] = [];
 function log(instance: number, level: string, text: string) {
   const line = { seq: seq++, instance, ts: Date.now(), level, text };
   logs.push(line);
+  if (logs.length > 20000) logs.splice(0, 5000);
   pendingLogs.push(line);
 }
 let pendingLogs: LogLine[] = [];
+// The console stress harness (scripts/log-stress.mjs) sends floods of output through here.
+(window as unknown as { __roveMockFlood: unknown }).__roveMockFlood = (rows: [number, string, string, Partial<LogLine>?][]) => {
+  for (const [instance, level, text, extra] of rows) {
+    log(instance, level, text);
+    if (extra) Object.assign(pendingLogs[pendingLogs.length - 1], extra);
+  }
+  emit("rove://logs", pendingLogs);
+  pendingLogs = [];
+};
 let mockDisplay: [number, number] = [1280, 720];
 
 function makeInstance(label: string, accountId: string | null, game: GameCard | null, sandbox = false, age = 0): Instance & { _t0: number; _target: number } {
@@ -308,8 +318,37 @@ export async function mockCall(cmd: string, a: Record<string, any>): Promise<unk
         ],
       };
     }
-    case "logs_get":
-      return logs.slice(-1500);
+    case "logs_get": {
+      const mine = logs.filter((l) => a.instance == null || l.instance === a.instance);
+      return mine.slice(-Math.min(5000, Number(a.limit) || 1500));
+    }
+    // The server keeps the whole history on disk; here it's the array above.
+    case "logs_search": {
+      const q = String(a.query ?? "");
+      if (!q) throw "Type something to search for";
+      let re: RegExp;
+      try {
+        re = new RegExp(a.regex ? q : q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), a.case ? "" : "i");
+      } catch {
+        throw "Not a valid pattern";
+      }
+      const levels = a.level === "errors" ? ["error", "warn"] : a.level === "output" ? ["print", "warn", "result", "error", "input"] : null;
+      const limit = Math.min(200, Number(a.limit) || 50);
+      const before = a.before_seq ?? Infinity;
+      const hits = [];
+      for (let i = logs.length - 1; i >= 0 && hits.length < limit; i--) {
+        const l = logs[i];
+        if (l.seq >= before || l.level === "debug" || (a.instance != null && l.instance !== a.instance) || (levels && !levels.includes(l.level))) continue;
+        const m = re.exec(l.text);
+        if (m) hits.push({ seq: l.seq, instance: l.instance, ts: l.ts, level: l.level, text: l.text, at: [m.index, m.index + m[0].length] });
+      }
+      return { hits, next_before: hits.length >= limit ? hits[hits.length - 1].seq : null, took_ms: 1, full_history: true };
+    }
+    case "logs_around": {
+      const mine = logs.filter((l) => l.instance === a.instance);
+      const i = mine.findIndex((l) => l.seq >= a.seq);
+      return i < 0 ? [] : mine.slice(Math.max(0, i - (a.before ?? 40)), i + (a.after ?? 40) + 1);
+    }
     case "execute": {
       const src: string = a.source;
       return (a.ids as number[]).map((id) => {

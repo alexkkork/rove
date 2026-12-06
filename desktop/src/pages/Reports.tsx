@@ -13,6 +13,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChatBox } from "../components/ReportDialog";
 import { BotFeatures } from "../components/BotFeatures";
 import { Icon } from "../components/Icon";
+import { VirtualList } from "../components/VirtualList";
 import { useDiscord } from "../lib/discord";
 import { ago, REPORTS_API, splitTopic } from "../lib/report";
 
@@ -140,8 +141,10 @@ function CopyButton({ text, label = "copy", className = "" }: { text: () => stri
 function LogView({ logs }: { logs: Any[] }) {
   const [level, setLevel] = useState("all");
   const levels = useMemo(() => ["all", ...new Set(logs.map((l) => l.level))], [logs]);
-  const shown = level === "all" ? logs : logs.filter((l) => l.level === level);
-  const line = (l: Any) => `${String(l.at ?? "").slice(11, 19)} ${l.client != null ? `#${l.client} ` : ""}[${l.level}] ${l.text}`;
+  // Numbered for the list (a report can carry thousands of lines; only those in view are drawn).
+  const rows = useMemo(() => logs.map((l, i): Any => ({ ...l, _i: i })), [logs]);
+  const shown = level === "all" ? rows : rows.filter((l) => l.level === level);
+  const line = (l: Any) => `${String(l.at ?? "").slice(11, 19)} ${l.client != null ? `#${l.client} ` : ""}[${l.level}] ${l.text}${l.repeat > 1 ? ` ×${l.repeat}` : ""}`;
   return (
     <section className="ib-sec">
       <div className="ib-sec-head">
@@ -151,14 +154,14 @@ function LogView({ logs }: { logs: Any[] }) {
         </div>
         <CopyButton text={() => shown.map(line).join("\n")} />
       </div>
-      <div className="ib-log mono selectable">
-        {shown.map((l, i) => (
-          <div key={i} className={`ib-log-line lv-${l.level}`}>
-            <span className="faint">{String(l.at ?? "").slice(11, 19)}{l.client != null ? ` #${l.client}` : ""}</span> {l.text}
+      <VirtualList key={level} className="ib-log mono selectable" items={shown} keyOf={(l) => l._i} follow={false}
+        render={(l) => (
+          <div className={`ib-log-line lv-${l.level}`}>
+            <span className="faint">{String(l.at ?? "").slice(11, 19)}{l.client != null ? ` #${l.client}` : ""}</span> {l.text}{l.repeat > 1 && <span className="faint"> ×{l.repeat}</span>}
           </div>
-        ))}
+        )}>
         {!shown.length && <div className="faint">No lines.</div>}
-      </div>
+      </VirtualList>
     </section>
   );
 }

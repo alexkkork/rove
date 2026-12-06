@@ -219,9 +219,12 @@ async function collect(targets: number[], source: string, wait: number, signal?:
   return { states, sent, lines: out, finished };
 }
 
+/** One console line for the model; identical lines in a row arrive as one with a count. */
+const logText = (l: LogLine) => `[client ${l.instance}] ${l.level}: ${l.text}${(l.repeat ?? 1) > 1 ? ` (×${l.repeat} in a row)` : ""}`;
+
 async function execute(targets: number[], source: string, wait: number, signal?: AbortSignal) {
   const { states, sent, lines } = await collect(targets, source, wait, signal);
-  const output = lines.map((l) => `[client ${l.instance}] ${l.level}: ${l.text}`).join("\n");
+  const output = lines.map(logText).join("\n");
   return clip({ clients: states, output: output || (sent.length ? `(nothing printed within ${wait} s; read_logs shows later output)` : "(not run)") });
 }
 
@@ -898,7 +901,7 @@ export async function runTool(name: string, input: Input, signal?: AbortSignal):
       const lines = (await call<LogLine[]>("logs_get", { instance: only, limit: levels ? 1500 : limit }))
         .filter((l) => (only == null || l.instance === only) && (!levels || levels.includes(l.level)))
         .slice(-limit);
-      return clip(lines.map((l) => `[client ${l.instance}] ${l.level}: ${l.text}`).join("\n") || "(no output yet)");
+      return clip(lines.map(logText).join("\n") || "(no output yet)");
     }
     case "client_history": {
       const id = num(input.client_id, "client_id");

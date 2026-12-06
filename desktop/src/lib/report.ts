@@ -248,11 +248,12 @@ export function buildReportContext(): Record<string, unknown> {
   const s = (window as unknown as { __roveStore?: () => Record<string, any> }).__roveStore?.() ?? {};
   const instances = (s.instances ?? []) as Record<string, any>[];
   const accounts = (s.accounts ?? []) as Record<string, any>[];
-  const logs = ((s.logs ?? []) as { instance: number; ts: number; level: string; text: string }[]).map((l) => ({
+  const logs = ((s.logs ?? []) as { instance: number; ts: number; level: string; text: string; repeat?: number }[]).map((l) => ({
     client: l.instance,
     at: new Date(l.ts).toISOString(),
     level: l.level,
     text: l.text.length > 2000 ? `${l.text.slice(0, 2000)}…` : l.text,
+    ...((l.repeat ?? 1) > 1 ? { repeat: l.repeat } : {}),
   }));
   const clients = instances.map((i) => {
     const account = accounts.find((a) => a.id === i.account_id);

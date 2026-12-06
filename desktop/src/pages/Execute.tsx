@@ -1,17 +1,17 @@
 import { motion } from "motion/react";
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { cachedSource, dropModel, Editor } from "../components/Editor";
-import { Check, Segmented, StatusDot } from "../components/Controls";
+import { Check, StatusDot } from "../components/Controls";
+import { LogConsole } from "../components/LogConsole";
 import { Icon } from "../components/Icon";
 import { Window } from "../components/Window";
-import { clock, mb, tagColor } from "../lib/format";
+import { mb, tagColor } from "../lib/format";
 import { COMPACT, useMedia } from "../lib/hooks";
 import { call, errorText, inApp, inWeb } from "../lib/ipc";
 import { live, useStore } from "../lib/store";
-import type { LogLine, ScriptMeta } from "../lib/types";
+import type { ScriptMeta } from "../lib/types";
 import { modKey } from "../lib/platform";
 
-type Level = "all" | "output" | "errors";
 /** Phones and tablets show one pane at a time. */
 type Pane = "editor" | "output" | "clients" | "scripts";
 const PANE_OF: Record<string, Pane> = { ".w-editor": "editor", ".w-console": "output", ".w-targets": "clients", ".w-scripts": "scripts" };
@@ -281,77 +281,8 @@ export function Execute() {
           )}
         </Window>
 
-        <Console />
+        <LogConsole />
       </div>
     </div>
   );
 }
-
-function Console() {
-  const logs = useStore((s) => s.logs);
-  const instances = useStore((s) => s.instances);
-  const clearLogs = useStore((s) => s.clearLogs);
-  const consoleFilter = useStore((s) => s.consoleFilter);
-  const setConsoleFilter = useStore((s) => s.setConsoleFilter);
-  const [level, setLevel] = useState<Level>("all");
-  const box = useRef<HTMLDivElement>(null);
-  const stick = useRef(true);
-  const names = useMemo(() => new Map(instances.map((i) => [i.id, i.sandbox ? i.label : i.display_name ?? i.label])), [instances]);
-  const lines = useMemo(() => {
-    const out: LogLine[] = [];
-    for (const l of logs) {
-      if (l.level === "debug") continue;
-      if (consoleFilter != null && l.instance !== consoleFilter) continue;
-      if (level === "output" && !["print", "warn", "result", "error", "input"].includes(l.level)) continue;
-      if (level === "errors" && !["error", "warn"].includes(l.level)) continue;
-      out.push(l);
-    }
-    return out.slice(-400);
-  }, [logs, consoleFilter, level]);
-  useLayoutEffect(() => {
-    if (stick.current && box.current) box.current.scrollTop = box.current.scrollHeight;
-  }, [lines]);
-  const errors = useMemo(() => logs.reduce((n, l) => n + (l.level === "error" ? 1 : 0), 0), [logs]);
-  return (
-    <Window className="w-console" title={<b>output</b>}
-      bar={
-        <div className="row" style={{ gap: 8, marginLeft: 6 }}>
-          <Segmented<Level> value={level} onChange={setLevel} options={[
-            { value: "all", label: "all" }, { value: "output", label: "output" },
-            { value: "errors", label: <>errors{errors > 0 && <span className="count">{errors}</span>}</> },
-          ]} />
-          <select className="mini-select" value={consoleFilter ?? ""} onChange={(e) => setConsoleFilter(e.target.value ? Number(e.target.value) : null)}>
-            <option value="">every client</option>
-            {instances.map((i) => <option key={i.id} value={i.id}>{names.get(i.id)} #{i.id}</option>)}
-          </select>
-        </div>
-      }
-      actions={<>
-        <button className="iconbtn" title="Copy output" onClick={() => void navigator.clipboard.writeText(lines.map((l) => `${clock(l.ts)} [${names.get(l.instance) ?? l.instance}] ${l.text}`).join("\n"))}><Icon name="copy" size={14} /></button>
-        <button className="iconbtn" title="Clear" onClick={clearLogs}><Icon name="trash" size={14} /></button>
-      </>}>
-      <div className="console selectable" ref={box} onScroll={(e) => {
-        const el = e.currentTarget;
-        stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-      }}>
-        {lines.length === 0 && <div className="console-empty">Output from your clients appears here: prints, warnings, errors and returned values.</div>}
-        {/* Plain rows with a CSS fade: hundreds of animated components per batch froze the app. */}
-        {lines.map((l) => <ConsoleLine key={l.seq} line={l} name={names.get(l.instance)} />)}
-      </div>
-    </Window>
-  );
-}
-
-// Memoised: a new batch only renders its new rows, not every row again.
-const ConsoleLine = memo(function ConsoleLine({ line: l, name }: { line: LogLine; name: string | undefined }) {
-  return (
-    <div className={`cl lv-${l.level}`}>
-      <span className="cl-time">{clock(l.ts)}</span>
-      <span className="cl-tag" style={{ color: tagColor(l.instance) }}>{name ?? `#${l.instance}`}</span>
-      <span className="cl-glyph">{GLYPH[l.level] ?? "·"}</span>
-      <span className="cl-text">{l.text}</span>
-    </div>
-  );
-});
-
-const GLYPH: Record<string, string> = { input: "›", print: " ", warn: "!", error: "×", result: "=", notice: "·", job: "·" };

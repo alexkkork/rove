@@ -4,6 +4,7 @@
 // then puts back the settings and script text it changed.
 import { demoEditor, dropModel } from "../components/Editor";
 import { call } from "../lib/ipc";
+import { logStore } from "../lib/logs";
 import { useStore } from "../lib/store";
 import type { Instance, ScriptMeta, Settings } from "../lib/types";
 import { startTour, useTour } from "./state";
@@ -333,7 +334,7 @@ export async function runDemo() {
     const mine = useStore.getState().instances.filter((i) => i.id > firstId);
     for (const i of mine) {
       note(`client #${i.id} ${i.status} ended=${!!i.ended_at} reason=${i.end_reason ?? "-"}`);
-      const errors = useStore.getState().logs.filter((l) => l.instance === i.id && (l.level === "error" || l.level === "warn")).slice(-6);
+      const errors = logStore.snapshot().filter((l) => l.instance === i.id && (l.level === "error" || l.level === "warn")).slice(-6);
       for (const l of errors) note(`  ${l.level}: ${l.text.slice(0, 300)}`);
     }
   } finally {

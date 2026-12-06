@@ -1,6 +1,7 @@
 import { AnimatePresence, motion } from "motion/react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../components/Icon";
+import { logStore, useLogLines } from "../lib/logs";
 import { useStore } from "../lib/store";
 import type { Page } from "../lib/types";
 import { tourBus, type TourEvent } from "./bus";
@@ -57,7 +58,8 @@ export function Coach({ onFinish, onExit }: { onFinish: () => void; onExit: () =
   const page = useStore((s) => s.page);
   const accounts = useStore((s) => s.accounts);
   const instances = useStore((s) => s.instances);
-  const logs = useStore((s) => s.logs);
+  // A copy of the output for the steps (the coach is mounted only while the tour runs).
+  const logs = useLogLines(true);
   const game = useStore((s) => s.game);
   const palette = useStore((s) => s.palette);
   const batch = useStore((s) => s.batch);
@@ -85,7 +87,7 @@ export function Coach({ onFinish, onExit }: { onFinish: () => void; onExit: () =
       base: {
         page: s.page,
         maxId: s.instances.reduce((m, i) => Math.max(m, i.id), 0),
-        seq: s.logs.length ? s.logs[s.logs.length - 1].seq : 0,
+        seq: logStore.lastSeq(),
         accounts: s.accounts.length,
       },
     };

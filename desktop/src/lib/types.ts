@@ -174,8 +174,37 @@ export interface LogLine {
   seq: number;
   instance: number;
   ts: number;
-  level: "print" | "warn" | "error" | "result" | "input" | "notice" | "debug" | "job" | string;
+  level: "print" | "warn" | "error" | "result" | "input" | "notice" | "debug" | "job" | "skipped" | string;
   text: string;
+  /** The same line this many times in a row (shown "×N"); absent means once. */
+  repeat?: number;
+  /** A "skipped" marker: how many lines the server left out (output too fast). */
+  skipped?: number;
+}
+
+/** One match from logs_search (the whole history of this session's output). */
+export interface LogHit {
+  seq: number;
+  instance: number;
+  ts: number;
+  level: string;
+  /** The line, or the part of a long line around the match. */
+  text: string;
+  repeat?: number;
+  /** Where the match is in `text` (string offsets). */
+  at: [number, number];
+  before?: string;
+  after?: string;
+}
+
+export interface LogSearchPage {
+  /** Newest first. */
+  hits: LogHit[];
+  /** Pass as before_seq for older matches; null when there are none. */
+  next_before: number | null;
+  took_ms: number;
+  /** False: only recent lines were searched (no history on this server). */
+  full_history: boolean;
 }
 
 export interface GameCard {

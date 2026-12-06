@@ -1,4 +1,5 @@
 import { noteError, useReport } from "./report";
+import { logStore } from "./logs";
 import { keepHwid } from "./hwid";
 import { create } from "zustand";
 import { tourEmit } from "../tour/bus";
@@ -45,7 +46,6 @@ interface State {
   avatars: Record<string, string>;
   presence: Record<string, Presence>;
   instances: Instance[];
-  logs: LogLine[];
   totals: number[];
   batch: Batch | null;
   saved: { favorites: GameRef[]; recents: GameRef[] };
@@ -83,6 +83,41 @@ interface State {
 }
 
 let toastId = 1;
+
+/** Client error lines go to the problem report's recent errors: a few
+ *  different ones a second, not every line of an error flood (noteError
+ *  also drops a message it saw in the last minute). */
+const NOTE_PER_SECOND = 5;
+let noteBudget = NOTE_PER_SECOND;
+let noteAt = 0;
+function noteClientErrors(lines: LogLine[]) {
+  const now = Date.now();
+  noteBudget = Math.min(NOTE_PER_SECOND, noteBudget + ((now - noteAt) / 1000) * NOTE_PER_SECOND);
+  noteAt = now;
+  let previous = "";
+  for (const line of lines) {
+    if (noteBudget < 1) break;
+    if (line.level !== "error" || line.text === previous) continue;
+    previous = line.text;
+    noteError("client", `client ${line.instance}: ${line.text}`);
+    noteBudget--;
+  }
+}
+
+/** Lines the event socket missed, from the server's recent history. */
+let catching: Promise<void> | null = null;
+let caughtAt = 0;
+function catchUp(lost: boolean) {
+  if (catching || Date.now() - caughtAt < 2000) return catching;
+  caughtAt = Date.now();
+  catching = call<LogLine[]>("logs_get", { limit: 2000 })
+    // Rebuilt from the server's lines plus newer ones here, so a hole in
+    // the middle is filled too (and repeat counts are the server's).
+    .then((lines) => logStore.merge(lines, true))
+    .catch(() => { if (lost) logStore.note("… some output didn't reach this page (the connection fell behind)"); })
+    .finally(() => { catching = null; });
+  return catching;
+}
 let started = false;
 let soundsReady = false;
 
@@ -103,7 +138,6 @@ export const useStore = create<State>((set, get) => ({
   avatars: {},
   presence: {},
   instances: [],
-  logs: [],
   totals: [],
   batch: null,
   saved: { favorites: [], recents: [] },
@@ -173,14 +207,16 @@ export const useStore = create<State>((set, get) => ({
         }),
       );
     });
+    // Output lives in lib/logs.ts, outside this state: a flood of lines
+    // costs no state copies and re-renders the console a few times a second.
     await on<LogLine[]>("rove://logs", (lines) => {
-      for (const line of lines) if (line.level === "error") noteError("client", `client ${line.instance}: ${line.text}`);
-      set((s) => {
-        // Keep the last ~2000 lines; trim in chunks so most batches are a plain append.
-        const logs = s.logs.length + lines.length > 2500 ? [...s.logs.slice(-2000), ...lines].slice(-2500) : [...s.logs, ...lines];
-        return { logs };
-      });
+      logStore.ingest(lines);
+      noteClientErrors(lines);
     });
+    // The server dropped events this browser was too slow to take (rove-web),
+    // or the event socket reconnected: fetch what was missed.
+    await on<{ events: number }>("rove://logs-gap", () => void catchUp(true));
+    await on<null>("rove://reconnected", () => void catchUp(false));
     await on<Batch>("rove://batch", (batch) => {
       set({ batch });
       if (batch.done) {
@@ -197,7 +233,8 @@ export const useStore = create<State>((set, get) => ({
       call<Instance[]>("instances_list"),
       call<LogLine[]>("logs_get", { limit: 1500 }),
     ]);
-    set({ info, settings, instances, logs, targets: instances.filter((i) => !i.ended_at).map((i) => i.id) });
+    logStore.merge(logs, true);
+    set({ info, settings, instances, targets: instances.filter((i) => !i.ended_at).map((i) => i.id) });
     soundsReady = true;
     applyAppearance(settings);
     keepHwid(settings.identity?.hwid);
@@ -290,7 +327,7 @@ export const useStore = create<State>((set, get) => ({
       tourEmit({ type: "no-targets" });
       return;
     }
-    if (get().settings?.execution.clear_on_run) set({ logs: [] });
+    if (get().settings?.execution.clear_on_run) logStore.clear();
     try {
       const results = await call<{ id: number; state: string }[]>("execute", { ids: targets, source });
       const queued = results.filter((r) => r.state === "queued").length;
@@ -304,7 +341,7 @@ export const useStore = create<State>((set, get) => ({
       tourEmit({ type: "execute-error", message: errorText(e) });
     }
   },
-  clearLogs: () => set({ logs: [] }),
+  clearLogs: () => logStore.clear(),
 
   refreshScripts: async () => {
     try {
@@ -336,4 +373,4 @@ export function accountLabel(a: Account | undefined | null): string {
 export const live = (i: Instance) => !i.ended_at;
 
 // For report context (lib/report.ts can't import the store: it's imported by it).
-if (typeof window !== "undefined") (window as unknown as { __roveStore: () => unknown }).__roveStore = () => useStore.getState();
+if (typeof window !== "undefined") (window as unknown as { __roveStore: () => unknown }).__roveStore = () => ({ ...useStore.getState(), logs: logStore.snapshot() });

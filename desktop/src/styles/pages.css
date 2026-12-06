@@ -185,10 +185,16 @@
 .targets-foot { position: absolute; left: 0; right: 0; bottom: 0; height: 37px; display: flex; align-items: center; justify-content: space-between; padding: 0 14px; border-top: 1px solid var(--line); font-size: 11.5px; color: var(--faint); }
 .targets-empty { height: 100%; display: grid; place-content: center; justify-items: center; gap: 10px; color: var(--faint); font-size: 13px; text-align: center; }
 .targets-empty p { margin: 0; }
-.console { position: absolute; inset: 0; overflow: auto; padding: 10px 0 12px; font-family: var(--mono); font-size: 12.5px; line-height: 1.65; }
+/* Only the rows in view are in the DOM (VirtualList); the browser's own
+   scroll anchoring is off because the list keeps its place itself. */
+.console { position: absolute; inset: 0; overflow: auto; overflow-anchor: none; padding: 10px 0 12px; font-family: var(--mono); font-size: 12.5px; line-height: 1.65; }
+.console.has-find { top: 40px; }
+.console.has-around { top: 74px; }
 .console-empty { padding: 14px 18px; color: var(--faint); font-family: var(--font); font-size: 13px; }
 @keyframes cl-in { from { opacity: 0; transform: translateX(-6px); } }
-.cl { animation: cl-in .18s ease-out; display: grid; grid-template-columns: 64px minmax(70px, 120px) 16px minmax(0, 1fr); gap: 10px; padding: 1px 18px; align-items: start; }
+.cl { display: grid; grid-template-columns: 64px minmax(70px, 120px) 16px minmax(0, 1fr); gap: 10px; padding: 1px 18px; align-items: start; }
+/* New lines fade in; rows scrolled back into view don't. */
+.cl.fresh { animation: cl-in .18s ease-out; }
 .cl:hover { background: #ffffff05; }
 .cl-time { color: #55524d; font-size: 11.5px; }
 .cl-tag { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; }
@@ -201,6 +207,27 @@
 .cl.lv-error { background: color-mix(in srgb, var(--red) 5%, transparent); }
 .cl.lv-error .cl-glyph, .cl.lv-error .cl-text { color: var(--red); }
 .cl.lv-notice .cl-text, .cl.lv-job .cl-text { color: var(--faint); }
+.cl.lv-skipped .cl-glyph, .cl.lv-skipped .cl-text { color: color-mix(in srgb, var(--accent) 55%, var(--faint)); }
+.cl-rep { display: inline-block; margin-left: 8px; padding: 0 6px; border-radius: 999px; font-size: 10.5px; line-height: 16px; vertical-align: 1px; color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); white-space: nowrap; }
+.cl mark { color: var(--ink); background: var(--accent); border-radius: 2px; }
+.cl.pick { cursor: pointer; }
+.cl.pick:hover { background: #ffffff0a; }
+.cl.hit { background: color-mix(in srgb, var(--accent) 10%, transparent); box-shadow: inset 2px 0 0 var(--accent); }
+/* "N new lines": while scrolled up, the console stops following. */
+.console-pill { position: absolute; left: 50%; bottom: 14px; translate: -50% 0; z-index: 2; display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 13px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line-strong)); background: #0c0c0bf2; color: var(--accent); font-size: 11.5px; box-shadow: 0 6px 22px -8px #000, 0 0 18px -8px color-mix(in srgb, var(--accent) 60%, transparent); animation: cl-in .18s ease-out; }
+.console-pill:hover { background: var(--accent); color: var(--ink); }
+/* Search: a bar over the output, results in the output's own style. */
+.console-find { position: absolute; top: 0; left: 0; right: 0; height: 40px; display: flex; align-items: center; gap: 8px; padding: 0 10px 0 18px; border-bottom: 1px solid var(--line); background: #0c0c0b; color: var(--faint); z-index: 1; }
+.console-find-input { flex: 1; min-width: 0; height: 28px; background: none; border: 0; outline: none; color: var(--text); font: 12.5px var(--mono); }
+.console-find-input::placeholder { color: var(--faint); }
+.console-find-meta { flex: none; font-size: 11px; color: var(--faint); white-space: nowrap; max-width: 46%; overflow: hidden; text-overflow: ellipsis; }
+.console-find-meta.bad { color: var(--red); }
+.find-opt { flex: none; height: 24px; min-width: 28px; padding: 0 6px; border-radius: 7px; font-size: 11px; color: var(--faint); transition: color .2s, background .2s; }
+.find-opt:hover { color: var(--text); background: var(--bg-3); }
+.find-opt.on { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.console-around { position: absolute; top: 40px; left: 0; right: 0; height: 34px; display: flex; align-items: center; gap: 10px; padding: 0 12px; border-bottom: 1px solid var(--line); font-size: 11.5px; z-index: 1; }
+.console-older { display: block; margin: 0 auto 6px; padding: 3px 12px; border-radius: 999px; font-size: 11.5px; color: var(--faint); }
+.console-older:hover { color: var(--accent); background: var(--bg-3); }
 
 /* ---------- settings ---------- */
 .settings { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 28px; align-items: start; }
@@ -787,6 +814,10 @@ button.px-friend:hover:not(:disabled) { background: var(--bg-3); }
   .w-editor .window-actions { display: none; }
   .cl { grid-template-columns: minmax(44px, 84px) 12px minmax(0, 1fr); gap: 8px; padding: 2px 12px; }
   .cl-time { display: none; }
+  /* 16px: phones don't zoom into the search field. */
+  .console-find { padding-left: 12px; }
+  .console-find-input { font-size: 16px; }
+  .find-opt { height: 32px; min-width: 34px; }
 
   /* files: the tree or the open file */
   .files-page .fx { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }

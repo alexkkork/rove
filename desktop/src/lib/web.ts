@@ -216,6 +216,7 @@ type Listener = (payload: unknown) => void;
 const listeners = new Map<string, Set<Listener>>();
 let socket: WebSocket | null = null;
 let backoff = 800;
+let connectedBefore = false;
 
 function connect() {
   if (socket || !api()) return;
@@ -225,6 +226,9 @@ function connect() {
     try {
       ws.send(JSON.stringify({ session: await ensureSession() }));
       backoff = 800;
+      // Events sent while the socket was down are gone: let listeners catch up.
+      if (connectedBefore) listeners.get("rove://reconnected")?.forEach((cb) => cb(null));
+      connectedBefore = true;
     } catch {
       ws.close();
     }
