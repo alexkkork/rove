@@ -4558,6 +4558,9 @@ fn mass_local_center(ctx: &WorldRef, id: &str) -> mlua::Result<[f64; 3]> {
             if !value.is_null() { return part_velocity::motion_vector(&value, "CenterOfMass"); }
         }
     }
+    if let Some(center) = part_mass_properties::mesh_center(ctx, id) {
+        return Ok(center);
+    }
     let size = part_mass_properties::size(ctx, id)?;
     let shape = part_mass_properties::shape(ctx, id)?;
     match shape {
@@ -4713,10 +4716,7 @@ fn mass_assembly_value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json
     component.push(id.to_owned());
     let root = mass_assembly_root(ctx, &members, id)?;
     for part in &component {
-        if world::get_property(ctx, part, "Anchored")?
-            .as_bool()
-            .ok_or_else(|| err("assembly Anchored state is unavailable"))?
-        {
+        if part_mass_properties::anchored(ctx, part)? {
             if is_center {
                 return Ok(json!({"$vector3":mass_world_center(ctx, part)?}));
             }
