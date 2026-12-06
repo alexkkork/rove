@@ -322,7 +322,7 @@ fn transaction_state(world: &WorldRef) -> Json {
         })
         .collect::<serde_json::Map<_, _>>();
     json!({"nodes":nodes,"order":order,"services":world.services,
-        "snapshot":world.snapshot,"sequence":world.sequence,"effects":world.effects})
+        "snapshot":world.snapshot.to_json(),"sequence":world.sequence,"effects":world.effects})
 }
 
 #[test]

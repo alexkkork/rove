@@ -8,6 +8,20 @@ pub(crate) fn heap(label: &str) {
     let _ = label;
 }
 
+pub(crate) fn enabled() -> bool {
+    std::env::var_os("ROVE_MEMORY_DIAGNOSTICS").is_some()
+}
+
+/// Bytes in use in this thread's default allocator heap (diagnostics and
+/// benchmarks; walks the heap, so not for hot paths). 0 when mimalloc is not
+/// the allocator (the heap-profile build uses the system malloc).
+pub(crate) fn thread_heap_used_bytes() -> usize {
+    #[cfg(all(feature = "allocator-mimalloc-native", not(feature = "system-allocator")))]
+    return native::used();
+    #[cfg(any(not(feature = "allocator-mimalloc-native"), feature = "system-allocator"))]
+    0
+}
+
 #[cfg(all(feature = "allocator-mimalloc-native", not(feature = "system-allocator")))]
 mod native {
     use std::ffi::c_void;
@@ -44,6 +58,11 @@ mod native {
             row.reserved += area.reserved;
         } else { rows.overflow += 1; }
         true
+    }
+    pub(super) fn used() -> usize {
+        let mut rows = Rows { rows: [Row::default(); 128], overflow: 0 };
+        unsafe { mi_heap_visit_blocks(mi_heap_get_default(), false, visit, (&mut rows as *mut Rows).cast()) };
+        rows.rows.iter().map(|r| r.used).sum::<usize>()
     }
     pub(super) fn report(label: &str) {
         let mut rows = Rows { rows: [Row::default(); 128], overflow: 0 };

@@ -18,6 +18,11 @@ struct Change<'a> {
     value: Option<&'a Json>,
 }
 impl Receipt<'_> {
+    /// Rows with at least one planned change.
+    #[cfg(test)]
+    pub(super) fn rows(&self) -> usize {
+        self.0.len()
+    }
     pub(super) fn mass_ids(&self) -> std::collections::HashSet<&str> {
         self.0.values().flatten().filter(|c|c.key == "Mass").map(|c|c.id.as_str()).collect()
     }
@@ -242,7 +247,47 @@ pub(super) fn prepare<'a>(
     actions: &'a [Json],
     previous: Option<u64>,
 ) -> Receipt<'a> {
-    let fresh = |a: &Json| previous.is_none_or(|seq| a["sequence"].as_u64().unwrap_or(0) > seq);
+    prepare_where(lua, ctx, actions, previous, |_| true)
+}
+
+/// Property keys whose change reaches engine state (joint graphs, joint poses)
+/// through `world::emit_property_changed_value` even when no script listens.
+const ENGINE_OBSERVED_KEYS: &[&str] = &[
+    "Parent", "Anchored", "Enabled", "Part0", "Part1", "Attachment0", "Attachment1", "Mode",
+    "RelativeTo", "Transform",
+];
+
+/// `prepare` for an Actor VM refreshing from root: a property row is planned only
+/// when its instance has a signal connection or waiter in this VM, or it changes a
+/// key the engine itself watches. Publishing a change nobody listens to does
+/// nothing else, and planning one (reading the old value) for every received row in
+/// every Actor was most of the Actor refresh in a busy game.
+pub(super) fn prepare_for_actor<'a>(
+    lua: &Lua,
+    ctx: &WorldRef,
+    actions: &'a [Json],
+    listened: &HashSet<std::sync::Arc<str>>,
+) -> Receipt<'a> {
+    if !actions.iter().any(relevant) {
+        return Receipt::default();
+    }
+    prepare_where(lua, ctx, actions, None, |action| {
+        !relevant(action)
+            || action["id"].as_str().is_some_and(|id| listened.contains(id))
+            || fields(action).keys().any(|key| ENGINE_OBSERVED_KEYS.contains(key))
+    })
+}
+
+fn prepare_where<'a>(
+    lua: &Lua,
+    ctx: &WorldRef,
+    actions: &'a [Json],
+    previous: Option<u64>,
+    keep: impl Fn(&Json) -> bool,
+) -> Receipt<'a> {
+    let fresh = |a: &Json| {
+        previous.is_none_or(|seq| a["sequence"].as_u64().unwrap_or(0) > seq) && keep(a)
+    };
     let mut receipt = Receipt::default();
     if !actions.iter().any(|a| fresh(a) && relevant(a)) {
         return receipt;

@@ -35,6 +35,9 @@ mod world_model_scale;
 pub(crate) use world_model_scale::apply_scale_batch;
 #[path = "world_nodes.rs"]
 mod world_nodes;
+#[path = "world_snapshot_meta.rs"]
+pub mod world_snapshot_meta;
+pub use world_snapshot_meta::SnapshotMeta;
 pub use world_nodes::NodeMap;
 #[path = "world_data.rs"]
 mod world_data;
@@ -257,7 +260,8 @@ pub struct World {
     /// Sets that arrived before their node; replayed once it exists.
     pending_sets: Vec<Json>,
     pub services: HashMap<String, String>,
-    pub snapshot: Json,
+    /// Snapshot metadata; large catalogs are shared with Actor forks.
+    pub snapshot: SnapshotMeta,
     pub(crate) camera_state: super::camera::CameraState,
     pub(crate) scale_state: super::movement::ScaleState,
     pub(crate) material_history: super::material_history::MaterialHistory,
@@ -305,8 +309,6 @@ pub struct World {
     /// Bumped by `note_snapshot_write` whenever `snapshot` metadata is written
     /// after construction (see `finish_actor_sync`).
     pub(crate) snapshot_revision: u64,
-    /// Actor forks: (root uid, root `snapshot_revision`) at the last refresh.
-    actor_snapshot_seen: Option<(u64, u64)>,
     /// Actor forks: root's joint log position at the last refresh.
     actor_root_joint_cursor: Option<(u64, u64)>,
     lightweight_assets: bool,
@@ -555,7 +557,6 @@ impl World {
             actor_sync_stamp: None,
             actor_sync: None,
             snapshot_revision: 0,
-            actor_snapshot_seen: None,
             actor_root_joint_cursor: None,
             lightweight_assets: self.lightweight_assets,
             effects: JsonMap::new(),
@@ -689,6 +690,14 @@ impl World {
         for actor_node in self.nodes.materialized_values() {
             let id = &actor_node.id;
             if !root.nodes.contains_key(id) || actor_node.local_overrides.is_empty() {
+                continue;
+            }
+            // Root's own record (shared, or an older copy of root's overrides)
+            // needs no overlay: copying it would give every Actor a private copy
+            // of every instance root's scripts made or changed.
+            if self.nodes.same_entry(id, &root.nodes)
+                || root.nodes.peek(id).is_some_and(|root_node| actor_overlay_is_noop(root_node, actor_node))
+            {
                 continue;
             }
             let Some(root_revision) = merged.local_revision(id) else {
@@ -920,6 +929,9 @@ impl World {
         if let Some(stale_topology) = stale_actor_overlay(actor_node, root_revision) {
             return stale_topology;
         }
+        if root.nodes.peek(id).is_some_and(|root_node| actor_overlay_is_noop(root_node, actor_node)) {
+            return false;
+        }
         if let Some(node) = self.nodes.get_mut(id) {
             apply_actor_overlay(node, actor_node);
             if actor_node.local_overrides.contains_key("Parent") {
@@ -936,27 +948,9 @@ impl World {
         material_root: Option<super::material_history::Snapshot>,
     ) {
         self.services = root.services.clone();
-        // Large metadata (event signature tables) is written only through
-        // `note_snapshot_write`; comparing it on every refresh cost more than
-        // the rest of the refresh. Small values are compared every time.
-        let large_unchanged =
-            self.actor_snapshot_seen == Some((root.uid, root.snapshot_revision));
-        if let (Some(current), Some(next)) =
-            (self.snapshot.as_object_mut(), root.snapshot.as_object())
-        {
-            current.retain(|key, _| next.contains_key(key));
-            for (key, value) in next {
-                if large_unchanged && large_metadata(value) && current.contains_key(key) {
-                    continue;
-                }
-                if current.get(key) != Some(value) {
-                    current.insert(key.clone(), value.clone());
-                }
-            }
-        } else {
-            self.snapshot = root.snapshot.clone();
-        }
-        self.actor_snapshot_seen = Some((root.uid, root.snapshot_revision));
+        // Large metadata (event signature tables) is shared with root, so this
+        // compares only the small values and the shared map's pointer.
+        self.snapshot.sync_from(&root.snapshot);
         self.script_catalog_generation = root.script_catalog_generation.clone();
         self.script_catalog = root.script_catalog.clone();
         self.camera_state
@@ -1014,7 +1008,7 @@ impl World {
             tolerate_unknown_sets,
             pending_sets: Vec::new(),
             services: HashMap::new(),
-            snapshot: Json::Null,
+            snapshot: SnapshotMeta::default(),
             camera_state: super::camera::CameraState::default(),
             scale_state: super::movement::ScaleState::default(),
             material_history: super::material_history::MaterialHistory::default(),
@@ -1036,7 +1030,6 @@ impl World {
             actor_sync_stamp: None,
             actor_sync: None,
             snapshot_revision: 0,
-            actor_snapshot_seen: None,
             actor_root_joint_cursor: None,
             lightweight_assets: root
                 .get("lightweight_assets")
@@ -1376,7 +1369,7 @@ impl World {
         if let Some(catalog) = root.get("script_sources") {
             world.script_catalog = Arc::new(super::lifecycle::catalog_entries(catalog).map_err(|e| e.to_string())?);
         }
-        world.snapshot = Json::Object(
+        world.snapshot = SnapshotMeta::from_map(
             root.iter()
                 .filter(|(key, _)| !matches!(key.as_str(), "nodes" | "script_sources"))
                 .map(|(key, value)| (key.clone(), value.clone()))
@@ -1481,16 +1474,15 @@ impl World {
             self.node_order.truncate(before_order_len);
             self.order_epoch = self.order_epoch.wrapping_add(1);
             self.note_snapshot_write();
-            if let Some(snapshot) = self.snapshot.as_object_mut() {
-                snapshot.insert("sequence".into(), json!(before_sequence));
-                for (key, value) in before_metadata {
-                    match value {
-                        Some(value) => {
-                            snapshot.insert(key, value);
-                        }
-                        None => {
-                            snapshot.remove(&key);
-                        }
+            let snapshot = &mut self.snapshot;
+            snapshot.insert("sequence".into(), json!(before_sequence));
+            for (key, value) in before_metadata {
+                match value {
+                    Some(value) => {
+                        snapshot.insert(key, value);
+                    }
+                    None => {
+                        snapshot.remove(&key);
                     }
                 }
             }
@@ -2215,9 +2207,7 @@ impl World {
                 super::lifecycle::apply_catalog_update(&mut self.script_catalog, value).map_err(|e| e.to_string())?;
                 continue;
             }
-            if let Some(snapshot) = self.snapshot.as_object_mut() {
-                snapshot.insert(key.clone(), value.clone());
-            }
+            self.snapshot.insert(key.clone(), value.clone());
         }
         if services_might_change && !self.services.is_empty() {
             let nodes = &self.nodes;
@@ -2647,15 +2637,6 @@ impl ActorSyncState {
     }
 }
 
-/// A snapshot value big enough that comparing it on every Actor refresh shows.
-fn large_metadata(value: &Json) -> bool {
-    match value {
-        Json::Object(map) => map.len() > 16,
-        Json::Array(items) => items.len() > 16,
-        _ => false,
-    }
-}
-
 /// `Some(touches joint topology)` when root holds a newer local write than the
 /// Actor's overlay on this instance: root's version is kept.
 fn stale_actor_overlay(actor_node: &Node, root_revision: u64) -> Option<bool> {
@@ -2670,23 +2651,32 @@ fn stale_actor_overlay(actor_node: &Node, root_revision: u64) -> Option<bool> {
     })
 }
 
+/// Overlay keys root owns: an Actor's copy never replaces root's.
+fn root_owned_overlay_key(node: &Node, key: &str) -> bool {
+    // Physics observations are root-owned. In particular, a newer
+    // received state can remove the old feedback override entirely.
+    matches!(key, "__HumanoidStateFeedback" | "__HumanoidRunningFeedback")
+        || node.class_name == "Humanoid"
+            && matches!(key, "MoveDirection" | "__HumanoidMoveInput" | "__HumanoidMoveSequence")
+}
+
+/// Whether `apply_actor_overlay(root_node, actor_node)` would leave root's record
+/// as it is: the Actor holds no write of its own, only root's overrides (the
+/// record it got from root before root replaced it, or its own write after root
+/// committed it). Then the Actor keeps sharing root's record.
+fn actor_overlay_is_noop(root_node: &Node, actor_node: &Node) -> bool {
+    root_node.local_revision == actor_node.local_revision
+        && actor_node.local_overrides.iter().all(|(key, value)| {
+            root_owned_overlay_key(root_node, key) || root_node.local_overrides.get(key) == Some(value)
+        })
+        && (!actor_node.local_overrides.contains_key("Name") || root_node.name == actor_node.name)
+        && (!actor_node.local_overrides.contains_key("Parent") || root_node.parent == actor_node.parent)
+}
+
 /// Lay an Actor's overlay onto root's copy of the instance.
 fn apply_actor_overlay(node: &mut Node, actor_node: &Node) {
     for (key, value) in &actor_node.local_overrides {
-        // Physics observations are root-owned. In particular, a newer
-        // received state can remove the old feedback override entirely.
-        if matches!(
-            key.as_str(),
-            "__HumanoidStateFeedback" | "__HumanoidRunningFeedback"
-        ) {
-            continue;
-        }
-        if node.class_name == "Humanoid"
-            && matches!(
-                key.as_str(),
-                "MoveDirection" | "__HumanoidMoveInput" | "__HumanoidMoveSequence"
-            )
-        {
+        if root_owned_overlay_key(node, key) {
             continue;
         }
         node.local_overrides.insert(key.clone(), value.clone());
@@ -2833,12 +2823,21 @@ pub fn sync_actor_fork_with_lua(
 ) -> mlua::Result<()> {
     let camera_before = super::camera::observe_actor(actor_world, root_world);
     let mut player_events = super::player_lifecycle::prepare(lua, actor_world, journal, None, None);
-    let mut collection_events = super::collection_events::prepare(actor_world, journal, None);
+    // Instances this VM listens to: received changes to any other instance fire
+    // nothing here, so the Actor skips planning their property and tag events.
+    let listened = super::signals::ids_with_receivers(lua, actor_world);
+    let collection_service = actor_world.borrow().services.get("CollectionService").cloned();
+    let mut collection_events = if collection_service.is_some_and(|id| listened.contains(id.as_str())) {
+        super::collection_events::prepare(actor_world, journal, None)
+    } else {
+        Default::default()
+    };
     let mut attribute_events = super::attribute_events::prepare(actor_world, journal, None);
     let mut hierarchy_events = super::hierarchy_events::prepare(lua, actor_world, journal, None)?;
     let mut state_events = super::humanoid_state::prepare(actor_world, journal, None)?;
     let mut health_events = super::humanoid_health::prepare(actor_world, journal, None);
-    let mut property_events = super::property_events::prepare(lua, actor_world, journal, None);
+    let mut property_events =
+        super::property_events::prepare_for_actor(lua, actor_world, journal, &listened);
     {
         let root = root_world.borrow();
         let mut actor = actor_world.borrow_mut();
@@ -3044,6 +3043,16 @@ pub(crate) fn sync_attribute_child(
             // resolved the child keeps a live reference and `.Value` never
             // reads as nil mid-swap.
             if is_synthetic_attribute_holder_id(&child) {
+                // Already up to date (an Actor fork's holders, made by root, at
+                // install): leave the record shared instead of copying it.
+                let current = ctx.borrow().nodes.peek(&child).is_some_and(|node| {
+                    node.class_name == class
+                        && node.properties.get("Value") == Some(&encoded)
+                        && !node.local_overrides.contains_key("Value")
+                });
+                if current {
+                    return Ok(());
+                }
                 let changed = {
                     let mut world = ctx.borrow_mut();
                     if let Some(node) = world.nodes.get_mut(&child) {

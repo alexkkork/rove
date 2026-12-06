@@ -816,3 +816,146 @@ fn firesignal_from_root_runs_actor_vm_connections() {
         .unwrap();
     assert_eq!((once.as_str(), wait.as_str()), ("OK", "OK"));
 }
+
+/// Run with `--ignored --nocapture`: heap per Actor VM and per-step cost of
+/// keeping Actor VMs in sync with a busy root world.
+#[test]
+#[ignore]
+fn bench_actor_vm_memory_and_sync() {
+    let parts = std::env::var("BENCH_PARTS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000usize);
+    let actors = std::env::var("BENCH_ACTORS").ok().and_then(|v| v.parse().ok()).unwrap_or(16usize);
+    let mut nodes = vec![
+        json!({"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{}}),
+        json!({"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{}}),
+        json!({"id":"run","class_name":"RunService","name":"RunService","parent":"game","properties":{}}),
+    ];
+    for i in 0..parts {
+        let parent = if i % 10 == 0 { "ws".to_owned() } else { format!("p{}", i - i % 10) };
+        nodes.push(json!({"id":format!("p{i}"),"class_name":"Part","name":format!("Part{i}"),
+            "parent":parent,"properties":{"Anchored":true,"Transparency":0.0}}));
+    }
+    let mut sources = serde_json::Map::new();
+    for a in 0..actors {
+        nodes.push(json!({"id":format!("a{a}"),"class_name":"Actor","name":format!("Actor{a}"),"parent":"ws","properties":{}}));
+        nodes.push(json!({"id":format!("s{a}"),"class_name":"LocalScript","name":"Worker","parent":format!("a{a}"),
+            "properties":{"Enabled":true,"Disabled":false}}));
+        sources.insert(format!("s{a}"), json!({"source":format!(
+            "local part = workspace:FindFirstChild('Part{}')\nlocal n = 0\npart.Changed:Connect(function() n += 1 end)\n\
+             game:GetService('RunService').Heartbeat:ConnectParallel(function() local x = part.Transparency end)\n\
+             while true do task.wait(0.05) end", a * 10)}));
+    }
+    // Event signature metadata like a live snapshot's (one table per class).
+    let mut signatures = serde_json::Map::new();
+    for c in 0..900 {
+        let mut events = serde_json::Map::new();
+        for e in 0..12 {
+            events.insert(format!("Event{e}"), json!([1, 2, 3]));
+        }
+        signatures.insert(format!("Class{c}"), Json::Object(events));
+    }
+    let snapshot = json!({"version":1,"sequence":1,"services":{"Workspace":"ws","RunService":"run"},
+        "class_event_signatures":signatures,"script_sources":sources,"nodes":nodes});
+    let world = Rc::new(RefCell::new(world::World::from_snapshot(&snapshot, None).unwrap()));
+    drop(snapshot);
+    let lua = Lua::new();
+    scheduler::install(&lua, &Rc::new(RefCell::new(scheduler::Scheduler::new()))).unwrap();
+    super::super::install_bindings(&lua, &world).unwrap();
+    let pool = SharedTableRegistry::default();
+    shared_tables::install(&lua, &world, pool.clone()).unwrap();
+    install(&lua, &world, pool.clone()).unwrap();
+    // Instances root's own scripts made (GUIs, effects, client-built maps).
+    let local_parts = std::env::var("BENCH_LOCAL_PARTS").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize);
+    if local_parts > 0 {
+        lua.load(format!(
+            "for i = 1, {local_parts} do local p = Instance.new('Part'); p.Name = 'L' .. i; p.Anchored = true; \
+             p:SetAttribute('Hp', i); p.Parent = workspace end"
+        ))
+        .exec()
+        .unwrap();
+    }
+    // A session hands root's journal to the host after every pump.
+    world.borrow_mut().effects.clear();
+    let heap = crate::memory_diagnostics::thread_heap_used_bytes;
+    let before = heap();
+    let started = std::time::Instant::now();
+    step(&lua, &world, &pool, Duration::from_millis(200)).unwrap();
+    let first_step = started.elapsed();
+    let after = heap();
+    let vms = runtime_ref(&lua).unwrap().borrow().actors.len();
+    let lua_used: usize = runtime_ref(&lua).unwrap().borrow().actors.values().map(|vm| vm.borrow().lua.used_memory()).sum();
+    eprintln!(
+        "actor VMs: {vms} for {parts} parts: heap +{:.2} MB ({:.0} KB per VM, Lua {:.0} KB per VM), first step {:.1} ms",
+        (after as f64 - before as f64) / 1e6,
+        (after as f64 - before as f64) / 1e3 / vms.max(1) as f64,
+        lua_used as f64 / 1e3 / vms.max(1) as f64,
+        first_step.as_secs_f64() * 1e3
+    );
+    let steps = 60;
+    let mut sync = Duration::ZERO;
+    let mut sequence = world.borrow().sequence;
+    for s in 0..steps {
+        let mut actions = Vec::new();
+        for k in 0..200 {
+            sequence += 1;
+            let id = format!("p{}", (s * 211 + k * 13) % parts);
+            actions.push(json!({"kind":"set","sequence":sequence,"id":id,"property":"Transparency","value":(k as f64) / 1000.0 + s as f64}));
+        }
+        world
+            .borrow_mut()
+            .apply_delta(&json!({"version":1,"delta":true,"sequence":sequence,"actions":actions}), None)
+            .unwrap();
+        world.borrow_mut().effects.clear();
+        let rows: Vec<&Json> = actions.iter().collect();
+        let t = std::time::Instant::now();
+        step_with_received(&lua, &world, &pool, Duration::from_millis(50), &rows).unwrap();
+        sync += t.elapsed();
+    }
+    let steady = heap();
+    eprintln!(
+        "{steps} steps with 200 received sets each: {:.2} ms per step; heap after +{:.2} MB over before",
+        sync.as_secs_f64() * 1e3 / steps as f64,
+        (steady as f64 - before as f64) / 1e6
+    );
+}
+
+/// Run with `--ignored --nocapture`: where one Actor VM's heap goes, stage by
+/// stage, in a world of root-script-made parts.
+#[test]
+#[ignore]
+fn bench_actor_vm_memory_stages() {
+    let parts = std::env::var("BENCH_LOCAL_PARTS").ok().and_then(|v| v.parse().ok()).unwrap_or(15_000usize);
+    let (lua, world, _pool) = setup();
+    lua.load(format!(
+        "for i = 1, {parts} do local m = Instance.new('Model'); m.Name = 'M' .. i; local p = Instance.new('Part'); \
+         p.Name = 'P'; p.Anchored = true; p:SetAttribute('Hp', i); p.Parent = m; m.Parent = workspace end"
+    ))
+    .exec()
+    .unwrap();
+    let heap = crate::memory_diagnostics::thread_heap_used_bytes;
+    let mut last = heap();
+    let mut stage = |label: &str| {
+        let now = heap();
+        eprintln!("  {label}: {:+.2} MB", (now as f64 - last as f64) / 1e6);
+        last = now;
+    };
+    stage("start");
+    let fork = Rc::new(RefCell::new(world.borrow().fork_for_actor("worker")));
+    stage("fork_for_actor");
+    let actor_lua = Lua::new();
+    let scheduler = Rc::new(RefCell::new(scheduler::Scheduler::new()));
+    scheduler::install(&actor_lua, &scheduler).unwrap();
+    super::super::install_bindings(&actor_lua, &fork).unwrap();
+    stage("Lua VM + bindings");
+    super::super::actor_shadow::sync_peer(&actor_lua, &fork, &world, &[]).unwrap();
+    stage("first sync");
+    actor_lua.load("local n = 0 for _, m in workspace:GetChildren() do n += #m:GetChildren() end").exec().unwrap();
+    stage("script walks the world");
+    actor_lua.load("for _, d in workspace:GetDescendants() do local _ = d.Name end").exec().unwrap();
+    stage("script reads every Name");
+    world.borrow_mut().effects.clear();
+    lua.load("for i = 1, 200 do workspace['M' .. i].P.Transparency = 0.5 end").exec().unwrap();
+    let journal = world.borrow().effects.get("mutations").and_then(Json::as_array).cloned().unwrap_or_default();
+    super::super::actor_shadow::sync_peer(&actor_lua, &fork, &world, &journal).unwrap();
+    stage("root writes 200 parts, sync");
+    eprintln!("  Lua heap {:.2} MB, fork nodes {}", actor_lua.used_memory() as f64 / 1e6, fork.borrow().nodes.len());
+}

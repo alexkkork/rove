@@ -768,6 +768,26 @@ pub(super) fn has_receivers(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> R
     Ok(has)
 }
 
+/// Instances with any script connection or waiter (connected or not) on any of
+/// their signals in this VM: the only ones a property receipt can fire for.
+pub(super) fn ids_with_receivers(lua: &Lua, ctx: &WorldRef) -> HashSet<Arc<str>> {
+    let Some(hub) = lua.app_data_ref::<SignalHubRef>().map(|hub| hub.clone()) else { return HashSet::new() };
+    let expected_world = world_key(ctx);
+    let ids = hub
+        .borrow()
+        .signals
+        .iter()
+        .filter(|((owner, _, _), records)| {
+            *owner == expected_world
+                && records.iter().any(|record| {
+                    !record.native && (record.callback.is_some() || record.waiter.is_some())
+                })
+        })
+        .map(|((_, id, _), _)| id.clone())
+        .collect();
+    ids
+}
+
 /// A receipt needs only IDs of subscribed hierarchy signals, never cloned Lua
 /// callbacks or a persistent index of every instance in the world.
 pub(super) fn observed_ids(lua: &Lua, ctx: &WorldRef, names: &[&str]) -> HashMap<String, HashSet<String>> {

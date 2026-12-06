@@ -268,6 +268,50 @@ fn committed_actor_property_change_fires_in_peer_vm() {
 }
 
 #[test]
+fn actor_refresh_fires_received_property_changes_only_where_listened() {
+    let (root_lua, root_world, actor_lua, actor_world) = setup_worlds();
+    root_world
+        .borrow_mut()
+        .apply_delta(
+            &json!({"version":1,"delta":true,"sequence":1,"actions":[
+                {"kind":"create","sequence":1,"node":{"id":"other","class_name":"Part","name":"Other",
+                 "parent":"workspace","properties":{"Transparency":0.0}}}]}),
+            None,
+        )
+        .unwrap();
+    sync_peer(&actor_lua, &actor_world, &root_world, &[]).unwrap();
+    let part = actor_instance(&actor_lua, &actor_world, "part");
+    actor_lua.globals().set("part", part).unwrap();
+    actor_lua
+        .load("changed={}; part.Changed:Connect(function(k) table.insert(changed,k) end)\n\
+               t=0; part:GetPropertyChangedSignal('Transparency'):Connect(function() t+=1 end)")
+        .exec()
+        .unwrap();
+    let rows = vec![
+        json!({"kind":"set","sequence":2,"id":"part","property":"Transparency","value":0.5}),
+        json!({"kind":"set","sequence":3,"id":"other","property":"Transparency","value":0.25}),
+        json!({"kind":"set","sequence":4,"id":"part","fields":{"Transparency":0.5,"Name":"Renamed"}}),
+    ];
+    root_world
+        .borrow_mut()
+        .apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":rows.clone()}), None)
+        .unwrap();
+    // Only the listened instance's rows are planned.
+    let listened = super::super::signals::ids_with_receivers(&actor_lua, &actor_world);
+    let receipt = super::super::property_events::prepare_for_actor(&actor_lua, &actor_world, &rows, &listened);
+    assert_eq!(receipt.rows(), 2, "rows 0 and 2 (part), not row 1 (other)");
+    drop(receipt);
+    sync_peer(&actor_lua, &actor_world, &root_world, &rows).unwrap();
+    let scheduler = actor_lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+    scheduler::step(&actor_lua, &scheduler, Instant::now(), Duration::from_millis(30));
+    let changed: Vec<String> = actor_lua.load("return changed").eval().unwrap();
+    assert_eq!(changed, ["Transparency", "Name"]);
+    assert_eq!(actor_lua.load("return t").eval::<i64>().unwrap(), 1);
+    assert_eq!(world::get_property(&actor_world, "other", "Transparency").unwrap(), json!(0.25));
+    let _ = root_lua;
+}
+
+#[test]
 fn status_strips_internal_fences_but_keeps_actor_origin() {
     let mut status = json!({"actor_id":"worker","mutations":[{
         "kind":"set","_base_local_revision":4,"_result_local_revision":5

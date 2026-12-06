@@ -426,3 +426,77 @@ fn incremental_actor_sync_matches_full_rebuild() {
     }
 }
 
+
+/// Instances root's scripts made or changed stay shared with Actor forks: a fork
+/// copies a record only for its own writes. Each fork used to copy every root
+/// record with script writes on its first refresh (and again after root changed
+/// one), which cost about 100 MB per Actor in a world of 15k script-made parts.
+#[test]
+fn forks_share_root_script_records_instead_of_copying_them() {
+    let root = std::rc::Rc::new(std::cell::RefCell::new(big_root(100, 0)));
+    let lua = mlua::Lua::new();
+    let scheduler = std::rc::Rc::new(std::cell::RefCell::new(crate::rust_host::scheduler::Scheduler::new()));
+    crate::rust_host::scheduler::install(&lua, &scheduler).unwrap();
+    crate::rust_host::install_bindings(&lua, &root).unwrap();
+    lua.load(
+        "for i = 1, 40 do local p = Instance.new('Part'); p.Name = 'L' .. i; p.Transparency = 0.5; p.Parent = workspace end
+         workspace.Part0.Transparency = 0.25",
+    )
+    .exec()
+    .unwrap();
+    let written = |world: &World| -> Vec<String> {
+        let mut ids: Vec<String> = world
+            .nodes
+            .materialized_values()
+            .filter(|node| !node.local_overrides.is_empty())
+            .map(|node| node.id.clone())
+            .collect();
+        ids.sort();
+        ids
+    };
+    let ids = written(&root.borrow());
+    assert!(ids.len() >= 41, "{ids:?}");
+    let mut fork = root.borrow().fork_for_actor("worker");
+    fork.sync_actor_fork(&root.borrow());
+    for id in &ids {
+        assert!(fork.nodes.same_entry(id, &root.borrow().nodes), "first refresh copied {id}");
+    }
+    // Root replaces records the fork still shares: a received set on a script-written
+    // part, and another script write. The refresh adopts root's new records.
+    let sequence = root.borrow().sequence + 1;
+    root.borrow_mut()
+        .apply_delta(
+            &json!({"version":1,"delta":true,"sequence":sequence,"actions":[
+                {"kind":"set","sequence":sequence,"id":"p0","property":"Anchored","value":true}]}),
+            None,
+        )
+        .unwrap();
+    lua.load("workspace.L1.Transparency = 0.75").exec().unwrap();
+    fork.sync_actor_fork(&root.borrow());
+    for id in &ids {
+        assert!(fork.nodes.same_entry(id, &root.borrow().nodes), "refresh copied {id}");
+    }
+    assert_eq!(fork.nodes.peek("p0").unwrap().local_overrides.get("Transparency"), Some(&json!(0.25)));
+    // The fork's own write is its own record, kept over root's, in both merges.
+    {
+        let node = fork.nodes.get_mut("p5").unwrap();
+        node.local_overrides.insert("Transparency".into(), json!(0.125));
+        node.local_revision += 1;
+    }
+    let sequence = root.borrow().sequence + 1;
+    root.borrow_mut()
+        .apply_delta(
+            &json!({"version":1,"delta":true,"sequence":sequence,"actions":[
+                {"kind":"set","sequence":sequence,"id":"p5","property":"Anchored","value":true}]}),
+            None,
+        )
+        .unwrap();
+    fork.sync_actor_fork(&root.borrow());
+    assert!(!fork.nodes.same_entry("p5", &root.borrow().nodes));
+    assert_eq!(fork.nodes.peek("p5").unwrap().local_overrides.get("Transparency"), Some(&json!(0.125)));
+    fork.sync_actor_fork_full(&root.borrow());
+    assert_eq!(fork.nodes.peek("p5").unwrap().local_overrides.get("Transparency"), Some(&json!(0.125)));
+    for id in ids.iter().filter(|id| id.as_str() != "p5") {
+        assert!(fork.nodes.same_entry(id, &root.borrow().nodes), "full refresh copied {id}");
+    }
+}
