@@ -925,3 +925,91 @@ fn received_weld_constraint_parts_read_back_and_join_the_assembly() -> mlua::Res
     )
     .exec()
 }
+
+/// The server opens weird strict dad's door by turning its anchored hinge and
+/// replicates only the hinge. As on Roblox (checked on a server: setting an
+/// anchored part's CFrame carries the parts welded to it, by a WeldConstraint
+/// or a Weld), the leaf and its handle follow, rays and paths see the doorway
+/// open, and a part with its own CFrame in the same receipt stays where the
+/// server put it.
+#[test]
+fn welded_parts_follow_a_received_anchored_hinge_and_open_the_doorway() -> mlua::Result<()> {
+    let part = |id: &str, size: [f64; 3], position: [f64; 3], anchored: bool| {
+        json!({"id": id, "class_name": "Part", "name": id, "parent": "ws", "properties": {
+            "Size": {"$vector3": size},
+            "CFrame": {"$cframe": {"position": position, "rotation_id": 2}},
+            "Anchored": anchored, "CanCollide": true
+        }, "received_creation_complete": true})
+    };
+    let snapshot = json!({"version": 1, "sequence": 1, "services": {"Workspace": "ws"}, "nodes": [
+        {"id": "game", "class_name": "DataModel", "name": "game", "parent": null},
+        {"id": "ws", "class_name": "Workspace", "name": "Workspace", "parent": "game", "properties": {}},
+        part("Floor", [100.0, 1.0, 100.0], [0.0, -0.5, 0.0], true),
+        // A wall along x at z = 0 with a doorway from x = 0 to 5.
+        part("WallWest", [40.0, 10.0, 1.0], [-20.0, 5.0, 0.0], true),
+        part("WallEast", [40.0, 10.0, 1.0], [25.0, 5.0, 0.0], true),
+        part("Hinge", [0.2, 8.0, 0.2], [0.0, 4.0, 0.0], true),
+        part("Leaf", [5.0, 8.0, 0.5], [2.5, 4.0, 0.0], false),
+        part("Handle", [0.5, 1.0, 1.0], [4.5, 4.0, 0.5], false),
+        part("Pinned", [0.5, 0.5, 0.5], [1.0, 7.5, 0.0], false),
+        {"id": "wc", "class_name": "WeldConstraint", "name": "WeldConstraint", "parent": "Leaf", "properties": {
+            "Part0Internal": {"$ref": "Hinge"}, "Part1Internal": {"$ref": "Leaf"}, "Enabled": true,
+            "CFrame0": {"$cframe": {"position": [2.5, 0.0, 0.0], "rotation_id": 2}}
+        }, "received_creation_complete": true},
+        {"id": "weld", "class_name": "Weld", "name": "Weld", "parent": "Handle", "properties": {
+            "Part0": {"$ref": "Leaf"}, "Part1": {"$ref": "Handle"}, "Enabled": true,
+            "C0": {"$cframe": {"position": [2.0, 0.0, 0.5], "rotation_id": 2}},
+            "C1": {"$cframe": {"position": [0.0, 0.0, 0.0], "rotation_id": 2}}
+        }, "received_creation_complete": true},
+        {"id": "pin", "class_name": "WeldConstraint", "name": "Pin", "parent": "Pinned", "properties": {
+            "Part0Internal": {"$ref": "Hinge"}, "Part1Internal": {"$ref": "Pinned"}, "Enabled": true,
+            "CFrame0": {"$cframe": {"position": [1.0, 3.5, 0.0], "rotation_id": 2}}
+        }, "received_creation_complete": true}
+    ]});
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(Scheduler::new()));
+    scheduler::install(&lua, &sched)?;
+    install_bindings(&lua, &world)?;
+    lua.load(
+        r#"
+        local p = game:GetService("PathfindingService"):CreatePath({ AgentCanJump = false, AgentRadius = 1 })
+        p:ComputeAsync(Vector3.new(2.5, 3, -6), Vector3.new(2.5, 3, 6))
+        local w = p:GetWaypoints()
+        local len = 0 for i = 2, #w do len += (w[i].Position - w[i - 1].Position).Magnitude end
+        assert(p.Status ~= Enum.PathStatus.Success or len > 30, "the closed door must not be walked through: " .. len)
+        "#,
+    )
+    .exec()?;
+    // The server turns the hinge 90 degrees about Y (rotation id 32) and, in
+    // the same receipt, moves Pinned itself.
+    super::world::apply_delta_with_lua(
+        &lua,
+        &world,
+        &json!({"version": 1, "delta": true, "sequence": 3, "actions": [
+            {"kind": "set", "sequence": 2, "id": "Hinge", "fields": {"CFrame": {"$cframe": {"position": [0.0, 4.0, 0.0], "rotation_id": 32}}}},
+            {"kind": "set", "sequence": 3, "id": "Pinned", "fields": {"CFrame": {"$cframe": {"position": [9.0, 9.0, 9.0], "rotation_id": 2}}}}
+        ]}),
+        None,
+    )?;
+    lua.load(
+        r#"
+        local leaf, handle = workspace.Leaf, workspace.Handle
+        assert((leaf.Position - Vector3.new(0, 4, -2.5)).Magnitude < 1e-3, "leaf: " .. tostring(leaf.Position))
+        assert((leaf.CFrame.RightVector - Vector3.new(0, 0, -1)).Magnitude < 1e-3, "leaf turned: " .. tostring(leaf.CFrame.RightVector))
+        assert((handle.Position - Vector3.new(0.5, 4, -4.5)).Magnitude < 1e-3, "handle: " .. tostring(handle.Position))
+        assert((workspace.Pinned.Position - Vector3.new(9, 9, 9)).Magnitude < 1e-3, "pinned: " .. tostring(workspace.Pinned.Position))
+        -- A ray through the doorway's middle no longer meets the leaf.
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Include
+        params.FilterDescendantsInstances = { leaf }
+        assert(workspace:Raycast(Vector3.new(2.5, 4, -3), Vector3.new(0, 0, 6), params) == nil, "the open leaf still blocks the ray")
+        local p = game:GetService("PathfindingService"):CreatePath({ AgentCanJump = false, AgentRadius = 1 })
+        p:ComputeAsync(Vector3.new(2.5, 3, -6), Vector3.new(2.5, 3, 6))
+        local w = p:GetWaypoints()
+        local len = 0 for i = 2, #w do len += (w[i].Position - w[i - 1].Position).Magnitude end
+        assert(p.Status == Enum.PathStatus.Success and len < 16, "through the open door: " .. tostring(p.Status) .. " " .. len)
+        "#,
+    )
+    .exec()
+}
