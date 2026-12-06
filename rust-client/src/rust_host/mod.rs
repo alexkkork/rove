@@ -316,6 +316,15 @@ fn native_executor_globals(lua: &mlua::Lua, globals: &mlua::Table) -> mlua::Resu
             nativize(&http, key, name)?;
         }
     }
+    // WebSocket.connect (and its aliases) was the last Luau one: debug.info named
+    // "local-host-io" where MacSploit's WebSocket functions are [C].
+    for library in ["WebSocket", "Websocket", "websocket", "ws"] {
+        if let Ok(table) = globals.raw_get::<mlua::Table>(library) {
+            for key in ["connect", "Connect"] {
+                nativize(&table, key, "connect")?;
+            }
+        }
+    }
     Ok(())
 }
 

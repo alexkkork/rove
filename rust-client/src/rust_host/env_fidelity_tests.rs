@@ -427,6 +427,12 @@ fn executor_web_and_signal_functions_are_native_like_a_real_executor() {
             assert(debug.info(f, "s") == "[C]", name .. " " .. debug.info(f, "s"))
             assert(isexecutorclosure(f), name .. " is not an executor closure")
         end
+        for _, lib in {"WebSocket", "Websocket", "websocket", "ws"} do
+            local f = getgenv()[lib].connect
+            assert(iscclosure(f) and debug.info(f, "s") == "[C]" and isexecutorclosure(f), lib .. ".connect is not native")
+            assert(f == WebSocket.connect and getgenv()[lib].Connect == f, lib .. ".connect is another function")
+        end
+        assert(debug.info(WebSocket.connect, "n") == "connect")
         assert(request == http_request and request == http.request, "one request function")
         assert(HttpGet == httpget and HttpGet == http.HttpGet and HttpPost == httppost)
         assert(debug.info(request, "n") == "request", debug.info(request, "n"))
