@@ -185,10 +185,29 @@ export async function webCall<T>(cmd: string, args: Record<string, unknown>, ret
     await startSession();
     return webCall<T>(cmd, args, true);
   }
+  if (!reply.ok && !retried && typeof reply.error === "string" && /^Unknown command\b/.test(reply.error) && await nothingRunning(sid)) {
+    // This session began before a server update and is still on the older copy of Rove's
+    // server. With no client running, nothing is lost by starting a new session, which the
+    // updated server takes; the saved accounts come along.
+    session = null;
+    await startSession();
+    return webCall<T>(cmd, args, true);
+  }
   if (!reply.ok) throw reply.error || "Something went wrong";
   if (ttl) cachePut(cacheKey, reply.data);
   remember(cmd, args, reply.data);
   return reply.data as T;
+}
+
+/** True when the session has no client still running (ended ones don't count). */
+async function nothingRunning(sid: string): Promise<boolean> {
+  try {
+    const r = await post("/api/rpc/instances_list", {}, sid);
+    const reply = (await r.json()) as Reply;
+    return reply.ok && Array.isArray(reply.data) && (reply.data as { ended_at?: number | null }[]).every((i) => i.ended_at != null);
+  } catch {
+    return false;
+  }
 }
 
 /** Keep the browser's copy of sign-ins in step with the account list. */

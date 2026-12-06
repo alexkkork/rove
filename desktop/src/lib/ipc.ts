@@ -13,7 +13,7 @@ function olderServer(e: unknown, cmd: string): Error | null {
   const text = errorText(e);
   if (!/^Unknown command\b/i.test(text)) return null;
   return new Error(inWeb
-    ? `This needs Rove's newest server, and your session started before the last update. Stop your clients and close play.rove.wtf for about 10 minutes; your next session gets the new server. (${cmd})`
+    ? `This needs Rove's newest server, and your session started before the last update. Stop your running clients and try again: Rove then moves you to the new server by itself. (${cmd})`
     : `This needs a newer Rove. Update the app to use it. (${cmd})`);
 }
 
