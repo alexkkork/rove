@@ -6,6 +6,7 @@ import { discordToken } from "../lib/discord";
 import { inApp, inWeb } from "../lib/ipc";
 import { useStore } from "../lib/store";
 import { deleteChat as dropChat, loadChat, newChatId, saveChat } from "./history";
+import { describeLearn, gamesInPlay, noteUsed, runLearn } from "./learn";
 import { currentUserId, memoryForRequest } from "./memory";
 import { describe, runTool, toolError, type Risk, type ToolInfo } from "./tools";
 
@@ -89,9 +90,12 @@ export async function registerAccounts() {
 
 /** Skills that ask every time, even when permissions are bypassed: firing a game's remote can spend currency or flag the account. */
 const ALWAYS_ASK = new Set(["fire_remote"]);
+/** Skills that never ask: learn only writes Rove AI's own notes, and the Learned tab's switch decides whether it may. */
+const NEVER_ASK = new Set(["learn"]);
 
 function needsApproval(mode: Mode, risk: Risk, name?: string) {
   if (name && ALWAYS_ASK.has(name)) return true;
+  if (name && NEVER_ASK.has(name)) return false;
   if (risk === "read") return false;
   if (mode === "bypass") return false;
   if (mode === "auto") return risk === "danger";
@@ -115,14 +119,16 @@ export const useWizard = create<State>((set, get) => {
     saveChat(currentUserId(), id, items, messages);
   };
 
-  async function step(signal: AbortSignal): Promise<{ content: Block[]; stop_reason: string; stop_details?: any } | { error: string }> {
+  async function step(signal: AbortSignal): Promise<{ content: Block[]; stop_reason: string; stop_details?: any; lessons?: string[]; learn_tickets?: Record<string, string> } | { error: string }> {
     const userId = currentUserId();
     if (!userId) return { error: "Sign in with Discord to use Rove AI." };
     // Remembered notes travel only here, as their own field; rove.wtf shows them to Claude as the user's notes.
     const memory = memoryForRequest();
+    // The games the clients are in, so rove.wtf can add the lessons learned about them.
+    const games = gamesInPlay();
     let r: Response;
     try {
-      r = await fetch(`${API}?action=ask`, { method: "POST", signal, headers: { "content-type": "application/json" }, body: JSON.stringify({ ...(typeof userId === "number" ? { userId } : { discord: discordToken() }), messages, ...(memory.length ? { memory } : {}) }) });
+      r = await fetch(`${API}?action=ask`, { method: "POST", signal, headers: { "content-type": "application/json" }, body: JSON.stringify({ ...(typeof userId === "number" ? { userId } : { discord: discordToken() }), messages, ...(memory.length ? { memory } : {}), ...(games.length ? { games } : {}) }) });
     } catch (e) {
       if (signal.aborted) return { error: "Stopped." };
       return { error: "Couldn't reach rove.wtf. Check your connection and try again." };
@@ -217,6 +223,8 @@ export const useWizard = create<State>((set, get) => {
       const question = text.trim();
       if (!question || get().busy) return;
       push({ kind: "user", text: question });
+      /** Which answer this is in the chat (for the lessons it used and its thumbs). */
+      const asked = get().items.filter((i) => i.kind === "user").length - 1;
       messages.push({ role: "user", content: question.slice(0, 8000) });
       set({ busy: true });
       abort = new AbortController();
@@ -238,6 +246,7 @@ export const useWizard = create<State>((set, get) => {
           }
           // The assistant turn goes back exactly as received (thinking blocks included).
           messages.push({ role: "assistant", content: reply.content });
+          noteUsed(get().chatId, asked, reply.lessons);
           for (const b of reply.content) if (b.type === "text" && b.text.trim()) push({ kind: "text", text: b.text });
           if (reply.stop_reason === "refusal") {
             push({ kind: "note", text: "The wizard won't help with that one." });
@@ -251,7 +260,7 @@ export const useWizard = create<State>((set, get) => {
           for (const use of uses) {
             if (!current()) return;
             const risk: Risk = catalog.find((t) => t.name === use.name)?.risk ?? "danger";
-            const id = push({ kind: "tool", name: use.name, label: describe(use.name, use.input ?? {}), input: use.input, risk, status: "waiting" });
+            const id = push({ kind: "tool", name: use.name, label: use.name === "learn" ? describeLearn(use.input) : describe(use.name, use.input ?? {}), input: use.input, risk, status: "waiting" });
             let allowed = true;
             if (needsApproval(get().mode, risk, use.name)) {
               patch(id, { status: "approval" });
@@ -265,7 +274,8 @@ export const useWizard = create<State>((set, get) => {
             }
             patch(id, { status: "running" });
             try {
-              const out = await runTool(use.name, use.input ?? {}, signal);
+              // learn goes to rove.wtf with the ticket it gave for this exact call.
+              const out = use.name === "learn" ? await runLearn(use.input ?? {}, reply.learn_tickets?.[use.id]) : await runTool(use.name, use.input ?? {}, signal);
               if (!current()) return;
               patch(id, { status: "done", result: out });
               results.push({ type: "tool_result", tool_use_id: use.id, content: out });

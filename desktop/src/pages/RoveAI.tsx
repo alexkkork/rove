@@ -15,6 +15,7 @@ import { useNow } from "../lib/hooks";
 import { live, useStore } from "../lib/store";
 import type { Instance } from "../lib/types";
 import { MODES, registerAccounts, useWizard, type Item, type Mode } from "../wizard-ai/agent";
+import { canRate, useRatings, voteFor, type Vote } from "../wizard-ai/learn";
 import { RoveAIHistory } from "./RoveAIHistory";
 
 type ToolItem = Extract<Item, { kind: "tool" }>;
@@ -106,6 +107,8 @@ export function RoveAI() {
   else if (last && last.kind !== "user") { pill = { stage: "joined", tone: "ok", label: "Done", progress: 1, still: true }; detail = "Ready for the next thing"; }
 
   const turns = useMemo(() => toTurns(w.items), [w.items]);
+  /** Each turn's place among the user's questions (what thumbs and the lessons it used are keyed by). */
+  const asked = useMemo(() => { let n = -1; return turns.map((t) => (t.user ? ++n : n)); }, [turns]);
   const send = (t: string) => { const q = t.trim(); if (!q || w.busy || noAccount) return; setText(""); void w.send(q); };
   const onKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send(text); }
@@ -177,6 +180,7 @@ export function RoveAI() {
                             : b.kind === "steps" ? <Steps key={b.id} steps={b.steps} onDecide={w.decide} />
                             : <div key={b.id} className={`ai-inline ${b.kind}`}><Icon name={b.kind === "error" ? "x" : "dot"} size={12} /> {b.text}</div>)}
                         {ti === turns.length - 1 && w.busy && !running && <div className="ai-typing"><i /><i /><i /></div>}
+                        {t.user && !(ti === turns.length - 1 && w.busy) && t.blocks.some((b) => b.kind === "text") && <Rate chatId={w.chatId} turn={asked[ti]} />}
                       </div>
                     </div>
                   )}
@@ -242,6 +246,26 @@ export function RoveAI() {
           <p className="ai-muted ai-soon">{Object.keys(SKILLS).filter((n) => !w.tools.some((t) => t.name === n)).length} more skills are on the way.</p>
         </Card>
       </aside>
+    </div>
+  );
+}
+
+/** Thumbs up/down on an answer: it tells Rove which answers work, and the lessons the answer used gain or lose. */
+function Rate({ chatId, turn }: { chatId: string | null; turn: number }) {
+  useRatings((s) => s.version);
+  if (!chatId || turn < 0 || !canRate()) return null;
+  const vote = voteFor(chatId, turn);
+  const rate = (v: Vote) => void useRatings.getState().rate(chatId, turn, vote === v ? null : v);
+  const thumb = (down: boolean) => (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" aria-hidden="true" style={down ? { transform: "scaleY(-1)" } : undefined}>
+      <path d="M5 7v7H2.5V7H5Zm0 0 2.6-4.6c.3-.6 1-.9 1.6-.6.6.3.9 1 .7 1.6L9.3 6h3.4c.9 0 1.5.8 1.3 1.7l-1.2 5c-.2.8-.8 1.3-1.6 1.3H5" />
+    </svg>
+  );
+  return (
+    <div className="ai-rate" role="group" aria-label="Rate this answer">
+      <button type="button" aria-pressed={vote === "up"} aria-label="Good answer" title="Good answer" onClick={() => rate("up")}>{thumb(false)}</button>
+      <button type="button" aria-pressed={vote === "down"} aria-label="Bad answer" title="Bad answer" onClick={() => rate("down")}>{thumb(true)}</button>
+      {vote && <span className="ai-rate-note">{vote === "up" ? "Thanks. The notes it used count as having worked." : "Thanks. The notes it used count as not having worked."}</span>}
     </div>
   );
 }

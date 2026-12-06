@@ -1,0 +1,88 @@
+/* Rove AI's Learned tab (pages/RoveAIHistory.tsx) and the thumbs under answers (pages/RoveAI.tsx).
+   Same drawer language as ai-memory.css: charcoal rows, black capsules, the one accent. */
+
+/* the switch */
+.ail-switch {
+  position: relative; display: flex; align-items: center; gap: 12px; padding: 11px 12px 11px 14px; border-radius: 14px;
+  background: var(--bg-3); border: 1px solid var(--line); cursor: pointer;
+}
+.ail-switch > span { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.ail-switch b { font: 600 13px var(--font); color: var(--text); }
+.ail-switch small { font: 11.5px/1.45 var(--font); color: var(--muted); }
+.ail-switch input { position: absolute; opacity: 0; pointer-events: none; }
+.ail-switch i { flex: none; position: relative; width: 38px; height: 22px; border-radius: 999px; background: var(--well); box-shadow: inset 0 0 0 1px var(--line-2); transition: background .15s; }
+.ail-switch i::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: var(--faint); transition: transform .18s var(--ease-out), background .15s; }
+.ail-switch input:checked + i { background: color-mix(in srgb, var(--accent) 30%, var(--well)); }
+.ail-switch input:checked + i::after { transform: translateX(16px); background: var(--accent); }
+.ail-switch input:focus-visible + i { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.ail-honest { margin: -2px 4px 0; font: 11.5px/1.5 var(--font); color: var(--faint); }
+
+.ail-filter { display: flex; padding: 3px; border-radius: 999px; background: var(--well); border: 1px solid var(--line); }
+.ail-filter button {
+  flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 28px; border-radius: 999px;
+  font: 500 12px var(--font); color: var(--muted); transition: color .15s, background .15s;
+}
+.ail-filter button:hover { color: var(--text); }
+.ail-filter button[aria-checked="true"] { color: var(--text); background: var(--raised); }
+.ail-filter button[aria-checked="true"] .aih-count { color: var(--accent); }
+
+/* the list */
+.ail-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; padding-right: 2px; }
+.ail-group h4 { margin: 0 4px 6px; font: 600 11px var(--mono); letter-spacing: .05em; text-transform: uppercase; color: var(--faint); }
+.ail-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.ail-row { display: flex; flex-direction: column; gap: 6px; padding: 10px 10px 8px 12px; border-radius: 14px; background: var(--bg-3); border: 1px solid var(--line); }
+.ail-row.community { border-style: dashed; }
+.ail-row.off .ail-text, .ail-row.retired .ail-text { color: var(--faint); }
+.ail-row-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ail-src { font: 500 10.5px var(--mono); letter-spacing: .03em; padding: 1px 8px; border-radius: 999px; }
+.ail-src.you { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.ail-src.community { color: var(--teal); background: color-mix(in srgb, var(--teal) 12%, transparent); }
+.ail-badge { font: 500 10.5px var(--mono); padding: 1px 8px; border-radius: 999px; color: var(--muted); background: var(--well); }
+.ail-badge.bad { color: color-mix(in srgb, var(--red) 75%, var(--text)); }
+.ail-text { margin: 0; font: 13px/1.45 var(--font); color: var(--text); overflow-wrap: anywhere; }
+.ail-row-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 26px; }
+.ail-meta { min-width: 0; font: 11px/1.4 var(--font); color: var(--faint); }
+.ail-acts { flex: none; display: flex; align-items: center; gap: 2px; }
+.ail-acts button {
+  height: 26px; min-width: 26px; padding: 0 8px; display: inline-grid; place-items: center; border-radius: 999px;
+  font: 500 11.5px var(--font); color: var(--muted); transition: color .15s, background .15s;
+}
+.ail-acts button:hover { color: var(--text); background: var(--raised); }
+.ail-acts .aih-del { padding: 0 11px; color: #1a0400; }
+.ail-acts .aih-del:hover { background: var(--red); color: #1a0400; }
+
+.ail-edit { display: flex; flex-direction: column; gap: 6px; }
+.ail-edit textarea {
+  width: 100%; resize: vertical; min-height: 64px; padding: 8px 10px; border-radius: 10px; background: var(--well); border: 1px solid var(--line-2);
+  color: var(--text); font: 13px/1.45 var(--font); outline: 0; caret-color: var(--accent);
+}
+.ail-edit textarea:focus { border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+.ail-edit > div { display: flex; justify-content: flex-end; gap: 6px; }
+
+.ail-foot { display: flex; align-items: flex-end; gap: 10px; margin-top: auto; }
+.ail-foot .aih-fine { flex: 1; margin: 0 4px; }
+.ail-clear { flex: none; height: 26px; padding: 0 11px; border-radius: 999px; font: 500 12px var(--font); color: var(--muted); border: 1px solid var(--line-2); }
+.ail-clear:hover { color: var(--red); border-color: color-mix(in srgb, var(--red) 45%, transparent); }
+
+/* thumbs under an answer */
+.ai-rate { display: flex; align-items: center; gap: 2px; margin-top: -4px; }
+.ai-rate button {
+  width: 28px; height: 26px; display: grid; place-items: center; border-radius: 8px; color: var(--faint);
+  transition: color .15s, background .15s;
+}
+.ai-rate button:hover { color: var(--text); background: var(--raised); }
+.ai-rate button[aria-pressed="true"] { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.ai-rate-note { margin-left: 6px; font: 11.5px var(--font); color: var(--faint); }
+
+@media (max-width: 560px) {
+  .ail-acts button { height: 32px; min-width: 32px; }
+  .ai-rate button { width: 34px; height: 32px; }
+  .ai-rate-note { display: none; }
+}
+:root[data-motion="reduced"] .ail-switch i::after { transition: none; }
+.ail-btn { height: 28px; padding: 0 12px; border-radius: 999px; font: 500 12px var(--font); color: var(--text); background: var(--raised); border: 1px solid var(--line-2); }
+.ail-btn:hover:not(:disabled) { border-color: var(--line-strong); }
+.ail-btn.primary { background: var(--accent); color: var(--ink); border-color: transparent; }
+.ail-btn.primary:hover:not(:disabled) { background: var(--accent-2); }
+.ail-btn:disabled { opacity: .45; cursor: default; }
