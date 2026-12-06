@@ -213,10 +213,16 @@ fn parse_frame_inner(inner: &Json) -> mlua::Result<([f64; 3], [f64; 9], bool)> {
             return Err(err("ray query needs a rigid part rotation"));
         }
     }
-    // Rotation is absent for the identity shorthand (`rotation_id`); treat it
-    // as unrotated rather than failing the whole ray query.
-    let Some(value) = inner.get("rotation") else {
-        return Ok((pos, IDENTITY_ROT, true));
+    // A received CFrame may name its rotation instead of listing it: a
+    // rotation id (one of the 24 axis-aligned rotations; 2 is the identity)
+    // or a packed quaternion. A part turned 90 degrees arrives that way, and
+    // reading it as unrotated put the part's box across the wrong axis.
+    let Some(value) = inner.get("rotation").filter(|value| value.is_array()) else {
+        let Some(rot) = inner.as_object().and_then(super::cframe::wire_rotation) else {
+            return Ok((pos, IDENTITY_ROT, true));
+        };
+        let is_identity = validate_rotation(&rot)?;
+        return Ok((pos, rot, is_identity));
     };
     let r = value
         .as_array()
@@ -1660,8 +1666,14 @@ fn parse_frame_ref(v: &Json, allow_untagged: bool) -> Option<([f64; 3], [f64; 9]
         }
         pos[i] = val;
     }
-    let Some(rot_val) = inner.get("rotation") else {
-        return Some((pos, IDENTITY_ROT, true));
+    // A rotation id or packed quaternion instead of nine numbers (see
+    // `parse_frame_inner`).
+    let Some(rot_val) = inner.get("rotation").filter(|value| value.is_array()) else {
+        let Some(rot) = inner.as_object().and_then(super::cframe::wire_rotation) else {
+            return Some((pos, IDENTITY_ROT, true));
+        };
+        let is_identity = validate_rotation(&rot).ok()?;
+        return Some((pos, rot, is_identity));
     };
     let r = rot_val.as_array()?;
     if r.len() != 9 {
@@ -1776,7 +1788,9 @@ fn read_projected_size_and_frame(
                     return None;
                 }
                 match opt_rot {
-                    None => (pos, IDENTITY_ROT, true),
+                    // The packed read leaves a rotation id or packed
+                    // quaternion undecoded: read the CFrame itself.
+                    None => parse_frame_ref(&proj.property("CFrame").ok().flatten()?, false)?,
                     Some(r) => {
                         let is_id = validate_rotation(&r).ok()?;
                         (pos, r, is_id)

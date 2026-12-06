@@ -993,3 +993,70 @@ fn require_by_string_resolves_from_the_requiring_script() {
         "error requiring \"./Missing\": could not resolve child component \"Missing\""
     );
 }
+
+/// A script that is destroyed (here with its model, by the server, as when a
+/// character is replaced) or disabled ends everything it started, as on
+/// Roblox: its connections stop firing and read Connected = false, and the
+/// threads it spawned stop. weird strict dad's old character's HeadMove kept
+/// a RenderStepped handler that indexed the destroyed character's Humanoid
+/// every frame.
+#[test]
+fn destroyed_or_disabled_script_loses_its_connections_and_threads() {
+    let snapshot = json!({
+        "initial_replication_complete":true,
+        "nodes":[
+            {"id":"root","class_name":"DataModel","name":"game","server_owned":true},
+            {"id":"rf","class_name":"ReplicatedFirst","name":"ReplicatedFirst","parent":"root","server_owned":true},
+            {"id":"ev","class_name":"BindableEvent","name":"Tick","parent":"rf","server_owned":true},
+            {"id":"model","class_name":"Model","name":"OldCharacter","parent":"rf","server_owned":true},
+            {"id":"head","class_name":"LocalScript","name":"HeadMove","parent":"model","server_owned":true},
+            {"id":"other","class_name":"LocalScript","name":"Other","parent":"rf","server_owned":true}
+        ],
+        "script_sources":{
+            "head":{"source":"local ev = script.Parent.Parent.Tick\nshared.fired = 0; shared.spun = 0; shared.inner = 0\nshared.conn = ev.Event:Connect(function()\n  shared.fired += 1\n  -- a connection made from inside a handler belongs to the script too\n  if not shared.inner_conn then shared.inner_conn = ev.Event:Connect(function() shared.inner += 1 end) end\nend)\ntask.spawn(function() while true do task.wait() shared.spun += 1 end end)"},
+            "other":{"source":"shared.other = 0\nshared.other_conn = script.Parent.Tick.Event:Connect(function() shared.other += 1 end)"}
+        }
+    });
+    let (lua, world) = session(&snapshot);
+    super::super::bindables::install(&lua, &world).unwrap();
+    let step = |lua: &Lua| {
+        let errors = run_scheduler(lua);
+        assert!(errors.is_empty(), "{errors:?}");
+    };
+    reconcile(&lua, &world).unwrap();
+    step(&lua);
+    lua.globals().set("ev", world::instance(&lua, &world, "ev").unwrap()).unwrap();
+    lua.load("ev:Fire()").exec().unwrap();
+    step(&lua);
+    lua.load("ev:Fire()").exec().unwrap();
+    step(&lua);
+    lua.load(r#"
+        assert(shared.fired == 2 and shared.inner == 1 and shared.other == 2, `{shared.fired} {shared.inner} {shared.other}`)
+        assert(shared.spun > 0)
+    "#).exec().unwrap();
+
+    // The server destroys the old character, with the script in it.
+    world::apply_delta_with_lua(
+        &lua,
+        &world,
+        &json!({"version":1,"delta":true,"sequence":1,"actions":[{"kind":"destroy","sequence":1,"id":"model"}]}),
+        None,
+    )
+    .unwrap();
+    reconcile(&lua, &world).unwrap();
+    lua.load("spun_at_destroy = shared.spun; ev:Fire()").exec().unwrap();
+    step(&lua);
+    lua.load(r#"
+        assert(shared.fired == 2 and shared.inner == 1, `the destroyed script's handlers still ran: {shared.fired} {shared.inner}`)
+        assert(not shared.conn.Connected and not shared.inner_conn.Connected)
+        assert(shared.spun == spun_at_destroy, "the destroyed script's spawned loop kept running")
+        assert(shared.other == 3 and shared.other_conn.Connected, "another script's connection must stay")
+    "#).exec().unwrap();
+
+    // Disabling a script ends its connections the same way.
+    lua.load("script_other = ev.Parent.Other; script_other.Disabled = true").exec().unwrap();
+    reconcile(&lua, &world).unwrap();
+    lua.load("ev:Fire()").exec().unwrap();
+    step(&lua);
+    lua.load(r#"assert(shared.other == 3 and not shared.other_conn.Connected, `{shared.other}`)"#).exec().unwrap();
+}

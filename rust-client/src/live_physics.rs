@@ -1720,6 +1720,144 @@ fn part_collider(view: &WorldView, node: &rove_client_core::world::ReadOnlyNode)
         .map(|collider| (collider, anchored))
 }
 
+/// A part's collider at a given pose instead of its received CFrame.
+fn part_collider_at(
+    view: &WorldView,
+    node: &rove_client_core::world::ReadOnlyNode,
+    position: [f64; 3],
+    rotation: [f64; 9],
+) -> Option<(Collider, bool)> {
+    if read_node_bool_with_default(view, node, "CanCollide") != Some(true) {
+        return None;
+    }
+    let anchored = read_node_bool_with_default(view, node, "Anchored") == Some(true);
+    let size = read_node_vec3_with_default(view, node, "Size")?;
+    let class = node.class_name();
+    let part_type = (class == "Part")
+        .then(|| {
+            let value = node.property("Shape").or_else(|| node.property("shape"))
+                .or_else(|| received::property(view, node.id(), "Shape"))?;
+            value.as_i64().or_else(|| value["$enum"].as_i64()).or_else(|| value["$enum"]["value"].as_i64())
+        })
+        .flatten();
+    Collider::new(ShapeKind::of(class, part_type), position, rotation, size, class == "TrussPart")
+        .map(|collider| (collider, anchored))
+}
+
+/// A rigid weld as received: `part1 = part0 * offset`.
+struct WeldOffset {
+    part0: String,
+    part1: String,
+    position: [f64; 3],
+    rotation: [f64; 9],
+}
+
+fn weld_frame(value: serde_json::Value) -> Option<([f64; 3], [f64; 9])> {
+    let frame = value.get("$cframe").cloned().unwrap_or(value);
+    Some((received_vector_ref(frame.get("position"))?, parse_frame_rotation(&frame)?))
+}
+
+/// A WeldConstraint keeps the offset taken when it was welded (CFrame0, with
+/// its parts replicated as Part0Internal/Part1Internal); a Weld keeps
+/// C0 * C1:Inverse().
+fn weld_offset(node: &rove_client_core::world::ReadOnlyNode) -> Option<WeldOffset> {
+    if node.property("Enabled").and_then(|v| v.as_bool()) == Some(false) {
+        return None;
+    }
+    let reference = |key: &str| {
+        node.property(key)
+            .and_then(|v| v.get("$ref").and_then(serde_json::Value::as_str).map(str::to_owned))
+    };
+    let (part0, part1, (position, rotation)) = if node.class_name() == "WeldConstraint" {
+        (
+            reference("Part0Internal").or_else(|| reference("Part0"))?,
+            reference("Part1Internal").or_else(|| reference("Part1"))?,
+            weld_frame(node.property("CFrame0")?)?,
+        )
+    } else {
+        let c0 = weld_frame(node.property("C0")?)?;
+        let c1 = weld_frame(node.property("C1")?)?;
+        (reference("Part0")?, reference("Part1")?, frame_mul(c0, frame_inverse(c1)))
+    };
+    Some(WeldOffset { part0, part1, position, rotation })
+}
+
+fn frame_mul(a: ([f64; 3], [f64; 9]), b: ([f64; 3], [f64; 9])) -> ([f64; 3], [f64; 9]) {
+    let (ap, ar) = a;
+    let (bp, br) = b;
+    let mut rotation = [0.0; 9];
+    for i in 0..3 {
+        for j in 0..3 {
+            rotation[i * 3 + j] = (0..3).map(|k| ar[i * 3 + k] * br[k * 3 + j]).sum();
+        }
+    }
+    let position = std::array::from_fn(|i| ap[i] + (0..3).map(|k| ar[i * 3 + k] * bp[k]).sum::<f64>());
+    (position, rotation)
+}
+
+fn frame_inverse(a: ([f64; 3], [f64; 9])) -> ([f64; 3], [f64; 9]) {
+    let (p, r) = a;
+    let rotation = [r[0], r[3], r[6], r[1], r[4], r[7], r[2], r[5], r[8]];
+    let position = std::array::from_fn(|i| -(0..3).map(|k| rotation[i * 3 + k] * p[k]).sum::<f64>());
+    (position, rotation)
+}
+
+/// Where unanchored parts welded (through any chain of welds) to an anchored
+/// part are: the anchored part's received CFrame times the welds' offsets.
+/// The server replicates only the anchored part it moves; on Roblox setting a
+/// part's CFrame moves its whole assembly, so a client places the rest from
+/// the welds. weird strict dad opens a door by turning its anchored hinge,
+/// and the leaf's collider stayed across the doorway.
+fn welded_part_frames(view: &WorldView, welds: &[WeldOffset]) -> HashMap<String, ([f64; 3], [f64; 9])> {
+    let mut placed: HashMap<String, ([f64; 3], [f64; 9])> = HashMap::new();
+    if welds.is_empty() {
+        return placed;
+    }
+    let mut incident: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, weld) in welds.iter().enumerate() {
+        incident.entry(weld.part0.as_str()).or_default().push(index);
+        incident.entry(weld.part1.as_str()).or_default().push(index);
+    }
+    let anchored = |id: &str| -> bool {
+        view.read_only_node(id)
+            .is_some_and(|node| read_node_bool_with_default(view, &node, "Anchored") == Some(true))
+    };
+    let pose = |id: &str| -> Option<([f64; 3], [f64; 9])> {
+        let node = view.read_only_node(id)?;
+        let frame = read_node_frame(&node)?;
+        Some((received_vector_ref(frame.get("position"))?, parse_frame_rotation(&frame)?))
+    };
+    let mut roots: HashMap<&str, ([f64; 3], [f64; 9])> = HashMap::new();
+    let mut queue = std::collections::VecDeque::new();
+    for &id in incident.keys() {
+        if anchored(id) {
+            if let Some(frame) = pose(id) {
+                roots.insert(id, frame);
+                queue.push_back(id.to_owned());
+            }
+        }
+    }
+    while let Some(parent) = queue.pop_front() {
+        let Some(parent_frame) = roots.get(parent.as_str()).copied().or_else(|| placed.get(&parent).copied()) else {
+            continue;
+        };
+        for &index in incident.get(parent.as_str()).into_iter().flatten() {
+            let weld = &welds[index];
+            let (child, offset) = if weld.part0 == parent {
+                (weld.part1.as_str(), (weld.position, weld.rotation))
+            } else {
+                (weld.part0.as_str(), frame_inverse((weld.position, weld.rotation)))
+            };
+            if roots.contains_key(child) || placed.contains_key(child) || placed.len() >= 65_536 {
+                continue;
+            }
+            placed.insert(child.to_owned(), frame_mul(parent_frame, offset));
+            queue.push_back(child.to_owned());
+        }
+    }
+    placed
+}
+
 fn received_surfaces_excluding_and_terrain(
     view: &WorldView,
     parents: &HashMap<String, String>,
@@ -1752,10 +1890,18 @@ fn received_surfaces_memo(
     // unanchored), except those of characters: a Model holding a Humanoid.
     let mut humanoid_models = std::collections::HashSet::<Arc<str>, foldhash::fast::RandomState>::default();
     let mut unanchored: Vec<(Collider, Arc<str>)> = Vec::new();
+    // Welds holding an unanchored part to another (see `welded_part_frames`).
+    let mut welds: Vec<WeldOffset> = Vec::new();
     view.for_each_node(|node| {
         if node.class_name() == "Humanoid" {
             if let rove_client_core::world::ReadOnlyField::Value(parent) = node.parent() {
                 humanoid_models.insert(Arc::from(parent));
+            }
+            return;
+        }
+        if matches!(node.class_name(), "WeldConstraint" | "Weld" | "ManualWeld" | "Snap") {
+            if let Some(weld) = weld_offset(&node) {
+                welds.push(weld);
             }
             return;
         }
@@ -1845,7 +1991,16 @@ fn received_surfaces_memo(
             }
         }
     });
-    for (bounds, id) in unanchored {
+    let welded = welded_part_frames(view, &welds);
+    for (mut bounds, id) in unanchored {
+        if let Some((position, rotation)) = welded.get(id.as_ref()) {
+            if let Some((moved, _)) = view
+                .read_only_node(&id)
+                .and_then(|node| part_collider_at(view, &node, *position, *rotation))
+            {
+                bounds = moved;
+            }
+        }
         let mut current = view.parent(&id);
         let mut character = false;
         for _ in 0..16 {
@@ -4520,6 +4675,49 @@ mod tests {
             {"kind":"remove","sequence":14,"id":"1:7"}
         ]})).unwrap();
         check(&world, &mut memo);
+    }
+
+    /// weird strict dad's door: the leaf is welded (WeldConstraint) to an
+    /// anchored hinge, a handle is welded (Weld) to the leaf. The server turns
+    /// the hinge 90 degrees and replicates only the hinge; the leaf's and the
+    /// handle's colliders follow it, as on Roblox, where setting the hinge's
+    /// CFrame moves its assembly.
+    #[test]
+    fn welded_parts_follow_their_anchored_root_in_the_colliders() {
+        let mut source = received_world(7.0).to_snapshot();
+        source["nodes"].as_array_mut().unwrap().extend([
+            serde_json::json!({"id":"1:300","class_name":"Part","parent":"1:4","properties":{
+                "Anchored":true,"CanCollide":true,"Size":{"$vector3":[0.5,8,0.5]},
+                "CFrame":{"position":[20,4,0],"rotation_id":2}}}),
+            serde_json::json!({"id":"1:301","class_name":"Part","parent":"1:4","properties":{
+                "Anchored":false,"CanCollide":true,"Size":{"$vector3":[5,8,0.5]},
+                "CFrame":{"position":[22.5,4,0],"rotation_id":2}}}),
+            serde_json::json!({"id":"1:302","class_name":"WeldConstraint","parent":"1:301","properties":{
+                "Part0Internal":{"$ref":"1:300"},"Part1Internal":{"$ref":"1:301"},"Enabled":true,
+                "CFrame0":{"position":[2.5,0,0],"rotation_id":2}}}),
+            serde_json::json!({"id":"1:303","class_name":"Part","parent":"1:4","properties":{
+                "Anchored":false,"CanCollide":true,"Size":{"$vector3":[0.5,1,1]},
+                "CFrame":{"position":[24.5,4,0.5],"rotation_id":2}}}),
+            serde_json::json!({"id":"1:304","class_name":"Weld","parent":"1:303","properties":{
+                "Part0":{"$ref":"1:301"},"Part1":{"$ref":"1:303"},"Enabled":true,
+                "C0":{"position":[2,0,0.5],"rotation_id":2},"C1":{"position":[0,0,0],"rotation_id":2}}}),
+        ]);
+        let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let parents = test_parents();
+        let near = |c: &Collider, min: [f64; 3], max: [f64; 3]| {
+            (0..3).all(|i| (c.minimum[i] - min[i]).abs() < 1e-3 && (c.maximum[i] - max[i]).abs() < 1e-3)
+        };
+        let closed = received_surfaces_excluding_and_terrain(&world.view(), &parents, None, None, None).0;
+        assert!(closed.iter().any(|c| near(c, [20., 0., -0.25], [25., 8., 0.25])), "closed leaf: {closed:?}");
+        // The server turns the hinge 90 degrees about Y (rotation id 32).
+        world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":11,"actions":[
+            {"kind":"set","sequence":11,"id":"1:300","fields":{"CFrame":{"position":[20,4,0],"rotation_id":32}}}
+        ]})).unwrap();
+        let open = received_surfaces_excluding_and_terrain(&world.view(), &parents, None, None, None).0;
+        assert!(!open.iter().any(|c| near(c, [20., 0., -0.25], [25., 8., 0.25])), "the leaf still closes the doorway: {open:?}");
+        assert!(open.iter().any(|c| near(c, [19.75, 0., -5.], [20.25, 8., 0.])), "open leaf: {open:?}");
+        // The handle sits 2 studs along the leaf and 0.5 out: now at (20.5, 4, -4.5).
+        assert!(open.iter().any(|c| near(c, [20.0, 3.5, -4.75], [21.0, 4.5, -4.25])), "handle: {open:?}");
     }
 
     #[test]

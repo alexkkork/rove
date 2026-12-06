@@ -849,6 +849,13 @@ fn humanoid_move(
     queue_intent(_lua, ctx, intent)?;
     Ok(MultiValue::new())
 }
+/// A world point in a part's object space (`CFrame:PointToObjectSpace`).
+fn world_to_part_space(frame: &CFrameValue, point: [f64; 3]) -> [f64; 3] {
+    let d = [point[0] - frame.position[0], point[1] - frame.position[1], point[2] - frame.position[2]];
+    let r = &frame.rotation;
+    std::array::from_fn(|j| (0..3).map(|i| r[i * 3 + j] * d[i]).sum())
+}
+
 fn humanoid_move_to(
     _lua: &Lua,
     ctx: &WorldRef,
@@ -859,8 +866,17 @@ fn humanoid_move_to(
     if args.is_empty() || args.len() > 2 {
         return Err(err("MoveTo expects a target Vector3 and an optional BasePart"));
     }
-    let target = vector(&args[0], "MoveTo")?;
+    let mut target = vector(&args[0], "MoveTo")?;
     let part = humanoid_walk_target::part(ctx, args.get(1).unwrap_or(&Value::Nil))?;
+    // As in Roblox, MoveTo(location, part) takes a world location and keeps
+    // it relative to the part (WalkToPoint reads part space), so the walk
+    // follows the part if it moves. The walk target resolves WalkToPoint
+    // through the part's pose.
+    if let Some(part) = part.as_deref() {
+        if let Some(frame) = property(ctx, part, "CFrame").ok().and_then(|v| cframe_from_json_lenient(&v).ok()) {
+            target = world_to_part_space(&frame, target);
+        }
+    }
     validate_intent_queue(_lua, ctx)?;
     world::set_property(_lua, ctx, id, "WalkToPoint", json!({"$vector3":target}))?;
     world::set_property(_lua, ctx, id, "WalkToPart",

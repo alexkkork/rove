@@ -38,6 +38,20 @@ const MAX_LAYERS_PER_CELL: usize = 4;
 const ACTION_WALK: i32 = 0;
 const ACTION_JUMP: i32 = 1;
 
+/// How far a query endpoint is looked for walkable ground, along each axis:
+/// Roblox snaps an endpoint 63 studs above a floor or 63 studs past its edge
+/// and gives NoPath at 66 (checked on a Roblox server).
+const SNAP_EXTENT: f64 = 64.0;
+/// A walkable surface straight above or below an endpoint counts as this much
+/// closer than it is. On Roblox a start inside a 20-stud cube snaps to the
+/// cube's top while it is up to ~17.2 studs below it, and to the floor beside
+/// the cube (10 studs away) from deeper, which puts this between 6.9 and 7.2.
+const SNAP_VERTICAL_ALLOWANCE: f64 = 7.0;
+
+// Roblox's ComputeAsync never reports FailStartNotEmpty or FailFinishNotEmpty
+// any more: an endpoint inside a part snaps to walkable ground (checked on a
+// Roblox server). The values stay so the enum reads like Roblox's.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PathStatusKind {
     Success = 0,
@@ -588,6 +602,15 @@ fn parse_cframe(value: &Json) -> Option<CFrameValue> {
         pos[i] = v;
     }
     let mut rot = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    // A received part's CFrame often names its rotation (a rotation id for
+    // the 24 axis-aligned rotations, or a packed quaternion) instead of
+    // listing nine numbers. Read as unrotated, weird strict dad's house walls
+    // (turned 90 degrees) lay across its rooms and closed every path.
+    if !cf.get("rotation").is_some_and(Json::is_array) {
+        if let Some(wire) = cf.as_object().and_then(super::cframe::wire_rotation) {
+            rot = wire;
+        }
+    }
     if let Some(rot_arr) = cf.get("rotation").and_then(Json::as_array) {
         if rot_arr.len() != 9 {
             return None;
@@ -894,85 +917,6 @@ impl ShapeGeometry {
         }
     }
 
-    /// True if `p` is strictly interior to this solid by `inset > 0` on all sides.
-    fn contains_interior_point(&self, p: [f64; 3], inset: f64) -> bool {
-        match self {
-            Self::AxisAlignedYBox {
-                center,
-                rot_xz,
-                half,
-            } => {
-                let dx = p[0] - center[0];
-                let dy = p[1] - center[1];
-                let dz = p[2] - center[2];
-                if dy.abs() >= (half[1] - inset).max(0.0) {
-                    return false;
-                }
-                let lx = rot_xz[0] * dx + rot_xz[2] * dz;
-                let lz = rot_xz[1] * dx + rot_xz[3] * dz;
-                lx.abs() < (half[0] - inset).max(0.0) && lz.abs() < (half[2] - inset).max(0.0)
-            }
-            Self::Polyhedron {
-                frame, half, shape, ..
-            } => {
-                let lp = mul_rot_t(
-                    &frame.rotation,
-                    [
-                        p[0] - frame.position[0],
-                        p[1] - frame.position[1],
-                        p[2] - frame.position[2],
-                    ],
-                );
-                if (0..3).any(|i| lp[i].abs() >= (half[i] - inset).max(0.0)) {
-                    return false;
-                }
-                if *shape == 3 {
-                    let n = [0.0, 1.0 / half[1], -1.0 / half[2]];
-                    let norm = n[1].hypot(n[2]);
-                    if (lp[1] * n[1] + lp[2] * n[2]) / norm >= -inset {
-                        return false;
-                    }
-                } else if *shape == 4 {
-                    let n1 = [-1.0 / half[0], 1.0 / half[1], 0.0];
-                    let norm1 = n1[0].hypot(n1[1]);
-                    if (lp[0] * n1[0] + lp[1] * n1[1]) / norm1 >= -inset {
-                        return false;
-                    }
-                    let n2 = [0.0, 1.0 / half[1], 1.0 / half[2]];
-                    let norm2 = n2[1].hypot(n2[2]);
-                    if (lp[1] * n2[1] + lp[2] * n2[2]) / norm2 >= -inset {
-                        return false;
-                    }
-                }
-                true
-            }
-            Self::Curved { frame, half, shape } => {
-                let lp = mul_rot_t(
-                    &frame.rotation,
-                    [
-                        p[0] - frame.position[0],
-                        p[1] - frame.position[1],
-                        p[2] - frame.position[2],
-                    ],
-                );
-                if *shape == 2 && lp[0].abs() >= (half[0] - inset).max(0.0) {
-                    return false;
-                }
-                let first = if *shape == 2 { 1 } else { 0 };
-                let mut sum = 0.0;
-                for i in first..3 {
-                    let hi = (half[i] - inset).max(1e-6);
-                    if half[i] <= inset {
-                        return false;
-                    }
-                    sum += (lp[i] / hi).powi(2);
-                }
-                sum < 1.0
-            }
-            Self::Triangle { .. } => false,
-        }
-    }
-
     /// Exact intersection between vertical cylinder `Disk((cx, cz), radius) x [y_lo, y_hi]` and `self`.
     fn intersects_cylinder(&self, cx: f64, cz: f64, radius: f64, y_lo: f64, y_hi: f64) -> bool {
         if y_lo > y_hi {
@@ -1217,6 +1161,37 @@ fn in_workspace_root(
     answer
 }
 
+/// Whether `id` is a descendant of any of `roots` (memoized per ancestor).
+fn under_any(
+    world: &World,
+    id: &str,
+    roots: &HashSet<String>,
+    memo: &mut HashMap<String, bool>,
+) -> bool {
+    let mut chain = Vec::new();
+    let mut cursor = world.nodes.live_parent(id);
+    let answer = loop {
+        let Some(current) = cursor else {
+            break false;
+        };
+        if let Some(&known) = memo.get(&current) {
+            break known;
+        }
+        if roots.contains(&current) {
+            break true;
+        }
+        if chain.len() > 4096 {
+            break false;
+        }
+        cursor = world.nodes.live_parent(&current);
+        chain.push(current);
+    };
+    for item in chain {
+        memo.insert(item, answer);
+    }
+    answer
+}
+
 fn resolve_cost(costs: &HashMap<String, f64>, label: &str, material: Option<&str>) -> f64 {
     let mut mult = 1.0;
     let label_cost = if !label.is_empty() {
@@ -1334,6 +1309,20 @@ impl NavWorld {
         let mut solids = Vec::new();
         let mut zones = Vec::new();
 
+        // Roblox's navigation mesh leaves out characters: every part under a
+        // model that holds a Humanoid, at any depth (checked on a Roblox
+        // server: a path starting at a rig's HumanoidRootPart starts on the
+        // floor under it, and a wall inside a Humanoid model doesn't block).
+        // So an agent's own character never blocks its path.
+        let character_roots: HashSet<String> = world
+            .nodes
+            .matching_class_ids(|c| c == "Humanoid")
+            .filter(|id| world.nodes.is_live(id))
+            .filter_map(|id| world.nodes.live_parent(id))
+            .filter(|parent| *parent != workspace_id)
+            .collect();
+        let mut character_memo: HashMap<String, bool> = HashMap::new();
+
         for id in world.nodes.ids() {
             if solids.len() >= MAX_OBSTACLES_IN_QUERY {
                 break;
@@ -1366,6 +1355,11 @@ impl NavWorld {
                 v
             };
             if !is_bp || !in_workspace_root(&world, id, &workspace_id, &mut ws_memo) {
+                continue;
+            }
+            if !character_roots.is_empty()
+                && under_any(&world, id, &character_roots, &mut character_memo)
+            {
                 continue;
             }
 
@@ -1728,37 +1722,6 @@ impl NavWorld {
         Some(bx * self.bucket_dims[1] + bz)
     }
 
-    fn point_inside_solid(&self, p: [f64; 3], params: &AgentParameters) -> bool {
-        let Some(bidx) = self.bucket_index(p[0], p[2]) else {
-            return false;
-        };
-        for &obs_idx in &self.solid_buckets[bidx] {
-            let obs = &self.solids[obs_idx as usize];
-            if p[0] < obs.bounds.low[0]
-                || p[0] > obs.bounds.high[0]
-                || p[1] < obs.bounds.low[1]
-                || p[1] > obs.bounds.high[1]
-                || p[2] < obs.bounds.low[2]
-                || p[2] > obs.bounds.high[2]
-            {
-                continue;
-            }
-            if !obs.geom.contains_interior_point(p, 0.05) {
-                continue;
-            }
-            // Tolerate p slightly below a walkable floor top (e.g. floor.Position = 0, Size.Y = 1, p.Y = 0).
-            if let Some((_, y_top)) = obs.geom.vertical_span_at(p[0], p[2]) {
-                if y_top - p[1] <= 0.55
-                    && self.evaluate_standing(p[0], y_top, p[2], params).is_some()
-                {
-                    continue;
-                }
-            }
-            return true;
-        }
-        false
-    }
-
     /// Check whether an agent can stand at `(x, floor_y, z)`, returning `(cost_mult, label)`.
     fn evaluate_standing(
         &self,
@@ -1961,118 +1924,124 @@ impl NavWorld {
         out
     }
 
-    /// Resolve a query endpoint (`start` or `finish`) onto a walkable surface beneath/near `p`.
+    /// Every surface an agent can stand on in the column at `(x, z)` with a
+    /// top between `y_lo` and `y_hi`, as `(y, cost_mult, label)`.
+    fn standing_surfaces_at(
+        &self,
+        x: f64,
+        z: f64,
+        y_lo: f64,
+        y_hi: f64,
+        params: &AgentParameters,
+        out: &mut Vec<(f64, f64, String)>,
+    ) {
+        out.clear();
+        let Some(bidx) = self.bucket_index(x, z) else {
+            return;
+        };
+        let mut tops: Vec<f64> = Vec::new();
+        for &obs_idx in &self.solid_buckets[bidx] {
+            let obs = &self.solids[obs_idx as usize];
+            if x < obs.bounds.low[0] - 1e-4
+                || x > obs.bounds.high[0] + 1e-4
+                || z < obs.bounds.low[2] - 1e-4
+                || z > obs.bounds.high[2] + 1e-4
+            {
+                continue;
+            }
+            if let Some((_, y_top)) = obs.geom.vertical_span_at(x, z) {
+                if y_top >= y_lo && y_top <= y_hi {
+                    tops.push(y_top);
+                }
+            }
+        }
+        tops.sort_unstable_by(|a, b| a.total_cmp(b));
+        let mut i = 0;
+        while i < tops.len() {
+            // Close surfaces merge into the highest of them, as in `layers_at`.
+            let mut y = tops[i];
+            while i + 1 < tops.len() && tops[i + 1] - y <= 0.4 {
+                i += 1;
+                y = tops[i];
+            }
+            if let Some((cost, label)) = self.evaluate_standing(x, y, z, params) {
+                out.push((y, cost, label));
+            }
+            i += 1;
+        }
+    }
+
+    /// Resolve a query endpoint (`start` or `finish`) onto the nearest walkable
+    /// ground, the way Roblox's ComputeAsync does (each rule checked on a
+    /// Roblox server, Dec 2026):
+    /// - an endpoint never fails for being inside a part: one inside a box
+    ///   snaps to the box's top, or to the floor beside the box when that is
+    ///   nearer (a surface in the endpoint's own column counts as
+    ///   `SNAP_VERTICAL_ALLOWANCE` studs nearer than it is);
+    /// - one in the air snaps to the ground below it, one past a floor's
+    ///   edge to the edge, within `SNAP_EXTENT` studs on each axis;
+    /// - the chosen ground may be unreachable (the top of a tall box), and
+    ///   the path is then NoPath.
     fn snap_endpoint(
         &self,
         p: [f64; 3],
         params: &AgentParameters,
-    ) -> Result<([f64; 3], f64, String), EndpointFailure> {
-        if self.point_inside_solid(p, params) {
-            return Err(EndpointFailure::NotEmpty);
+    ) -> Option<([f64; 3], f64, String)> {
+        let (y_lo, y_hi) = (p[1] - SNAP_EXTENT, p[1] + SNAP_EXTENT);
+        let mut surfaces = Vec::new();
+        let mut best: Option<(f64, [f64; 3], f64, String)> = None;
+
+        // The endpoint's own column.
+        self.standing_surfaces_at(p[0], p[2], y_lo, y_hi, params, &mut surfaces);
+        for (y, cost, label) in surfaces.drain(..) {
+            let score = ((p[1] - y).abs() - SNAP_VERTICAL_ALLOWANCE).max(0.0).powi(2);
+            if best.as_ref().is_none_or(|b| score < b.0) {
+                best = Some((score, [p[0], y, p[2]], cost, label));
+            }
+        }
+        if best.as_ref().is_some_and(|b| b.0 == 0.0) {
+            return best.map(|(_, pos, cost, label)| (pos, cost, label));
         }
 
-        let max_drop_snap = params.height.max(5.0) + 6.0;
-        let find_floor_at = |qx: f64, qz: f64| -> Option<(f64, Option<(f64, String)>)> {
-            let bidx = self.bucket_index(qx, qz)?;
-            let mut best_y = None::<f64>;
-            for &obs_idx in &self.solid_buckets[bidx] {
-                let obs = &self.solids[obs_idx as usize];
-                if qx < obs.bounds.low[0] - 1e-4
-                    || qx > obs.bounds.high[0] + 1e-4
-                    || qz < obs.bounds.low[2] - 1e-4
-                    || qz > obs.bounds.high[2] + 1e-4
-                {
-                    continue;
+        // Then square rings around it, finely near the endpoint and coarser
+        // further out. Standing spots keep the agent's radius clear of walls,
+        // so the distance to one is measured from the wall (less the radius),
+        // the way Roblox snaps an endpoint inside a box onto the box's face.
+        let radius = params.radius;
+        let mut reached = 0.0;
+        for (step, limit) in [(0.5, 12.0), (2.0, SNAP_EXTENT)] {
+            let mut ring = (reached / step) as i32 + 1;
+            loop {
+                let r = ring as f64 * step;
+                if r > limit + 1e-9 {
+                    break;
                 }
-                if let Some((_, y_top)) = obs.geom.vertical_span_at(qx, qz) {
-                    if y_top <= p[1] + 1.0
-                        && p[1] - y_top <= max_drop_snap
-                        && best_y.is_none_or(|prev| y_top > prev)
-                    {
-                        best_y = Some(y_top);
-                    }
+                let bound = (r - radius).max(0.0).powi(2);
+                if best.as_ref().is_some_and(|b| bound >= b.0) {
+                    return best.map(|(_, pos, cost, label)| (pos, cost, label));
                 }
-            }
-            let floor_y = best_y?;
-            let standing = self.evaluate_standing(qx, floor_y, qz, params);
-            Some((floor_y, standing))
-        };
-
-        let mut had_blocked_floor = false;
-        if let Some((fy, standing)) = find_floor_at(p[0], p[2]) {
-            if let Some((cost, label)) = standing {
-                return Ok(([p[0], fy, p[2]], cost, label));
-            }
-            had_blocked_floor = true;
-        }
-
-        // Try slight horizontal nudge up to `params.radius` if endpoint is right next to a wall/ledge edge.
-        let r_try = params.radius.min(2.0);
-        for scale in [0.4, 0.85] {
-            let d = r_try * scale;
-            for (dx, dz) in [
-                (d, 0.0),
-                (-d, 0.0),
-                (0.0, d),
-                (0.0, -d),
-                (d * 0.7, d * 0.7),
-                (d * 0.7, -d * 0.7),
-                (-d * 0.7, d * 0.7),
-                (-d * 0.7, -d * 0.7),
-            ] {
-                let qx = p[0] + dx;
-                let qz = p[2] + dz;
-                if let Some((fy, Some((cost, label)))) = find_floor_at(qx, qz) {
-                    // Only nudge if the floor itself wasn't deliberately marked impassable at exact `p`.
-                    if had_blocked_floor {
-                        // Distinguish wall-overlap nudge from standing inside an impassable zone.
-                        let bidx = self.bucket_index(p[0], p[2]).unwrap();
-                        let in_inf_zone = self.zone_buckets[bidx].iter().any(|&zi| {
-                            let z = &self.zones[zi as usize];
-                            z.cost_mult.is_infinite()
-                                && z.geom.intersects_cylinder(
-                                    p[0],
-                                    p[2],
-                                    0.1,
-                                    fy - 0.1,
-                                    fy + params.height,
-                                )
-                        });
-                        if in_inf_zone {
-                            return Err(EndpointFailure::NoFloor);
+                for i in -ring..=ring {
+                    for j in -ring..=ring {
+                        if i.abs() != ring && j.abs() != ring {
+                            continue;
+                        }
+                        let (x, z) = (p[0] + i as f64 * step, p[2] + j as f64 * step);
+                        self.standing_surfaces_at(x, z, y_lo, y_hi, params, &mut surfaces);
+                        let h = (x - p[0]).hypot(z - p[2]);
+                        for (y, cost, label) in surfaces.drain(..) {
+                            let score = (h - radius).max(0.0).powi(2) + (p[1] - y).powi(2);
+                            if best.as_ref().is_none_or(|b| score < b.0) {
+                                best = Some((score, [x, y, z], cost, label));
+                            }
                         }
                     }
-                    return Ok(([qx, fy, qz], cost, label));
                 }
+                ring += 1;
             }
+            reached = limit;
         }
-
-        if had_blocked_floor {
-            // Check if blocked specifically by a solid wall vs an impassable modifier cost.
-            if let Some(bidx) = self.bucket_index(p[0], p[2]) {
-                let step_band = STEP_CLIMB.min(params.height * 0.6);
-                let hits_wall = self.solid_buckets[bidx].iter().any(|&oi| {
-                    let obs = &self.solids[oi as usize];
-                    obs.geom.intersects_cylinder(
-                        p[0],
-                        p[2],
-                        params.radius - 0.02,
-                        p[1] - 0.5 + step_band,
-                        p[1] + params.height,
-                    )
-                });
-                if hits_wall {
-                    return Err(EndpointFailure::NotEmpty);
-                }
-            }
-        }
-        Err(EndpointFailure::NoFloor)
+        best.map(|(_, pos, cost, label)| (pos, cost, label))
     }
-}
-
-enum EndpointFailure {
-    NotEmpty,
-    NoFloor,
 }
 
 #[derive(Clone, Default)]
@@ -2339,20 +2308,44 @@ fn run_compute(
         ],
     };
 
-    let Some(nav) = NavWorld::build(ctx, params, query_bounds) else {
+    // The area searched covers walkable ground up to SNAP_EXTENT above and
+    // below either endpoint; sideways, it first covers the usual margin, and
+    // only when an endpoint finds no ground there is it widened to
+    // SNAP_EXTENT around both (a wider area holds more parts).
+    let mut nav_bounds = query_bounds;
+    nav_bounds.low[1] = nav_bounds.low[1].min(start[1].min(finish[1]) - SNAP_EXTENT);
+    nav_bounds.high[1] = nav_bounds.high[1].max(start[1].max(finish[1]) + SNAP_EXTENT);
+    let Some(mut nav) = NavWorld::build(ctx, params, nav_bounds) else {
         return (PathStatusKind::NoPath, Vec::new());
     };
-
-    let (start_snapped, start_cost, start_label) = match nav.snap_endpoint(start, params) {
-        Ok(v) => v,
-        Err(EndpointFailure::NotEmpty) => return (PathStatusKind::FailStartNotEmpty, Vec::new()),
-        Err(EndpointFailure::NoFloor) => return (PathStatusKind::NoPath, Vec::new()),
+    let mut snapped = (nav.snap_endpoint(start, params), nav.snap_endpoint(finish, params));
+    if snapped.0.is_none() || snapped.1.is_none() {
+        let reach = SNAP_EXTENT + params.radius;
+        for p in [start, finish] {
+            nav_bounds.low[0] = nav_bounds.low[0].min(p[0] - reach);
+            nav_bounds.low[2] = nav_bounds.low[2].min(p[2] - reach);
+            nav_bounds.high[0] = nav_bounds.high[0].max(p[0] + reach);
+            nav_bounds.high[2] = nav_bounds.high[2].max(p[2] + reach);
+        }
+        let Some(wider) = NavWorld::build(ctx, params, nav_bounds) else {
+            return (PathStatusKind::NoPath, Vec::new());
+        };
+        nav = wider;
+        snapped = (nav.snap_endpoint(start, params), nav.snap_endpoint(finish, params));
+    }
+    let (Some((start_snapped, start_cost, start_label)), Some((finish_snapped, finish_cost, finish_label))) =
+        snapped
+    else {
+        return (PathStatusKind::NoPath, Vec::new());
     };
-    let (finish_snapped, finish_cost, finish_label) = match nav.snap_endpoint(finish, params) {
-        Ok(v) => v,
-        Err(EndpointFailure::NotEmpty) => return (PathStatusKind::FailFinishNotEmpty, Vec::new()),
-        Err(EndpointFailure::NoFloor) => return (PathStatusKind::NoPath, Vec::new()),
-    };
+    // The search may also step around ground an endpoint snapped to.
+    let mut query_bounds = query_bounds;
+    for p in [start_snapped, finish_snapped] {
+        for axis in [0, 2] {
+            query_bounds.low[axis] = query_bounds.low[axis].min(p[axis] - 8.0);
+            query_bounds.high[axis] = query_bounds.high[axis].max(p[axis] + 8.0);
+        }
+    }
 
     // Fast trivial / direct check when start and finish practically coincide.
     if (finish_snapped[0] - start_snapped[0]).hypot(finish_snapped[2] - start_snapped[2]) < 0.05

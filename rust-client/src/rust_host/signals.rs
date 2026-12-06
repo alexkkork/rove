@@ -682,6 +682,54 @@ pub fn disconnect_owned(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, owner: &
     Ok(())
 }
 
+/// Disconnect every connection made by the given scripts (owner tags
+/// `script:<id>`), from their own threads or from handlers they connected.
+/// On Roblox a script that is destroyed or disabled ends everything it
+/// started, its connections included; a handler left connected keeps running
+/// against a destroyed character (weird strict dad's HeadMove indexed the old
+/// character's Humanoid every frame, ~1,500 errors a round).
+pub(crate) fn disconnect_script_connections(
+    lua: &Lua,
+    owners: &std::collections::HashSet<String>,
+) -> Result<usize> {
+    if owners.is_empty() {
+        return Ok(0);
+    }
+    let hub = app_hub(lua)?;
+    let mut hub = hub.borrow_mut();
+    let mut removed = 0;
+    // Many connections share a creator thread; look each one up once.
+    let mut by_thread: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
+    hub.signals.retain(|_, records| {
+        let before = records.len();
+        records.retain(|record| {
+            // Engine listeners (`connect_owned`) and native rows are not a
+            // script's; a waiter's thread is cancelled with the script.
+            if record.native || record.owner.is_some() || record.waiter.is_some() {
+                return true;
+            }
+            let owned = record.creator_thread.as_ref().is_some_and(|thread| {
+                *by_thread.entry(thread.to_pointer() as usize).or_insert_with(|| {
+                    scheduler::thread_owner(lua, thread).is_some_and(|owner| owners.contains(&owner))
+                })
+            });
+            if owned {
+                if let Some(gate) = &record.gate {
+                    gate.set(false);
+                }
+            }
+            !owned
+        });
+        removed += before - records.len();
+        maybe_shrink_records(records);
+        !records.is_empty()
+    });
+    if removed > 0 {
+        hub.maybe_shrink_signals();
+    }
+    Ok(removed)
+}
+
 /// Disconnect connections created by a host-owned job. This also clears
 /// disabled and one-shot records, avoiding stale callback retention.
 pub fn cleanup_owner(lua: &Lua, owner: &str) -> Result<usize> {

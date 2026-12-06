@@ -1511,7 +1511,7 @@ fn decode(lua: &Lua, j: &Json) -> mlua::Result<Value> {
 /// (`rotation_id`, or a number under `rotation` for optional CFrames), or Roblox's 6-byte
 /// compressed quaternion as hex (`packed_rotation` when the id is 0, or a string under
 /// `rotation`).
-fn wire_rotation(raw: &serde_json::Map<String, Json>) -> Option<[f64; 9]> {
+pub(crate) fn wire_rotation(raw: &serde_json::Map<String, Json>) -> Option<[f64; 9]> {
     let packed = |value: Option<&Json>| {
         value
             .and_then(Json::as_str)

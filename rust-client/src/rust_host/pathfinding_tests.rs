@@ -669,7 +669,9 @@ fn reports_honest_failure_statuses_and_supports_terrain_voxels() -> mlua::Result
         assert(path.Status == Enum.PathStatus.Success, "expected Terrain floor walk Success, got " .. tostring(path.Status))
         assert(#path:GetWaypoints() >= 6)
 
-        -- 2. FailStartNotEmpty / FailFinishNotEmpty when buried inside a solid block
+        -- 2. An endpoint buried in a block snaps to the block's top, as on
+        -- Roblox (which never reports FailStartNotEmpty/FailFinishNotEmpty):
+        -- the start drops off it, while a goal up there can't be reached.
         local block = Instance.new("Part")
         block.Anchored = true
         block.Size = Vector3.new(8, 10, 8)
@@ -677,10 +679,12 @@ fn reports_honest_failure_statuses_and_supports_terrain_voxels() -> mlua::Result
         block.Parent = workspace
 
         path:ComputeAsync(Vector3.new(-10, 4, 0), Vector3.new(12, 2, 0))
-        assert(path.Status == Enum.PathStatus.FailStartNotEmpty, "expected FailStartNotEmpty, got " .. tostring(path.Status))
+        assert(path.Status == Enum.PathStatus.Success, "expected Success from inside the block, got " .. tostring(path.Status))
+        local first = path:GetWaypoints()[1].Position
+        assert(math.abs(first.Y - 10) < 0.05 and math.abs(first.X + 10) < 0.05, "expected the start on the block's top, got " .. tostring(first))
 
         path:ComputeAsync(Vector3.new(12, 2, 0), Vector3.new(-10, 4, 0))
-        assert(path.Status == Enum.PathStatus.FailFinishNotEmpty, "expected FailFinishNotEmpty, got " .. tostring(path.Status))
+        assert(path.Status == Enum.PathStatus.NoPath, "expected NoPath to the block's top, got " .. tostring(path.Status))
 
         -- 3. ClosestOutOfRange when distance exceeds search bound
         path:ComputeAsync(Vector3.new(0, 2, 0), Vector3.new(5000, 2, 0))
@@ -689,6 +693,322 @@ fn reports_honest_failure_statuses_and_supports_terrain_voxels() -> mlua::Result
         -- 4. Empty space with no floor -> NoPath
         path:ComputeAsync(Vector3.new(200, 50, 200), Vector3.new(220, 50, 200))
         assert(path.Status == Enum.PathStatus.NoPath)
+        "#,
+    )
+    .exec()
+}
+
+/// Endpoint snapping and characters, each case checked against a Roblox
+/// server with the same parts (Dec 2026; ~/luraph-agents/wsdfix-work/pf*.lua).
+#[test]
+fn endpoints_snap_to_walkable_ground_and_characters_never_block_like_roblox() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(
+        r#"
+        local pfs = game:GetService("PathfindingService")
+        local function part(size, pos, parent)
+            local p = Instance.new("Part")
+            p.Anchored = true
+            p.Size = size
+            p.Position = pos
+            p.Parent = parent or workspace
+            return p
+        end
+        part(Vector3.new(240, 1, 240), Vector3.new(0, -0.5, 0)) -- top at y = 0, edges at +-120
+        local function run(from, to)
+            local path = pfs:CreatePath({ AgentCanJump = true })
+            path:ComputeAsync(from, to)
+            local w = path:GetWaypoints()
+            return path.Status, w[1] and w[1].Position, w[#w] and w[#w].Position
+        end
+        local function near(v, x, y, z, tol)
+            tol = tol or 0.05
+            return v ~= nil and math.abs(v.X - x) <= tol and math.abs(v.Y - y) <= tol and math.abs(v.Z - z) <= tol
+        end
+        local S = Enum.PathStatus
+
+        -- A character: the path from its HumanoidRootPart starts on the floor
+        -- under it (Roblox: Success, first waypoint (0, 0, 0)).
+        local rig = Instance.new("Model")
+        rig.Name = "Rig"
+        local root = part(Vector3.new(2, 2, 1), Vector3.new(0, 3, 0), rig)
+        root.Name = "HumanoidRootPart"
+        part(Vector3.new(2, 2, 1), Vector3.new(0, 3, 0), rig).Name = "Torso"
+        part(Vector3.new(1, 2, 1), Vector3.new(-0.5, 1, 0), rig).Name = "Left Leg"
+        part(Vector3.new(1, 2, 1), Vector3.new(0.5, 1, 0), rig).Name = "Right Leg"
+        part(Vector3.new(2, 1, 1), Vector3.new(0, 4.5, 0), rig).Name = "Head"
+        Instance.new("Humanoid").Parent = rig
+        rig.PrimaryPart = root
+        rig.Parent = workspace
+        local st, a, b = run(root.Position, Vector3.new(40, 3, 40))
+        assert(st == S.Success, "from a HumanoidRootPart: " .. tostring(st))
+        assert(near(a, 0, 0, 0) and near(b, 40, 0, 40), "from a HumanoidRootPart: " .. tostring(a) .. " " .. tostring(b))
+        st, a, b = run(Vector3.new(40, 3, 40), root.Position)
+        assert(st == S.Success and near(b, 0, 0, 0), "to a HumanoidRootPart: " .. tostring(st) .. " " .. tostring(b))
+        rig:Destroy()
+
+        -- A wall inside a model with a Humanoid, even nested, doesn't block
+        -- (Roblox: a straight 40-stud path); the same wall alone does.
+        local npc = Instance.new("Model")
+        local inner = Instance.new("Model")
+        part(Vector3.new(1, 12, 80), Vector3.new(20, 6, 0), inner)
+        inner.Parent = npc
+        Instance.new("Humanoid").Parent = npc
+        npc.Parent = workspace
+        local path = pfs:CreatePath({ AgentCanJump = true })
+        path:ComputeAsync(Vector3.new(0, 3, 0), Vector3.new(40, 3, 0))
+        assert(path.Status == S.Success and #path:GetWaypoints() == 11, "through a character's wall: " .. tostring(path.Status) .. " " .. #path:GetWaypoints())
+        npc:Destroy()
+        local wall = part(Vector3.new(1, 12, 80), Vector3.new(20, 6, 0))
+        path:ComputeAsync(Vector3.new(0, 3, 0), Vector3.new(40, 3, 0))
+        assert(path.Status == S.Success and #path:GetWaypoints() > 11, "around a plain wall: " .. tostring(path.Status) .. " " .. #path:GetWaypoints())
+        wall:Destroy()
+
+        -- Start inside a 4-stud cube: on its top (Roblox (0, 4, 0)); goal
+        -- inside one: on its top, reached by a jump (Roblox (40, 4, 40)).
+        local box = part(Vector3.new(4, 4, 4), Vector3.new(0, 2, 0))
+        st, a = run(Vector3.new(0, 3, 0), Vector3.new(40, 3, 40))
+        assert(st == S.Success and near(a, 0, 4, 0), "start in a 4-stud cube: " .. tostring(st) .. " " .. tostring(a))
+        box.Position = Vector3.new(40, 2, 40)
+        st, a, b = run(Vector3.new(0, 3, 0), Vector3.new(40, 2, 40))
+        assert(st == S.Success and near(b, 40, 4, 40), "goal in a 4-stud cube: " .. tostring(st) .. " " .. tostring(b))
+        box:Destroy()
+
+        -- Goal inside an 8-stud cube: its top is out of jumping reach, so
+        -- NoPath (Roblox: NoPath for goals at y = 1, 4 and 7).
+        box = part(Vector3.new(8, 8, 8), Vector3.new(40, 4, 40))
+        for _, y in { 1, 4, 7 } do
+            st = run(Vector3.new(0, 3, 0), Vector3.new(40, y, 40))
+            assert(st == S.NoPath, "goal in an 8-stud cube at y=" .. y .. ": " .. tostring(st))
+        end
+        box:Destroy()
+
+        -- A 20-stud cube: from 17 studs under its top the start goes onto
+        -- the top (Roblox (0, 20, 0)); a goal 18 under it goes to the floor
+        -- beside it (Roblox (30, 0, 40), at the face; Rove's standing spot
+        -- keeps the agent's radius from the face).
+        box = part(Vector3.new(20, 20, 20), Vector3.new(0, 10, 0))
+        st, a = run(Vector3.new(0, 3, 0), Vector3.new(40, 3, 40))
+        assert(st == S.Success and near(a, 0, 20, 0), "start in a 20-stud cube: " .. tostring(st) .. " " .. tostring(a))
+        box.Position = Vector3.new(40, 10, 40)
+        st, a, b = run(Vector3.new(0, 3, 0), Vector3.new(40, 2, 40))
+        assert(st == S.Success and b and b.Y < 0.05 and b.X > 27.5 and b.X <= 30.05 and math.abs(b.Z - 40) < 0.05,
+            "goal low in a 20-stud cube: " .. tostring(st) .. " " .. tostring(b))
+        st = run(Vector3.new(0, 3, 0), Vector3.new(40, 10, 40))
+        assert(st == S.NoPath, "goal in the middle of a 20-stud cube: " .. tostring(st))
+        box:Destroy()
+
+        -- In the air or past the floor's edge: ground within 64 studs on
+        -- each axis (Roblox: Success at 63, NoPath at 66).
+        st, a = run(Vector3.new(0, 63, 0), Vector3.new(40, 3, 40))
+        assert(st == S.Success and near(a, 0, 0, 0), "63 above: " .. tostring(st) .. " " .. tostring(a))
+        st = run(Vector3.new(0, 66, 0), Vector3.new(40, 3, 40))
+        assert(st == S.NoPath, "66 above: " .. tostring(st))
+        st, a = run(Vector3.new(0, -5, 0), Vector3.new(40, 3, 40))
+        assert(st == S.Success and near(a, 0, 0, 0), "under the floor: " .. tostring(st) .. " " .. tostring(a))
+        st, a, b = run(Vector3.new(40, 3, 40), Vector3.new(180, 3, 0))
+        assert(st == S.Success and b and b.X > 115 and b.X <= 120.05 and math.abs(b.Y) < 0.05, "60 past the edge: " .. tostring(st) .. " " .. tostring(b))
+        st = run(Vector3.new(40, 3, 40), Vector3.new(190, 3, 0))
+        assert(st == S.NoPath, "70 past the edge: " .. tostring(st))
+        "#,
+    )
+    .exec()
+}
+
+/// A wall turned 90 degrees about Y, received the way Roblox sends it: a
+/// rotation id (32: right axis toward Front, up axis Top) instead of nine
+/// numbers. Raycasts and paths must see it along X, as `wall.CFrame` reads.
+fn turned_wall_world(projected: bool) -> (Lua, WorldRef, Rc<RefCell<Scheduler>>) {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    let part = |id: &str, size: [f64; 3], position: [f64; 3], rotation_id: u64| {
+        json!({"id": id, "class_name": "Part", "name": id, "parent": "ws", "properties": {
+            "Size": {"$vector3": size},
+            "CFrame": {"$cframe": {"position": position, "rotation_id": rotation_id}},
+            "Anchored": true, "CanCollide": true
+        }, "received_creation_complete": true})
+    };
+    let nodes = vec![
+        json!({"id": "game", "class_name": "DataModel", "name": "game", "parent": null}),
+        json!({"id": "ws", "class_name": "Workspace", "name": "Workspace", "parent": "game", "properties": {}}),
+        part("Floor", [120.0, 1.0, 120.0], [0.0, -0.5, 0.0], 2),
+        // Size 2 x 12 x 40 turned 90 degrees: x in [-20, 20], z in [-1, 1].
+        part("Wall", [2.0, 12.0, 40.0], [0.0, 6.0, 0.0], 32),
+    ];
+    let world = if projected {
+        let store = WorldStore::from_snapshot(&json!({"version": 1, "sequence": 1, "nodes": nodes})).unwrap();
+        let schema = Schema { version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![], events: vec![],
+            strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0 };
+        let mut roots = std::collections::HashMap::new();
+        roots.insert("ws".into(), ("Workspace".into(), "game".into()));
+        let view = SharedWorldView::projected(store.view(), ProjectionContext::new(&schema, roots).unwrap());
+        let snapshot = json!({"version": 1, "sequence": 1, "services": {"Workspace": "ws"}, "nodes": []});
+        World::from_snapshot(&snapshot, Some(&view)).unwrap()
+    } else {
+        World::from_snapshot(&json!({"version": 1, "sequence": 1, "services": {"Workspace": "ws"}, "nodes": nodes}), None).unwrap()
+    };
+    let world = Rc::new(RefCell::new(world));
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(Scheduler::new()));
+    scheduler::install(&lua, &sched).unwrap();
+    install_bindings(&lua, &world).unwrap();
+    (lua, world, sched)
+}
+
+#[test]
+fn raycasts_and_paths_see_parts_turned_by_a_received_rotation_id() -> mlua::Result<()> {
+    for projected in [true, false] {
+        let (lua, _world, _sched) = turned_wall_world(projected);
+        lua.load(
+            r#"
+            local function len(path)
+                local w, total = path:GetWaypoints(), 0
+                for i = 2, #w do total += (w[i].Position - w[i - 1].Position).Magnitude end
+                return total
+            end
+            -- The rays touch only the wall's and floor's geometry, never their
+            -- Lua properties, so a projected world keeps them unmaterialized.
+            local top = workspace:Raycast(Vector3.new(-10, 20, 0), Vector3.new(0, -30, 0))
+            assert(top and math.abs(top.Position.Y - 12) < 1e-3, "ray onto the turned wall: " .. tostring(top and top.Position))
+            local beside = workspace:Raycast(Vector3.new(0, 20, 10), Vector3.new(0, -30, 0))
+            assert(beside and math.abs(beside.Position.Y) < 1e-3, "ray beside the turned wall: " .. tostring(beside and beside.Position))
+            local pfs = game:GetService("PathfindingService")
+            local along = pfs:CreatePath({ AgentCanJump = false })
+            along:ComputeAsync(Vector3.new(-10, 3, -6), Vector3.new(10, 3, -6))
+            assert(along.Status == Enum.PathStatus.Success and len(along) < 20.5, "along the wall: " .. tostring(along.Status) .. " " .. len(along))
+            local across = pfs:CreatePath({ AgentCanJump = false })
+            across:ComputeAsync(Vector3.new(-10, 3, -6), Vector3.new(-10, 3, 6))
+            assert(across.Status == Enum.PathStatus.Success and len(across) > 20, "around the wall's end: " .. tostring(across.Status) .. " " .. len(across))
+            -- And the wall reads back turned.
+            local wall = workspace.Wall
+            assert((wall.CFrame.RightVector - Vector3.new(0, 0, -1)).Magnitude < 1e-5, tostring(wall.CFrame.RightVector))
+            "#,
+        )
+        .exec()
+        .map_err(|e| mlua::Error::RuntimeError(format!("projected={projected}: {e}")))?;
+    }
+    Ok(())
+}
+
+/// A server-made WeldConstraint replicates its parts as Part0Internal and
+/// Part1Internal (weird strict dad's doors: the leaf is welded that way to an
+/// anchored hinge); Part0, Part1 and the assembly read them.
+#[test]
+fn received_weld_constraint_parts_read_back_and_join_the_assembly() -> mlua::Result<()> {
+    let part = |id: &str, position: [f64; 3], anchored: bool| {
+        json!({"id": id, "class_name": "Part", "name": id, "parent": "ws", "properties": {
+            "Size": {"$vector3": [1.0, 8.0, 1.0]},
+            "CFrame": {"$cframe": {"position": position, "rotation_id": 2}},
+            "Anchored": anchored, "CanCollide": true
+        }, "received_creation_complete": true})
+    };
+    let snapshot = json!({"version": 1, "sequence": 1, "services": {"Workspace": "ws"}, "nodes": [
+        {"id": "game", "class_name": "DataModel", "name": "game", "parent": null},
+        {"id": "ws", "class_name": "Workspace", "name": "Workspace", "parent": "game", "properties": {}},
+        part("Hinge", [0.0, 5.0, 0.0], true),
+        part("Leaf", [3.0, 5.0, 0.0], false),
+        {"id": "weld", "class_name": "WeldConstraint", "name": "WeldConstraint", "parent": "Leaf", "properties": {
+            "Part0Internal": {"$ref": "Hinge"}, "Part1Internal": {"$ref": "Leaf"}, "Enabled": true
+        }, "received_creation_complete": true}
+    ]});
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(Scheduler::new()));
+    scheduler::install(&lua, &sched)?;
+    install_bindings(&lua, &world)?;
+    lua.load(
+        r#"
+        local weld = workspace.Leaf.WeldConstraint
+        assert(weld.Part0 == workspace.Hinge and weld.Part1 == workspace.Leaf, tostring(weld.Part0) .. " " .. tostring(weld.Part1))
+        assert(workspace.Leaf.AssemblyRootPart == workspace.Hinge, tostring(workspace.Leaf.AssemblyRootPart))
+        "#,
+    )
+    .exec()
+}
+
+/// The server opens weird strict dad's door by turning its anchored hinge and
+/// replicates only the hinge. As on Roblox (checked on a server: setting an
+/// anchored part's CFrame carries the parts welded to it, by a WeldConstraint
+/// or a Weld), the leaf and its handle follow, rays and paths see the doorway
+/// open, and a part with its own CFrame in the same receipt stays where the
+/// server put it.
+#[test]
+fn welded_parts_follow_a_received_anchored_hinge_and_open_the_doorway() -> mlua::Result<()> {
+    let part = |id: &str, size: [f64; 3], position: [f64; 3], anchored: bool| {
+        json!({"id": id, "class_name": "Part", "name": id, "parent": "ws", "properties": {
+            "Size": {"$vector3": size},
+            "CFrame": {"$cframe": {"position": position, "rotation_id": 2}},
+            "Anchored": anchored, "CanCollide": true
+        }, "received_creation_complete": true})
+    };
+    let snapshot = json!({"version": 1, "sequence": 1, "services": {"Workspace": "ws"}, "nodes": [
+        {"id": "game", "class_name": "DataModel", "name": "game", "parent": null},
+        {"id": "ws", "class_name": "Workspace", "name": "Workspace", "parent": "game", "properties": {}},
+        part("Floor", [100.0, 1.0, 100.0], [0.0, -0.5, 0.0], true),
+        // A wall along x at z = 0 with a doorway from x = 0 to 5.
+        part("WallWest", [40.0, 10.0, 1.0], [-20.0, 5.0, 0.0], true),
+        part("WallEast", [40.0, 10.0, 1.0], [25.0, 5.0, 0.0], true),
+        part("Hinge", [0.2, 8.0, 0.2], [0.0, 4.0, 0.0], true),
+        part("Leaf", [5.0, 8.0, 0.5], [2.5, 4.0, 0.0], false),
+        part("Handle", [0.5, 1.0, 1.0], [4.5, 4.0, 0.5], false),
+        part("Pinned", [0.5, 0.5, 0.5], [1.0, 7.5, 0.0], false),
+        {"id": "wc", "class_name": "WeldConstraint", "name": "WeldConstraint", "parent": "Leaf", "properties": {
+            "Part0Internal": {"$ref": "Hinge"}, "Part1Internal": {"$ref": "Leaf"}, "Enabled": true,
+            "CFrame0": {"$cframe": {"position": [2.5, 0.0, 0.0], "rotation_id": 2}}
+        }, "received_creation_complete": true},
+        {"id": "weld", "class_name": "Weld", "name": "Weld", "parent": "Handle", "properties": {
+            "Part0": {"$ref": "Leaf"}, "Part1": {"$ref": "Handle"}, "Enabled": true,
+            "C0": {"$cframe": {"position": [2.0, 0.0, 0.5], "rotation_id": 2}},
+            "C1": {"$cframe": {"position": [0.0, 0.0, 0.0], "rotation_id": 2}}
+        }, "received_creation_complete": true},
+        {"id": "pin", "class_name": "WeldConstraint", "name": "Pin", "parent": "Pinned", "properties": {
+            "Part0Internal": {"$ref": "Hinge"}, "Part1Internal": {"$ref": "Pinned"}, "Enabled": true,
+            "CFrame0": {"$cframe": {"position": [1.0, 3.5, 0.0], "rotation_id": 2}}
+        }, "received_creation_complete": true}
+    ]});
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(Scheduler::new()));
+    scheduler::install(&lua, &sched)?;
+    install_bindings(&lua, &world)?;
+    lua.load(
+        r#"
+        local p = game:GetService("PathfindingService"):CreatePath({ AgentCanJump = false, AgentRadius = 1 })
+        p:ComputeAsync(Vector3.new(2.5, 3, -6), Vector3.new(2.5, 3, 6))
+        local w = p:GetWaypoints()
+        local len = 0 for i = 2, #w do len += (w[i].Position - w[i - 1].Position).Magnitude end
+        assert(p.Status ~= Enum.PathStatus.Success or len > 30, "the closed door must not be walked through: " .. len)
+        "#,
+    )
+    .exec()?;
+    // The server turns the hinge 90 degrees about Y (rotation id 32) and, in
+    // the same receipt, moves Pinned itself.
+    super::world::apply_delta_with_lua(
+        &lua,
+        &world,
+        &json!({"version": 1, "delta": true, "sequence": 3, "actions": [
+            {"kind": "set", "sequence": 2, "id": "Hinge", "fields": {"CFrame": {"$cframe": {"position": [0.0, 4.0, 0.0], "rotation_id": 32}}}},
+            {"kind": "set", "sequence": 3, "id": "Pinned", "fields": {"CFrame": {"$cframe": {"position": [9.0, 9.0, 9.0], "rotation_id": 2}}}}
+        ]}),
+        None,
+    )?;
+    lua.load(
+        r#"
+        local leaf, handle = workspace.Leaf, workspace.Handle
+        assert((leaf.Position - Vector3.new(0, 4, -2.5)).Magnitude < 1e-3, "leaf: " .. tostring(leaf.Position))
+        assert((leaf.CFrame.RightVector - Vector3.new(0, 0, -1)).Magnitude < 1e-3, "leaf turned: " .. tostring(leaf.CFrame.RightVector))
+        assert((handle.Position - Vector3.new(0.5, 4, -4.5)).Magnitude < 1e-3, "handle: " .. tostring(handle.Position))
+        assert((workspace.Pinned.Position - Vector3.new(9, 9, 9)).Magnitude < 1e-3, "pinned: " .. tostring(workspace.Pinned.Position))
+        -- A ray through the doorway's middle no longer meets the leaf.
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Include
+        params.FilterDescendantsInstances = { leaf }
+        assert(workspace:Raycast(Vector3.new(2.5, 4, -3), Vector3.new(0, 0, 6), params) == nil, "the open leaf still blocks the ray")
+        local p = game:GetService("PathfindingService"):CreatePath({ AgentCanJump = false, AgentRadius = 1 })
+        p:ComputeAsync(Vector3.new(2.5, 3, -6), Vector3.new(2.5, 3, 6))
+        local w = p:GetWaypoints()
+        local len = 0 for i = 2, #w do len += (w[i].Position - w[i - 1].Position).Magnitude end
+        assert(p.Status == Enum.PathStatus.Success and len < 16, "through the open door: " .. tostring(p.Status) .. " " .. len)
         "#,
     )
     .exec()

@@ -136,6 +136,7 @@ pub(crate) fn received(
             _ => {}
         }
     }
+    follow_moved_anchored_parts(lua, ctx, &authoritative)?;
     if edits.is_empty() && !topology {
         return Ok(());
     }
@@ -204,4 +205,106 @@ pub(crate) fn received(
         report(ctx, &ids, error);
     }
     Ok(())
+}
+
+fn anchored(ctx: &WorldRef, id: &str) -> bool {
+    world::get_property(ctx, id, "Anchored").ok().and_then(|v| v.as_bool()) == Some(true)
+}
+
+/// Where a joint holds Part1 relative to Part0 (`Part1 = Part0 * offset`): a
+/// WeldConstraint's CFrame0 (the offset taken when it was welded), or a
+/// Weld's C0 * C1:Inverse() (Motor6D with its Transform).
+fn joint_offset(ctx: &WorldRef, edge: &crate::rust_host::joint_graph::Edge) -> mlua::Result<Frame> {
+    if edge.class == "WeldConstraint" {
+        return frame(ctx, &edge.id, "CFrame0");
+    }
+    solver::relative(ctx, &edge.id, &edge.class, &serde_json::Map::new(), Transforms::Received)
+}
+
+/// The server moved anchored parts by setting their CFrame; on Roblox that
+/// moves the part's whole assembly, so the unanchored parts welded to it come
+/// along (checked on a Roblox server: a leaf welded by a WeldConstraint or a
+/// Weld to an anchored hinge turns with it when the hinge's CFrame is set).
+/// The server replicates only the part it moved, so the client places the
+/// others from their joints. weird strict dad opens a door by turning its
+/// anchored hinge; the door leaf stayed shut and blocked the doorway.
+/// Parts with their own CFrame in the same receipt, and anchored parts, stay
+/// where they were put.
+fn follow_moved_anchored_parts(lua: &Lua, ctx: &WorldRef, moved: &HashSet<String>) -> mlua::Result<()> {
+    let roots = moved
+        .iter()
+        .filter(|id| anchored(ctx, id))
+        .cloned()
+        .collect::<Vec<_>>();
+    if roots.is_empty() {
+        return Ok(());
+    }
+    let graph = Graph::build(ctx, Scope::Rigid)?;
+    let mut posed = HashMap::new();
+    let mut queue = VecDeque::new();
+    for root in roots {
+        if graph.incident.get(&root).is_some_and(|edges| !edges.is_empty()) {
+            if let Ok(pose) = frame(ctx, &root, "CFrame") {
+                posed.insert(root.clone(), pose);
+                queue.push_back(root);
+            }
+        }
+    }
+    let mut writes = Vec::new();
+    while let Some(parent) = queue.pop_front() {
+        for index in graph.incident.get(&parent).into_iter().flatten() {
+            let edge = &graph.edges[*index];
+            if !edge.active || !edge.rigid {
+                continue;
+            }
+            let (Some(a), Some(b)) = (edge.a.as_deref(), edge.b.as_deref()) else {
+                continue;
+            };
+            let child = if a == parent { b } else { a };
+            if posed.contains_key(child) || moved.contains(child) || anchored(ctx, child) {
+                continue;
+            }
+            let Ok(offset) = joint_offset(ctx, edge) else {
+                continue;
+            };
+            let offset = if a == parent { offset } else { offset.inv() };
+            let next = posed[&parent].mul(offset)?;
+            if writes.len() >= LIMIT {
+                break;
+            }
+            if let Some(write) = solver::part_write(ctx, child, next) {
+                writes.push(write);
+            }
+            posed.insert(child.to_owned(), next);
+            queue.push_back(child.to_owned());
+        }
+    }
+    if writes.is_empty() {
+        return Ok(());
+    }
+    let mut changes = Vec::new();
+    for write in &writes {
+        for (key, value) in &write.fields {
+            if !world::get_property(ctx, &write.id, key).is_ok_and(|old| world::attribute_value_eq(&old, value)) {
+                changes.push((write.id.clone(), key.clone()));
+            }
+        }
+    }
+    {
+        let mut w = ctx.borrow_mut();
+        let sequence = w.sequence;
+        for write in writes {
+            let Some(node) = w.nodes.get_mut(&write.id) else {
+                continue;
+            };
+            for key in write.fields.keys() {
+                node.local_overrides.remove(key);
+            }
+            node.properties.insert(
+                state::RECEIVED.into(),
+                json!({"sequence":sequence,"fields":write.fields}),
+            );
+        }
+    }
+    world::pose_events(lua, ctx, changes)
 }

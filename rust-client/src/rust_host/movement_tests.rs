@@ -73,36 +73,59 @@ fn move_to_part_validates_before_mutating_properties_or_queue() {
     let (lua, world) = runtime();
     lua.load(r#"
         h=game:GetService('Players'):FindFirstChild('LocalPlayer').Character.Humanoid
+        -- Roblox keeps the world location relative to the part: WalkToPoint is in part space.
+        rel=workspace.Loose.CFrame:PointToObjectSpace(Vector3.new(4,0,2))
         h:MoveTo(Vector3.new(4,0,2),workspace.Loose)
-        assert(h.WalkToPart==workspace.Loose and h.WalkToPoint==Vector3.new(4,0,2))
+        assert(h.WalkToPart==workspace.Loose and (h.WalkToPoint-rel).Magnitude<1e-6)
         local dead=Instance.new('Part');dead:Destroy()
         for _,target in {workspace,dead,{},false,12} do
             assert(not pcall(function() h:MoveTo(Vector3.new(100,0,0),target) end))
         end
-        assert(h.WalkToPart==workspace.Loose and h.WalkToPoint==Vector3.new(4,0,2))
+        assert(h.WalkToPart==workspace.Loose and (h.WalkToPoint-rel).Magnitude<1e-6)
     "#).exec().unwrap();
+    let vector = world.borrow().effects["movement_intents"][0]["vector"].clone();
+    let rel: Vec<f64> = lua.load("return {rel.X, rel.Y, rel.Z}").eval::<Vec<f64>>().unwrap();
+    for (got, want) in vector.as_array().unwrap().iter().zip(&rel) {
+        assert!((got.as_f64().unwrap() - want).abs() < 1e-6, "{vector} vs {rel:?}");
+    }
     assert_eq!(world.borrow().effects["movement_intents"].as_array().unwrap().len(), 1);
     assert_eq!(world.borrow().effects["movement_intents"][0]["part_id"], "loose");
     super::limit_actor_intents(&lua, 0);
-    lua.load("assert(not pcall(function() h:MoveTo(Vector3.new(5,0,0),nil) end));assert(h.WalkToPart==workspace.Loose and h.WalkToPoint==Vector3.new(4,0,2))").exec().unwrap();
+    lua.load("assert(not pcall(function() h:MoveTo(Vector3.new(5,0,0),nil) end));assert(h.WalkToPart==workspace.Loose and (h.WalkToPoint-rel).Magnitude<1e-6)").exec().unwrap();
     super::limit_actor_intents(&lua, 256);
     lua.load("h:MoveTo(Vector3.new(5,0,0),nil);assert(h.WalkToPart==nil and h.WalkToPoint==Vector3.new(5,0,0))").exec().unwrap();
     assert_eq!(world.borrow().effects["movement_intents"].as_array().unwrap().len(), 2);
 }
 
 #[test]
+fn move_to_a_rotated_part_walks_to_the_world_location() {
+    let (lua, world) = runtime();
+    lua.load(r#"
+        h=game:GetService('Players'):FindFirstChild('LocalPlayer').Character.Humanoid
+        workspace.Loose.CFrame=CFrame.new(60,12,58)*CFrame.Angles(0,math.rad(90),0)
+        h:MoveTo(Vector3.new(63,12,58),workspace.Loose)
+        local back=workspace.Loose.CFrame:PointToWorldSpace(h.WalkToPoint)
+        assert((back-Vector3.new(63,12,58)).Magnitude<1e-4, tostring(back))
+        assert((h.WalkToPoint-Vector3.new(0,0,3)).Magnitude<1e-4, tostring(h.WalkToPoint))
+    "#).exec().unwrap();
+    assert_eq!(world.borrow().effects["movement_intents"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn walk_target_setters_validate_and_preflight_only_changed_local_character_values() {
     let (lua, world) = runtime();
-    lua.load("h=game:GetService('Players'):FindFirstChild('LocalPlayer').Character.Humanoid;h:MoveTo(Vector3.new(4,0,2),workspace.Loose)").exec().unwrap();
+    lua.load("h=game:GetService('Players'):FindFirstChild('LocalPlayer').Character.Humanoid;h:MoveTo(workspace.Loose.CFrame:PointToWorldSpace(Vector3.new(4,0,2)),workspace.Loose)").exec().unwrap();
     super::limit_actor_intents(&lua, 1);
     lua.load(r#"
-        h.WalkToPoint=Vector3.new(4,0,2);h.WalkToPart=workspace.Loose
+        -- MoveTo stored the part-space point; writing the same values back changes nothing
+        assert((h.WalkToPoint-Vector3.new(4,0,2)).Magnitude<1e-6)
+        h.WalkToPoint=h.WalkToPoint;h.WalkToPart=workspace.Loose
         assert(not pcall(function() h.WalkToPoint=Vector3.new(10,0,0) end))
         assert(not pcall(function() h.WalkToPart=nil end))
         assert(not pcall(function() h.WalkToPoint=Vector3.new(0/0,0,0) end))
         assert(not pcall(function() h.WalkToPoint=nil end))
         assert(not pcall(function() h.WalkToPart=workspace end))
-        assert(h.WalkToPoint==Vector3.new(4,0,2) and h.WalkToPart==workspace.Loose)
+        assert((h.WalkToPoint-Vector3.new(4,0,2)).Magnitude<1e-6 and h.WalkToPart==workspace.Loose)
         local npc=Instance.new('Humanoid',workspace)
         npc.WalkToPoint=Vector3.new(20,0,0);npc.WalkToPart=workspace.Loose
     "#).exec().unwrap();

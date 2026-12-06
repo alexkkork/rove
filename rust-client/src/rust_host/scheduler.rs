@@ -1172,6 +1172,15 @@ pub(super) fn script_for_thread(lua: &Lua, thread: &Thread) -> Option<Value> {
         .filter(|value| !value.is_nil())
 }
 
+/// The owner tag of a thread's scheduler context: `script:<id>` for a
+/// script's threads and the event handlers they connected.
+pub(super) fn thread_owner(lua: &Lua, thread: &Thread) -> Option<String> {
+    let contexts = lua.app_data_ref::<SchedulerRef>()?.borrow().contexts.clone()?;
+    let context: Table = contexts.get(thread.clone()).ok().flatten()?;
+    let owner = context.get::<Option<mlua::LuaString>>("owner").ok().flatten()?;
+    owner.to_str().ok().map(|owner| owner.to_owned())
+}
+
 /// Cancel outstanding scheduled work owned by scripts in a destroyed subtree.
 /// The currently executing thread is retained only when it is itself running
 /// under one of the destroyed script owners; callers use the returned ids to
