@@ -20,7 +20,6 @@ import { Servers } from "./pages/Servers";
 import { Settings } from "./pages/Settings";
 import { UiPreview } from "./pages/UiPreview";
 import { Network } from "./pages/Network";
-import { LoadTest } from "./pages/LoadTest";
 import { Tour } from "./tour/Tour";
 import { registerAccounts } from "./wizard-ai/agent";
 import { modKey } from "./lib/platform";
@@ -28,7 +27,7 @@ import { PluginHost } from "./plugins/PluginHost";
 import { PluginPageView } from "./plugins/PluginPageView";
 import { PluginsPage } from "./plugins/PluginsPage";
 
-const PAGES = { ai: RoveAI, home: Home, accounts: Accounts, play: Play, servers: Servers, execute: Execute, files: Files, monitor: Monitor, uipreview: UiPreview, network: Network, loadtest: LoadTest, settings: Settings, plugins: PluginsPage, plugin: PluginPageView };
+const PAGES = { ai: RoveAI, home: Home, accounts: Accounts, play: Play, servers: Servers, execute: Execute, files: Files, monitor: Monitor, uipreview: UiPreview, network: Network, settings: Settings, plugins: PluginsPage, plugin: PluginPageView };
 
 export function App() {
   const page = useStore((s) => s.page);
@@ -45,11 +44,6 @@ export function App() {
   useEffect(() => {
     const open = () => {
       const name = decodeURIComponent(location.hash.slice(1));
-      // A shared load test report: the page reads it from the address.
-      if (name.startsWith("loadtest-report=")) {
-        go("loadtest");
-        return;
-      }
       if (name in PAGES) {
         go(name as keyof typeof PAGES);
         history.replaceState(null, "", location.pathname + location.search);

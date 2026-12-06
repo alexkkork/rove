@@ -452,7 +452,6 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/v1/webhooks", get(hooks::list).post(hooks::create))
         .route("/api/v1/webhooks/:id", delete(hooks::remove))
         .route("/api/v1/webhooks/:id/test", post(hooks::test))
-        .merge(loadtests::routes())
         .route("/api/v1/*rest", axum::routing::any(unknown))
         // The web app's Settings (signed in with Discord, not a key).
         .route("/api/keys/:action", post(keys::settings_rpc))

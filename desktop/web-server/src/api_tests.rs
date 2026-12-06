@@ -709,6 +709,7 @@ impl Api {
 // ---------- load tests ----------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "load testing is switched off; its API routes are not mounted"]
 async fn load_tests_need_control_and_execute_and_keep_the_caps() {
     let app = test_app();
     let base = serve(&app).await;

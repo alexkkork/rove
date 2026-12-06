@@ -1767,7 +1767,8 @@ async fn run(app: &Arc<App>, s: &Arc<Session>, cmd: &str, args: Value) -> Res<Va
         "folder_make" => s.workspace.mkdir(&arg::<String>(&args, "path")?),
         "file_rename" => s.workspace.rename(&arg::<String>(&args, "from")?, &arg::<String>(&args, "to")?),
         "file_delete" => s.workspace.delete(&arg::<String>(&args, "path")?),
-        c if c.starts_with("loadtest_") => loadtest_web::rpc(app, s, c, &args).await,
+        // Load testing is switched off for everyone (the code stays for later).
+        c if c.starts_with("loadtest_") => Err("Load testing has been turned off.".to_string()),
         _ => Err(format!("Unknown command {cmd}")),
     }
 }
