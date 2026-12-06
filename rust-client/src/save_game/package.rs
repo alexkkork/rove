@@ -635,6 +635,7 @@ pub fn finish(inputs: Inputs) -> Value {
             Some(account) => {
                 let results = download_assets(&dir, account, &ids);
                 let mut failed = 0;
+                let mut out_of_time = 0;
                 let mut bytes = 0;
                 let mut kinds = BTreeMap::<&str, usize>::new();
                 for id in &ids {
@@ -642,8 +643,11 @@ pub fn finish(inputs: Inputs) -> Value {
                     let uses = asset_refs.get(id).map_or(0, |r| r.uses);
                     match results.get(id) {
                         Some(d) => {
-                            if d.error.is_some() {
+                            if let Some(error) = &d.error {
                                 failed += 1;
+                                if error.contains("time limit") || error.contains("429") {
+                                    out_of_time += 1;
+                                }
                             } else {
                                 *kinds.entry(d.kind).or_default() += 1;
                             }
@@ -653,13 +657,17 @@ pub fn finish(inputs: Inputs) -> Value {
                         }
                         None => {
                             failed += 1;
+                            out_of_time += 1;
                             manifest.push(json!({"id": id, "file": null, "error": "not downloaded (time or size limit)", "uses": uses, "referenced_by": refs}));
                         }
                     }
                 }
                 summary["assets"] = json!({"referenced": asset_refs.len(), "downloaded": ids.len() - failed, "failed": failed, "bytes": bytes, "kinds": kinds});
-                if failed > 0 {
-                    missing.push(format!("{failed} of {} assets could not be downloaded (private, deleted, moderated or not allowed for this account; reasons in assets/manifest.json)", ids.len()));
+                if out_of_time > 0 {
+                    missing.push(format!("{out_of_time} of {} assets were not downloaded in the time allowed (Roblox limits how fast assets can be fetched; the least-used ones were left; their ids are in assets/manifest.json)", ids.len()));
+                }
+                if failed > out_of_time {
+                    missing.push(format!("{} of {} assets could not be downloaded (private, deleted, moderated or not allowed for this account; reasons in assets/manifest.json)", failed - out_of_time, ids.len()));
                 }
             }
             None => missing.push("assets: no Roblox session to download them with".into()),
