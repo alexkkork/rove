@@ -1,3 +1,4 @@
+import { CodeBlock } from "../components/CodeBlock";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { DotMatrix, MatrixPill } from "../components/DotMatrix";
@@ -32,7 +33,7 @@ function Rich({ text }: { text: string }) {
     <>
       {parts.map((part, i) =>
         i % 2 ? (
-          <pre key={i} className="wz-code">{part.trimEnd()}</pre>
+          <CodeBlock key={i} code={part.trimEnd()} className="wz-code" />
         ) : (
           part.split(/\n{2,}/).filter((p) => p.trim()).map((para, j) => (
             <p key={`${i}-${j}`}>

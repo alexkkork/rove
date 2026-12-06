@@ -7,6 +7,7 @@ import { AnimatePresence, motion } from "motion/react";
 import { useDiscord } from "../lib/discord";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { DotMatrix } from "../components/DotMatrix";
+import { CodeBlock } from "../components/CodeBlock";
 import { Icon } from "../components/Icon";
 import { JoinPill, joinState, type JoinState } from "../components/JoinPill";
 import { SKILLS, skillAnim } from "../components/skillAnims";
@@ -396,7 +397,7 @@ function rich(text: string, anim = false): ReactNode {
   let off = 0;
   const parts = text.split(/```(?:\w+)?\n?([\s\S]*?)```/g);
   parts.forEach((part, i) => {
-    if (i % 2 === 1) { out.push(<pre key={`c${i}`} className="ai-code">{part.replace(/\n$/, "")}</pre>); off += part.length + 6; return; }
+    if (i % 2 === 1) { out.push(<CodeBlock key={`c${i}`} code={part.replace(/\n$/, "")} />); off += part.length + 6; return; }
     const lines = part.split("\n");
     let list: { text: string; at: number }[] = [];
     const flush = (k: string) => { if (list.length) { out.push(<ul key={k}>{list.map((l, j) => <li key={j}>{inline(l.text, anim, l.at)}</li>)}</ul>); list = []; } };
