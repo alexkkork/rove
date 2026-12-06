@@ -2121,6 +2121,8 @@ fn ensure_actor_inner(
         state.next_actor_generation = generation;
         generation
     };
+    let diag_before = crate::memory_diagnostics::enabled()
+        .then(crate::memory_diagnostics::thread_heap_used_bytes);
     let actor = Rc::new(RefCell::new(ActorVm::new(
         actor_id,
         generation,
@@ -2130,6 +2132,18 @@ fn ensure_actor_inner(
         comm_channels,
         memory_limit,
     )?));
+    if let Some(before) = diag_before {
+        let after = crate::memory_diagnostics::thread_heap_used_bytes();
+        let vm = actor.borrow();
+        eprintln!(
+            "MEMORY_DIAG_ACTOR {}",
+            json!({"actor_count": runtime.borrow().actors.len() + 1,
+                "heap_delta": after as i64 - before as i64, "heap_used": after,
+                "lua_used": vm.lua.used_memory(),
+                "root_nodes": root_world.borrow().nodes.len(),
+                "snapshot_json_bytes": serde_json::to_string(&root_world.borrow().snapshot.to_json()).map_or(0, |s| s.len())})
+        );
+    }
     let mut runtime = runtime.borrow_mut();
     runtime.actor_order.push(actor_id.to_owned());
     runtime.actors.insert(actor_id.to_owned(), actor.clone());
