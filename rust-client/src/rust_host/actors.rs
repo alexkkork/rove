@@ -1186,9 +1186,13 @@ fn runnable_actor_ids_in(world: &world::World) -> HashSet<String> {
     }
     let catalog = Some(&world.script_catalog);
     let mut runnable = HashSet::new();
-    // The result is a set, so the scripts are taken in any order from the per-class
-    // index instead of a full scan whenever the member list was dropped.
-    let script_ids = world.nodes.class_ids_unordered(&["LocalScript", "Script"]);
+    // Only scripts inside a live Actor can make it runnable, and Actors hold a tiny
+    // part of a game's scripts: walk the Actors' subtrees (from the child index)
+    // instead of reading every script in the world. Games that hold Actors with no
+    // client script paid that whole-world pass on most frames. Without the index,
+    // the scripts come in any order from the per-class index (the result is a set).
+    let script_ids = scripts_in_live_actors(world)
+        .unwrap_or_else(|| world.nodes.class_ids_unordered(&["LocalScript", "Script"]));
     for script_id in script_ids {
         let parent_cursor = world.nodes.with_node(&script_id, |node| {
             if node.destroyed
@@ -1264,6 +1268,24 @@ fn runnable_actor_ids_in(world: &world::World) -> HashSet<String> {
         }
     }
     runnable
+}
+
+/// The scripts in live Actors' subtrees (each once), or None when the child
+/// index cannot list a subtree.
+fn scripts_in_live_actors(world: &world::World) -> Option<Vec<String>> {
+    let mut seen = HashSet::new();
+    let mut scripts = Vec::new();
+    for actor in world.nodes.class_ids("Actor") {
+        if !world.nodes.is_live(&actor) {
+            continue;
+        }
+        for id in world::indexed_subtree(world, &actor, 400_000)? {
+            if matches!(world.nodes.class_name(&id), Some("LocalScript" | "Script")) && seen.insert(id.clone()) {
+                scripts.push(id);
+            }
+        }
+    }
+    Some(scripts)
 }
 
 impl ActorVm {
