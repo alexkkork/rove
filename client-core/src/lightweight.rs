@@ -44,7 +44,7 @@ mod tests {
         for key in ["ModelMeshData","TextureID","SoundId"] {assert!(names().contains(key));}
         for key in ["Name","Parent","CFrame","size","Size","Health","WalkSpeed","Anchored",
             "CanCollide","CanTouch","CanQuery","CollisionGroupReplicate","CustomPhysicalProperties",
-            "PhysicalConfigData","Source","Visible","Text","Value"] {
+            "PhysicalConfigData","Source","Visible","Text","Value","AnimationId","AnimationContent"] {
             assert!(!names().contains(key),"gameplay property {key} must remain available");
         }
     }
