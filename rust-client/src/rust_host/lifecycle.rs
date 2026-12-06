@@ -1333,10 +1333,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
     let bundle = {
         let mut world = ctx.borrow_mut();
         world.note_snapshot_write();
-        world
-            .snapshot
-            .as_object_mut()
-            .and_then(|o| o.remove("builtin_player_scripts"))
+        world.snapshot.remove("builtin_player_scripts")
     };
     let builtins: Vec<Arc<Json>> = match bundle {
         Some(value) => {

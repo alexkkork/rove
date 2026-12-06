@@ -290,9 +290,9 @@ impl Drop for Vm {
             }
             let snapshot_keys: serde_json::Map<String, Json> = w
                 .snapshot
-                .as_object()
-                .map(|o| o.iter().map(|(k, v)| (k.clone(), json!(serde_json::to_vec(v).map_or(0, |v| v.len())))).collect())
-                .unwrap_or_default();
+                .iter()
+                .map(|(k, v)| (k.clone(), json!(serde_json::to_vec(v).map_or(0, |v| v.len()))))
+                .collect();
             eprintln!("MEMORY_DIAG_SNAPSHOT {}", Json::Object(snapshot_keys));
             // Which classes are fully materialized, and how big the records are.
             let mut by_class: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -312,7 +312,7 @@ impl Drop for Vm {
                     "ProjectedNode": std::mem::size_of::<crate::engine_world_projection::ProjectedNode>(),
                 }
             }));
-            eprintln!("MEMORY_DIAG_VM {}", json!({"node_count":w.nodes.len(),"materialized_node_count":w.nodes.materialized_count(),"counts_nodes_data_properties_overrides_attributes_revisions_tags":counts,"map_json_and_header_string_bytes":bytes,"vm_bytes":self.lua.used_memory(),"snapshot_bytes":serde_json::to_vec(&w.snapshot).map_or(0,|v|v.len()),"rss":rove_client_core::memory::current_process_rss_bytes().ok()}));
+            eprintln!("MEMORY_DIAG_VM {}", json!({"node_count":w.nodes.len(),"materialized_node_count":w.nodes.materialized_count(),"counts_nodes_data_properties_overrides_attributes_revisions_tags":counts,"map_json_and_header_string_bytes":bytes,"vm_bytes":self.lua.used_memory(),"snapshot_bytes":serde_json::to_vec(&w.snapshot.to_json()).map_or(0,|v|v.len()),"rss":rove_client_core::memory::current_process_rss_bytes().ok()}));
         }
         super::host_io_bindings::close(&self.lua);
     }

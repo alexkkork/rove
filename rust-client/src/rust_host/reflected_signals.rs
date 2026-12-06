@@ -254,7 +254,7 @@ fn client_may_send(ctx: &WorldRef, id: &str, event: &str) -> bool {
 }
 
 fn validate_signature_slice<'a>(
-    snapshot: &'a Json,
+    snapshot: &'a super::world::SnapshotMeta,
     class: &str,
     event: &str,
 ) -> mlua::Result<&'a [Json]> {

@@ -35,6 +35,9 @@ mod world_model_scale;
 pub(crate) use world_model_scale::apply_scale_batch;
 #[path = "world_nodes.rs"]
 mod world_nodes;
+#[path = "world_snapshot_meta.rs"]
+pub mod world_snapshot_meta;
+pub use world_snapshot_meta::SnapshotMeta;
 pub use world_nodes::NodeMap;
 #[path = "world_data.rs"]
 mod world_data;
@@ -257,7 +260,8 @@ pub struct World {
     /// Sets that arrived before their node; replayed once it exists.
     pending_sets: Vec<Json>,
     pub services: HashMap<String, String>,
-    pub snapshot: Json,
+    /// Snapshot metadata; large catalogs are shared with Actor forks.
+    pub snapshot: SnapshotMeta,
     pub(crate) camera_state: super::camera::CameraState,
     pub(crate) scale_state: super::movement::ScaleState,
     pub(crate) material_history: super::material_history::MaterialHistory,
@@ -305,8 +309,6 @@ pub struct World {
     /// Bumped by `note_snapshot_write` whenever `snapshot` metadata is written
     /// after construction (see `finish_actor_sync`).
     pub(crate) snapshot_revision: u64,
-    /// Actor forks: (root uid, root `snapshot_revision`) at the last refresh.
-    actor_snapshot_seen: Option<(u64, u64)>,
     /// Actor forks: root's joint log position at the last refresh.
     actor_root_joint_cursor: Option<(u64, u64)>,
     lightweight_assets: bool,
@@ -555,7 +557,6 @@ impl World {
             actor_sync_stamp: None,
             actor_sync: None,
             snapshot_revision: 0,
-            actor_snapshot_seen: None,
             actor_root_joint_cursor: None,
             lightweight_assets: self.lightweight_assets,
             effects: JsonMap::new(),
@@ -947,27 +948,9 @@ impl World {
         material_root: Option<super::material_history::Snapshot>,
     ) {
         self.services = root.services.clone();
-        // Large metadata (event signature tables) is written only through
-        // `note_snapshot_write`; comparing it on every refresh cost more than
-        // the rest of the refresh. Small values are compared every time.
-        let large_unchanged =
-            self.actor_snapshot_seen == Some((root.uid, root.snapshot_revision));
-        if let (Some(current), Some(next)) =
-            (self.snapshot.as_object_mut(), root.snapshot.as_object())
-        {
-            current.retain(|key, _| next.contains_key(key));
-            for (key, value) in next {
-                if large_unchanged && large_metadata(value) && current.contains_key(key) {
-                    continue;
-                }
-                if current.get(key) != Some(value) {
-                    current.insert(key.clone(), value.clone());
-                }
-            }
-        } else {
-            self.snapshot = root.snapshot.clone();
-        }
-        self.actor_snapshot_seen = Some((root.uid, root.snapshot_revision));
+        // Large metadata (event signature tables) is shared with root, so this
+        // compares only the small values and the shared map's pointer.
+        self.snapshot.sync_from(&root.snapshot);
         self.script_catalog_generation = root.script_catalog_generation.clone();
         self.script_catalog = root.script_catalog.clone();
         self.camera_state
@@ -1025,7 +1008,7 @@ impl World {
             tolerate_unknown_sets,
             pending_sets: Vec::new(),
             services: HashMap::new(),
-            snapshot: Json::Null,
+            snapshot: SnapshotMeta::default(),
             camera_state: super::camera::CameraState::default(),
             scale_state: super::movement::ScaleState::default(),
             material_history: super::material_history::MaterialHistory::default(),
@@ -1047,7 +1030,6 @@ impl World {
             actor_sync_stamp: None,
             actor_sync: None,
             snapshot_revision: 0,
-            actor_snapshot_seen: None,
             actor_root_joint_cursor: None,
             lightweight_assets: root
                 .get("lightweight_assets")
@@ -1387,7 +1369,7 @@ impl World {
         if let Some(catalog) = root.get("script_sources") {
             world.script_catalog = Arc::new(super::lifecycle::catalog_entries(catalog).map_err(|e| e.to_string())?);
         }
-        world.snapshot = Json::Object(
+        world.snapshot = SnapshotMeta::from_map(
             root.iter()
                 .filter(|(key, _)| !matches!(key.as_str(), "nodes" | "script_sources"))
                 .map(|(key, value)| (key.clone(), value.clone()))
@@ -1492,16 +1474,15 @@ impl World {
             self.node_order.truncate(before_order_len);
             self.order_epoch = self.order_epoch.wrapping_add(1);
             self.note_snapshot_write();
-            if let Some(snapshot) = self.snapshot.as_object_mut() {
-                snapshot.insert("sequence".into(), json!(before_sequence));
-                for (key, value) in before_metadata {
-                    match value {
-                        Some(value) => {
-                            snapshot.insert(key, value);
-                        }
-                        None => {
-                            snapshot.remove(&key);
-                        }
+            let snapshot = &mut self.snapshot;
+            snapshot.insert("sequence".into(), json!(before_sequence));
+            for (key, value) in before_metadata {
+                match value {
+                    Some(value) => {
+                        snapshot.insert(key, value);
+                    }
+                    None => {
+                        snapshot.remove(&key);
                     }
                 }
             }
@@ -2226,9 +2207,7 @@ impl World {
                 super::lifecycle::apply_catalog_update(&mut self.script_catalog, value).map_err(|e| e.to_string())?;
                 continue;
             }
-            if let Some(snapshot) = self.snapshot.as_object_mut() {
-                snapshot.insert(key.clone(), value.clone());
-            }
+            self.snapshot.insert(key.clone(), value.clone());
         }
         if services_might_change && !self.services.is_empty() {
             let nodes = &self.nodes;
@@ -2655,15 +2634,6 @@ impl ActorSyncState {
         self.own_order_epoch = fork.order_epoch;
         self.own_order_len = fork.node_order.len();
         self
-    }
-}
-
-/// A snapshot value big enough that comparing it on every Actor refresh shows.
-fn large_metadata(value: &Json) -> bool {
-    match value {
-        Json::Object(map) => map.len() > 16,
-        Json::Array(items) => items.len() > 16,
-        _ => false,
     }
 }
 
