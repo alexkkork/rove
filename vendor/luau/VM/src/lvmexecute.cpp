@@ -4068,6 +4068,10 @@ void luau_finishop(lua_State* L)
     L->ci->savedpc = pc;
 }
 
+// Rove: one-shot "hide the next frame" sentinel, set by executor wrappers in
+// vm_closures.cpp (see ldo.cpp). Consumed below onto the new CallInfo flags.
+extern thread_local unsigned rove_stack_hide_pending;
+
 int luau_precall(lua_State* L, StkId func, int nresults)
 {
     if (!ttisfunction(func))
@@ -4094,7 +4098,9 @@ int luau_precall(lua_State* L, StkId func, int nresults)
     ci->base = func + 1;
     ci->top = L->top + ccl->stacksize;
     ci->savedpc = NULL;
-    ci->flags = 0;
+    // Rove: consume the one-shot hide sentinel onto this frame (0 normally).
+    ci->flags = rove_stack_hide_pending;
+    rove_stack_hide_pending = 0;
     ci->nresults = nresults;
 
     L->base = ci->base;
@@ -4121,7 +4127,7 @@ int luau_precall(lua_State* L, StkId func, int nresults)
 
 #if VM_HAS_NATIVE
         if (p->exectarget != 0 && p->execdata)
-            ci->flags = LUA_CALLINFO_NATIVE;
+            ci->flags |= LUA_CALLINFO_NATIVE;
 #endif
 
         return PCRLUA;
