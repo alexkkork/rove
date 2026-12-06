@@ -353,6 +353,7 @@ impl Runtime {
             "frame_stage_timings",
             "actor_stage_timings",
             "far_nodes_pruned",
+            "wrappers_compacted",
             "script_cpu_ms",
             "lua_hot_lines",
         ] {

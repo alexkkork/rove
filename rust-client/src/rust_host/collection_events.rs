@@ -107,15 +107,8 @@ fn under(ctx: &WorldRef, parents: &HashMap<String, Option<String>>, id: &str, ro
     false
 }
 fn tagged(ctx: &WorldRef) -> HashMap<String, Vec<String>> {
-    // Nonempty tags live in NodeData, so tagged records are already materialized.
-    ctx.borrow()
-        .nodes
-        .materialized_values()
-        .filter(|node| {
-            !node.destroyed && node.collection_tags_known && !node.collection_tags.is_empty()
-        })
-        .map(|node| (node.id.clone(), node.collection_tags.clone()))
-        .collect()
+    // Nonempty tags live in NodeData (a full wrapper or a record's overlay).
+    ctx.borrow().nodes.live_local_tags().into_iter().collect()
 }
 /// Batches that have moved or created at most this many instances answer subtree queries
 /// lazily; larger ones build the full tagged-ancestry index.

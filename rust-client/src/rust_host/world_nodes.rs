@@ -1197,6 +1197,42 @@ impl NodeMap {
         pruned
     }
 
+    /// Turn up to `budget` expanded received wrappers whose header still is
+    /// their record's back into the record (plus a write overlay when they
+    /// hold local data); see `NodeEntry::compact_wrapper`. A wrapper read
+    /// again is rebuilt on that read. Returns how many were compacted.
+    ///
+    /// Only entries this map alone holds: an entry shared with a fork (an
+    /// Actor's world) or a saved copy would be copied, not freed.
+    pub fn compact_wrappers(&mut self, budget: usize) -> usize {
+        let candidates: Vec<String> = self
+            .records
+            .iter()
+            .filter(|entry| Rc::strong_count(entry) == 1 && Rc::weak_count(entry) == 0)
+            .filter(|entry| entry.can_compact_wrapper())
+            .take(budget)
+            .map(|entry| entry.id().to_owned())
+            .collect();
+        let mut compacted = 0;
+        for id in candidates {
+            let hash = self.hashes.hash_one(id.as_str());
+            let Some(entry) = self
+                .records
+                .find_mut(hash, |candidate| candidate.id() == id.as_str())
+            else {
+                continue;
+            };
+            let Some(entry) = Rc::get_mut(entry) else {
+                continue;
+            };
+            if entry.compact_wrapper() {
+                compacted += 1;
+                self.bump_epoch_for(&id);
+            }
+        }
+        compacted
+    }
+
     pub fn compact_destroyed(&mut self, id: &str) {
         self.note_header_write(id);
         self.bump_epoch_for(id);
@@ -1573,6 +1609,23 @@ impl NodeMap {
     /// Entries holding only a write overlay over their shared record.
     pub fn overlay_count(&self) -> usize {
         self.records.iter().filter(|entry| entry.has_overlay()).count()
+    }
+    /// Live instances with collection tags in their local data (full or
+    /// overlay), as `materialized_values` would list them, without expanding
+    /// overlays into full wrappers.
+    pub fn live_local_tags(&self) -> Vec<(String, Vec<String>)> {
+        self.records
+            .iter()
+            .filter_map(|entry| {
+                let tags = if let Some(node) = entry.full_node() {
+                    &node.collection_tags
+                } else {
+                    &entry.overlay_data()?.collection_tags
+                };
+                (!entry.destroyed() && entry.collection_tags_known() && !tags.is_empty())
+                    .then(|| (entry.id().to_owned(), tags.clone()))
+            })
+            .collect()
     }
     pub fn materialized_values(&self) -> impl Iterator<Item = &Node> {
         self.records.iter().filter_map(|entry| entry.peek_node())

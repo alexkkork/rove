@@ -6104,3 +6104,32 @@ mod overflow_update_tests {
         }
     }
 }
+
+/// A property map in the received store's compact typed encoding, for values
+/// a runtime keeps outside the store (a script's clone of a received
+/// instance). `get` decodes one value; an interned shape is shared by every
+/// map with the same typed keys.
+#[derive(Clone, Debug, Default)]
+pub struct PackedValues(PackedProperties);
+
+impl PackedValues {
+    pub fn pack(map: &Map<String, Value>) -> Result<Self, String> {
+        PackedProperties::new_with_shared(map, None).map(Self)
+    }
+    pub fn get(&self, key: &str) -> Option<Value> {
+        self.0.get(key)
+    }
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.0.contains_key(key)
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    /// Heap bytes held (shared shapes not counted).
+    pub fn stored_bytes(&self) -> usize {
+        self.0.stored_bytes()
+    }
+}

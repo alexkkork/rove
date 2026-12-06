@@ -156,7 +156,12 @@ pub(crate) type ScriptCatalog = Arc<HashMap<String, Arc<CatalogEntry>>>;
 /// session but reads each one's bytecode only when it loads. `to_json`
 /// rebuilds the exact admitted JSON entry.
 pub(crate) struct CatalogEntry {
-    meta: Json,
+    /// The entry's other fields (hashes, provenance, plain source) as compact
+    /// JSON text: a parsed object of a dozen short fields took ~1.5 KiB, and
+    /// they are read only when the entry is handed out (`to_json`).
+    meta: Box<str>,
+    /// `meta` has a string `source` (see `has_code`).
+    has_source: bool,
     bytecode: Option<StoredBytecode>,
 }
 
@@ -226,10 +231,14 @@ impl CatalogEntry {
             }
             Some(_) => return Err("invalid script bytecode".into()),
         };
-        Ok(Self { meta: value, bytecode })
+        let has_source = value.get("source").and_then(Json::as_str).is_some();
+        // Serializing a parsed Value and parsing it back gives the same Value
+        // (keys sorted, numbers exact).
+        let meta = serde_json::to_string(&value).map_err(|e| e.to_string())?.into_boxed_str();
+        Ok(Self { meta, has_source, bytecode })
     }
     pub(crate) fn to_json(&self) -> Json {
-        let mut value = self.meta.clone();
+        let mut value: Json = serde_json::from_str(&self.meta).expect("catalog metadata is JSON this entry wrote");
         if let (Some(stored), Some(object)) = (&self.bytecode, value.as_object_mut()) {
             const HEX: &[u8; 16] = b"0123456789abcdef";
             let bytes = stored.bytes();
@@ -244,7 +253,7 @@ impl CatalogEntry {
     }
     /// Same rule as lifecycle's `has_script_code`, without rebuilding JSON.
     pub(crate) fn has_code(&self) -> bool {
-        self.meta.get("source").and_then(Json::as_str).is_some()
+        self.has_source
             || self.bytecode.as_ref().is_some_and(|b| !b.is_empty())
     }
     /// Bytes the bytecode occupies at rest (compressed when that was smaller).
@@ -6927,8 +6936,9 @@ fn clone_shared_values(
     source: &str,
     properties: &JsonMap<String, Json>,
     defaults: Option<&'static JsonMap<String, Json>>,
-) -> Option<std::sync::Arc<super::small_map::SmallMap>> {
-    use std::{cell::RefCell, collections::HashMap, sync::{Arc, Weak}};
+) -> Option<std::rc::Rc<super::property_map::Shared>> {
+    use super::property_map::Shared;
+    use std::rc::{Rc, Weak};
     fn has_reference(value: &Json) -> bool {
         match value {
             Json::Object(object) => {
@@ -6939,7 +6949,7 @@ fn clone_shared_values(
         }
     }
     thread_local! {
-        static SHARED: RefCell<HashMap<String, Weak<super::small_map::SmallMap>>> = RefCell::new(HashMap::new());
+        static SHARED: std::cell::RefCell<HashMap<String, Weak<Shared>>> = std::cell::RefCell::new(HashMap::new());
     }
     let default = |key: &str| defaults.and_then(|d| d.get(key)).and_then(|record| record.get("value"));
     let candidate: Vec<(&String, &Json)> = properties
@@ -6952,8 +6962,8 @@ fn clone_shared_values(
     SHARED.with(|cell| {
         let mut shared = cell.borrow_mut();
         if let Some(existing) = shared.get(source).and_then(Weak::upgrade) {
-            if existing.len() == candidate.len()
-                && candidate.iter().all(|(key, value)| existing.get(key) == Some(*value))
+            if matches!(&*existing, Shared::Values(values) if values.len() == candidate.len()
+                && candidate.iter().all(|(key, value)| values.get(key) == Some(*value)))
             {
                 return Some(existing);
             }
@@ -6961,9 +6971,10 @@ fn clone_shared_values(
         if shared.len() >= 4096 {
             shared.retain(|_, held| held.strong_count() > 0);
         }
-        let values: Arc<super::small_map::SmallMap> =
-            Arc::new(candidate.into_iter().map(|(key, value)| (key.clone(), value.clone())).collect());
-        shared.insert(source.to_owned(), Arc::downgrade(&values));
+        let values = Rc::new(Shared::Values(
+            candidate.into_iter().map(|(key, value)| (key.clone(), value.clone())).collect(),
+        ));
+        shared.insert(source.to_owned(), Rc::downgrade(&values));
         Some(values)
     })
 }
@@ -7081,6 +7092,15 @@ pub fn clone_instance_tree(
             // Clone keeps its earlier full-map semantics (defaults copied).
             original.properties.to_map()
         };
+        // What the clone reads below its own values: a received source's
+        // values packed (shared by the clones of one record), or the layer a
+        // cloned source reads itself, so a clone of a clone shares it.
+        let defaults = original.properties.defaults();
+        let layer = match &original.projected {
+            _ if !super::record_base::enabled() => None,
+            Some(projected) => super::record_base::base_for(source_id, projected, &properties, defaults),
+            None => original.properties.shared().cloned(),
+        };
         properties.extend(
             original
                 .local_overrides
@@ -7114,13 +7134,16 @@ pub fn clone_instance_tree(
             .as_mut()
             .map(|data| std::mem::take(&mut data.collection_tags))
             .unwrap_or_default();
-        // A clone of a local instance shares its class defaults again instead
-        // of keeping the full map built above (identical contents), and the
-        // values it got from its source with the other clones of that source.
-        let defaults = original.properties.defaults();
-        let properties = match clone_shared_values(source_id, &properties, defaults) {
-            Some(shared) => super::property_map::PropertyMap::from_full_sharing(properties, defaults, shared),
-            None => super::property_map::PropertyMap::from_full(properties, defaults),
+        // A clone shares its class defaults again instead of keeping the full
+        // map built above (identical contents), and reads the values it got
+        // from its source from `layer`, or else shares them with the other
+        // clones of that source; it owns only the values that differ.
+        let properties = match layer {
+            Some(layer) => super::property_map::PropertyMap::from_full_sharing(properties, defaults, layer),
+            None => match clone_shared_values(source_id, &properties, defaults) {
+                Some(shared) => super::property_map::PropertyMap::from_full_sharing(properties, defaults, shared),
+                None => super::property_map::PropertyMap::from_full(properties, defaults),
+            },
         };
         let node = Node {
             id: clone_id,
