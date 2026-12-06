@@ -34,6 +34,7 @@ pub fn test_app() -> Arc<App> {
             worker: "/nonexistent/rove-session-worker".into(),
             data_root: dir.join("run"),
             profile_root: dir.join("profiles"),
+            log_root: dir.join("logs"),
             idle: Duration::from_secs(600),
             max_clients: 20,
             max_clients_per_session: 3,

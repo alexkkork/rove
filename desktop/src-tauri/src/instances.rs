@@ -21,8 +21,6 @@ use tokio::sync::oneshot;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 pub type Emit = Arc<dyn Fn(&'static str, Value) + Send + Sync>;
 
-const MAX_LOGS: usize = 2000;
-const OUTBOX_PER_TICK: usize = 250;
 const RAM_POINTS: usize = 900;
 const SPARK_POINTS: usize = 90;
 /// Longest stdout line read from a worker. UI preview replies carry render
@@ -71,14 +69,8 @@ pub struct LaunchSpec {
     pub options: LaunchOptions,
 }
 
-#[derive(Clone, Serialize)]
-pub struct LogLine {
-    pub seq: u64,
-    pub instance: u32,
-    pub ts: u64,
-    pub level: String,
-    pub text: String,
-}
+pub use crate::logbook::LogLine;
+use crate::logbook::{self, ClientFeed, History, SearchPage, SearchQuery, SessionBudget};
 
 #[derive(Serialize)]
 pub struct InstanceView {
@@ -141,7 +133,8 @@ struct Instance {
     handoff: Option<PathBuf>,
     ram: VecDeque<(u64, u64)>,
     last_ram: u64,
-    logs: VecDeque<LogLine>,
+    /// Its output: recent lines, rate caps and what the app has been sent.
+    feed: ClientFeed,
     autoexec_sent: bool,
     pending: Vec<String>,
     rejoin_at: Option<u64>,
@@ -314,37 +307,44 @@ struct Inner {
     instances: Vec<Instance>,
     /// UI preview requests waiting for their reply, by request id.
     ui_waiters: std::collections::HashMap<u64, UiWaiter>,
-    outbox: Vec<LogLine>,
-    /// Lines per client that didn't fit in this tick's outbox (still kept in the client's own log).
-    skipped: std::collections::BTreeMap<u32, u64>,
+    /// Lines for clients no longer in the list (sent with the next batch).
+    orphans: Vec<LogLine>,
+    /// Output caps every client shares.
+    budget: SessionBudget,
+    /// Every client's full output, on disk, for search.
+    history: History,
 }
 
 impl Inner {
-    fn log(&mut self, id: u32, level: &str, text: impl Into<String>) {
-        let mut text: String = text.into();
-        if text.len() > 16 * 1024 {
-            let mut cut = 16 * 1024;
-            while !text.is_char_boundary(cut) {
-                cut -= 1;
+    /// One line of a client's output (see logbook.rs for what happens to it).
+    fn log(&mut self, id: u32, level: &str, text: impl AsRef<str>) {
+        let text = text.as_ref();
+        let ts = util::now_ms();
+        let Inner { instances, next_seq, budget, history, orphans, .. } = self;
+        match instances.iter_mut().find(|i| i.id == id) {
+            Some(inst) => {
+                let took = inst.feed.push(budget, next_seq, id, ts, level, text, std::time::Instant::now());
+                history.record(id, &took, ts, level, text);
             }
-            text.truncate(cut);
-            text.push_str(" …");
-        }
-        let line = LogLine { seq: self.next_seq, instance: id, ts: util::now_ms(), level: level.into(), text };
-        self.next_seq += 1;
-        if let Some(inst) = self.instances.iter_mut().find(|i| i.id == id) {
-            if inst.logs.len() >= MAX_LOGS {
-                inst.logs.pop_front();
+            None => {
+                if orphans.len() < 200 {
+                    orphans.push(LogLine::new(*next_seq, id, ts, level, logbook::cap_text(text).into_owned()));
+                    *next_seq += 1;
+                }
             }
-            inst.logs.push_back(line.clone());
         }
-        // At most OUTBOX_PER_TICK lines reach the window every 250 ms. A client
-        // spamming warnings would otherwise flood the UI until it stops responding.
-        if self.outbox.len() < OUTBOX_PER_TICK {
-            self.outbox.push(line);
-        } else {
-            *self.skipped.entry(id).or_default() += 1;
+    }
+
+    /// The batch for the app: every client's new lines, oldest first.
+    fn flush_logs(&mut self, now: u64) -> Vec<LogLine> {
+        let Inner { instances, next_seq, orphans, history, .. } = self;
+        let mut out = std::mem::take(orphans);
+        for inst in instances.iter_mut() {
+            inst.feed.flush(next_seq, inst.id, now, &mut out);
         }
+        history.flush();
+        out.sort_by_key(|l| l.seq);
+        out
     }
 }
 
@@ -371,6 +371,8 @@ pub struct Manager {
     clipboard_to_app: AtomicBool,
     clipboard_also_system: AtomicBool,
     ui_next: AtomicU64,
+    /// One log search at a time.
+    search_gate: Mutex<()>,
 }
 
 fn send(stdin: &mut ChildStdin, value: &Value) -> std::io::Result<()> {
@@ -405,8 +407,9 @@ impl Manager {
                 next_seq: 1,
                 instances: Vec::new(),
                 ui_waiters: Default::default(),
-                outbox: Vec::new(),
-                skipped: Default::default(),
+                orphans: Vec::new(),
+                budget: SessionBudget::default(),
+                history: History::default(),
             }),
             worker,
             handoff_dir,
@@ -420,6 +423,7 @@ impl Manager {
             clipboard_to_app: AtomicBool::new(false),
             clipboard_also_system: AtomicBool::new(false),
             ui_next: AtomicU64::new(1),
+            search_gate: Mutex::new(()),
         });
         let ticker = manager.clone();
         thread::Builder::new()
@@ -478,7 +482,7 @@ impl Manager {
                 handoff: None,
                 ram: VecDeque::new(),
                 last_ram: 0,
-                logs: VecDeque::new(),
+                feed: ClientFeed::default(),
                 autoexec_sent: false,
                 pending: Vec::new(),
                 rejoin_at: None,
@@ -677,7 +681,7 @@ impl Manager {
                         Ok(_) => {
                             let line = line.trim_end();
                             if !line.is_empty() {
-                                manager.with_current(id, generation, |inner| inner.log(id, "debug", line.to_owned()));
+                                manager.with_current(id, generation, |inner| inner.log(id, "debug", line));
                             }
                         }
                     }
@@ -921,9 +925,9 @@ impl Manager {
         if let Some(output) = reply["output"].as_str() {
             for line in output.lines().filter(|l| !l.is_empty()) {
                 if let Some(rest) = line.strip_prefix("WARN: ") {
-                    inner.log(id, "warn", rest.to_owned());
+                    inner.log(id, "warn", rest);
                 } else {
-                    inner.log(id, "print", line.to_owned());
+                    inner.log(id, "print", line);
                 }
             }
         }
@@ -1196,11 +1200,54 @@ impl Manager {
             .instances
             .iter()
             .filter(|i| instance.is_none_or(|id| id == i.id))
-            .flat_map(|i| i.logs.iter().cloned())
+            .flat_map(|i| i.feed.ring.iter().cloned())
             .collect();
         lines.sort_by_key(|l| l.seq);
         let skip = lines.len().saturating_sub(limit);
         lines.split_off(skip)
+    }
+
+    /// Keep every client's full output in `dir` (emptied first), for search.
+    /// Without one, search covers only the recent lines in memory.
+    pub fn set_log_dir(&self, dir: Option<PathBuf>) {
+        let history = History::open(dir);
+        self.inner.lock().unwrap().history = history;
+    }
+
+    /// Searches every line the clients printed (the history on disk), newest
+    /// first, a page at a time. Runs one search at a time; call it off the
+    /// async runtime (it reads files).
+    pub fn search_logs(&self, query: &SearchQuery) -> Result<SearchPage, String> {
+        let _one = self.search_gate.lock().unwrap();
+        let started = std::time::Instant::now();
+        let matcher = logbook::Matcher::new(query)?;
+        let limit = logbook::clamp_limit(query.limit);
+        let before = query.before_seq.unwrap_or(u64::MAX);
+        let mut inner = self.inner.lock().unwrap();
+        if inner.history.enabled() {
+            let files = inner.history.snapshot(query.instance);
+            drop(inner);
+            let hits = logbook::search_files(&matcher, &files, before, limit);
+            return Ok(logbook::page(hits, limit, started, true));
+        }
+        let lines = inner.instances.iter().filter(|i| query.instance.is_none_or(|id| id == i.id)).flat_map(|i| i.feed.ring.iter());
+        let hits = logbook::search_lines(&matcher, lines, before, limit);
+        Ok(logbook::page(hits, limit, started, false))
+    }
+
+    /// A client's lines around `seq`: `before` lines, that line, `after` lines.
+    pub fn logs_around(&self, instance: u32, seq: u64, before: usize, after: usize) -> Vec<LogLine> {
+        let (before, after) = (before.min(500), after.min(500));
+        let mut inner = self.inner.lock().unwrap();
+        if inner.history.enabled() {
+            let files = inner.history.snapshot(Some(instance));
+            drop(inner);
+            return files.first().map(|(_, segments)| logbook::around_files(instance, segments, seq, before, after)).unwrap_or_default();
+        }
+        let Some(inst) = inner.instances.iter().find(|i| i.id == instance) else { return Vec::new() };
+        let ring = &inst.feed.ring;
+        let index = ring.iter().position(|l| l.seq >= seq).unwrap_or(ring.len());
+        ring.iter().skip(index.saturating_sub(before)).take(before.min(index) + after + 1).cloned().collect()
     }
 
     pub fn history(&self, id: u32) -> Vec<(u64, u64)> {
@@ -1226,7 +1273,9 @@ impl Manager {
         let mut last_cpu = 0u64;
         let mut last_emit = 0u64;
         loop {
-            thread::sleep(Duration::from_millis(250));
+            // Output goes to the app every FLUSH_MS; everything else here
+            // keeps its own pace (see the times below).
+            thread::sleep(Duration::from_millis(logbook::FLUSH_MS));
             if self.shutting_down.load(Ordering::Relaxed) {
                 return;
             }
@@ -1294,18 +1343,7 @@ impl Manager {
                     }
                 }
                 let any_alive = inner.instances.iter().any(|i| i.alive() || i.rejoin_at.is_some());
-                let mut logs = std::mem::take(&mut inner.outbox);
-                for (id, count) in std::mem::take(&mut inner.skipped) {
-                    let seq = inner.next_seq;
-                    inner.next_seq += 1;
-                    logs.push(LogLine {
-                        seq,
-                        instance: id,
-                        ts: now,
-                        level: "notice".into(),
-                        text: format!("… {count} more line{} hidden (too much output at once)", if count == 1 { "" } else { "s" }),
-                    });
-                }
+                let logs = inner.flush_logs(now);
                 // Client cards refresh twice a second, not on every batch of log lines.
                 let views = if now.saturating_sub(last_emit) >= 500 {
                     Some(inner.instances.iter().map(Instance::view).collect::<Vec<_>>())

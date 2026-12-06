@@ -22,6 +22,8 @@ mod reports;
 mod bot;
 #[path = "../../src-tauri/src/instances.rs"]
 mod instances;
+#[path = "../../src-tauri/src/logbook.rs"]
+mod logbook;
 #[path = "../../src-tauri/src/library.rs"]
 mod library;
 #[path = "../../src-tauri/src/roblox.rs"]
@@ -72,6 +74,11 @@ struct Config {
     worker: PathBuf,
     data_root: PathBuf,
     profile_root: PathBuf,
+    /// ROVE_WEB_LOGS: each session's full client output, for the console's
+    /// search (on disk, not under /run: it can reach 100 MB a client). Each
+    /// rove-web process uses its own folder in it; a session's folder goes
+    /// when the session ends.
+    log_root: PathBuf,
     idle: Duration,
     max_clients: usize,
     max_clients_per_session: usize,
@@ -109,6 +116,7 @@ impl Config {
             profile_root: std::env::var_os("ROVE_WEB_PROFILES")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| "/home/rove/rove-web/profiles".into()),
+            log_root: std::env::var_os("ROVE_WEB_LOGS").map(PathBuf::from).unwrap_or_else(|| "/home/rove/rove-web/session-logs".into()),
             idle: Duration::from_secs(env_num("ROVE_IDLE_MINUTES", 10) as u64 * 60),
             max_clients: env_num("ROVE_MAX_CLIENTS", 20),
             max_clients_per_session: env_num("ROVE_MAX_CLIENTS_PER_SESSION", 3),
@@ -155,6 +163,8 @@ struct Session {
     /// The profile's workspace (writefile/readfile), shared by its clients.
     workspace: files::Workspace,
     seen_saved: Mutex<Instant>,
+    /// The clients' full output (logbook.rs); erased when the session ends.
+    log_dir: PathBuf,
     /// Owner mode: the on-disk vault replaces `vault`.
     owner: Option<Arc<owner::OwnerVault>>,
 }
@@ -230,6 +240,8 @@ impl Session {
         }
         vault.accounts.clear();
         let _ = std::fs::remove_dir_all(&self.dir);
+        self.manager.set_log_dir(None);
+        let _ = std::fs::remove_dir_all(&self.log_dir);
     }
 }
 
@@ -478,12 +490,19 @@ impl App {
         let dir = util::private_dir(&dir)?;
         let _ = std::fs::write(profile.join(".seen"), util::now_ms().to_string());
         let library = Library::open(profile.clone())?;
-        let (tx, _) = broadcast::channel(512);
+        // Bounded: about 25 s of events (log batches every 100 ms, client
+        // cards twice a second). A socket that falls further behind skips
+        // ahead and is told so (see event_stream), instead of the server
+        // keeping everything for it.
+        let (tx, _) = broadcast::channel(EVENT_BACKLOG);
         let events = tx.clone();
         let emit: instances::Emit = Arc::new(move |event, payload| {
             let _ = events.send((event.to_owned(), payload));
         });
         let manager = Manager::new(emit, self.cfg.worker.clone(), dir.join("handoff"));
+        // This session's full client output, for search; erased with the session.
+        let log_dir = session_log_dir(&self.cfg.log_root, &id);
+        manager.set_log_dir(Some(log_dir.clone()));
         let workspace = files::Workspace::open(profile.join("workspace"))?;
         manager.set_workspace(Some(workspace.root().to_path_buf()));
         // The visitor's in-game chat history lives in their own profile.
@@ -526,6 +545,7 @@ impl App {
             ui_limits: Mutex::new(UiLimits::default()),
             workspace,
             seen_saved: Mutex::new(Instant::now()),
+            log_dir,
             owner,
         });
         // "Stay until I leave" still ends with the session: when the visitor
@@ -1257,6 +1277,32 @@ fn arg<T: serde::de::DeserializeOwned>(args: &Value, key: &str) -> Res<T> {
     serde_json::from_value(args.get(key).cloned().unwrap_or(Value::Null)).map_err(|e| format!("bad argument {key}: {e}"))
 }
 
+/// A session's history folder: `<log root>/pid-<this process>/<session>`.
+fn session_log_dir(root: &std::path::Path, session: &str) -> PathBuf {
+    root.join(format!("pid-{}", std::process::id())).join(&session[..16])
+}
+
+/// At startup: drop the history folders of rove-web processes that are gone
+/// (an older one still running during a rolling deploy keeps its own).
+fn prune_log_root(root: &std::path::Path) {
+    let _ = util::private_dir(root);
+    let Ok(entries) = std::fs::read_dir(root) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let pid = name.strip_prefix("pid-").and_then(|p| p.parse::<u32>().ok());
+        let alive = pid.is_some_and(|p| p != std::process::id() && std::path::Path::new(&format!("/proc/{p}")).exists());
+        if !alive {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+/// A log search, off the async runtime (it reads the history files).
+async fn search_logs(manager: &Arc<Manager>, q: logbook::SearchQuery) -> Res<logbook::SearchPage> {
+    let manager = manager.clone();
+    tokio::task::spawn_blocking(move || manager.search_logs(&q)).await.map_err(|e| e.to_string())?
+}
+
 fn to_value<T: serde::Serialize>(v: T) -> Res<Value> {
     serde_json::to_value(v).map_err(|e| e.to_string())
 }
@@ -1585,8 +1631,32 @@ async fn run(app: &Arc<App>, s: &Arc<Session>, cmd: &str, args: Value) -> Res<Va
         "instance_history" => to_value(s.manager.history(arg(&args, "id")?)),
         "logs_get" => {
             let instance: Option<u32> = arg(&args, "instance")?;
-            let limit: Option<usize> = arg(&args, "limit")?;
-            to_value(s.manager.logs(instance, limit.unwrap_or(1500).min(5000)))
+            let limit = arg::<Option<usize>>(&args, "limit")?.unwrap_or(1500).min(5000);
+            // With a query: the newest matching lines from the whole history, oldest first.
+            match arg::<Option<String>>(&args, "query")?.filter(|q| !q.is_empty()) {
+                Some(query) => {
+                    let q = logbook::SearchQuery { query, instance, limit: Some(limit), ..Default::default() };
+                    let page = search_logs(&s.manager, q).await?;
+                    to_value(page.hits.into_iter().rev().map(|h| {
+                        let mut line = instances::LogLine::new(h.seq, h.instance, h.ts, &h.level, h.text);
+                        line.repeat = h.repeat;
+                        line
+                    }).collect::<Vec<_>>())
+                }
+                None => to_value(s.manager.logs(instance, limit)),
+            }
+        }
+        // Every line this session's clients printed (the history on disk).
+        "logs_search" => {
+            let q: logbook::SearchQuery = serde_json::from_value(args.clone()).map_err(|_| "Invalid search".to_owned())?;
+            to_value(search_logs(&s.manager, q).await?)
+        }
+        "logs_around" => {
+            let (instance, seq): (u32, u64) = (arg(&args, "instance")?, arg(&args, "seq")?);
+            let before = arg::<Option<usize>>(&args, "before")?.unwrap_or(40);
+            let after = arg::<Option<usize>>(&args, "after")?.unwrap_or(40);
+            let manager = s.manager.clone();
+            to_value(tokio::task::spawn_blocking(move || manager.logs_around(instance, seq, before, after)).await.map_err(|e| e.to_string())?)
         }
         // UI preview. `s.manager` holds only this visitor's clients, so an
         // instance number from anyone else's session is simply not found.
@@ -2125,6 +2195,11 @@ async fn events(AxState(app): AxState<Arc<App>>, headers: HeaderMap, ws: WebSock
     ws.max_message_size(64 * 1024).on_upgrade(move |socket| event_stream(app, socket, hops))
 }
 
+/// Events a session keeps for sockets that fall behind (see `Session::events`).
+const EVENT_BACKLOG: usize = 256;
+/// Longest one event may take to reach a browser before its socket is dropped.
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// First message: {"session": id}. Then server -> browser: {"event", "payload"}.
 /// While a tab holds this socket open, its session never expires.
 async fn event_stream(app: Arc<App>, mut socket: WebSocket, hops: u32) {
@@ -2167,20 +2242,27 @@ async fn event_stream(app: Arc<App>, mut socket: WebSocket, hops: u32) {
     let mut ping = tokio::time::interval(Duration::from_secs(20));
     loop {
         tokio::select! {
-            event = rx.recv() => match event {
-                Ok((name, payload)) => {
-                    let text = json!({"event": name, "payload": payload}).to_string();
-                    if socket.send(Message::Text(text)).await.is_err() { break; }
+            event = rx.recv() => {
+                let text = match event {
+                    Ok((name, payload)) => json!({"event": name, "payload": payload}).to_string(),
+                    // This browser fell behind: what it missed is gone. Tell
+                    // it (the console shows a marker) and carry on from now.
+                    Err(broadcast::error::RecvError::Lagged(missed)) => json!({"event": "rove://logs-gap", "payload": {"events": missed}}).to_string(),
+                    Err(_) => break,
+                };
+                // A connection that takes this long for one message is stuck:
+                // drop it (the page reconnects) rather than hold the relay.
+                match tokio::time::timeout(SEND_TIMEOUT, socket.send(Message::Text(text))).await {
+                    Ok(Ok(())) => {}
+                    _ => break,
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(_) => break,
-            },
+            }
             incoming = socket.recv() => match incoming {
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                 Some(Ok(_)) => session.touch(),
             },
             _ = ping.tick() => {
-                if socket.send(Message::Ping(Vec::new())).await.is_err() { break; }
+                if !matches!(tokio::time::timeout(SEND_TIMEOUT, socket.send(Message::Ping(Vec::new()))).await, Ok(Ok(()))) { break; }
                 session.touch();
             }
         }
@@ -2366,6 +2448,7 @@ async fn main() {
     let cfg = Config::from_env();
     let _ = std::fs::remove_dir_all(&cfg.data_root);
     util::private_dir(&cfg.data_root).expect("data directory");
+    prune_log_root(&cfg.log_root);
     util::private_dir(&cfg.profile_root).expect("profile directory");
     let port: u16 = std::env::var("PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(8790);
     let origins: Vec<HeaderValue> = cfg.origins.iter().filter_map(|o| o.parse().ok()).collect();

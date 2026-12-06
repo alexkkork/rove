@@ -29,6 +29,9 @@ uuid = { version = "1", features = ["v4"] }
 tokio = { version = "1", features = ["time", "sync", "macros"] }
 futures = "0.3"
 url = "2"
+# Console log search (logbook.rs).
+regex = "1"
+memchr = "2"
 
 # Demo-mode window recorder (WebKit snapshots); macOS only.
 [target.'cfg(target_os = "macos")'.dependencies]

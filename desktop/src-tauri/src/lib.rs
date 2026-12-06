@@ -1,6 +1,7 @@
 mod chat_history;
 mod files;
 mod instances;
+mod logbook;
 #[cfg(target_os = "macos")]
 mod recorder;
 mod library;
@@ -794,8 +795,47 @@ fn instance_history(state: State<'_, AppState>, id: u32) -> Vec<(u64, u64)> {
 }
 
 #[tauri::command]
-fn logs_get(state: State<'_, AppState>, instance: Option<u32>, limit: Option<usize>) -> Vec<instances::LogLine> {
-    state.manager.logs(instance, limit.unwrap_or(1500).min(5000))
+async fn logs_get(state: State<'_, AppState>, instance: Option<u32>, limit: Option<usize>, query: Option<String>) -> Res<Vec<instances::LogLine>> {
+    let limit = limit.unwrap_or(1500).min(5000);
+    // With a query: the newest matching lines from the whole history, oldest first.
+    if let Some(query) = query.filter(|q| !q.is_empty()) {
+        let manager = state.manager.clone();
+        let q = logbook::SearchQuery { query, instance, limit: Some(limit), ..Default::default() };
+        let page = tauri::async_runtime::spawn_blocking(move || manager.search_logs(&q)).await.map_err(|e| e.to_string())??;
+        return Ok(page.hits.into_iter().rev().map(|h| {
+            let mut line = instances::LogLine::new(h.seq, h.instance, h.ts, &h.level, h.text);
+            line.repeat = h.repeat;
+            line
+        }).collect());
+    }
+    Ok(state.manager.logs(instance, limit))
+}
+
+/// Searches every line the clients printed this run (see logbook.rs).
+#[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)]
+async fn logs_search(
+    state: State<'_, AppState>,
+    query: String,
+    instance: Option<u32>,
+    level: Option<Value>,
+    regex: Option<bool>,
+    case: Option<bool>,
+    limit: Option<usize>,
+    before_seq: Option<u64>,
+) -> Res<logbook::SearchPage> {
+    let manager = state.manager.clone();
+    let q = logbook::SearchQuery { query, instance, level, regex: regex.unwrap_or(false), case: case.unwrap_or(false), limit, before_seq };
+    tauri::async_runtime::spawn_blocking(move || manager.search_logs(&q)).await.map_err(|e| e.to_string())?
+}
+
+/// A client's lines around one line (a search result opened).
+#[tauri::command]
+async fn logs_around(state: State<'_, AppState>, instance: u32, seq: u64, before: Option<usize>, after: Option<usize>) -> Res<Vec<instances::LogLine>> {
+    let manager = state.manager.clone();
+    tauri::async_runtime::spawn_blocking(move || manager.logs_around(instance, seq, before.unwrap_or(40), after.unwrap_or(40)))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 // ---------- UI preview: a running client's GUI, drawn and driven by the app ----------
@@ -1081,6 +1121,8 @@ pub fn run() {
             // writefile/readfile persist here, like a classic executor's
             // workspace folder; the Files page edits it.
             manager.set_workspace(Some(data_dir.join("workspace")));
+            // Every client's full output this run, for the console's search.
+            manager.set_log_dir(Some(data_dir.join("logs")));
             // The in-game chat clients see, kept per account and place.
             manager.set_chat_history(Some(data_dir.join("chat")));
             // Scripts' setclipboard goes to this computer's clipboard and is
@@ -1149,6 +1191,8 @@ pub fn run() {
             instances_clear,
             instance_history,
             logs_get,
+            logs_search,
+            logs_around,
             execute,
             ui_render,
             ui_gui,

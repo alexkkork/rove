@@ -27,6 +27,9 @@ sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 uuid = { version = "1", features = ["v4"] }
 futures = "0.3"
 url = "2"
+# Console log search (logbook.rs).
+regex = "1"
+memchr = "2"
 sha2 = "0.10"
 # Client side of the WebSocket relay to the previous rove-web (rolling deploys).
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }

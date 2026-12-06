@@ -1051,7 +1051,15 @@ impl<R: RoveApi> Tools<R> {
                     .filter(|l| only.is_none_or(|o| l["instance"].as_u64() == Some(o)) && levels.as_ref().is_none_or(|lv| lv.iter().any(|x| l["level"] == x.as_str())))
                     .collect();
                 let lines = &lines[lines.len().saturating_sub(limit)..];
-                let text = lines.iter().map(|l| format!("[client {}] {}: {}", l["instance"], l["level"].as_str().unwrap_or(""), l["text"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n");
+                let text = lines
+                    .iter()
+                    .map(|l| {
+                        // Identical lines in a row arrive as one with a count.
+                        let repeat = l["repeat"].as_u64().filter(|n| *n > 1).map(|n| format!(" (×{n} in a row)")).unwrap_or_default();
+                        format!("[client {}] {}: {}{repeat}", l["instance"], l["level"].as_str().unwrap_or(""), l["text"].as_str().unwrap_or(""))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 Ok(clip_result(if text.is_empty() { "(no output yet)".to_owned() } else { text }))
             }
             "client_history" => {
