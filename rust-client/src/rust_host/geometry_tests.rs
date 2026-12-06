@@ -1822,3 +1822,115 @@ fn a_union_answers_spatial_queries_with_its_replicated_hulls_or_its_box() -> mlu
     assert!(ok);
     Ok(())
 }
+
+/// Crossroads (place 1818) as received: a MaterialService without its override
+/// fields, R15 MeshParts with box physics (NaN UnscaledVolume) and MeshParts with
+/// mesh geometry. Expected values are Roblox's (oc-luau, 6 Dec 2026: the same meshes
+/// made with AssetService:CreateMeshPartAsync and resized to these Sizes).
+fn crossroads_mesh_snapshot(complete: bool) -> serde_json::Value {
+    let frame = |x: f64| json!({"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}});
+    let mesh = |id: &str, class: &str, x: f64, size: [f64; 3], initial: [f64; 3], volume: serde_json::Value, cofm: serde_json::Value| {
+        json!({"id":id,"class_name":class,"name":id,"parent":"ws","properties":{
+            "Size":{"$vector3":size},"InitialSize":{"$vector3":initial},
+            "UnscaledVolume":volume,"UnscaledCofm":cofm,"CFrame":frame(x),
+            "Material":{"$enum":{"type":"Material","value":256}},"MaterialVariant":"",
+            "CustomPhysicalProperties":null,"Anchored":false,"Massless":false,"RootPriority":0
+        }})
+    };
+    let nan = json!({"$number":"nan"});
+    json!({"version":1,"sequence":0,"initial_replication_complete":complete,"nodes":[
+        {"id":"game","class_name":"DataModel","name":"game"},
+        {"id":"ms","class_name":"MaterialService","name":"MaterialService","parent":"game","properties":{}},
+        {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+        mesh("head","MeshPart",0.,
+            [1.2606862783432007, 1.2502154111862183, 1.2677152156829834],
+            [1.1544922590255737, 1.1449034214019775, 1.1609290838241577],
+            json!(1.131960153579712),
+            json!({"$vector3":[0.00017572854994796216, 0.028140302747488022, -0.0327022485435009]})),
+        mesh("hand","MeshPart",10.,
+            [0.983672022819519, 0.14317210018634796, 0.9588782787322998],
+            [0.90549755096435547, 0.13179391622543335, 0.88267421722412109],
+            json!(1.3598435543826781e-05), json!({"$vector3":[0.,0.,0.]})),
+        mesh("torso","MeshPart",20.,
+            [2.172666072845459, 2.0008318424224854, 1.0863347053527832],
+            [1.9999997615814209, 1.841821551322937, 1.0000014305114746],
+            json!(3.5932323932647705), json!({"$vector3":[0.,0.,0.]})),
+        mesh("r15foot","MeshPart",30.,
+            [0.7877451777458191, 0.8954828977584839, 1.3573377132415771],
+            [0.7213894128799438, 0.8200517892837524, 1.2430022954940796],
+            nan.clone(), json!({"$vector3":[nan.clone(), nan.clone(), nan.clone()]})),
+        mesh("union","UnionOperation",40.,
+            [12.,8.,8.], [6.,4.,4.], json!(80.233116149902344),
+            json!({"$vector3":[-0.44500136375427246, 0., 0.]})),
+        // Crossroads' Terrain arrives with none of its mass inputs.
+        {"id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws","properties":{
+            "CFrame":frame(0.)}}
+    ]})
+}
+
+#[test]
+fn mesh_parts_and_unions_weigh_their_replicated_mesh_volume_like_roblox() {
+    use super::part_mass_properties;
+    for complete in [false, true] {
+        let world: WorldRef = Rc::new(RefCell::new(
+            World::from_snapshot(&crossroads_mesh_snapshot(complete), None).unwrap(),
+        ));
+        let mass = |id: &str| part_mass_properties::read(&world, id).unwrap() as f32;
+        // Mesh volume x Size/InitialSize, float32, bit for bit.
+        assert_eq!(mass("head"), 1.0317562818527222);
+        assert_eq!(mass("hand"), 1.22032661238336e-05);
+        assert_eq!(mass("torso"), 3.2245748043060303);
+        // UnionAsync of a 4-stud block and ball: 80.2331 at 6x4x4, eight times at double size.
+        assert_eq!(mass("union"), 449.30545043945312);
+        // Box physics (CSGPHS "BLOCK", NaN volume): the Size box, centre at the origin.
+        let foot = 0.7877451777458191 * 0.8954828977584839 * 1.3573377132415771 * (0.7f32 as f64);
+        assert_eq!(mass("r15foot"), foot as f32);
+        // Terrain: always a 2044x252x2044 box of Plastic, anchored.
+        assert_eq!(mass("terrain"), 736987904.);
+        assert_eq!(super::mass_assembly_value(&world, "terrain", "AssemblyMass").unwrap(), json!({"$number":"inf"}));
+        assert_eq!(
+            super::part_mass_properties::effective(&world, "terrain").unwrap()["$physical_properties"][0].as_f64().unwrap() as f32,
+            0.7
+        );
+        let center = super::mass_local_center(&world, "head").unwrap().map(|v| v as f32);
+        assert_eq!(center, [0.00019189264276064932, 0.030728740617632866, -0.035710308700799942]);
+        assert_eq!(super::mass_local_center(&world, "union").unwrap()[0] as f32, -0.8900027275085449);
+        assert_eq!(super::mass_local_center(&world, "r15foot").unwrap(), [0.; 3]);
+    }
+}
+
+#[test]
+fn mesh_mass_follows_material_and_custom_density_and_sums_into_assemblies() {
+    let mut snapshot = crossroads_mesh_snapshot(true);
+    let nodes = snapshot["nodes"].as_array_mut().unwrap();
+    let head = nodes.iter_mut().find(|n| n["id"] == "head").unwrap();
+    head["properties"]["Material"] = json!({"$enum":{"type":"Material","value":512}});
+    let torso = nodes.iter_mut().find(|n| n["id"] == "torso").unwrap();
+    torso["properties"]["CustomPhysicalProperties"] =
+        json!({"$physical_properties":[3.3f32 as f64, 0.3f32 as f64, 0.5, 1.0, 1.0]});
+    nodes.push(json!({"id":"weld","class_name":"WeldConstraint","name":"WeldConstraint","parent":"ws",
+        "properties":{"Part0":{"$ref":"head"},"Part1":{"$ref":"r15foot"},"Enabled":true}}));
+    let world: WorldRef = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let mass = |id: &str| super::part_mass_properties::read(&world, id).unwrap() as f32;
+    // Roblox (checked): Wood 0.51587814, CustomPhysicalProperties density 3.3 -> 15.201567.
+    assert_eq!(mass("head"), 0.51587814092636108);
+    assert_eq!(mass("torso"), 15.201566696166992);
+    let total = super::mass_assembly_value(&world, "head", "AssemblyMass").unwrap();
+    assert_eq!(total, json!((mass("head") + mass("r15foot")) as f64));
+}
+
+#[test]
+fn received_material_service_without_override_fields_uses_roblox_defaults() {
+    // Crossroads' MaterialService arrives with no PlasticName; Roblox's default is the
+    // material's own name ("Plastic", checked), which is no override.
+    for complete in [false, true] {
+        let world: WorldRef = Rc::new(RefCell::new(
+            World::from_snapshot(&crossroads_mesh_snapshot(complete), None).unwrap(),
+        ));
+        assert_eq!(super::super::material_service::override_name(&world, "ms", 256).unwrap(), "Plastic");
+        assert_eq!(super::super::material_service::override_name(&world, "ms", 1376).unwrap(), "Asphalt");
+        assert!(super::super::material_service::received_physical(&world, 256, "").unwrap().is_none());
+        let physical = super::part_mass_properties::effective(&world, "head").unwrap();
+        assert_eq!(physical["$physical_properties"][0].as_f64().unwrap() as f32, 0.7);
+    }
+}
