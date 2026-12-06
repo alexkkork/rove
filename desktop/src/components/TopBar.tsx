@@ -9,6 +9,7 @@ import { DotMatrix, Shimmer } from "./DotMatrix";
 import { Icon, type IconName } from "./Icon";
 import { call, inApp, inWeb } from "../lib/ipc";
 import { useReport, useTickets } from "../lib/report";
+import { usePluginTabs } from "../plugins/tabs";
 
 export const NAV: { page: Page; label: string; key: string; icon: IconName; hint: string }[] = [
   { page: "home", label: "home", key: "1", icon: "home", hint: "Your running clients" },
@@ -21,6 +22,7 @@ export const NAV: { page: Page; label: string; key: string; icon: IconName; hint
   { page: "monitor", label: "monitor", key: "6", icon: "activity", hint: "Memory and CPU, live" },
   { page: "uipreview", label: "ui preview", key: "9", icon: "eye", hint: "A client's screen UI" },
   { page: "network", label: "network", key: "i", icon: "wifi", hint: "Packets, remotes and controls" },
+  { page: "plugins", label: "plugins", key: "p", icon: "puzzle", hint: "Add pages, buttons and skills" },
   { page: "settings", label: "settings", key: "7", icon: "settings", hint: "Defaults and looks" },
 ];
 
@@ -38,6 +40,7 @@ export function TopBar() {
   const running = instances.filter(live);
   const unreadTickets = useTickets((s) => s.unread.length);
   const [menu, setMenu] = useState(false);
+  const pluginTabs = usePluginTabs();
   return (
     <>
     <header className="topbar" data-tauri-drag-region>
@@ -51,6 +54,12 @@ export function TopBar() {
           <button key={n.page} data-tour={`nav-${n.page}`} aria-current={page === n.page ? "page" : undefined} onClick={() => go(n.page)} title={`⌘${n.key}`}>
             {n.label}
             {page === n.page && <motion.span layoutId="nav-underline" className="underline" transition={{ type: "spring", stiffness: 480, damping: 38 }} />}
+          </button>
+        ))}
+        {pluginTabs.map((t) => (
+          <button key={t.id} className="plugin-tab" data-plugin-tab={t.id} aria-current={t.current ? "page" : undefined} onClick={t.open} title={`${t.name} (plugin)`}>
+            {t.title}
+            {t.current && <motion.span layoutId="nav-underline" className="underline" transition={{ type: "spring", stiffness: 480, damping: 38 }} />}
           </button>
         ))}
       </nav>
@@ -119,6 +128,7 @@ function MenuSheet({ open, onClose }: { open: boolean; onClose: () => void }) {
   const instances = useStore((s) => s.instances);
   const stopAll = useStore((s) => s.stopAll);
   const running = instances.filter(live);
+  const pluginTabs = usePluginTabs();
   const sheet = useRef<HTMLDivElement>(null);
   const drag = useRef<{ y: number; dy: number } | null>(null);
   useEffect(() => {
@@ -161,6 +171,12 @@ function MenuSheet({ open, onClose }: { open: boolean; onClose: () => void }) {
                   <button key={n.page} className="sheet-link" data-tour={`nav-${n.page}`} aria-current={page === n.page ? "page" : undefined} onClick={() => pick(n.page)}>
                     <span className="sheet-icon">{n.page === "ai" ? <DotMatrix pattern="idle" size={16} /> : <Icon name={n.icon} size={17} />}</span>
                     <span className="sheet-text"><b>{n.label}</b><small>{n.hint}</small></span>
+                  </button>
+                ))}
+                {pluginTabs.map((t) => (
+                  <button key={t.id} className="sheet-link" aria-current={t.current ? "page" : undefined} onClick={() => { t.open(); onClose(); }}>
+                    <span className="sheet-icon"><Icon name="puzzle" size={17} /></span>
+                    <span className="sheet-text"><b>{t.title}</b><small>{t.name} · plugin</small></span>
                   </button>
                 ))}
               </div>

@@ -9,6 +9,7 @@ import { duration, mb, shortJob, tagColor } from "../lib/format";
 import { ramSeries, useNow } from "../lib/hooks";
 import { accountLabel, live, useStore } from "../lib/store";
 import type { Instance } from "../lib/types";
+import { CardButtons, CardPanels } from "../plugins/CardSlot";
 
 export function Home() {
   const instances = useStore((s) => s.instances);
@@ -157,6 +158,7 @@ function ClientCard({ inst, account }: { inst: Instance; account?: ReturnType<ty
         <div className="metric"><span className="label">{ended ? "ran" : "uptime"}</span><span className="metric-v"><b className="num">{duration(uptime)}</b></span></div>
         <div className="spark"><Sparkline values={inst.ram.slice(-60)} width={112} height={34} color={tagColor(inst.id)} /></div>
       </div>
+      {!joining && <CardPanels inst={inst} />}
       {ended && inst.end_reason && <div className={`client-reason ${inst.failed ? "bad" : ""}`}>{inst.end_reason}</div>}
       {inst.rejoin_at && <div className="client-reason">Rejoining in {Math.max(0, Math.ceil((inst.rejoin_at - Date.now()) / 1000))} s</div>}
       <div className="client-actions">
@@ -166,6 +168,7 @@ function ClientCard({ inst, account }: { inst: Instance; account?: ReturnType<ty
         <button className="btn sm ghost" onClick={() => { useStore.getState().setConsoleFilter(inst.id); go("execute"); }}>
           <Icon name="terminal" size={14} /> output
         </button>
+        <CardButtons inst={inst} />
         <span className="grow" />
         {!ended ? (
           <button className="btn sm ghost danger" onClick={() => stop([inst.id])}><Icon name="logout" size={14} /> leave</button>

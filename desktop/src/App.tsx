@@ -23,8 +23,11 @@ import { Network } from "./pages/Network";
 import { Tour } from "./tour/Tour";
 import { registerAccounts } from "./wizard-ai/agent";
 import { modKey } from "./lib/platform";
+import { PluginHost } from "./plugins/PluginHost";
+import { PluginPageView } from "./plugins/PluginPageView";
+import { PluginsPage } from "./plugins/PluginsPage";
 
-const PAGES = { ai: RoveAI, home: Home, accounts: Accounts, play: Play, servers: Servers, execute: Execute, files: Files, monitor: Monitor, uipreview: UiPreview, network: Network, settings: Settings };
+const PAGES = { ai: RoveAI, home: Home, accounts: Accounts, play: Play, servers: Servers, execute: Execute, files: Files, monitor: Monitor, uipreview: UiPreview, network: Network, settings: Settings, plugins: PluginsPage, plugin: PluginPageView };
 
 export function App() {
   const page = useStore((s) => s.page);
@@ -87,7 +90,7 @@ export function App() {
         <AnimatePresence mode="wait" initial={false}>
           <motion.div
             key={page}
-            style={{ height: page === "execute" || page === "files" || page === "uipreview" || page === "ai" || page === "network" ? "100%" : undefined }}
+            style={{ height: page === "execute" || page === "files" || page === "uipreview" || page === "ai" || page === "network" || page === "plugin" ? "100%" : undefined }}
             // No filter here: a lingering `filter` keeps the whole page in its
             // own GPU layer. Transforms are cleared once the entrance ends.
             initial={reduced ? { opacity: 0 } : { opacity: 0, y: 10 }}
@@ -101,6 +104,7 @@ export function App() {
       </main>
       <Palette />
       <Toasts />
+      {settings && <PluginHost />}
       {(inWeb || inApp) && <ReportDialog />}
       {(inWeb || inApp) && <DiscordWelcome />}
       <Tour />

@@ -32,7 +32,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' data: blob: https://*.rbxcdn.com; style-src 'self' 'unsafe-inline'; script-src 'self'; worker-src 'self' blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self' ipc: http://ipc.localhost https://rove.wtf"
+      "csp": "default-src 'self'; img-src 'self' data: blob: https://*.rbxcdn.com; style-src 'self' 'unsafe-inline'; script-src 'self' 'sha256-GhTkqTjWohnEl7v/SkUclZLETBXmhOiubwo1cO0TOcE=' blob:; worker-src 'self' blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self' ipc: http://ipc.localhost https://rove.wtf"
     }
   },
   "bundle": {
