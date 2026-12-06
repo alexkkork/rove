@@ -2363,6 +2363,8 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
         script_ids.sort_unstable();
         let mut starts = 0usize;
         let mut ancestors = AncestorMemo::default();
+        // Scripts destroyed or disabled in this pass.
+        let mut ended_scripts: Vec<String> = Vec::new();
         for id in script_ids {
             let (should_run, keep_running, reason, disabled) = {
                 let world = ctx.borrow();
@@ -2427,6 +2429,9 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
                     .and_then(|e| e.thread.clone())
                 {
                     cancel_thread(lua, &thread)?;
+                }
+                if disabled {
+                    ended_scripts.push(id.clone());
                 }
                 let mut guard = state.borrow_mut();
                 if let Some(entry) = guard.scripts.get_mut(&id) {
@@ -2507,6 +2512,15 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
                     }
                 }
             }
+        }
+        if !ended_scripts.is_empty() {
+            // Destroyed or disabled: as on Roblox, every thread such a script
+            // started and every connection it made end with it, so its
+            // handlers stop firing (and no longer index the destroyed
+            // character they were written for).
+            scheduler::destroy_script_owners(lua, &ended_scripts)?;
+            let owners = ended_scripts.iter().map(|id| format!("script:{id}")).collect();
+            super::signals::disconnect_script_connections(lua, &owners)?;
         }
     }
     let status = {
