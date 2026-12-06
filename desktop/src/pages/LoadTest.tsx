@@ -96,11 +96,13 @@ export function LoadTest() {
   useEffect(() => {
     let stop = false;
     let timer = 0;
+    let lastRun: RunStatus | null = null;
     const pull = async () => {
       try {
         const cur = tlRef.current;
         const r = await lt<StatusReply>("loadtest_status", { since: cur.points.length });
         if (stop) return;
+        lastRun = r.run;
         setReply(r);
         if (r.run) {
           const id = r.run.id;
@@ -112,7 +114,9 @@ export function LoadTest() {
       } catch (e) {
         if (!stop) setError(errorText(e));
       }
-      if (!stop) timer = window.setTimeout(pull, document.visibilityState === "hidden" ? 5000 : 1000);
+      // Every second while a test runs; now and then otherwise (a test started from the API shows up).
+      const running = !!lastRun && lastRun.phase !== "done";
+      if (!stop) timer = window.setTimeout(pull, document.visibilityState === "hidden" ? 8000 : running ? 1000 : 6000);
     };
     void pull();
     return () => { stop = true; clearTimeout(timer); };
