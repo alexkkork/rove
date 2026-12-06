@@ -2258,13 +2258,87 @@ pub fn apply_engine_poses(ctx: &WorldRef, batch: &Json) -> Result<Json, String> 
     if !root_included {
         return Err("engine pose batch is missing its root frame".into());
     }
+    let old_root = world::get_property(ctx, root, "CFrame")
+        .ok()
+        .and_then(|v| cframe_from_json_lenient(&v).ok());
     // Validate the entire batch before committing any part.
     for (id, frame) in &writes {
         for (key, value) in part_fields(frame) {
             world::set_engine_property(ctx, id, key, value, None).map_err(|e| e.to_string())?;
         }
     }
-    Ok(json!({"status":"applied","frames_applied":writes.len()}))
+    let mut result = json!({"status":"applied","frames_applied":writes.len()});
+    if let Some(old_root) = old_root {
+        let new_root = &writes.iter().find(|(id, _)| id == root).unwrap().1;
+        let followers = follow_root(ctx, character, root, &old_root, new_root, &seen);
+        if !followers.is_empty() {
+            result["followers"] = json!(followers);
+        }
+    }
+    Ok(result)
+}
+
+/// The rest of the root's assembly in the character moves with the predicted
+/// root, keeping where each part is relative to it, as Roblox moves a whole
+/// assembly with its root (checked on a server: setting the HumanoidRootPart's
+/// CFrame of an R6 rig holding a tool moves the Torso, limbs, Handle and the
+/// Handle's welded parts with it). Before, only the root moved; the body
+/// followed only while an animation kept changing RootJoint.Transform, so an
+/// animation that holds the Torso still (an equipped tool's ToolNoneAnim) or a
+/// game that stops Animate left the Torso, Head and limbs behind as the root
+/// walked away. Parts outside the character (a seat and its vehicle welded in
+/// by a SeatWeld) and anchored parts stay where they are. Returns the parts moved.
+fn follow_root(
+    ctx: &WorldRef,
+    character: &str,
+    root: &str,
+    old_root: &CFrameValue,
+    new_root: &CFrameValue,
+    posed: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    const MAX_FOLLOWERS: usize = 512;
+    if old_root.position == new_root.position && old_root.rotation == new_root.rotation {
+        return Vec::new();
+    }
+    let Ok(members) = super::joint_graph::Graph::build(ctx, super::joint_graph::Scope::Rigid)
+        .and_then(|graph| graph.connected(root, true))
+    else {
+        return Vec::new();
+    };
+    let delta = compose(new_root, &inverse(old_root));
+    let mut moved = Vec::new();
+    for id in members {
+        if moved.len() >= MAX_FOLLOWERS {
+            break;
+        }
+        if posed.contains(&id)
+            || !ctx.borrow().nodes.is_live(&id)
+            || !is_basepart(ctx, &id)
+            || !is_descendant_by_parent(ctx, &id, character)
+            || world::get_property(ctx, &id, "Anchored").ok().and_then(|v| v.as_bool()) != Some(false)
+        {
+            continue;
+        }
+        let Some(old) = world::get_property(ctx, &id, "CFrame")
+            .ok()
+            .and_then(|v| cframe_from_json_lenient(&v).ok())
+        else {
+            continue;
+        };
+        let mut next = compose(&delta, &old);
+        next.rotation = roblox_orthonormalize(next.rotation);
+        if !next.position.iter().chain(next.rotation.iter()).all(|v| v.is_finite()) {
+            continue;
+        }
+        if part_fields(&next)
+            .into_iter()
+            .try_for_each(|(key, value)| world::set_engine_property(ctx, &id, key, value, None))
+            .is_ok()
+        {
+            moved.push(id);
+        }
+    }
+    moved
 }
 
 /// Marks the posed root as showing the server-authority prediction (or

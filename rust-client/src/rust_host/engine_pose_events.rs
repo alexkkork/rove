@@ -25,10 +25,17 @@ pub(super) fn apply(
     revision: Option<u64>,
     commit: impl FnOnce() -> Result<Json, String>,
 ) -> mlua::Result<Json> {
-    let result = commit().map_err(err)?;
+    let mut result = commit().map_err(err)?;
     if result["status"] != "applied" {
         return Ok(result);
     }
+    // Parts the commit moved along with the batch (the rest of the root's
+    // assembly): Actors see them move too.
+    let followers = result
+        .as_object_mut()
+        .and_then(|o| o.remove("followers"))
+        .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
+        .unwrap_or_default();
     // The existing commit path validates and caps batches at 32 parts. Physics
     // observations update reads, but do not emit BasePart property signals.
     // https://create.roblox.com/docs/reference/engine/classes/Object#GetPropertyChangedSignal
@@ -37,6 +44,7 @@ pub(super) fn apply(
         .into_iter()
         .flatten()
         .filter_map(|frame| frame["id"].as_str())
+        .chain(followers.iter().map(String::as_str))
         .map(|id| {
             let values = keys
                 .iter()
