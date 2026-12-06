@@ -47,6 +47,8 @@ const KEY_SHARDS: usize = 16;
 const MAX_KEY_BUCKETS_PER_SHARD: usize = 512;
 const MAX_SHAPE_BUCKETS_PER_SHARD: usize = 512;
 const MAX_TYPED_BYTES_BUCKETS_PER_SHARD: usize = 256;
+/// New values a full typed-bytes intern shard turns away between two sweeps.
+const TYPED_BYTES_SWEEP_EVERY: usize = 32;
 const MAX_INTERN_COLLISIONS: usize = 8;
 const MAX_INTERNED_TYPED_BYTES: usize = 512;
 const INLINE_TYPED_CAP: usize = 22;
@@ -231,6 +233,10 @@ struct ShapeInternShard {
 #[derive(Default)]
 struct TypedBytesInternShard {
     buckets: HashMap<u64, Vec<Weak<[u8]>>>,
+    /// New values seen while the shard was full since its last sweep. A full
+    /// shard of live values is swept again only after a batch of these, not on
+    /// every new value (each sweep walks every bucket).
+    full_misses: usize,
 }
 
 pub(crate) fn intern_property_key(key: &str) -> Arc<str> {
@@ -473,7 +479,12 @@ fn intern_typed_heap_slice(bytes: &[u8]) -> Arc<[u8]> {
     }
     if !shard.buckets.contains_key(&hash)
         && shard.buckets.len() >= MAX_TYPED_BYTES_BUCKETS_PER_SHARD
+        && {
+            shard.full_misses += 1;
+            shard.full_misses >= TYPED_BYTES_SWEEP_EVERY
+        }
     {
+        shard.full_misses = 0;
         shard.buckets.retain(|_, bucket| {
             bucket.retain(|weak| weak.strong_count() > 0);
             !bucket.is_empty()
@@ -3355,6 +3366,13 @@ struct PackedValue {
 }
 
 impl PackedValue {
+    /// The overflow map rewritten by a property update. It stays uncompressed:
+    /// a node whose overflow properties change keeps changing them (Animator
+    /// track states, replicated physics), and compressing the whole map again on
+    /// every update cost more than the rest of applying it.
+    fn updated(raw: Vec<u8>) -> Self {
+        Self { expanded: raw.len(), storage: ValueStorage::Raw(StoredBytes::new(raw)) }
+    }
     fn new(raw: Vec<u8>) -> Self {
         let expanded = raw.len();
         let packed = if expanded >= 64 {
@@ -4535,7 +4553,7 @@ impl PackedProperties {
             } else {
                 let n = small.len();
                 Some((
-                    PackedValue::new(
+                    PackedValue::updated(
                         serde_json::to_vec(&small)
                             .map_err(|_| "property serialization failed")?,
                     ),
@@ -4570,7 +4588,7 @@ impl PackedProperties {
                     } else {
                         let n = small.len();
                         Some((
-                            PackedValue::new(
+                            PackedValue::updated(
                                 serde_json::to_vec(&small)
                                     .map_err(|_| "property serialization failed")?,
                             ),
@@ -4587,7 +4605,7 @@ impl PackedProperties {
             small.insert(key.to_owned(), val.into_owned());
             let n = small.len();
             let encoded_small = Some((
-                PackedValue::new(
+                PackedValue::updated(
                     serde_json::to_vec(&small).map_err(|_| "property serialization failed")?,
                 ),
                 n,
