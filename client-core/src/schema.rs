@@ -109,8 +109,12 @@ pub fn parse_schema(payload: &[u8]) -> Result<Schema, WireError> {
         return Err(WireError::new("Unsupported schema version"));
     }
     let flags = r.u64()?;
-    let mut enums = Vec::new();
-    for id in 0..r.count(MAX_ITEMS)? {
+    // Collections are sized from their counts (bounded by the bytes left, so a
+    // bad count cannot reserve much): the schema lives for the whole session
+    // and grown Vecs kept up to half their capacity unused (~1.5 MB in NDS).
+    let enum_count = r.count(MAX_ITEMS)?;
+    let mut enums = Vec::with_capacity(enum_count.min(r.remaining() / 2));
+    for id in 0..enum_count {
         enums.push(EnumDesc {
             id,
             name: r.string(1 << 20)?,
@@ -121,13 +125,14 @@ pub fn parse_schema(payload: &[u8]) -> Result<Schema, WireError> {
     let expected_properties = r.count(MAX_ITEMS)?;
     let expected_events = r.count(MAX_ITEMS)?;
     let mut classes = Vec::with_capacity(class_count);
-    let mut properties = Vec::new();
-    let mut events = Vec::new();
+    let mut properties = Vec::with_capacity(expected_properties.min(r.remaining() / 2));
+    let mut events = Vec::with_capacity(expected_events.min(r.remaining() / 2));
 
     for class_id in 0..class_count {
         let name = r.string(1 << 20)?;
-        let mut class_properties = Vec::new();
-        for _ in 0..r.count(MAX_ITEMS)? {
+        let property_count = r.count(MAX_ITEMS)?;
+        let mut class_properties = Vec::with_capacity(property_count.min(r.remaining() / 2));
+        for _ in 0..property_count {
             let id = properties.len();
             let property_name = r.string(1 << 20)?;
             let type_id = r.u8()?;
@@ -153,12 +158,14 @@ pub fn parse_schema(payload: &[u8]) -> Result<Schema, WireError> {
             class_properties.push(id);
         }
         let unknown_u16 = r.u16()?;
-        let mut class_events = Vec::new();
-        for _ in 0..r.count(MAX_ITEMS)? {
+        let event_count = r.count(MAX_ITEMS)?;
+        let mut class_events = Vec::with_capacity(event_count.min(r.remaining() / 2));
+        for _ in 0..event_count {
             let id = events.len();
             let event_name = r.string(1 << 20)?;
-            let mut arguments = Vec::new();
-            for _ in 0..r.count(1024)? {
+            let argument_count = r.count(1024)?;
+            let mut arguments = Vec::with_capacity(argument_count.min(r.remaining() / 3));
+            for _ in 0..argument_count {
                 arguments.push(EventArgument {
                     type_id: r.u8()?,
                     enum_id: r.u16()?,
@@ -190,12 +197,16 @@ pub fn parse_schema(payload: &[u8]) -> Result<Schema, WireError> {
     let mut names = Vec::new();
     let mut lr_types = Vec::new();
     if r.remaining() > 0 {
-        for _ in 0..r.count(MAX_ITEMS)? {
+        let count = r.count(MAX_ITEMS)?;
+        strings.reserve_exact(count.min(r.remaining()));
+        for _ in 0..count {
             strings.push(r.string(1 << 20)?);
         }
     }
     if r.remaining() > 0 {
-        for _ in 0..r.count(MAX_ITEMS)? {
+        let count = r.count(MAX_ITEMS)?;
+        names.reserve_exact(count.min(r.remaining()));
+        for _ in 0..count {
             names.push(r.string(1 << 20)?);
         }
     }
@@ -222,7 +233,9 @@ pub fn parse_schema(payload: &[u8]) -> Result<Schema, WireError> {
         }
     }
     if r.remaining() > 0 {
-        for _ in 0..r.count(MAX_ITEMS)? {
+        let count = r.count(MAX_ITEMS)?;
+        lr_types.reserve_exact(count.min(r.remaining() / 3));
+        for _ in 0..count {
             let mut entry = vec![r.varuint(64)?, r.varuint(64)?, r.varuint(64)?];
             if entry[2] != 0 {
                 entry.push(r.varuint(64)?);
@@ -232,6 +245,13 @@ pub fn parse_schema(payload: &[u8]) -> Result<Schema, WireError> {
     }
     r.finish()?;
     let decoded_bytes = r.position();
+    // Counts larger than the bytes allowed for grew past their reservation.
+    enums.shrink_to_fit();
+    properties.shrink_to_fit();
+    events.shrink_to_fit();
+    strings.shrink_to_fit();
+    names.shrink_to_fit();
+    lr_types.shrink_to_fit();
     Ok(Schema {
         version,
         flags,
@@ -351,6 +371,25 @@ mod tests {
         assert_eq!(json["properties"][1]["lr_type"], 300);
         assert_eq!(json["events"][0]["arguments"][0]["enum"], u16::MAX);
         assert_eq!(json["decoded_bytes"], schema_bytes().len());
+    }
+
+    #[test]
+    fn parsed_schema_keeps_no_spare_capacity() {
+        let schema = parse_schema(&packet(&schema_bytes())).unwrap();
+        assert_eq!(schema.enums.capacity(), schema.enums.len());
+        assert_eq!(schema.classes.capacity(), schema.classes.len());
+        assert_eq!(schema.properties.capacity(), schema.properties.len());
+        assert_eq!(schema.events.capacity(), schema.events.len());
+        assert_eq!(schema.strings.capacity(), schema.strings.len());
+        assert_eq!(schema.names.capacity(), schema.names.len());
+        assert_eq!(schema.lr_types.capacity(), schema.lr_types.len());
+        for class in &schema.classes {
+            assert_eq!(class.properties.capacity(), class.properties.len());
+            assert_eq!(class.events.capacity(), class.events.len());
+        }
+        for event in &schema.events {
+            assert_eq!(event.arguments.capacity(), event.arguments.len());
+        }
     }
 
     #[test]
