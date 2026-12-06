@@ -1016,6 +1016,8 @@ struct WorldData {
 }
 
 type ChildShard = HashMap<Arc<str>, Arc<Vec<Arc<str>>>>;
+/// Child lists up to this length grow exactly (see `link_child`).
+const SMALL_CHILD_LIST: usize = 8;
 
 impl WorldData {
     fn new() -> Self {
@@ -1039,7 +1041,13 @@ impl WorldData {
 
     fn link_child(&mut self, parent: &Arc<str>, id: &Arc<str>) {
         let shard = Arc::make_mut(&mut self.children[Self::shard_index(parent)]);
-        Arc::make_mut(shard.entry(Arc::clone(parent)).or_default()).push(Arc::clone(id));
+        let list = Arc::make_mut(shard.entry(Arc::clone(parent)).or_default());
+        // Most parents have a few children: grow those lists one slot at a
+        // time instead of to a four-slot minimum (a copied list starts full).
+        if list.len() == list.capacity() && list.len() < SMALL_CHILD_LIST {
+            list.reserve_exact(1);
+        }
+        list.push(Arc::clone(id));
     }
 
     fn unlink_child(&mut self, parent: &str, id: &str) {
