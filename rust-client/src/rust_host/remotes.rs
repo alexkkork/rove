@@ -713,6 +713,45 @@ fn validate_remote_json_detailed(
         }
     }
 }
+/// Roblox hands a remote's receiver nil for an Instance it does not have: one that is
+/// streamed out, parented to nil or kept in a server-only container such as
+/// ServerStorage (create.roblox.com/docs/scripting/events/remote, "Argument limitations":
+/// "If you pass an Instance ... that doesn't exist on the receiving end, it is nil").
+/// The rest of the call arrives as sent: an argument becomes nil, a dictionary loses that
+/// key and an array gets a hole. Returns the rewritten tuple, or None when every reference
+/// names an instance this client received.
+fn nil_unreceived_refs(ctx: &WorldRef, values: &[Json]) -> Option<Vec<Json>> {
+    fn unreceived(world: &world::World, value: &Json) -> bool {
+        match value {
+            Json::Object(map) if map.len() == 1 && map.contains_key("$ref") => {
+                map.get("$ref").and_then(Json::as_str).is_some_and(|id| {
+                    !world.nodes.is_live(id) || world.nodes.server_owned(id) != Some(true)
+                })
+            }
+            Json::Array(items) => items.iter().any(|item| unreceived(world, item)),
+            Json::Object(map) => map.values().any(|item| unreceived(world, item)),
+            _ => false,
+        }
+    }
+    fn rewrite(world: &world::World, value: &Json) -> Json {
+        match value {
+            Json::Object(map) if map.len() == 1 && map.contains_key("$ref") => {
+                if unreceived(world, value) { Json::Null } else { value.clone() }
+            }
+            Json::Array(items) => Json::Array(items.iter().map(|item| rewrite(world, item)).collect()),
+            Json::Object(map) => Json::Object(
+                map.iter().map(|(key, item)| (key.clone(), rewrite(world, item))).collect(),
+            ),
+            _ => value.clone(),
+        }
+    }
+    let world = ctx.borrow();
+    if !values.iter().any(|value| unreceived(&world, value)) {
+        return None;
+    }
+    Some(values.iter().map(|value| rewrite(&world, value)).collect())
+}
+
 fn validate_received_refs(ctx: &WorldRef, value: &Json) -> mlua::Result<()> {
     match value {
         Json::Object(map) if map.len() == 1 && map.contains_key("$ref") => {
@@ -1023,6 +1062,8 @@ fn fire_client_event_inner(
     let normalized_values = normalize_received_remote_arguments(values)
         .map_err(|(index, failure)| EventDeliveryError::Payload { index, failure })?;
     let values = normalized_values.as_deref().unwrap_or(values);
+    let delivered = nil_unreceived_refs(ctx, values);
+    let values = delivered.as_deref().unwrap_or(values);
     if let Err((index, failure)) = validate_remote_arguments(ctx, values) {
         return Err(EventDeliveryError::Payload { index, failure });
     }
@@ -1057,6 +1098,11 @@ pub fn queue_client_invocation(
         .as_array()
         .filter(|v| v.len() <= MAX_ARGUMENTS)
         .ok_or_else(|| error("invalid RemoteOnInvokeClient request"))?;
+    let (arguments, delivered) = match nil_unreceived_refs(ctx, args) {
+        Some(values) => (Json::Array(values.clone()), Some(values)),
+        None => (arguments.clone(), None),
+    };
+    let args = delivered.as_deref().unwrap_or(args);
     let argument_error = match validate_remote_arguments(ctx, args) {
         Ok(()) => None,
         Err((index, failure)) => Some(remote_argument_diagnostic(
@@ -1499,6 +1545,8 @@ pub fn complete_server_results(
                     .get("values")
                     .and_then(Json::as_array)
                     .ok_or_else(|| error("invalid RemoteFunction return tuple"))?;
+                let delivered = nil_unreceived_refs(ctx, values_json);
+                let values_json = delivered.as_ref().unwrap_or(values_json);
                 let mut items = MAX_RECEIVED_ITEMS;
                 let mut invalid_result = (values_json.len() > MAX_ARGUMENTS).then(|| {
                     remote_argument_diagnostic("server-to-client", "RemoteFunction.InvokeServer result", MAX_ARGUMENTS + 1,

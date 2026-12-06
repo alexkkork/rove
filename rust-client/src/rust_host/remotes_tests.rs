@@ -893,3 +893,45 @@ fn invoke_server_is_one_native_method_for_every_remote_function() {
     assert_eq!(calls[0]["arguments"][0], json!("via method"));
     assert_eq!(calls[1]["arguments"][0], json!("via namecall"));
 }
+
+#[test]
+fn references_to_instances_the_client_lacks_arrive_as_nil() {
+    // Roblox delivers nil for an Instance the receiver does not have (streamed out,
+    // parented to nil, or in ServerStorage) and keeps the rest of the call.
+    let (lua, ctx, scheduler_ref) = runtime();
+    lua.load("calls={}; workspace.Event.OnClientEvent:Connect(function(...) table.insert(calls, table.pack(...)) end)")
+        .exec()
+        .unwrap();
+    let delta = json!({"version":1,"delta":true,"sequence":4,"actions":[
+        {"sequence":2,"kind":"event","id":"event","name":"OnClientEvent","arguments":[
+            {"$ref":"missing"}, "after", {"$ref":"function"}]},
+        {"sequence":3,"kind":"event","id":"event","name":"OnClientEvent","arguments":[
+            "map", {"$remote_map":[["gone",{"$ref":"missing"}],["kept",{"$ref":"function"}],["n",5]]}]},
+        {"sequence":4,"kind":"event","id":"event","name":"OnClientEvent","arguments":[
+            {"$remote_array":[{"$ref":"function"},{"$ref":"missing"},{"$ref":"event"}]}]}
+    ]});
+    let report = super::process_delta_events(&lua, &ctx, &delta, 1).unwrap();
+    assert_eq!(report.received, 3);
+    assert_eq!(report.rejected_payloads, 0);
+    let stepped = scheduler::step(&lua, &scheduler_ref, Instant::now(), Duration::from_millis(50));
+    assert!(stepped.errors.is_empty(), "{:?}", stepped.errors);
+    lua.load(r#"
+        assert(#calls == 3, #calls)
+        local a = calls[1]
+        assert(a.n == 3 and a[1] == nil and a[2] == "after" and a[3] == workspace.Function)
+        local m = calls[2][2]
+        assert(m.gone == nil and m.kept == workspace.Function and m.n == 5)
+        local arr = calls[3][1]
+        assert(arr[1] == workspace.Function and arr[2] == nil and arr[3] == workspace.Event)
+    "#)
+    .exec()
+    .unwrap();
+    // RemoteFunction calls from the server get nil the same way.
+    lua.load("workspace.Function.OnClientInvoke=function(a, b) got = {a == nil, b} return 1 end").exec().unwrap();
+    super::queue_client_invocation(&lua, &ctx, "function", 9, json!([{"$ref":"missing"}, "b"])).unwrap();
+    super::dispatch_client_invocations(&lua, &ctx).unwrap();
+    scheduler::step(&lua, &scheduler_ref, Instant::now(), Duration::from_millis(50));
+    let replies = super::collect_client_invocations(&lua, &ctx, &scheduler_ref).unwrap();
+    assert_eq!(replies, vec![json!({"node":"function","request_id":9,"ok":true,"values":[1.0]})]);
+    lua.load("assert(got[1] == true and got[2] == 'b')").exec().unwrap();
+}
