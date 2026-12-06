@@ -49,6 +49,9 @@ default = ["rust-host"]
 rust-host = ["dep:hashbrown", "dep:foldhash", "allocator-mimalloc-native", "rove-client-core/paged-properties", "dep:mlua", "dep:mlua-sys", "dep:rove-runtime-sys", "dep:sha3", "dep:aes", "dep:aes-gcm", "dep:cbc", "dep:cfb-mode", "dep:ctr", "dep:ecb", "dep:ofb"]
 allocator-mimalloc = ["dep:mimalloc"]
 allocator-mimalloc-native = ["allocator-mimalloc", "mimalloc/override", "mimalloc/v2"]
+# Off by default. Heap profiling only (heaptrack): leave mimalloc unlinked so every
+# allocation goes through the system malloc that the profiler intercepts.
+system-allocator = []
 
 [profile.release]
 lto = "thin"

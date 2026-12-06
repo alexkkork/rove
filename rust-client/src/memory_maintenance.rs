@@ -94,7 +94,7 @@ fn configure_allocator_once() {
     ONCE.call_once(configure_allocator);
 }
 
-#[cfg(feature = "allocator-mimalloc")]
+#[cfg(all(feature = "allocator-mimalloc", not(feature = "system-allocator")))]
 fn configure_allocator() {
     #[link(name = "mimalloc", kind = "static")]
     unsafe extern "C" {
@@ -110,10 +110,10 @@ fn configure_allocator() {
     }
 }
 
-#[cfg(not(feature = "allocator-mimalloc"))]
+#[cfg(any(not(feature = "allocator-mimalloc"), feature = "system-allocator"))]
 fn configure_allocator() {}
 
-#[cfg(feature = "allocator-mimalloc")]
+#[cfg(all(feature = "allocator-mimalloc", not(feature = "system-allocator")))]
 fn collect_thread_allocator() {
     #[link(name = "mimalloc", kind = "static")]
     unsafe extern "C" {
@@ -124,7 +124,7 @@ fn collect_thread_allocator() {
     unsafe { mi_collect(false) };
 }
 
-#[cfg(not(feature = "allocator-mimalloc"))]
+#[cfg(any(not(feature = "allocator-mimalloc"), feature = "system-allocator"))]
 fn collect_thread_allocator() {}
 
 fn relieve_os_allocator_zones() {

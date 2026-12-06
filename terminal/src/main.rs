@@ -23,6 +23,8 @@ mod syntax;
 mod theme;
 mod ui;
 
+// The heap-profile feature (off by default) keeps the system allocator for heaptrack.
+#[cfg(not(feature = "heap-profile"))]
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 

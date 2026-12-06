@@ -1,13 +1,13 @@
 //! the rust entry point for the official luau vm and local replays.
 //! auth and join only connect when you actually pick those commands.
 //! the other modes run locally.
-#[cfg(feature = "allocator-mimalloc")]
+#[cfg(all(feature = "allocator-mimalloc", not(feature = "system-allocator")))]
 #[global_allocator]
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-#[cfg(feature = "allocator-mimalloc")]
+#[cfg(all(feature = "allocator-mimalloc", not(feature = "system-allocator")))]
 const RUST_ALLOCATOR_LABEL: &str = "mimalloc";
-#[cfg(not(feature = "allocator-mimalloc"))]
+#[cfg(any(not(feature = "allocator-mimalloc"), feature = "system-allocator"))]
 const RUST_ALLOCATOR_LABEL: &str = "system";
 
 use headless_luau::engine_world_projection::ProjectionContext;

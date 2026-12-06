@@ -2,13 +2,13 @@
 
 pub(crate) fn heap(label: &str) {
     if std::env::var_os("ROVE_MEMORY_DIAGNOSTICS").is_none() { return; }
-    #[cfg(feature = "allocator-mimalloc-native")]
+    #[cfg(all(feature = "allocator-mimalloc-native", not(feature = "system-allocator")))]
     native::report(label);
-    #[cfg(not(feature = "allocator-mimalloc-native"))]
+    #[cfg(any(not(feature = "allocator-mimalloc-native"), feature = "system-allocator"))]
     let _ = label;
 }
 
-#[cfg(feature = "allocator-mimalloc-native")]
+#[cfg(all(feature = "allocator-mimalloc-native", not(feature = "system-allocator")))]
 mod native {
     use std::ffi::c_void;
     #[repr(C)]

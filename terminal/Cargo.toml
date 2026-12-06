@@ -23,6 +23,8 @@ mimalloc = { version = "=0.1.52", default-features = false, features = ["overrid
 [features]
 default = []
 embedded-worker = ["dep:headless-luau", "dep:rove-client-core"]
+# Off by default. A worker for heap profiling (heaptrack): system malloc, no mimalloc.
+heap-profile = ["embedded-worker", "headless-luau/system-allocator"]
 
 [[test]]
 name = "worker"
