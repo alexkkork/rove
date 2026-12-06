@@ -12,6 +12,7 @@
     "voice": "node scripts/voice.mjs",
     "sounds": "node scripts/sounds.mjs",
     "test:editor": "node --test tests/editor/*.test.ts",
+    "test:wizard": "node --import ./tests/wizard-ai/register.mjs --test tests/wizard-ai/*.test.ts",
     "luau-check": "scripts/luau-check/build.sh",
     "executor-docs": "node scripts/executor-docs.mjs"
   },

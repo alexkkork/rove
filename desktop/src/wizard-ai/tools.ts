@@ -8,6 +8,8 @@ import { call, errorText } from "../lib/ipc";
 import { exploreSource, fireRemoteSource, formatExplore, newNonce, readChunks, readTest, testSource, type ExploreTool, type TestReport } from "./explore";
 import { chatRefusal, chatSource, formatChat, noteSent, type ChatAction } from "./chat";
 import { formatMove, moveSource, moveWait, type MoveAction } from "./move";
+import { describeWait, planWait, runWait } from "./wait";
+import { guiChanges, guiName, pickGui } from "./gui";
 import { useMemory } from "./memory";
 import { buildReportContext, looksLikeCookie, recentErrors, sendReport, useTickets, type Priority } from "../lib/report";
 import { applyAppearance, live, useStore } from "../lib/store";
@@ -314,6 +316,18 @@ async function chat(action: ChatAction, input: Input, signal?: AbortSignal): Pro
 
 // ---------- the character (sit, stand, jump, walk_to, touch) ----------
 
+/** Where a client is: its place and server, for noticing a teleport. */
+const whereNow = (i: Instance) => `${i.place_id ?? "?"}/${i.job_id ?? "?"}`;
+
+/** Says so when a client left for another place or server while a tool ran (a round starting, a game's teleport). */
+async function movedOn(before: Instance): Promise<string | null> {
+  const now = (await instancesNow()).find((i) => i.id === before.id);
+  if (!now) return null;
+  if (now.ended_at) return `Client ${before.id} ended (${stage(now)}).`;
+  if (whereNow(now) === whereNow(before) && now.phase !== "teleporting") return null;
+  return `Client ${before.id} was teleported by the game (from place ${before.place_id ?? "?"} to place ${now.place_id ?? "?"}, stage: ${stage(now)}). It keeps its client id. wait_for with a teleported condition (or wait_for_client) waits until it is ready, then observe: the new place has a different map, so find things again.`;
+}
+
 async function move(action: MoveAction, input: Input, signal?: AbortSignal): Promise<string> {
   const target = await exploreClient(input.client_id);
   const { client_id, ...args } = input;
@@ -326,6 +340,8 @@ async function move(action: MoveAction, input: Input, signal?: AbortSignal): Pro
   if (!r.sent.length) throw new Error(`Client ${target.id} didn't take the script (${state ?? "not running"}).`);
   const text = readChunks(nonce, texts(r.lines));
   if (text == null) {
+    const left = await movedOn(target);
+    if (left) throw new Error(left);
     const err = errorLines(r.lines)[0];
     throw new Error(err ? `Client ${target.id} failed to ${action.replace("_", " ")}: ${err}` : `Client ${target.id} didn't answer within ${wait} s; read_logs shows its console.`);
   }
@@ -333,6 +349,27 @@ async function move(action: MoveAction, input: Input, signal?: AbortSignal): Pro
   try { answer = JSON.parse(text); } catch { throw new Error(`Client ${target.id} sent back an answer that isn't valid JSON.`); }
   if (answer && typeof answer.error === "string") throw new Error(answer.error);
   return clip(formatMove(action, answer, clientLabel(target)));
+}
+
+// ---------- wait_for: hooks that wait until something happens ----------
+
+async function waitFor_(input: Input, signal?: AbortSignal): Promise<string> {
+  const plan = planWait(input);
+  const all = await instancesNow();
+  let wanted: number[] = [];
+  if (Array.isArray(input.client_ids) && input.client_ids.length) wanted = ids(input.client_ids, "client_ids");
+  else if (input.client_id != null) wanted = [num(input.client_id, "client_id")];
+  else wanted = [(await exploreClient(undefined)).id];
+  if (wanted.length > 20) throw new Error("At most 20 clients in one wait.");
+  const clients = wanted.map((id) => {
+    const i = all.find((x) => x.id === id);
+    if (!i) throw new Error(`Unknown client id ${id}. Use list_clients.`);
+    if (i.ended_at && !plan.app.some((c) => c.kind === "client_state")) throw new Error(`Client ${id} isn't running (${stage(i)}), so nothing can happen in it.`);
+    if (i.sandbox && plan.conditions.some((c) => c.kind === "teleported" || c.kind === "player_joined" || c.kind === "player_left" || c.kind === "chat_message"))
+      throw new Error(`Client ${id} is a sandbox: no players, chat or teleports happen there.`);
+    return i;
+  });
+  return clip(await runWait(plan, clients, { call, sleep, now: () => Date.now() }, signal));
 }
 
 /** Where a test runs: the client asked for, else a sandbox (reused, or started). */
@@ -797,6 +834,9 @@ export function describe(name: string, input: Input): string {
     case "jump": return `Jump${on(input)}`;
     case "walk_to": return `Walk to ${input.path ?? (Array.isArray(input.position) ? `(${input.position.join(", ")})` : "a spot")}${on(input)}`;
     case "touch": return `Touch ${input.path}${on(input)}`;
+    case "observe": return `Look around the character${on(input)}`;
+    case "interact": return `Use ${input.path}${on(input)}`;
+    case "wait_for": return describeWait(input);
     case "read_chat": return `Read the chat${on(input)}`;
     case "send_chat": return `Say “${clipText(String(input.text ?? ""), 70)}” in chat${on(input)}`;
     case "remember": return `Remember “${clipText(String(input.fact ?? ""), 70)}”`;
@@ -811,7 +851,7 @@ export function describe(name: string, input: Input): string {
     case "rename_file": return `Rename ${input.from} to ${input.to}`;
     case "delete_file": return `Delete ${input.path}`;
     case "read_gui": return `Read client ${input.client_id}'s screen`;
-    case "click_gui": return `Click ${input.element_id} in client ${input.client_id}`;
+    case "click_gui": return `Click ${input.text ? `“${clipText(String(input.text), 40)}”` : input.element_id} in client ${input.client_id}`;
     case "type_gui": return `Type into ${input.element_id} in client ${input.client_id}${input.submit ? " and press Enter" : ""}`;
     case "get_settings": return "Read settings";
     case "change_settings": return `Change settings: ${JSON.stringify(input.patch)}`;
@@ -1146,7 +1186,11 @@ export async function runTool(name: string, input: Input, signal?: AbortSignal):
     case "jump":
     case "walk_to":
     case "touch":
+    case "observe":
+    case "interact":
       return move(name as MoveAction, input, signal);
+    case "wait_for":
+      return waitFor_(input, signal);
 
     // ---------- chat ----------
     case "read_chat":
@@ -1249,8 +1293,37 @@ export async function runTool(name: string, input: Input, signal?: AbortSignal):
     case "click_gui": {
       const id = num(input.client_id, "client_id");
       await readyClient(id);
-      await call("ui_gui", { instance: id, action: { kind: "click", id: text(input.element_id, "element_id", 128) } });
-      return `Clicked ${input.element_id}. read_gui shows what changed.`;
+      const before = (await call<UiRenderReply>("ui_render", { instance: id }))?.frame;
+      let element: string;
+      let picked = "";
+      if (typeof input.element_id === "string" && input.element_id.trim()) {
+        element = text(input.element_id, "element_id", 128);
+        const o = before?.gui.find((g) => g.id === element);
+        if (before && !o) throw new Error(`There is no element ${element} on client ${id}'s screen now (the GUI may have changed). Call read_gui again, or click by text.`);
+        picked = o ? guiName(o) : element;
+      } else {
+        const want = text(input.text, "element_id or text", 100);
+        if (!before) throw new Error("No picture of that client's screen yet. Try again in a moment.");
+        const hit = pickGui(before.gui, want, Number(input.index) || 1);
+        if (!hit.found) throw new Error(hit.why);
+        element = hit.found.id;
+        picked = guiName(hit.found) + (hit.note ? ` (${hit.note})` : "");
+      }
+      await call("ui_gui", { instance: id, action: { kind: "click", id: element } });
+      // Let the game react (menus fade out, frames open): look again every
+      // half second for up to settle_ms, and stop once the screen changed.
+      const settle = Math.min(8000, Math.max(0, Number(input.settle_ms ?? 3000)));
+      let after = before;
+      for (let waited = 0; waited < settle; waited += 500) {
+        await sleep(500, signal);
+        after = (await call<UiRenderReply>("ui_render", { instance: id }))?.frame ?? after;
+        if (before && after && /^(Gone|New) /.test(guiChanges(before.gui, after.gui))) {
+          await sleep(500, signal);
+          after = (await call<UiRenderReply>("ui_render", { instance: id }))?.frame ?? after;
+          break;
+        }
+      }
+      return `Clicked ${picked}. ${before && after ? guiChanges(before.gui, after.gui) : "read_gui shows what changed."}`;
     }
     case "type_gui": {
       const id = num(input.client_id, "client_id");

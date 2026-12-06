@@ -47,6 +47,26 @@ function Rich({ text }: { text: string }) {
   );
 }
 
+/** "12 s", "4 min 05 s", "1 h 02 min". */
+export function elapsedText(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, "0")} s`;
+  return `${Math.floor(s / 3600)} h ${String(Math.floor((s % 3600) / 60)).padStart(2, "0")} min`;
+}
+
+/** How long a running tool has been going, ticking once a second (shown after 3 s, or at once for wait_for). */
+function Elapsed({ since, waiting }: { since: number; waiting: boolean }) {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+  const ms = now - since;
+  if (!waiting && ms < 3000) return <>working</>;
+  return <>{waiting ? "waiting" : "working"} {elapsedText(ms)}</>;
+}
+
 function ToolCard({ item }: { item: Extract<Item, { kind: "tool" }> }) {
   const decide = useWizard((s) => s.decide);
   const [open, setOpen] = useState(false);
@@ -56,7 +76,7 @@ function ToolCard({ item }: { item: Extract<Item, { kind: "tool" }> }) {
       <button className="wz-tool-head" onClick={() => setOpen(!open)} aria-expanded={open}>
         <span className="wz-tool-icon">{item.status === "running" ? <DotMatrix pattern="searching" size={14} /> : <Icon name={icon} size={13} />}</span>
         <span className="wz-tool-label">{item.label}</span>
-        <span className="wz-tool-state">{item.status === "approval" ? "needs your OK" : item.status === "denied" ? "skipped" : item.status === "failed" ? "failed" : item.status === "running" ? "working" : item.status === "done" ? "done" : ""}</span>
+        <span className="wz-tool-state">{item.status === "approval" ? "needs your OK" : item.status === "denied" ? "skipped" : item.status === "failed" ? "failed" : item.status === "running" ? (item.started ? <Elapsed since={item.started} waiting={item.name === "wait_for"} /> : "working") : item.status === "done" ? (item.name === "wait_for" && item.started && item.ended ? `done after ${elapsedText(item.ended - item.started)}` : "done") : ""}</span>
         <Icon name={open ? "chevronDown" : "chevronRight"} size={12} />
       </button>
       {item.status === "approval" && (

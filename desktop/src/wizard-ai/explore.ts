@@ -97,7 +97,7 @@ export function formatExplore(tool: ExploreTool, answer: any, where: string): st
 export const FIRE_HEADER = "-- Rove AI fire_remote:";
 
 /** The explorer's helpers (fail, emit, encode, paths, resolve) without its tools. */
-function explorePrelude(): string {
+export function explorePrelude(): string {
   const start = EXPLORE_LUA.indexOf("local HttpService");
   const end = EXPLORE_LUA.indexOf("-- ---------- values ----------");
   if (start < 0 || end < start) throw new Error("The explorer's path resolver is missing from this build.");

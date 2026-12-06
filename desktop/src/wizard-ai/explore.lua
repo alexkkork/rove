@@ -78,6 +78,36 @@ local function parentOf(inst)
 	return ok and parent or nil
 end
 
+-- Siblings that share a name are told apart with #n (the nth child with
+-- that name, in GetChildren order): Workspace.Gates.Gate#2. Only names that
+-- repeat get a number. The counts are cached per parent for one run.
+local siblingIndex = setmetatable({}, { __mode = "k" })
+local function duplicateIndex(inst, parent, name)
+	if not parent then
+		return nil
+	end
+	local byName = siblingIndex[parent]
+	if not byName then
+		byName = {}
+		local ok, list = pcall(parent.GetChildren, parent)
+		if ok then
+			local seen = {}
+			for _, c in list do
+				local n = nameOf(c)
+				seen[n] = (seen[n] or 0) + 1
+				byName[c] = seen[n]
+			end
+			for c, k in byName do
+				if seen[nameOf(c)] == 1 then
+					byName[c] = nil
+				end
+			end
+		end
+		siblingIndex[parent] = byName
+	end
+	return byName[inst]
+end
+
 local function pathOf(inst)
 	if inst == game then
 		return "game"
@@ -85,16 +115,23 @@ local function pathOf(inst)
 	local names = {}
 	local node, guard = inst, 0
 	while node and node ~= game and guard < 256 do
-		table.insert(names, 1, nameOf(node))
-		node = parentOf(node)
+		local parent = parentOf(node)
+		local name = nameOf(node)
+		local k = duplicateIndex(node, parent, name)
+		table.insert(names, 1, { name, k })
+		node = parent
 		guard += 1
 	end
 	local out = node == game and "" or "nil"
-	for _, name in names do
+	for _, entry in names do
+		local name, k = entry[1], entry[2]
 		if isIdent(name) then
 			out = out == "" and name or (out .. "." .. name)
 		else
 			out = (out == "" and "game" or out) .. quote(name)
+		end
+		if k then
+			out ..= "#" .. k
 		end
 	end
 	return out
@@ -131,6 +168,11 @@ local function parsePath(text)
 			end
 			segs[#segs + 1] = { name = table.concat(buf), quoted = true }
 			i = j + 2
+			local index, after = string.match(s, "^#(%d+)()", i)
+			if index then
+				segs[#segs].index = tonumber(index)
+				i = after
+			end
 		elseif c == ":" then
 			local method, _quote, arg, rest = string.match(s, "^:(%a+)%(%s*([\"'])(.-)%2%s*%)()", i)
 			if not method then
@@ -149,7 +191,8 @@ local function parsePath(text)
 			end
 			local name = string.gsub(string.gsub(string.sub(s, i, j - 1), "^%s+", ""), "%s+$", "")
 			if name ~= "" then
-				segs[#segs + 1] = { name = name, quoted = false }
+				local base, index = string.match(name, "^(.-)#(%d+)$")
+				segs[#segs + 1] = { name = name, quoted = false, base = base ~= "" and base or nil, index = base ~= "" and tonumber(index) or nil }
 			end
 			i = j
 		end
@@ -276,6 +319,23 @@ local function resolve(text)
 		local child = nil
 		if seg.service and node == game then
 			child = service(name)
+		end
+		if seg.index and not (seg.base and findChild(node, name)) then
+			-- Gate#3: the third child named Gate
+			name = seg.base or name
+			local count = 0
+			for _, c in children(node) do
+				if nameOf(c) == name then
+					count += 1
+					if count == seg.index then
+						child = c
+						break
+					end
+				end
+			end
+			if not child then
+				fail(string.format("no instance at %s (%s has %d children named %q, not %d)", text, pathOf(node), count, name, seg.index))
+			end
 		end
 		child = child or findChild(node, name)
 		local used = 1
@@ -495,6 +555,77 @@ local function classSummary(list, top)
 	return table.concat(parts, ", ")
 end
 
+-- Where an instance is in the world, if it has a place: parts, models,
+-- attachments, and GUI or prompts held by one.
+local function worldPosition(inst)
+	local node = inst
+	for _ = 1, 6 do
+		if not node or node == workspace or node == game then
+			return nil
+		end
+		if isA(node, "BillboardGui") or isA(node, "SurfaceGui") then
+			local ok, adornee = pcall(function()
+				return node.Adornee
+			end)
+			if ok and adornee then
+				node = adornee
+			end
+		end
+		if isA(node, "BasePart") then
+			return node.Position
+		elseif isA(node, "Model") then
+			local ok, pivot = pcall(node.GetPivot, node)
+			return ok and pivot.Position or nil
+		elseif isA(node, "Attachment") then
+			return node.WorldPosition
+		end
+		node = parentOf(node)
+	end
+	return nil
+end
+
+local function myRoot()
+	local me = Players.LocalPlayer
+	local char = me and me.Character
+	return char and (char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart)
+end
+
+local function distanceTo(inst)
+	local root = myRoot()
+	local at = inst:IsDescendantOf(workspace) and worldPosition(inst) or nil
+	if not (root and at) then
+		return nil
+	end
+	return math.floor((at - root.Position).Magnitude * 10 + 0.5) / 10
+end
+
+-- One match: its path and class, and what the agent usually wants next
+-- (the text it shows, its value, how far it is from the character).
+local function describe(inst)
+	local out = { path = pathOf(inst), class = classOf(inst) }
+	if isA(inst, "TextLabel") or isA(inst, "TextButton") or isA(inst, "TextBox") then
+		local ok, text = pcall(function()
+			return inst.Text
+		end)
+		if ok and type(text) == "string" and text ~= "" then
+			out.text = cap(text, 80)
+		end
+	elseif isA(inst, "ValueBase") then
+		local ok, value = pcall(function()
+			return inst.Value
+		end)
+		if ok then
+			out.value = show(value)
+		end
+	end
+	out.distance = distanceTo(inst)
+	if out.distance and (isA(inst, "BasePart") or isA(inst, "Model")) then
+		local at = worldPosition(inst)
+		out.position = num(at.X) .. ", " .. num(at.Y) .. ", " .. num(at.Z)
+	end
+	return out
+end
+
 -- ---------- the tools ----------
 
 local tools = {}
@@ -504,7 +635,8 @@ function tools.find_instances(a)
 	local name = lowerOrNil(a.name)
 	local cls = type(a.class_name) == "string" and a.class_name ~= "" and a.class_name or nil
 	local limit = limitOf(a.limit, 50, 200)
-	local found, matches = 0, {}
+	local near = a.sort == "distance"
+	local found, matches, ranked = 0, {}, {}
 	local function check(inst)
 		if inst == root then
 			return
@@ -516,13 +648,30 @@ function tools.find_instances(a)
 			return
 		end
 		found += 1
-		if #matches < limit then
-			matches[#matches + 1] = { path = pathOf(inst), class = classOf(inst) }
+		if near then
+			local d = distanceTo(inst)
+			if d then
+				ranked[#ranked + 1] = { inst, d }
+			end
+		elseif #matches < limit then
+			matches[#matches + 1] = describe(inst)
 		end
 	end
 	walk(root, function(inst)
 		check(inst)
 	end)
+	if near then
+		-- nearest first; things with no position are left out
+		table.sort(ranked, function(x, y)
+			return x[2] < y[2]
+		end)
+		for i = 1, math.min(limit, #ranked) do
+			matches[i] = describe(ranked[i][1])
+		end
+		if #ranked < found then
+			found = #ranked
+		end
+	end
 	local searchedNil = false
 	if a.include_nil == true or (root == game and a.include_nil ~= false and (name or cls)) then
 		searchedNil = true
@@ -561,7 +710,8 @@ function tools.get_tree(a)
 	local lines, used, shown, cut = {}, 0, 0, false
 	local function label(inst)
 		local n = nameOf(inst)
-		return (isIdent(n) and n or quote(n)) .. " · " .. classOf(inst)
+		local k = duplicateIndex(inst, parentOf(inst), n)
+		return (isIdent(n) and n or quote(n)) .. (k and ("#" .. k) or "") .. " · " .. classOf(inst)
 	end
 	local function add(text)
 		if cut then
@@ -596,11 +746,72 @@ function tools.get_tree(a)
 			return false
 		end
 		if d < depth then
+			-- Three or more siblings with the same name and class that would
+			-- each be one line (no children, or at the depth limit) are one
+			-- line: "Part · Part ×27".
+			local groups, order = {}, {}
+			for _, k in kids do
+				local key = nameOf(k) .. "\0" .. classOf(k)
+				local g = groups[key]
+				if not g then
+					g = { list = {} }
+					groups[key] = g
+					order[#order + 1] = g
+				end
+				g.list[#g.list + 1] = k
+			end
+			local folded = {}
+			for _, g in order do
+				if #g.list >= 3 then
+					local leaves, grand = true, {}
+					for _, k in g.list do
+						local sub = children(k)
+						if #sub > 0 and d + 1 < depth then
+							leaves = false
+							break
+						end
+						for _, x in sub do
+							grand[#grand + 1] = x
+						end
+					end
+					if leaves then
+						local first = g.list[1]
+						local n = nameOf(first)
+						local text = pad .. "  " .. (isIdent(n) and n or quote(n)) .. " · " .. classOf(first) .. " ×" .. #g.list
+						if #grand > 0 then
+							text ..= "  (+" .. #grand .. " children in all: " .. classSummary(grand, 3) .. ")"
+						end
+						for _, k in g.list do
+							folded[k] = text
+						end
+					end
+				end
+			end
+			local printed = {}
+			local visible = {}
+			for _, k in kids do
+				local text = folded[k]
+				if not text then
+					visible[#visible + 1] = k
+				elseif not printed[text] then
+					printed[text] = true
+					visible[#visible + 1] = text
+				end
+			end
+			kids = visible
 			for i, k in kids do
+				if type(k) == "string" then
+					if not add(k) then
+						return false
+					end
+					continue
+				end
 				if i > perNode then
 					local rest = {}
 					for j = i, #kids do
-						rest[#rest + 1] = kids[j]
+						if type(kids[j]) ~= "string" then
+							rest[#rest + 1] = kids[j]
+						end
 					end
 					if not add(pad .. "  … " .. #rest .. " more: " .. classSummary(rest, 4)) then
 						return false

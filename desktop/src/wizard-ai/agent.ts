@@ -24,7 +24,7 @@ export type Msg = { role: "user" | "assistant"; content: string | Block[] };
 export type Item =
   | { id: number; kind: "user"; text: string }
   | { id: number; kind: "text"; text: string }
-  | { id: number; kind: "tool"; name: string; label: string; input: any; risk: Risk; status: "waiting" | "approval" | "running" | "done" | "failed" | "denied"; result?: string }
+  | { id: number; kind: "tool"; name: string; label: string; input: any; risk: Risk; status: "waiting" | "approval" | "running" | "done" | "failed" | "denied"; result?: string; started?: number; ended?: number }
   | { id: number; kind: "error"; text: string }
   | { id: number; kind: "note"; text: string };
 
@@ -263,15 +263,15 @@ export const useWizard = create<State>((set, get) => {
               results.push({ type: "tool_result", tool_use_id: use.id, content: signal.aborted ? "The user stopped the wizard." : "The user declined this action.", is_error: true });
               continue;
             }
-            patch(id, { status: "running" });
+            patch(id, { status: "running", started: Date.now() });
             try {
               const out = await runTool(use.name, use.input ?? {}, signal);
               if (!current()) return;
-              patch(id, { status: "done", result: out });
+              patch(id, { status: "done", result: out, ended: Date.now() });
               results.push({ type: "tool_result", tool_use_id: use.id, content: out });
             } catch (e) {
               const why = toolError(e);
-              patch(id, { status: "failed", result: why });
+              patch(id, { status: "failed", result: why, ended: Date.now() });
               results.push({ type: "tool_result", tool_use_id: use.id, content: why, is_error: true });
             }
           }
