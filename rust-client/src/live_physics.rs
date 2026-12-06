@@ -1270,7 +1270,7 @@ pub fn received_snapshot(
         body: parts.body,
         gravity: parts.gravity,
         walk_speed: parts.walk_speed,
-        surfaces: parts.surfaces.aabbs().to_vec(),
+        surfaces: parts.surfaces.aabbs(),
     })
 }
 
@@ -1634,12 +1634,47 @@ fn received_surfaces_excluding(
 /// while the node keeps the same immutable record. Rebuilding colliders used
 /// to decode every part's Anchored/CanCollide/CFrame/Size on each world
 /// change (every packet); now only changed parts are decoded again.
+///
+/// Memory: an entry is 40 bytes; a collidable part adds its collider inputs
+/// (128 bytes) and the build derives the bounds. The record is held by a weak
+/// mark, so a replaced record's properties are freed at once instead of at
+/// this memo's next build (which may be long after: no character, no builds).
 #[derive(Default)]
 pub(crate) struct ColliderMemo {
-    /// id -> (record the result came from, collider, build stamp)
-    parts: HashMap<Arc<str>, (rove_client_core::world::ReadOnlyNode, Option<(Collider, bool)>, u32), foldhash::fast::RandomState>,
+    parts: HashMap<Arc<str>, MemoEntry, foldhash::fast::RandomState>,
     class_is_part: HashMap<Box<str>, bool, foldhash::fast::RandomState>,
     stamp: u32,
+}
+
+struct MemoEntry {
+    /// The record the result came from.
+    record: rove_client_core::world::RecordMark,
+    collider: Option<Box<MemoCollider>>,
+    /// Build stamp of the last build that saw the part.
+    stamp: u32,
+}
+
+/// What `Collider::new` was given, which rebuilds the identical collider.
+struct MemoCollider {
+    center: [f64; 3],
+    rotation: [f64; 9],
+    half: [f64; 3],
+    kind: ShapeKind,
+    climbable: bool,
+    anchored: bool,
+}
+
+impl MemoCollider {
+    fn of(found: Option<(Collider, bool)>) -> Option<Box<Self>> {
+        found.map(|(c, anchored)| Box::new(Self {
+            center: c.center, rotation: c.rotation, half: c.half,
+            kind: c.kind, climbable: c.climbable, anchored,
+        }))
+    }
+
+    fn collider(&self) -> (Collider, bool) {
+        (Collider::from_half(self.kind, self.center, self.rotation, self.half, self.climbable), self.anchored)
+    }
 }
 
 impl std::fmt::Debug for ColliderMemo {
@@ -1776,16 +1811,20 @@ fn received_surfaces_memo(
         }
         let collider = match parts.get_mut(node.id()) {
             Some(entry) => {
-                if !entry.0.same_record(&node) {
-                    entry.1 = part_collider(view, &node);
-                    entry.0 = node.clone();
+                if !entry.record.is(&node) {
+                    entry.collider = MemoCollider::of(part_collider(view, &node));
+                    entry.record = node.record_mark();
                 }
-                entry.2 = stamp;
-                entry.1
+                entry.stamp = stamp;
+                entry.collider.as_deref().map(MemoCollider::collider)
             }
             None => {
                 let collider = part_collider(view, &node);
-                parts.insert(node.shared_id(), (node.clone(), collider, stamp));
+                parts.insert(node.shared_id(), MemoEntry {
+                    record: node.record_mark(),
+                    collider: MemoCollider::of(collider),
+                    stamp,
+                });
                 collider
             }
         };
@@ -1822,7 +1861,7 @@ fn received_surfaces_memo(
         }
     }
     // Parts that are gone (or no longer parts) were not visited this build.
-    memo.parts.retain(|_, entry| entry.2 == stamp);
+    memo.parts.retain(|_, entry| entry.stamp == stamp);
     (surfaces, terrain_owner)
 }
 
@@ -2089,6 +2128,28 @@ pub struct LocalPrediction {
     /// until the character jumps, for at most `JUMP_HOLD_TICKS`.
     jump_hold: Option<(f64, u32)>,
     last_tick_at: Option<f64>,
+    /// When prediction last found no character to build colliders for.
+    bodiless_since: Option<f64>,
+}
+
+/// How long prediction keeps its colliders with no character (respawning,
+/// menus) before freeing them; the next build decodes every part again.
+const BODILESS_RELEASE_SECONDS: f64 = 10.0;
+
+impl LocalPrediction {
+    /// No character: after a while drop the collision geometry and the
+    /// per-part memo (every part in the world), which only a body uses.
+    fn release_colliders_while_bodiless(&mut self, now: f64) {
+        let since = *self.bodiless_since.get_or_insert(now);
+        if !(now - since >= BODILESS_RELEASE_SECONDS) || self.collider_memo.parts.capacity() == 0 && self.cached_colliders.is_none() {
+            return;
+        }
+        self.collider_memo = ColliderMemo::default();
+        self.cached_colliders = None;
+        if self.geometry.len() != 0 {
+            self.geometry = Arc::new(CollisionWorld::default());
+        }
+    }
 }
 
 impl Default for LocalPrediction {
@@ -2152,6 +2213,7 @@ impl Default for LocalPrediction {
             received_pose_step: None,
             jump_hold: None,
             last_tick_at: None,
+            bodiless_since: None,
         }
     }
 }
@@ -2632,10 +2694,12 @@ impl LocalPrediction {
             self.received_state_dirty = true;
             self.last_reason = "waiting_for_received_physics_properties";
             *self.resets.entry("no_physics_properties").or_default() += 1;
+            self.release_colliders_while_bodiless(now_monotonic);
             self.accept_gravity_without_body(view, intents, client_scope)?;
             return Ok(None);
         };
         snapshot.evidence.streaming_region_confirmed = streaming_region_confirmed;
+        self.bodiless_since = None;
         if !Arc::ptr_eq(&self.geometry, &snapshot.surfaces) {
             self.geometry = Arc::clone(&snapshot.surfaces);
         }

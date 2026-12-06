@@ -16,7 +16,6 @@
 //! The colliders live in a uniform XZ grid so a query only looks at nearby parts.
 
 use rove_client_core::physics::Aabb;
-use std::collections::HashMap;
 
 pub(crate) type Vec3 = [f64; 3];
 
@@ -107,9 +106,14 @@ impl Collider {
         {
             return None;
         }
-        let half = scale(size, 0.5);
+        Some(Self::from_half(kind, center, rotation, scale(size, 0.5), climbable))
+    }
+
+    /// The collider `new` makes for a size of twice `half` (no validation:
+    /// `half` must come from a collider `new` made).
+    pub(crate) fn from_half(kind: ShapeKind, center: Vec3, rotation: [f64; 9], half: Vec3, climbable: bool) -> Self {
         let extent: Vec3 = std::array::from_fn(|i| (0..3).map(|j| rotation[i * 3 + j].abs() * half[j]).sum());
-        Some(Self {
+        Self {
             kind,
             center,
             rotation,
@@ -117,7 +121,7 @@ impl Collider {
             minimum: sub(center, extent),
             maximum: std::array::from_fn(|i| center[i] + extent[i]),
             climbable,
-        })
+        }
     }
 
     /// An unrotated box (Terrain extent, tests, legacy surfaces).
@@ -427,12 +431,19 @@ const CELL: f64 = 16.0;
 const MAX_CELLS_PER_COLLIDER: i64 = 256;
 
 /// Static colliders with a uniform XZ grid index.
+///
+/// The grid is stored flat: the occupied cells sorted by (x, z), each with the
+/// start of its run in `cell_items` (collider indices, ascending in each cell).
+/// That is 12 bytes a cell and 4 an entry, where a map of vectors was about
+/// 90 bytes a cell (map slot, vector header, its own allocation).
 #[derive(Debug, Default)]
 pub(crate) struct CollisionWorld {
     colliders: Vec<Collider>,
-    cells: HashMap<(i32, i32), Vec<u32>, foldhash::fast::RandomState>,
+    cell_keys: Vec<(i32, i32)>,
+    /// `cell_starts[k]..cell_starts[k + 1]` is cell k's run; one longer than `cell_keys`.
+    cell_starts: Vec<u32>,
+    cell_items: Vec<u32>,
     large: Vec<u32>,
-    aabbs: Vec<Aabb>,
 }
 
 fn cell_of(v: f64) -> i64 {
@@ -442,6 +453,7 @@ fn cell_of(v: f64) -> i64 {
 impl CollisionWorld {
     pub(crate) fn new(colliders: Vec<Collider>) -> Self {
         let mut world = Self { colliders, ..Self::default() };
+        let mut entries: Vec<((i32, i32), u32)> = Vec::new();
         for (index, c) in world.colliders.iter().enumerate() {
             let (x0, x1, z0, z1) = (cell_of(c.minimum[0]), cell_of(c.maximum[0]), cell_of(c.minimum[2]), cell_of(c.maximum[2]));
             let count = (x1 - x0 + 1).saturating_mul(z1 - z0 + 1);
@@ -451,11 +463,24 @@ impl CollisionWorld {
             }
             for x in x0..=x1 {
                 for z in z0..=z1 {
-                    world.cells.entry((x as i32, z as i32)).or_default().push(index as u32);
+                    entries.push(((x as i32, z as i32), index as u32));
                 }
             }
         }
-        world.aabbs = world.colliders.iter().filter_map(Collider::aabb).collect();
+        // Stable order inside a cell is the collider order, as pushing did.
+        entries.sort_unstable();
+        world.cell_items.reserve_exact(entries.len());
+        for (k, (cell, index)) in entries.iter().enumerate() {
+            if k == 0 || entries[k - 1].0 != *cell {
+                world.cell_keys.push(*cell);
+                world.cell_starts.push(k as u32);
+            }
+            world.cell_items.push(*index);
+        }
+        world.cell_starts.push(entries.len() as u32);
+        world.large.shrink_to_fit();
+        world.cell_keys.shrink_to_fit();
+        world.cell_starts.shrink_to_fit();
         world
     }
 
@@ -468,8 +493,19 @@ impl CollisionWorld {
     }
 
     /// Axis-aligned bounds of every collider (for callers that only need boxes).
-    pub(crate) fn aabbs(&self) -> &[Aabb] {
-        &self.aabbs
+    pub(crate) fn aabbs(&self) -> Vec<Aabb> {
+        self.colliders.iter().filter_map(Collider::aabb).collect()
+    }
+
+    /// The collider indices in cells `(x, z0..=z1)`, cell by cell.
+    fn column(&self, x: i32, z0: i32, z1: i32) -> impl Iterator<Item = &[u32]> + '_ {
+        let first = self.cell_keys.partition_point(|&key| key < (x, z0));
+        self.cell_keys[first..].iter().enumerate()
+            .take_while(move |(_, key)| **key <= (x, z1))
+            .map(move |(k, _)| {
+                let k = first + k;
+                &self.cell_items[self.cell_starts[k] as usize..self.cell_starts[k + 1] as usize]
+            })
     }
 
     /// Colliders whose bounds overlap the world box `[lo, hi]`, each once.
@@ -494,13 +530,17 @@ impl CollisionWorld {
             return;
         }
         let first_cell = out.len();
+        // Cells beyond i32 hold nothing (such colliders are in `large`).
+        let clamp = |v: i64| v.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        let (z0c, z1c) = (clamp(z0), clamp(z1));
         for x in x0..=x1 {
-            for z in z0..=z1 {
-                if let Some(ids) = self.cells.get(&(x as i32, z as i32)) {
-                    for &i in ids {
-                        if overlaps(&self.colliders[i as usize]) {
-                            out.push(i);
-                        }
+            if x < i32::MIN as i64 || x > i32::MAX as i64 {
+                continue;
+            }
+            for ids in self.column(x as i32, z0c, z1c) {
+                for &i in ids {
+                    if overlaps(&self.colliders[i as usize]) {
+                        out.push(i);
                     }
                 }
             }
@@ -657,6 +697,47 @@ mod tests {
         // Inside the solid near the back face.
         assert!(world.collider(0).contains([0.0, 0.0, 1.5]));
         assert!(!world.collider(0).contains([0.0, 1.5, 0.0]));
+    }
+
+    /// The flat grid finds exactly the colliders whose bounds overlap a box:
+    /// checked against every collider on a seeded random scene of small,
+    /// long and rotated parts, for small and wide query boxes.
+    #[test]
+    fn grid_queries_equal_a_full_scan() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut colliders = Vec::new();
+        for i in 0..3000 {
+            let (a, c, s) = (next() * 6.3, |v: f64| v.cos(), |v: f64| v.sin());
+            let rot = if i % 3 == 0 { [c(a), 0., s(a), 0., 1., 0., -s(a), 0., c(a)] } else { I };
+            let long = if i % 97 == 0 { 3000.0 } else if i % 13 == 0 { 120.0 } else { 6.0 };
+            let size = [1.0 + next() * long, 1.0 + next() * 8.0, 1.0 + next() * 6.0];
+            let center = [next() * 1600.0 - 800.0, next() * 100.0, next() * 1600.0 - 800.0];
+            colliders.push(Collider::new(ShapeKind::Block, center, rot, size, false).unwrap());
+        }
+        let world = CollisionWorld::new(colliders.clone());
+        let mut out = Vec::new();
+        for q in 0..2000 {
+            let half = if q % 10 == 0 { 300.0 } else { next() * 12.0 };
+            let c = [next() * 1700.0 - 850.0, next() * 110.0, next() * 1700.0 - 850.0];
+            let lo = [c[0] - half, c[1] - half, c[2] - half];
+            let hi = [c[0] + half, c[1] + half, c[2] + half];
+            world.query(lo, hi, &mut out);
+            let mut got = out.clone();
+            got.sort_unstable();
+            let n = got.len();
+            got.dedup();
+            assert_eq!(n, got.len(), "query {q} returned an index twice");
+            let expected: Vec<u32> = (0..colliders.len() as u32)
+                .filter(|&i| { let k = &colliders[i as usize]; (0..3).all(|a| k.maximum[a] >= lo[a] && k.minimum[a] <= hi[a]) })
+                .collect();
+            assert_eq!(got, expected, "query {q}");
+        }
     }
 
     #[test]
