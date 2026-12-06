@@ -34,6 +34,12 @@ let accounts: Account[] = [
   checked_at: Date.now() - (i + 1) * 3600e3, status: i === 5 ? "expired" : "valid", robux: robux as number | null,
 }));
 
+// ?alts=N adds N spare alts (the load test preview needs many accounts).
+for (let i = 0; i < Math.min(60, Number(params.get("alts") ?? 0)); i++) {
+  accounts.push({ id: `alt${i + 1}`, user_id: 2_000_000 + i, name: `tester_alt${String(i + 1).padStart(2, "0")}`, display_name: `Tester ${i + 1}`, alias: "", note: "",
+    group: "load test", color: "", favorite: false, order: 10 + i, added_at: Date.now() - 86400e3, checked_at: Date.now() - 3600e3, status: "valid", robux: 0 });
+}
+
 let scripts: ScriptMeta[] = [
   { id: "s1", name: "hello world", autoexec: false, created: Date.now(), updated: Date.now() },
   { id: "s2", name: "esp boxes", autoexec: true, created: Date.now(), updated: Date.now() },
@@ -178,6 +184,7 @@ export async function mockCall(cmd: string, a: Record<string, any>): Promise<unk
     if (!inst.luau_ready && cmd !== "ui_asset") throw "That client is still loading";
     return (await import("./mock-ui")).mockUi(cmd, a);
   }
+  if (cmd.startsWith("loadtest_")) return (await import("./mock-loadtest")).mockLoadTest(cmd, a, accounts);
   if (cmd.startsWith("net_")) {
     await new Promise((r) => setTimeout(r, 25));
     const inst = instances.find((i) => i.id === Number(a.instance));

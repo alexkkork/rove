@@ -705,3 +705,57 @@ impl Api {
         self.hooks.seen_for(owner)
     }
 }
+
+// ---------- load tests ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn load_tests_need_control_and_execute_and_keep_the_caps() {
+    let app = test_app();
+    let base = serve(&app).await;
+    let s = linked_session(&app, ANA, 1);
+    s.vault.lock().unwrap().accounts.push(vault::Account {
+        id: "acct-bot".into(),
+        user_id: 2001,
+        name: "bot1".into(),
+        display_name: "Bot 1".into(),
+        status: "valid".into(),
+        cookie: COOKIE.into(),
+        ..Default::default()
+    });
+    let body = json!({"place_id": 126163313347522u64, "creator_account": "Main", "accounts": ["bot1"], "bots": 1, "minutes": 5});
+    // control alone isn't enough: bots run Luau.
+    let control = key(&app, ANA, &["control"]);
+    let r = post(&base, "/api/v1/loadtests", &control, body.clone()).await;
+    assert_eq!(r.status, 403, "{}", r.text);
+    assert!(r.text.contains("execute"));
+    let read = key(&app, ANA, &["read"]);
+    assert_eq!(post(&base, "/api/v1/loadtests", &read, body.clone()).await.status, 403);
+    let both = key(&app, ANA, &["control", "execute", "read"]);
+    // This server allows 3 clients per person: 3 bots at most, said before Roblox is asked anything.
+    let mut too_many = body.clone();
+    too_many["bots"] = json!(4);
+    too_many["accounts"] = json!("all");
+    let r = post(&base, "/api/v1/loadtests", &both, too_many).await;
+    assert_eq!(r.status, 422, "{}", r.text);
+    assert!(r.body["error"]["message"].as_str().unwrap().contains("At most 3 bots"), "{}", r.text);
+    let mut long = body.clone();
+    long["minutes"] = json!(31);
+    assert_eq!(post(&base, "/api/v1/loadtests", &both, long).await.status, 422);
+    // The creator account never plays: naming it as the only bot leaves none.
+    let mut only_creator = body.clone();
+    only_creator["accounts"] = json!(["Main"]);
+    let r = post(&base, "/api/v1/loadtests", &both, only_creator).await;
+    assert_eq!(r.status, 422, "{}", r.text);
+    assert!(r.text.contains("not the creator account"), "{}", r.text);
+    let r = post(&base, "/api/v1/loadtests", &both, json!({"creator_account": "Main", "accounts": ["nobody"], "place_id": 1, "bots": 1, "minutes": 1})).await;
+    assert_eq!(r.status, 404, "{}", r.text);
+    // Nothing running, nothing to stop; status lists the limits.
+    let r = get(&base, "/api/v1/loadtests", &both).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(r.body["running"].is_null());
+    assert_eq!(r.body["limits"]["max_bots"], 3);
+    let r = post(&base, "/api/v1/loadtests/stop", &both, json!({})).await;
+    assert_eq!(r.body["stopped"], false);
+    assert_eq!(get(&base, "/api/v1/loadtests/abc", &both).await.status, 404);
+    assert!(!r.text.contains("CAFEBABE"));
+}

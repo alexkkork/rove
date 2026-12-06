@@ -1429,6 +1429,48 @@ impl Rbx {
     }
 }
 
+/// Creator checks for load tests (loadtest_owner.rs). Every call carries the
+/// account's own cookie and goes straight to Roblox; the answers are raw
+/// JSON, read by the pure checks there so tests can feed them recorded replies.
+#[allow(dead_code)]
+impl Rbx {
+    /// develop.roblox.com/v1/universes/{id}: name, creator type and id, root place, archived.
+    pub async fn develop_universe(&self, cookie: &str, universe_id: u64) -> Result<Value, String> {
+        self.get(&format!("https://develop.roblox.com/v1/universes/{universe_id}"), Some(cookie)).await
+    }
+
+    /// What Roblox lets the signed-in account do with these universes:
+    /// `{"data":[{"universeId", "canManage", "canCloudEdit"}]}`.
+    pub async fn develop_permissions(&self, cookie: &str, universe_ids: &[u64]) -> Result<Value, String> {
+        let ids: Vec<String> = universe_ids.iter().take(100).map(|id| format!("ids={id}")).collect();
+        self.get(&format!("https://develop.roblox.com/v1/universes/multiget/permissions?{}", ids.join("&")), Some(cookie)).await
+    }
+
+    /// The groups whose experiences this account may manage: `{"data":[{"id","name"}]}`.
+    pub async fn develop_manageable_groups(&self, cookie: &str) -> Result<Value, String> {
+        self.get("https://develop.roblox.com/v1/user/groups/canmanage", Some(cookie)).await
+    }
+
+    /// One page of the account's own universes (or a group's, with `group`).
+    pub async fn develop_universes(&self, cookie: &str, group: Option<u64>, cursor: Option<&str>) -> Result<Value, String> {
+        let base = match group {
+            Some(g) => format!("https://develop.roblox.com/v1/groups/{g}/universes"),
+            None => "https://develop.roblox.com/v1/user/universes".to_owned(),
+        };
+        let mut url = url::Url::parse(&base).map_err(|e| e.to_string())?;
+        url.query_pairs_mut().append_pair("isArchived", "false").append_pair("limit", "50").append_pair("sortOrder", "Desc");
+        if let Some(c) = cursor.filter(|c| !c.is_empty()) {
+            url.query_pairs_mut().append_pair("cursor", c);
+        }
+        self.get(url.as_str(), Some(cookie)).await
+    }
+
+    /// Game icons by universe (public).
+    pub async fn universe_icons(&self, universe_ids: &[u64]) -> HashMap<u64, String> {
+        self.game_icons(universe_ids).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
