@@ -947,7 +947,9 @@ impl World {
         topology: Option<Option<Vec<Box<str>>>>,
         material_root: Option<super::material_history::Snapshot>,
     ) {
-        self.services = root.services.clone();
+        if self.services != root.services {
+            self.services = root.services.clone();
+        }
         // Large metadata (event signature tables) is shared with root, so this
         // compares only the small values and the shared map's pointer.
         self.snapshot.sync_from(&root.snapshot);
@@ -2821,11 +2823,11 @@ pub fn sync_actor_fork_with_lua(
     root_world: &WorldRef,
     journal: &[Json],
 ) -> mlua::Result<()> {
-    let camera_before = super::camera::observe_actor(actor_world, root_world);
-    let mut player_events = super::player_lifecycle::prepare(lua, actor_world, journal, None, None);
     // Instances this VM listens to: received changes to any other instance fire
-    // nothing here, so the Actor skips planning their property and tag events.
+    // nothing here, so the Actor skips planning their property, tag and camera events.
     let listened = super::signals::ids_with_receivers(lua, actor_world);
+    let camera_before = super::camera::observe_actor(actor_world, root_world, &listened);
+    let mut player_events = super::player_lifecycle::prepare(lua, actor_world, journal, None, None);
     let collection_service = actor_world.borrow().services.get("CollectionService").cloned();
     let mut collection_events = if collection_service.is_some_and(|id| listened.contains(id.as_str())) {
         super::collection_events::prepare(actor_world, journal, None)
