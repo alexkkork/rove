@@ -39,4 +39,6 @@ codegen-units = 1
 strip = true
 
 [patch.crates-io]
+# Small JSON objects as sorted vectors instead of B-tree leaves (see its src/compact.rs).
+serde_json = { path = "../vendor/serde_json" }
 quinn-proto = { path = "../vendor/quinn-proto" }

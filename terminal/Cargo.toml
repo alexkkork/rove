@@ -32,6 +32,8 @@ required-features = ["embedded-worker"]
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
 
 [patch.crates-io]
+# Small JSON objects as sorted vectors instead of B-tree leaves (see its src/compact.rs).
+serde_json = { path = "../vendor/serde_json" }
 quinn-proto = { path = "../vendor/quinn-proto" }
 mlua-sys = { path = "../rust-runtime-sys/vendor/mlua-sys" }
 mlua = { path = "../rust-runtime-sys/vendor/mlua" }

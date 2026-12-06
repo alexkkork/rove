@@ -63,6 +63,8 @@ codegen-units = 1
 windows-sys = { version = "=0.61.2", features = ["Win32_System_Time"] }
 
 [patch.crates-io]
+# Small JSON objects as sorted vectors instead of B-tree leaves (see its src/compact.rs).
+serde_json = { path = "../vendor/serde_json" }
 quinn-proto = { path = "../vendor/quinn-proto" }
 mlua-sys = { path = "../rust-runtime-sys/vendor/mlua-sys" }
 mlua = { path = "../rust-runtime-sys/vendor/mlua" }
