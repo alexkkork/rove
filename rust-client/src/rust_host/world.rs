@@ -263,6 +263,8 @@ pub struct World {
     pub(crate) material_history: super::material_history::MaterialHistory,
     pub(crate) assembly_history: super::assembly_history::AssemblyHistory,
     pub(crate) curve_state: super::curves::CurveState,
+    /// StyleRule values, rule lists and the styles applied to GuiObjects.
+    pub(crate) styling: super::styling::StyleStore,
     pub sequence: u64,
     /// Advances only when joint connectivity inputs change. Pose receipts can
     /// advance `sequence` many times without invalidating the rigid graph.
@@ -385,6 +387,11 @@ pub(super) fn instance_full_name(world: &World, instance_id: &str) -> mlua::Resu
 }
 
 impl World {
+    /// Advances with every local change (property, attribute, tag, parent).
+    pub(crate) fn local_revision_stamp(&self) -> u64 {
+        self.local_revision
+    }
+
     pub(crate) fn order_len(&self) -> usize {
         self.node_order.len()
     }
@@ -539,6 +546,7 @@ impl World {
             material_history: self.material_history.clone(),
             assembly_history: self.assembly_history.clone(),
             curve_state: self.curve_state.clone(),
+            styling: self.styling.clone(),
             sequence: self.sequence,
             joint_topology_revision: self.joint_topology_revision,
             joint_dirty: Default::default(),
@@ -1020,6 +1028,7 @@ impl World {
             material_history: super::material_history::MaterialHistory::default(),
             assembly_history: super::assembly_history::AssemblyHistory::default(),
             curve_state: super::curves::CurveState::default(),
+            styling: Default::default(),
             sequence,
             joint_topology_revision: 0,
             joint_dirty: Default::default(),
@@ -5599,6 +5608,7 @@ fn hierarchy_changed(
 ) -> mlua::Result<()> {
     super::player_lifecycle::local_parent(lua, ctx, id, old.clone(), new.clone())?;
     super::collection_events::parent_changed(lua, ctx, id, old.clone(), new.clone())?;
+    super::styling::parent_changed(lua, ctx, id, old.as_deref(), new.as_deref())?;
     super::hierarchy_events::local_parent(lua, ctx, id, old, new)
 }
 
@@ -5941,7 +5951,26 @@ pub fn children(ctx: &WorldRef, id: &str) -> Vec<String> {
 }
 
 pub fn descendants(ctx: &WorldRef, id: &str) -> Vec<String> {
-    let world = ctx.borrow();
+    world_descendants(&ctx.borrow(), id)
+}
+
+/// `children` for a World already borrowed.
+pub(crate) fn world_children(world: &World, id: &str) -> Vec<String> {
+    world
+        .nodes
+        .children(id, &world.node_order)
+        .into_iter()
+        .filter(|child_id| !is_synthetic_attribute_holder_id(child_id))
+        .collect()
+}
+
+/// `IsA` on class names.
+pub(crate) fn class_is_a_pub(node_class: &str, class: &str) -> bool {
+    class_is_a(node_class, class)
+}
+
+/// `descendants` for a World already borrowed.
+pub(crate) fn world_descendants(world: &World, id: &str) -> Vec<String> {
     // The shared child index walks only this subtree; repeated calls on many
     // models (one per character, tool, ...) are no longer O(world) each.
     if let Some(result) = world.nodes.indexed_descendants(
@@ -7441,6 +7470,7 @@ pub fn clone_instance_tree(
             super::lifecycle::record_clone(lua, source_id, clone_id)?;
         }
     }
+    super::styling::record_clone(lua, ctx, &id_map)?;
     for node in clones {
         let record = world_model_scale::clone_record(
             &node,
