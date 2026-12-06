@@ -8,6 +8,7 @@ import { useStore } from "../lib/store";
 import { deleteChat as dropChat, loadChat, newChatId, saveChat } from "./history";
 import { currentUserId, memoryForRequest } from "./memory";
 import { describe, runTool, toolError, type Risk, type ToolInfo } from "./tools";
+import { approvePluginTool, isPluginTool, pluginToolApproved, pluginToolLabel, pluginToolsField, runPluginTool } from "../plugins/skills";
 
 export const API = "https://rove.wtf/api/rove";
 export type Mode = "ask" | "auto" | "bypass";
@@ -22,7 +23,7 @@ export type Msg = { role: "user" | "assistant"; content: string | Block[] };
 export type Item =
   | { id: number; kind: "user"; text: string }
   | { id: number; kind: "text"; text: string }
-  | { id: number; kind: "tool"; name: string; label: string; input: any; risk: Risk; status: "waiting" | "approval" | "running" | "done" | "failed" | "denied"; result?: string }
+  | { id: number; kind: "tool"; name: string; label: string; input: any; risk: Risk; status: "waiting" | "approval" | "running" | "done" | "failed" | "denied"; result?: string; forced?: boolean }
   | { id: number; kind: "error"; text: string }
   | { id: number; kind: "note"; text: string };
 
@@ -120,7 +121,7 @@ export const useWizard = create<State>((set, get) => {
     const memory = memoryForRequest();
     let r: Response;
     try {
-      r = await fetch(`${API}?action=ask`, { method: "POST", signal, headers: { "content-type": "application/json" }, body: JSON.stringify({ ...(typeof userId === "number" ? { userId } : { discord: discordToken() }), messages, ...(memory.length ? { memory } : {}) }) });
+      r = await fetch(`${API}?action=ask`, { method: "POST", signal, headers: { "content-type": "application/json" }, body: JSON.stringify({ ...(typeof userId === "number" ? { userId } : { discord: discordToken() }), messages, ...(memory.length ? { memory } : {}), ...pluginToolsField() }) });
     } catch (e) {
       if (signal.aborted) return { error: "Stopped." };
       return { error: "Couldn't reach rove.wtf. Check your connection and try again." };
@@ -153,7 +154,7 @@ export const useWizard = create<State>((set, get) => {
       set({ mode });
       // Switching to a looser mode settles anything already waiting.
       for (const item of get().items) {
-        if (item.kind === "tool" && item.status === "approval" && !needsApproval(mode, item.risk, item.name)) get().decide(item.id, true);
+        if (item.kind === "tool" && item.status === "approval" && !item.forced && !needsApproval(mode, item.risk, item.name)) get().decide(item.id, true);
       }
     },
     ackNotice: () => {
@@ -222,6 +223,7 @@ export const useWizard = create<State>((set, get) => {
       const gen = generation;
       const current = () => gen === generation;
       persist();
+      let afterPlugin = false;
       try {
         for (let turn = 0; turn < 24; turn++) {
           const reply = await step(signal);
@@ -247,12 +249,19 @@ export const useWizard = create<State>((set, get) => {
           const results: Block[] = [];
           for (const use of uses) {
             if (!current()) return;
-            const risk: Risk = catalog.find((t) => t.name === use.name)?.risk ?? "danger";
-            const id = push({ kind: "tool", name: use.name, label: describe(use.name, use.input ?? {}), input: use.input, risk, status: "waiting" });
+            // Plugin skills are third-party: asked before each one's first use,
+            // and after one has run, Rove's own actions in this run ask too.
+            const plugin = isPluginTool(use.name);
+            const risk: Risk = plugin ? "act" : catalog.find((t) => t.name === use.name)?.risk ?? "danger";
+            const label = plugin ? pluginToolLabel(use.name) : describe(use.name, use.input ?? {});
+            const id = push({ kind: "tool", name: use.name, label, input: use.input, risk, status: "waiting" });
             let allowed = true;
-            if (needsApproval(get().mode, risk, use.name)) {
-              patch(id, { status: "approval" });
+            // Never settled by switching modes: the plugin rules ask regardless.
+            const forced = (plugin && !pluginToolApproved(use.name)) || (afterPlugin && risk !== "read");
+            if (forced || needsApproval(get().mode, risk, use.name)) {
+              patch(id, { status: "approval", forced });
               allowed = await new Promise<boolean>((resolve) => approvals.set(id, resolve));
+              if (allowed && plugin) approvePluginTool(use.name);
             }
             if (signal.aborted) allowed = false;
             if (!allowed) {
@@ -262,7 +271,8 @@ export const useWizard = create<State>((set, get) => {
             }
             patch(id, { status: "running" });
             try {
-              const out = await runTool(use.name, use.input ?? {}, signal);
+              if (plugin) afterPlugin = true;
+              const out = plugin ? await runPluginTool(use.name, use.input ?? {}) : await runTool(use.name, use.input ?? {}, signal);
               if (!current()) return;
               patch(id, { status: "done", result: out });
               results.push({ type: "tool_result", tool_use_id: use.id, content: out });
