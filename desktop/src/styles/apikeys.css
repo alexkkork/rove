@@ -1,0 +1,65 @@
+/* Settings → API keys (components/ApiKeys.tsx). */
+.apikeys .set-row { align-items: center; }
+.apikey-icon {
+  flex: none; display: grid; place-items: center; width: 34px; height: 34px; border-radius: 10px;
+  color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--well));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.apikey .set-title { flex-wrap: wrap; row-gap: 2px; }
+.apikey-hint { font-size: 11.5px; font-weight: 400; }
+.apikey-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 6px; font-size: 12px; }
+.apikey-meta .mono { font-size: 11px; }
+.apikey-scope {
+  display: inline-flex; align-items: center; height: 20px; padding: 0 8px; border-radius: 999px;
+  font-family: var(--mono); font-size: 10.5px; color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 9%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 24%, transparent);
+}
+.apikey-actions { display: flex; gap: 8px; }
+.apikeys-foot .grow { max-width: none; }
+.apikeys-foot a { color: var(--accent); text-decoration: none; display: inline-flex; align-items: center; gap: 4px; }
+.apikeys-foot a:hover { text-decoration: underline; }
+.apikeys-empty { color: var(--faint); font-size: 13px; }
+.apikeys-empty .mono { font-size: 12px; color: var(--muted); }
+.apikeys-note, .apikeys-error { gap: 10px; font-size: 12.5px; color: var(--amber); }
+.apikeys-error { color: var(--red); }
+.apikeys-error-text { margin: 0; color: var(--red); font-size: 12.5px; }
+
+.apikey-form { display: grid; gap: 18px; }
+.apikey-scopes { display: grid; gap: 6px; }
+.apikey-scope-row {
+  display: grid; grid-template-columns: auto 84px minmax(0, 1fr); align-items: center; gap: 12px; padding: 10px 12px;
+  border-radius: 12px; background: var(--well); border: 1px solid var(--line); text-align: left; color: var(--muted);
+  transition: border-color .2s, color .2s, background .2s;
+}
+.apikey-scope-row:hover { border-color: var(--line-strong); color: var(--text); }
+.apikey-scope-row.on { color: var(--text); border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); background: color-mix(in srgb, var(--accent) 6%, var(--well)); }
+.apikey-scope-row .mono { font-size: 12.5px; color: var(--accent); }
+.apikey-scope-row small { font-size: 12.5px; color: var(--faint); line-height: 1.4; }
+
+.apikey-made { display: grid; gap: 14px; }
+.apikey-made p { margin: 0; font-size: 12.5px; line-height: 1.55; }
+.apikey-secret {
+  display: flex; align-items: center; gap: 12px; padding: 12px 12px 12px 16px; border-radius: 14px;
+  background: color-mix(in srgb, var(--accent) 8%, var(--well)); border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  box-shadow: 0 0 28px -12px color-mix(in srgb, var(--accent) 60%, transparent);
+}
+.apikey-secret code { flex: 1; min-width: 0; font-size: 12.5px; color: var(--text); word-break: break-all; user-select: all; }
+.apikey-snippet {
+  margin: 0; padding: 12px 14px; border-radius: 12px; background: var(--well); border: 1px solid var(--line);
+  font-size: 11.5px; line-height: 1.6; color: var(--muted); white-space: pre-wrap; word-break: break-all;
+}
+
+.apikey-audit { display: grid; gap: 2px; max-height: 360px; overflow: auto; }
+.apikey-audit p { margin: 0; font-size: 13px; }
+.apikey-audit-row { display: grid; grid-template-columns: 8px minmax(0, 1fr) 40px 70px; align-items: center; gap: 12px; padding: 7px 4px; border-bottom: 1px solid var(--line); font-size: 12.5px; }
+.apikey-audit-row .mono { font-size: 12px; }
+.apikey-bad { color: var(--red); }
+
+@media (max-width: 720px) {
+  .apikey { flex-wrap: wrap; align-items: flex-start; }
+  .apikey .grow { flex: 1 1 calc(100% - 60px); }
+  .apikey-actions { width: 100%; justify-content: flex-end; }
+  .apikey-scope-row { grid-template-columns: auto minmax(0, 1fr); }
+  .apikey-scope-row small { grid-column: 2; }
+  .apikeys-foot { flex-wrap: nowrap; }
+}

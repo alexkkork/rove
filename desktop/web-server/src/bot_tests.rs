@@ -55,6 +55,7 @@ pub fn test_app() -> Arc<App> {
         public_limit: PublicLimit::new(100),
         owner: None,
         owner_session: Mutex::new(None),
+        api: api::Api::new(&dir.join("reports")),
     })
 }
 
