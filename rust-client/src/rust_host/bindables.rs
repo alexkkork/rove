@@ -187,8 +187,12 @@ pub fn get_on_invoke(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<Option<Funct
 ///   otherwise a dictionary whose keys become strings: numbers as int64
 ///   ("1.5" -> "1", inf -> "-9223372036854775808"), other values as
 ///   "<Instance> (Workspace)", "<Vector3> (1, 1, 1)", "<token> (Enum...)",
-///   "<Table> (table: ...)", "<Function> (function: ...)"; a boolean key is
-///   "Invalid table key type used";
+///   "<Table> (table: ...)", "<Function> (function: ...)", named by
+///   Roblox's internal type ("<CoordinateFrame> (...)", "<Buffer> (...)",
+///   "<int> (Bright red)" for a BrickColor, "<Rect2D> (...)",
+///   "<EventInstance> (Signal ChildAdded)", "<Connection> (Connection)",
+///   "<null> (...)" for newproxy, Enum, Enums and RotationCurveKey); a
+///   boolean or thread key is "Invalid table key type used";
 /// - metatables are dropped, nested tables are copied (shared ones twice),
 ///   a cycle is "tables cannot be cyclic";
 /// - threads and other non-Roblox values (newproxy, the Enum objects)
@@ -252,14 +256,22 @@ fn copy_bindable_table(lua: &Lua, table: &mlua::Table, path: &mut Vec<*const std
                 let int = if n.is_finite() && n.abs() < 9.2e18 { n.trunc() as i64 } else { i64::MIN };
                 Value::String(lua.create_string(int.to_string())?)
             }
-            Value::Boolean(_) => {
+            Value::Boolean(_) | Value::Thread(_) => {
                 return Err(mlua::Error::RuntimeError("Invalid table key type used".into()))
             }
             other => {
+                // Roblox names the key by its internal value type.
                 let kind = match world::luau_typeof(lua, other).as_str() {
                     "EnumItem" => "token".to_owned(),
                     "table" => "Table".to_owned(),
                     "function" => "Function".to_owned(),
+                    "buffer" => "Buffer".to_owned(),
+                    "CFrame" => "CoordinateFrame".to_owned(),
+                    "BrickColor" => "int".to_owned(),
+                    "Rect" => "Rect2D".to_owned(),
+                    "RBXScriptSignal" => "EventInstance".to_owned(),
+                    "RBXScriptConnection" => "Connection".to_owned(),
+                    "userdata" | "Enum" | "Enums" | "RotationCurveKey" => "null".to_owned(),
                     name => name.to_owned(),
                 };
                 let text = stringify.call::<mlua::LuaString>(other.clone())?;
