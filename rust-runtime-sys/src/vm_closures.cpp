@@ -989,6 +989,12 @@ namespace {
 // like Roblox's own Wait it leaves no Luau frame in a waiting thread's
 // traceback or debug.info.
 int register_then_yield(lua_State* L) {
+    // Roblox refuses a Wait that cannot suspend (inside a metamethod or other
+    // C call) before it connects anything.
+    if (!lua_isyieldable(L)) {
+        lua_pushliteral(L, "thread cannot be yielded to Wait");
+        lua_error(L);
+    }
     const int argc = lua_gettop(L);
     lua_pushvalue(L, lua_upvalueindex(1));
     lua_insert(L, 1);
@@ -1115,6 +1121,13 @@ int rove_task_wait(lua_State* L) {
     }
     if (!(seconds >= 0)) seconds = 0;  // negative or NaN: next resumption
     if (seconds > 1e7) seconds = 1e7;  // about 115 days
+    // Roblox checks first, so a wait inside a metamethod or other C call
+    // reads "thread is not yieldable" (Luau's own yield would say "attempt
+    // to yield across metamethod/C-call boundary").
+    if (!lua_isyieldable(L)) {
+        lua_pushliteral(L, "thread is not yieldable");
+        lua_error(L);
+    }
     lua_settop(L, 0);
     lua_pushvalue(L, lua_upvalueindex(1));
     lua_pushnumber(L, seconds);

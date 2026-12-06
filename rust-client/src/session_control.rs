@@ -57,6 +57,24 @@ pub fn take_kick() -> Option<String> {
     KICK.lock().unwrap().take()
 }
 
+static SEND_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+/// A FireServer/InvokeServer whose arguments a Roblox client's replicator
+/// refuses to write (`message` is the exception it throws): Roblox's send job
+/// catches it and disconnects with DisconnectSendPacketError (262), so the
+/// session ends at its next tick. The first error is kept.
+pub fn request_send_error(message: String) {
+    let mut pending = SEND_ERROR.lock().unwrap();
+    if pending.is_none() {
+        *pending = Some(message);
+    }
+}
+
+/// The pending send error, once.
+pub fn take_send_error() -> Option<String> {
+    SEND_ERROR.lock().unwrap().take()
+}
+
 /// The `Roblox-Session-Id` and `Roblox-Game-Id` (the server's JobId) that
 /// game:HttpGet/HttpPost and request() send. The session header carries only
 /// GameId and PlaceId: the join's full SessionId JSON also holds the player's
@@ -107,6 +125,10 @@ mod tests {
         super::request_kick("bye".into());
         assert_eq!(super::take_kick().as_deref(), Some("bye"));
         assert_eq!(super::take_kick(), None);
+        super::request_send_error("first".into());
+        super::request_send_error("second".into());
+        assert_eq!(super::take_send_error().as_deref(), Some("first"));
+        assert_eq!(super::take_send_error(), None);
     }
 }
 
