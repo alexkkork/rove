@@ -415,10 +415,13 @@ impl FramePacing {
 /// Heartbeat's step grows to match. Only the VM's frames change: the character's
 /// physics frames, input frames, pings, property acknowledgements and received
 /// data keep their own threads and cadence. It returns to the normal frame rate
-/// at once, for at least `AfkPacing::HOLD`, when something happens: a remote
-/// event or InvokeServer reply arrives, a script sends a remote, the character
-/// moves, the local player changes, a submitted script runs, or the user acts
-/// (console, GUI or display input). A sleeping task (task.wait, task.delay) due
+/// at once, for at least `AfkPacing::HOLD`, when something happens: an
+/// InvokeServer reply or an InvokeClient request arrives, or an event of a remote
+/// this client answers (one whose events were followed by remote traffic in at
+/// least a quarter of the frames that handled them), the character moves or its
+/// Move direction changes, the local player changes, a submitted script runs, or
+/// the user acts (console, GUI or display input). Other server events and the
+/// client's own remotes wait for the next frame, as on a slow device. A sleeping task (task.wait, task.delay) due
 /// later than `TIMER_MIN` after the last frame gets a frame at its own time, so
 /// timed loops (a remote every second) keep the timing they have at 60 FPS.
 pub(crate) fn afk_frame_interval() -> Option<Duration> {
@@ -536,8 +539,10 @@ impl AfkPacing {
     fn answered(&self, id: &str) -> bool {
         self.answers.get(id).is_some_and(|&(handled, answered)| answered >= 2 && answered * 4 >= handled)
     }
-    /// What a frame sent on: remotes wake it (and count as answers to the events
-    /// that frame handled), so does a changed Move direction or any other intent.
+    /// What a frame sent on. Remotes count as answers to the events that frame
+    /// handled but do not wake it: games fire remotes every few seconds on their
+    /// own (Brookhaven), and a reply the client waits for wakes it when it comes.
+    /// A changed Move direction or any other movement intent wakes it.
     fn forwarded(&mut self, forwarded: &Forwarded, now: Instant, pacing: &mut FramePacing, normal: Duration) {
         if !self.enabled() {
             return;
@@ -550,7 +555,7 @@ impl AfkPacing {
             }
         }
         if forwarded.remotes > 0 {
-            self.wake("remote_sent", now, pacing, normal);
+            *self.activity_seen.entry("remote_sent").or_default() += 1;
         }
         if forwarded.other_intents > 0 {
             self.wake("movement_intent", now, pacing, normal);
@@ -2874,7 +2879,8 @@ mod tests {
         // An event whose frames sent a remote twice is learned as answered...
         afk.received(&event("ping", "OnClientEvent"), start, &mut pacing, normal);
         afk.forwarded(&Forwarded { remotes: 1, ..Default::default() }, start, &mut pacing, normal);
-        assert!(!afk.answered("ping"));
+        // Sending a remote does not wake the client by itself.
+        assert!(afk.idle(start) && !afk.answered("ping"));
         afk.received(&event("ping", "OnClientEvent"), start, &mut pacing, normal);
         afk.forwarded(&Forwarded { remotes: 1, ..Default::default() }, start, &mut pacing, normal);
         assert!(afk.answered("ping"));

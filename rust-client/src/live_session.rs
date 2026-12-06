@@ -2332,7 +2332,10 @@ impl ReceivedWorld {
             &mut transport,
             16,
         )
-        .map_err(|_| "remote-reply-encode-failed")?;
+        .map_err(|error| {
+            eprintln!("remote outbound encode failed: {error}");
+            "remote-reply-encode-failed"
+        })?;
         // Requests and replies drained together: all chat if only chat was queued.
         if queued_requests > 0 && queued_chat == queued_requests {
             for packet in &mut transport.payloads {
