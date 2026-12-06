@@ -334,8 +334,9 @@ impl<T> Ring<T> {
         self.items.push_back((weight, item));
         self.next_seq += 1;
     }
+    /// Empty the ring and give its storage back (sequence numbers go on).
     fn clear(&mut self) {
-        self.items.clear();
+        self.items = VecDeque::new();
         self.bytes = 0;
     }
 }
@@ -425,6 +426,10 @@ pub fn packet(
     let summary = clip(summary, MAX_SUMMARY);
     let items: Vec<String> = items.into_iter().take(MAX_ITEMS).map(|i| clip(i, MAX_ITEM)).collect();
     let mut s = state();
+    // Switched off meanwhile: the ring was released and stays empty.
+    if !log_on() {
+        return;
+    }
     let t_ms = now_ms(&s);
     let seq = s.log.next_seq;
     let packet = Packet {
@@ -452,6 +457,9 @@ pub fn remote_call(mut call: RemoteCall) {
     call.args = call.args.into_iter().take(MAX_ARGS).map(|a| clip(a, MAX_ARG)).collect();
     call.script = call.script.map(|s| clip(s, MAX_ITEM));
     let mut s = state();
+    if !spy_on() {
+        return;
+    }
     let t_ms = now_ms(&s);
     let seq = s.spy.next_seq;
     let entry = Call { seq, t_ms, call };
@@ -650,11 +658,25 @@ impl<T> HoldQueue<T> {
             self.bytes -= held.size;
             out.push(held.item);
         }
+        self.release_if_empty();
         out
     }
     pub fn drain_all(&mut self) -> Vec<T> {
         self.bytes = 0;
-        self.items.drain(..).map(|h| h.item).collect()
+        let out = self.items.drain(..).map(|h| h.item).collect();
+        self.release_if_empty();
+        out
+    }
+    /// A hold can queue thousands of messages; give that storage back once
+    /// they are all out instead of keeping the peak for the session.
+    fn release_if_empty(&mut self) {
+        if self.items.is_empty() && self.items.capacity() > 64 {
+            self.items = VecDeque::new();
+        }
+    }
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.items.capacity()
     }
 }
 
@@ -749,11 +771,19 @@ pub fn handle(action: &str, request: &Value) -> Result<Value, String> {
             Ok(json!({"enabled": spy_on(), "seq": s.spy.next_seq - 1, "calls": rows}))
         }
         "set" => {
+            // Off holds nothing: switching a ring off releases what it kept
+            // (the app reads it while capture is on and keeps its own rows).
             if let Some(on) = request.get("log").and_then(Value::as_bool) {
                 LOG_ON.store(on, Ordering::Relaxed);
+                if !on {
+                    state().log.clear();
+                }
             }
             if let Some(on) = request.get("spy").and_then(Value::as_bool) {
                 SPY_ON.store(on, Ordering::Relaxed);
+                if !on {
+                    state().spy.clear();
+                }
             }
             Ok(stats())
         }

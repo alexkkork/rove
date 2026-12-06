@@ -103,10 +103,62 @@ fn the_spy_records_only_while_on_and_filters_by_text() {
     assert_eq!(spy["calls"][0]["script"], "Players.LocalPlayer.PlayerScripts.Shop");
     assert_eq!(handle("spy", &json!({"text": "sell"})).unwrap()["calls"].as_array().unwrap().len(), 1);
     assert_eq!(handle("spy", &json!({"text": "sword"})).unwrap()["calls"].as_array().unwrap().len(), 2);
+    let last = spy["seq"].as_u64().unwrap();
+    // Off holds nothing: the calls kept so far are released, later ones are not recorded.
     handle("set", &json!({"spy": false})).unwrap();
     remote_call(call("ReplicatedStorage.Events.Buy"));
-    assert_eq!(handle("spy", &json!({})).unwrap()["calls"].as_array().unwrap().len(), 2);
+    assert_eq!(handle("spy", &json!({})).unwrap()["calls"].as_array().unwrap().len(), 0);
+    {
+        let s = state();
+        assert_eq!((s.spy.items.capacity(), s.spy.bytes), (0, 0));
+    }
+    // Sequence numbers go on, so a reader's `after` stays valid.
+    handle("set", &json!({"spy": true})).unwrap();
+    remote_call(call("ReplicatedStorage.Events.Buy"));
+    assert_eq!(handle("spy", &json!({})).unwrap()["calls"][0]["seq"].as_u64(), Some(last + 1));
     reset_for_test();
+}
+
+#[test]
+fn switching_the_log_off_or_clearing_releases_its_memory() {
+    reset_for_test();
+    handle("set", &json!({"log": true})).unwrap();
+    for i in 0..500 {
+        packet(Dir::In, 131, Category::Replication, 10, None, || (format!("packet {i}"), vec!["item".into()]));
+    }
+    assert!(stats()["memory_bytes"].as_u64().unwrap() > 0);
+    handle("clear", &json!({})).unwrap();
+    assert_eq!(state().log.items.capacity(), 0);
+    packet(Dir::In, 131, Category::Replication, 10, None, || ("again".into(), vec![]));
+    assert_eq!(stats()["log_size"], 1);
+    let stats = handle("set", &json!({"log": false})).unwrap();
+    assert_eq!((stats["log_size"].as_u64(), stats["memory_bytes"].as_u64()), (Some(0), Some(0)));
+    assert_eq!(state().log.items.capacity(), 0);
+    let mut described = false;
+    packet(Dir::In, 131, Category::Replication, 10, None, || {
+        described = true;
+        ("off".into(), vec![])
+    });
+    assert!(!described);
+    assert_eq!(state().log.items.capacity(), 0);
+    reset_for_test();
+}
+
+#[test]
+fn an_emptied_hold_queue_gives_its_storage_back() {
+    let mut queue = HoldQueue::default();
+    let now = Instant::now();
+    for i in 0..1000u32 {
+        let _ = queue.push(now, 10, false, i);
+    }
+    assert!(queue.capacity() >= 1000);
+    assert_eq!(queue.due(now, None).len(), 1000);
+    assert_eq!(queue.capacity(), 0);
+    for i in 0..1000u32 {
+        let _ = queue.push(now, 10, true, i);
+    }
+    assert_eq!(queue.drain_all().len(), 1000);
+    assert_eq!(queue.capacity(), 0);
 }
 
 #[test]
