@@ -1373,6 +1373,63 @@ fn raycast_cache_follows_moved_destroyed_and_new_parts() -> mlua::Result<()> {
     Ok(())
 }
 
+/// The cache keeps rows by index (removal swaps the last row in): after many
+/// creations, moves, rotations and destructions its answers equal those of a
+/// cache built fresh from the same world.
+#[test]
+fn raycast_cache_after_churn_matches_a_fresh_cache() -> mlua::Result<()> {
+    let (lua, world) = spatial_test_world(vec![]);
+    let probe = r#"
+        local out = {}
+        for k = 1, 60 do
+            local x, z = (k * 7) % 40 - 20, (k * 11) % 40 - 20
+            local r = workspace:Raycast(Vector3.new(x + 0.3, 50, z + 0.1), Vector3.new(0.01 * (k % 5), -100, 0))
+            local s = workspace:Raycast(Vector3.new(-40, (k % 9), z + 0.2), Vector3.new(100, 0.01, 0))
+            for _, h in ipairs({r or false, s or false}) do
+                table.insert(out, h and string.format("%s %.9f %.9f %.9f %.6f", h.Instance.Name,
+                    h.Position.X, h.Position.Y, h.Position.Z, h.Normal.Y) or "nil")
+            end
+        end
+        return table.concat(out, "\n")
+    "#;
+    lua.load(r#"
+        local parts = {}
+        for i = 1, 300 do
+            local p = Instance.new(i % 7 == 0 and "WedgePart" or "Part")
+            p.Name = "P" .. i
+            p.Anchored = true
+            if i % 11 == 0 and i % 7 ~= 0 then p.Shape = Enum.PartType.Ball end
+            p.Size = Vector3.new(1 + i % 4, 1 + i % 3, 2)
+            p.CFrame = CFrame.new((i * 13) % 40 - 20, i % 9, (i * 17) % 40 - 20) * CFrame.Angles(0, (i % 2) * i * 0.1, 0)
+            p.Parent = workspace
+            parts[i] = p
+        end
+        workspace:Raycast(Vector3.new(0, 50, 0), Vector3.new(0, -100, 0))
+        for round = 1, 5 do
+            for i = round, 300, 6 do
+                if parts[i] then parts[i]:Destroy(); parts[i] = nil end
+            end
+            for i = round + 2, 300, 5 do
+                if parts[i] then parts[i].CFrame = parts[i].CFrame * CFrame.Angles(0.2, 0, 0.1) + Vector3.new(0.5, 0, 0) end
+            end
+            for i = 1, 20 do
+                local p = Instance.new("Part")
+                p.Name = "R" .. round .. "_" .. i
+                p.Anchored = true
+                p.CFrame = CFrame.new(i * 2 - 20, round, -i)
+                p.Parent = workspace
+            end
+            workspace:Raycast(Vector3.new(1, 50, 1), Vector3.new(0, -100, 0))
+        end
+    "#).exec()?;
+    let cached: String = lua.load(probe).eval()?;
+    *world.borrow().ray_cache.borrow_mut() = Default::default();
+    let fresh: String = lua.load(probe).eval()?;
+    assert_eq!(cached, fresh);
+    assert!(cached.lines().filter(|l| *l != "nil").count() > 40, "{cached}");
+    Ok(())
+}
+
 /// Rays whose origin is inside Terrain. Roblox ray-tests the terrain surface
 /// one-sided, like the part a ray starts in: from inside water or solid voxels
 /// the surface being left is not a hit, and faces between two filled voxels are

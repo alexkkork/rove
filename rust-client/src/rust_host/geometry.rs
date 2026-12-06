@@ -28,6 +28,7 @@ use mlua::{Lua, MultiValue, UserData, UserDataFields, UserDataMethods, Value, Ve
 use serde_json::{json, Value as Json};
 use std::{
     cell::RefCell,
+    hash::BuildHasher,
     rc::{Rc, Weak},
 };
 
@@ -1361,19 +1362,104 @@ enum FastCull {
 /// every ray (games cast hundreds a second: camera occlusion, ground checks).
 /// This keeps each live part's ray-independent broad-phase data and refreshes
 /// only the parts the node map reports as changed since the last ray.
+///
+/// Memory: one compact row per part (~110 bytes, plus 80 for a rotation that
+/// is not exactly the identity). The index holds row numbers hashed by the
+/// row's own id, so ids are stored once; class names are read from the node
+/// map when a ray needs them.
 #[derive(Default)]
 pub(crate) struct RayCache {
     ready: bool,
     epoch: u64,
-    index: std::collections::HashMap<Box<str>, usize>,
+    hasher: foldhash::fast::RandomState,
+    index: hashbrown::HashTable<u32>,
     parts: Vec<CachedPart>,
 }
 
 struct CachedPart {
     id: Box<str>,
-    class_name: Box<str>,
-    part_class: PartClass,
-    prep: RayPrep,
+    pos: [f64; 3],
+    ext: [f64; 3],
+    size: [f64; 3],
+    /// None when the rotation is exactly the identity, bit for bit.
+    rot: Option<Box<[f64; 9]>>,
+    shape: i64,
+    class: u8,
+    flags: u8,
+}
+
+/// The row has a pose (otherwise it always takes the exact, slow path).
+const PREP_POSE: u8 = 1;
+const PREP_IDENTITY: u8 = 2;
+const PREP_HAS_SHAPE: u8 = 4;
+const PREP_DEFAULT_GROUP: u8 = 8;
+
+const CLASS_TERRAIN: u8 = 0;
+const CLASS_PART: u8 = 1;
+const CLASS_TRIANGLE_MESH: u8 = 2;
+const CLASS_NOT_PART: u8 = 3;
+/// `PartClass::Primitive(kind)` is stored as `CLASS_PRIMITIVE + kind`.
+const CLASS_PRIMITIVE: u8 = 8;
+
+fn encode_part_class(class: PartClass) -> u8 {
+    match class {
+        PartClass::Terrain => CLASS_TERRAIN,
+        PartClass::Part => CLASS_PART,
+        PartClass::TriangleMesh => CLASS_TRIANGLE_MESH,
+        PartClass::NotPart => CLASS_NOT_PART,
+        // `part_class_info` only makes kinds 1, 3 and 4.
+        PartClass::Primitive(kind) => CLASS_PRIMITIVE + u8::try_from(kind).expect("primitive kind"),
+    }
+}
+
+fn decode_part_class(code: u8) -> PartClass {
+    match code {
+        CLASS_TERRAIN => PartClass::Terrain,
+        CLASS_PART => PartClass::Part,
+        CLASS_TRIANGLE_MESH => PartClass::TriangleMesh,
+        CLASS_NOT_PART => PartClass::NotPart,
+        kind => PartClass::Primitive(i64::from(kind - CLASS_PRIMITIVE)),
+    }
+}
+
+impl CachedPart {
+    #[inline]
+    fn part_class(&self) -> PartClass {
+        decode_part_class(self.class)
+    }
+
+    #[inline]
+    fn rotation(&self) -> [f64; 9] {
+        self.rot.as_deref().copied().unwrap_or(IDENTITY_ROT)
+    }
+
+    /// Write `prep` into this row, reusing its rotation box.
+    fn store(&mut self, class: PartClass, prep: RayPrep) {
+        self.class = encode_part_class(class);
+        match prep {
+            RayPrep::Fallback => {
+                self.flags = 0;
+                self.rot = None;
+            }
+            RayPrep::Pose { pos, rot, is_identity, size, ext, shape, default_group } => {
+                self.pos = pos;
+                self.ext = ext;
+                self.size = size;
+                self.shape = shape.unwrap_or(0);
+                self.flags = PREP_POSE
+                    | if is_identity { PREP_IDENTITY } else { 0 }
+                    | if shape.is_some() { PREP_HAS_SHAPE } else { 0 }
+                    | if default_group { PREP_DEFAULT_GROUP } else { 0 };
+                if rot.map(f64::to_bits) == IDENTITY_ROT.map(f64::to_bits) {
+                    self.rot = None;
+                } else if let Some(stored) = self.rot.as_deref_mut() {
+                    *stored = rot;
+                } else {
+                    self.rot = Some(Box::new(rot));
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1393,13 +1479,13 @@ enum RayPrep {
 }
 
 impl RayCache {
-    fn prep(world: &world::World, id: &str) -> Option<(Box<str>, PartClass, RayPrep)> {
+    fn prep(world: &world::World, id: &str) -> Option<(PartClass, RayPrep)> {
         if !world.nodes.is_live(id) {
             return None;
         }
         let class_name = world.nodes.class_name(id)?;
         let part_class = part_class_info(class_name);
-        let fallback = Some((class_name.into(), part_class, RayPrep::Fallback));
+        let fallback = Some((part_class, RayPrep::Fallback));
         match part_class {
             PartClass::NotPart => return None,
             PartClass::Terrain => return fallback,
@@ -1423,7 +1509,6 @@ impl RayCache {
         let half = [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5];
         let ext = obb_world_extents(&rot, half, is_identity);
         Some((
-            class_name.into(),
             part_class,
             RayPrep::Pose {
                 pos,
@@ -1437,23 +1522,46 @@ impl RayCache {
         ))
     }
 
+    fn find(&self, id: &str) -> Option<usize> {
+        let parts = &self.parts;
+        self.index
+            .find(self.hasher.hash_one(id), |&i| &*parts[i as usize].id == id)
+            .map(|&i| i as usize)
+    }
+
     fn set(&mut self, world: &world::World, id: &str) {
-        match (Self::prep(world, id), self.index.get(id).copied()) {
-            (Some((class_name, part_class, prep)), Some(i)) => {
-                let part = &mut self.parts[i];
-                part.class_name = class_name;
-                part.part_class = part_class;
-                part.prep = prep;
+        match (Self::prep(world, id), self.find(id)) {
+            (Some((part_class, prep)), Some(i)) => {
+                self.parts[i].store(part_class, prep);
             }
-            (Some((class_name, part_class, prep)), None) => {
-                self.index.insert(id.into(), self.parts.len());
-                self.parts.push(CachedPart { id: id.into(), class_name, part_class, prep });
+            (Some((part_class, prep)), None) => {
+                let Ok(row) = u32::try_from(self.parts.len()) else { return };
+                let mut part = CachedPart {
+                    id: id.into(),
+                    pos: [0.; 3],
+                    ext: [0.; 3],
+                    size: [0.; 3],
+                    rot: None,
+                    shape: 0,
+                    class: 0,
+                    flags: 0,
+                };
+                part.store(part_class, prep);
+                self.parts.push(part);
+                let (parts, hasher) = (&self.parts, &self.hasher);
+                self.index.insert_unique(hasher.hash_one(id), row, |&i| hasher.hash_one(&*parts[i as usize].id));
             }
             (None, Some(i)) => {
-                self.index.remove(id);
+                let hasher = &self.hasher;
+                if let Ok(entry) = self.index.find_entry(hasher.hash_one(id), |&row| row as usize == i) {
+                    entry.remove();
+                }
                 self.parts.swap_remove(i);
                 if let Some(moved) = self.parts.get(i) {
-                    self.index.insert(moved.id.clone(), i);
+                    let from = self.parts.len() as u32;
+                    if let Some(row) = self.index.find_mut(hasher.hash_one(&*moved.id), |&row| row == from) {
+                        *row = i as u32;
+                    }
                 }
             }
             (None, None) => {}
@@ -1480,6 +1588,10 @@ impl RayCache {
                     cache.set(world, id);
                 }
                 cache.parts.shrink_to_fit();
+                let mut index = std::mem::take(&mut cache.index);
+                let (parts, hasher) = (&cache.parts, &cache.hasher);
+                index.shrink_to_fit(|&i| hasher.hash_one(&*parts[i as usize].id));
+                cache.index = index;
             }
         }
         cache.ready = true;
@@ -1488,22 +1600,27 @@ impl RayCache {
 
     /// The same answer `fast_cull_part` gives for a ray query, from cache.
     #[inline]
-    fn cull(prep: &RayPrep, query_aabb: WorldAabb, check_default_group: bool) -> FastCull {
-        match *prep {
-            RayPrep::Fallback => FastCull::Fallback,
-            RayPrep::Pose { pos, rot, is_identity, size, ext, shape, default_group } => {
-                if check_default_group && !default_group {
-                    return FastCull::Fallback;
-                }
-                if !query_aabb.overlaps_center_extents(pos, ext) {
-                    return FastCull::Culled;
-                }
-                match shape {
-                    Some(shape) => FastCull::Candidate(PartPose { pos, rot, is_identity, size, ext, shape }),
-                    None => FastCull::Fallback,
-                }
-            }
+    fn cull(part: &CachedPart, query_aabb: WorldAabb, check_default_group: bool) -> FastCull {
+        if part.flags & PREP_POSE == 0 {
+            return FastCull::Fallback;
         }
+        if check_default_group && part.flags & PREP_DEFAULT_GROUP == 0 {
+            return FastCull::Fallback;
+        }
+        if !query_aabb.overlaps_center_extents(part.pos, part.ext) {
+            return FastCull::Culled;
+        }
+        if part.flags & PREP_HAS_SHAPE == 0 {
+            return FastCull::Fallback;
+        }
+        FastCull::Candidate(PartPose {
+            pos: part.pos,
+            rot: part.rotation(),
+            is_identity: part.flags & PREP_IDENTITY != 0,
+            size: part.size,
+            ext: part.ext,
+            shape: part.shape,
+        })
     }
 }
 
@@ -2499,14 +2616,15 @@ fn cast_ray_in_world(
         if id == root {
             continue;
         }
-        let class_name: &str = &part.class_name;
-        let part_class = part.part_class;
+        let part_class = part.part_class();
 
         let cull = if force_fallback_for_group {
             FastCull::Fallback
         } else {
-            RayCache::cull(&part.prep, ray_aabb, check_default_group)
+            RayCache::cull(part, ray_aabb, check_default_group)
         };
+        // The cache was refreshed from this world just above: every row is live.
+        let class_name = || world.nodes.class_name(id).unwrap_or_default();
 
         match cull {
             FastCull::Culled => continue,
@@ -2524,7 +2642,7 @@ fn cast_ray_in_world(
                 if !in_root_fast(world, id, root, &mut membership, &mut root_work)? {
                     continue;
                 }
-                if !filtered_in_world(world, id, class_name, &cf)? {
+                if !filtered_in_world(world, id, class_name(), &cf)? {
                     continue;
                 }
                 let delta = [
@@ -2572,7 +2690,7 @@ fn cast_ray_in_world(
                 if !in_root_fast(world, id, root, &mut membership, &mut root_work)? {
                     continue;
                 }
-                if !filtered_in_world(world, id, class_name, &cf)? {
+                if !filtered_in_world(world, id, class_name(), &cf)? {
                     continue;
                 }
                 if part_class == PartClass::Terrain {
