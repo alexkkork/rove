@@ -10,6 +10,8 @@ import { currentUserId, memoryForRequest } from "./memory";
 import { describe, runTool, toolError, type Risk, type ToolInfo } from "./tools";
 
 export const API = "https://rove.wtf/api/rove";
+/** Steps in one answer before Rove AI pauses (a safety net for runaway loops, not a task limit). */
+const MAX_STEPS = 1000;
 export type Mode = "ask" | "auto" | "bypass";
 export const MODES: { id: Mode; label: string; hint: string }[] = [
   { id: "ask", label: "Ask first", hint: "Every action waits for your OK. Looking things up runs freely." },
@@ -223,7 +225,8 @@ export const useWizard = create<State>((set, get) => {
       const current = () => gen === generation;
       persist();
       try {
-        for (let turn = 0; turn < 24; turn++) {
+        // No practical step limit: long tasks run until Rove AI is done or you press stop.
+        for (let turn = 0; turn < MAX_STEPS; turn++) {
           const reply = await step(signal);
           if (!current()) return;
           if ("error" in reply) {
@@ -280,7 +283,7 @@ export const useWizard = create<State>((set, get) => {
             return;
           }
         }
-        push({ kind: "note", text: "That took a lot of steps, so the wizard paused. Say “continue” to keep going." });
+        push({ kind: "note", text: `That was ${MAX_STEPS} steps, so the wizard paused. Say “continue” to keep going.` });
       } finally {
         if (current()) {
           abort = null;
