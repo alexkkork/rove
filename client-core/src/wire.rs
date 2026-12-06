@@ -229,12 +229,15 @@ pub fn decompress_bytes(data: &[u8], expanded: usize, limit: usize) -> Result<Ve
         Ok(None) | Ok(Some(_)) => {}
         Err(_) => return Err(WireError::new("Invalid Zstandard frame size header")),
     }
-    let mut decoder = zstd::stream::read::Decoder::new(data)?;
     let window_log = if limit <= 1 {
         0
     } else {
         usize::BITS - (limit - 1).leading_zeros()
     };
+    if let Some(output) = decompress_in_one_pass(data, expanded, window_log) {
+        return Ok(output);
+    }
+    let mut decoder = zstd::stream::read::Decoder::new(data)?;
     if window_log > 0 {
         decoder.window_log_max(window_log)?;
     }
@@ -250,9 +253,66 @@ pub fn decompress_bytes(data: &[u8], expanded: usize, limit: usize) -> Result<Ve
     Ok(output)
 }
 
+/// The window a standard Zstandard frame header asks for, or None when the
+/// header is not one this fast path reads.
+fn frame_window_size(data: &[u8]) -> Option<u64> {
+    const MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+    if data.get(..4)? != MAGIC {
+        return None;
+    }
+    let descriptor = *data.get(4)?;
+    let single_segment = descriptor & 0x20 != 0;
+    if single_segment {
+        // The window is the content size, which the caller already matched
+        // against `expanded` (at most the limit).
+        return Some(0);
+    }
+    let window = *data.get(5)?;
+    let log = 10 + u64::from(window >> 3);
+    let base = 1u64 << log;
+    Some(base + (base / 8) * u64::from(window & 7))
+}
+
+/// Decode straight into an exact-size buffer with one reused context. The
+/// streaming decoder this replaces also allocated the frame's whole window
+/// (about the expanded size again for one-segment frames) and a fresh context
+/// for every payload, so a large join packet briefly cost twice its size.
+/// Returns None to leave unusual or failing frames to the streaming decoder,
+/// which keeps its exact checks and messages for them.
+fn decompress_in_one_pass(data: &[u8], expanded: usize, window_log: u32) -> Option<Vec<u8>> {
+    // A window limit zstd itself would refuse to set, or none at all: rare,
+    // let the streaming decoder report exactly what it did before.
+    if !(10..=31).contains(&window_log) {
+        return None;
+    }
+    let window = frame_window_size(data)?;
+    if window > (1u64 << window_log) + 1 {
+        return None;
+    }
+    thread_local! {
+        static CONTEXT: std::cell::RefCell<Option<zstd::zstd_safe::DCtx<'static>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    CONTEXT.with(|cell| {
+        let mut cell = cell.try_borrow_mut().ok()?;
+        if cell.is_none() {
+            *cell = Some(zstd::zstd_safe::DCtx::try_create()?);
+        }
+        let context = cell.as_mut()?;
+        let mut output = Vec::with_capacity(expanded);
+        match context.decompress(&mut output, data) {
+            Ok(written) if written == expanded => Some(output),
+            // Malformed or mis-sized: the streaming decoder decodes it again
+            // and fails with the same error as always.
+            _ => None,
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     fn encode_varuint(mut value: u64) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -350,5 +410,99 @@ mod tests {
         let mut doubled = compressed.clone();
         doubled.extend_from_slice(&compressed);
         assert!(decompress_bytes(&doubled, raw.len(), 1 << 20).is_err());
+    }
+
+    /// The decoder that decodes like the one-pass path, for comparisons.
+    fn streamed(data: &[u8], expanded: usize, limit: usize) -> Result<Vec<u8>, String> {
+        let mut decoder = zstd::stream::read::Decoder::new(data).map_err(|e| e.to_string())?;
+        decoder
+            .window_log_max(usize::BITS - (limit - 1).leading_zeros())
+            .map_err(|e| e.to_string())?;
+        let mut output = Vec::new();
+        decoder
+            .single_frame()
+            .take(expanded as u64 + 1)
+            .read_to_end(&mut output)
+            .map_err(|e| e.to_string())?;
+        Ok(output)
+    }
+
+    fn pseudo_random(len: usize) -> Vec<u8> {
+        let mut state = 0x2545_f491u32;
+        (0..len)
+            .map(|i| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                // Compressible but not trivial.
+                if i % 7 == 0 { state as u8 } else { (i / 64) as u8 }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn one_pass_decoding_matches_the_streaming_decoder() {
+        // Frames with their size (one segment when small, a window when
+        // large) and streamed frames without a size, large and small.
+        for len in [0usize, 1, 13, 4096, 200_000, 3 * 1024 * 1024] {
+            let raw = pseudo_random(len);
+            let single = zstd::bulk::compress(&raw, 3).unwrap();
+            let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+            encoder.include_contentsize(false).unwrap();
+            encoder.write_all(&raw).unwrap();
+            let unsized_frame = encoder.finish().unwrap();
+            for frame in [&single, &unsized_frame] {
+                let decoded = decompress_bytes(frame, raw.len(), 16 << 20).unwrap();
+                assert_eq!(decoded, raw);
+                assert_eq!(decoded, streamed(frame, raw.len(), 16 << 20).unwrap());
+                assert_eq!(decoded.capacity(), raw.len(), "exact-size output");
+            }
+            if len > 0 {
+                // A wrong expected size fails as before, whichever way it is wrong.
+                for wrong in [len - 1, len + 1] {
+                    assert_eq!(
+                        decompress_bytes(&unsized_frame, wrong, 16 << 20).unwrap_err(),
+                        WireError::new("Decompressed length mismatch")
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn frames_past_the_window_limit_or_corrupt_still_fail_like_the_streaming_decoder() {
+        let raw = pseudo_random(600_000);
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        encoder.include_contentsize(false).unwrap();
+        encoder.window_log(22).unwrap();
+        encoder.write_all(&raw).unwrap();
+        let wide = encoder.finish().unwrap();
+        assert_eq!(frame_window_size(&wide), Some(1 << 22));
+        // A 1 MiB limit allows a 2^20 window: refused, as the streaming decoder does.
+        let error = decompress_bytes(&wide, raw.len(), 1 << 20).unwrap_err();
+        assert_eq!(error, WireError::new(format!("Compressed stream error: {}", streamed(&wide, raw.len(), 1 << 20).unwrap_err())));
+        assert_eq!(decompress_bytes(&wide, raw.len(), 8 << 20).unwrap(), raw);
+
+        // Damaged frames: whatever the streaming decoder made of them (an
+        // error, a short output, or bytes of the right length) is unchanged.
+        let good = zstd::bulk::compress(&raw, 1).unwrap();
+        for position in (6..good.len()).step_by(997) {
+            let mut corrupt = good.clone();
+            corrupt[position] ^= 0x5a;
+            if zstd::zstd_safe::find_frame_compressed_size(&corrupt) != Ok(corrupt.len()) {
+                continue;
+            }
+            if !matches!(zstd::zstd_safe::get_frame_content_size(&corrupt), Ok(Some(n)) if n == raw.len() as u64) {
+                continue;
+            }
+            let expected = match streamed(&corrupt, raw.len(), 16 << 20) {
+                Err(message) => Err(WireError::new(format!("Compressed stream error: {message}"))),
+                Ok(out) if out.len() != raw.len() => Err(WireError::new("Decompressed length mismatch")),
+                Ok(out) => Ok(out),
+            };
+            assert_eq!(decompress_bytes(&corrupt, raw.len(), 16 << 20), expected, "byte {position}");
+        }
+        // Not a Zstandard frame header this path reads.
+        assert_eq!(frame_window_size(b"\x50\x2a\x4d\x18rest"), None);
     }
 }
