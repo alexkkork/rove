@@ -3,6 +3,7 @@ use super::*;
 use crate::rust_host::{
     cframe::{self, CFrameValue},
     movement,
+    world::HeaderMark,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,15 +24,39 @@ struct Rig {
     /// translations, as Roblox's Animator does.
     model: String,
 }
-/// A rig stays valid while no header (name, parent, lifecycle) or record set in the
-/// world changes and every joint reference it read (Part0/Part1, Attachment0/1) holds
-/// the same stored value. Rebuilding it walked the whole character and read every
-/// joint's references for each playing Animator on every frame.
+/// A rig stays valid while no header (name, parent, class, lifecycle) changes in what
+/// it was built from and every joint reference it read (Part0/Part1, Attachment0/1)
+/// holds the same stored value. Rebuilding it walked the whole character and read every
+/// joint's references for each playing Animator on every frame. It used to be dropped
+/// on any header change in the world, which a busy game makes on most frames.
 struct CachedRig {
     world: usize,
-    header_epoch: u64,
+    workspace: Option<String>,
+    mark: HeaderMark,
+    watch: RigWatch,
     refs: Vec<(String, &'static str, Option<Json>)>,
     rig: Option<Rc<Rig>>,
+}
+/// What a rig was built from: the Animator's ancestors it walked (their own headers
+/// matter) and the model with its descendants (their headers and their children).
+#[derive(Default)]
+struct RigWatch {
+    ancestors: HashSet<String>,
+    members: HashSet<String>,
+}
+impl RigWatch {
+    /// Whether a header change of `id` can change the rig: one of these nodes
+    /// changed, or a node now under the model did (it arrived or moved in).
+    fn concerns(&self, ctx: &WorldRef, id: &str) -> bool {
+        self.ancestors.contains(id)
+            || self.members.contains(id)
+            || ctx
+                .borrow()
+                .nodes
+                .get(id)
+                .and_then(|node| node.parent.as_deref())
+                .is_some_and(|parent| self.members.contains(parent))
+    }
 }
 fn stored_ref(ctx: &WorldRef, id: &str, key: &str) -> Option<Json> {
     ctx.borrow()
@@ -58,27 +83,35 @@ fn cached_rig(
     animator: &str,
 ) -> mlua::Result<Option<Rc<Rig>>> {
     let world_key = Rc::as_ptr(ctx) as usize;
-    let header_epoch = ctx.borrow().nodes.header_epoch();
-    if let Some(entry) = cache.get(animator) {
+    let workspace = ctx.borrow().services.get("Workspace").cloned();
+    let mark = ctx.borrow().nodes.header_mark();
+    if let Some(entry) = cache.get_mut(animator) {
         if entry.world == world_key
-            && entry.header_epoch == header_epoch
+            && entry.workspace == workspace
+            && ctx
+                .borrow()
+                .nodes
+                .header_changes_since(entry.mark, |id| entry.watch.concerns(ctx, id))
+                == Some(false)
             && entry
                 .refs
                 .iter()
                 .all(|(id, key, value)| stored_ref_is(ctx, id, key, value))
         {
+            entry.mark = mark;
             RIG_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(entry.rig.clone());
         }
     }
     RIG_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut refs = Vec::new();
-    let rig = rig(ctx, animator, &mut refs)?.map(Rc::new);
+    let mut watch = RigWatch::default();
+    let rig = rig(ctx, animator, &mut refs, &mut watch)?.map(Rc::new);
     // Building reads nothing that writes, but stay exact if it ever does.
-    if ctx.borrow().nodes.header_epoch() == header_epoch {
+    if ctx.borrow().nodes.header_changes_since(mark, |_| true) == Some(false) {
         cache.insert(
             animator.to_owned(),
-            CachedRig { world: world_key, header_epoch, refs, rig: rig.clone() },
+            CachedRig { world: world_key, workspace, mark, watch, refs, rig: rig.clone() },
         );
     } else {
         cache.remove(animator);
@@ -89,6 +122,7 @@ fn rig(
     ctx: &WorldRef,
     animator: &str,
     refs: &mut Vec<(String, &'static str, Option<Json>)>,
+    watch: &mut RigWatch,
 ) -> mlua::Result<Option<Rig>> {
     let workspace = ctx.borrow().services.get("Workspace").cloned();
     let mut current = Some(animator.to_owned());
@@ -113,6 +147,7 @@ fn rig(
             .filter(|n| !n.destroyed)
             .and_then(|n| n.parent.clone());
     }
+    watch.ancestors = guards.iter().cloned().collect();
     let Some(model) = model.filter(|_| in_workspace) else {
         return Ok(None);
     };
@@ -120,6 +155,8 @@ fn rig(
     if ids.len() >= 100_000 {
         return Err(err("animation model traversal limit exceeded"));
     }
+    watch.members = ids.iter().cloned().collect();
+    watch.members.insert(model.clone());
     let members = ids.iter().map(String::as_str).collect::<HashSet<_>>();
     let mut bindings: HashMap<String, HashMap<String, Vec<Rc<str>>>> = HashMap::new();
     let mut face_controls: HashMap<String, Vec<Rc<str>>> = HashMap::new();

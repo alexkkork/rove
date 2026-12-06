@@ -14,6 +14,11 @@ use std::{
 
 const MAX_PACKET_BYTES: usize = 16_384;
 const DEFAULT_MAX_ENTRIES: usize = 100_000;
+/// Received batches between two sweeps of the version counters for instances
+/// that are gone. A gone instance's counter changes nothing meanwhile (a new
+/// instance with the same id has another identity and starts again at 1);
+/// the sweep only frees it, and walking every counter per batch was costly.
+const PRUNE_EVERY: u32 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct VersionEntry {
@@ -43,6 +48,7 @@ struct State {
     packets_sent: u64,
     max_entries: usize,
     error: Option<&'static str>,
+    observes_since_prune: u32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -95,7 +101,10 @@ impl PropertyAcknowledgments {
         if state.error.is_some() {
             return Ok(());
         }
-        prune(&mut state, view);
+        state.observes_since_prune += 1;
+        if state.observes_since_prune >= PRUNE_EVERY {
+            prune(&mut state, view);
+        }
         for change in changes {
             let Some((token, identity, key, reset)) = eligible(schema, view, change)? else {
                 continue;
@@ -148,7 +157,7 @@ impl PropertyAcknowledgments {
         if state.error.is_some() || state.in_flight.is_some() || state.pending.is_empty() {
             return Ok(None);
         }
-        prune(&mut state, view);
+        prune_pending(&mut state, view);
         if state.pending.is_empty() {
             return Ok(None);
         }
@@ -288,10 +297,16 @@ fn parse_guid(id: &str) -> Result<Guid, WireError> {
 }
 
 fn prune(state: &mut State, view: &WorldView) {
+    state.observes_since_prune = 0;
     state.versions.retain(|(id, _), entry| {
         view.read_only_node(id)
             .is_some_and(|node| node.created_sequence() == entry.identity)
     });
+    prune_pending(state, view);
+}
+
+/// Pending acknowledgements for instances that are gone are never sent.
+fn prune_pending(state: &mut State, view: &WorldView) {
     state.pending.retain(|(id, _), entry| {
         view.read_only_node(id)
             .is_some_and(|node| node.created_sequence() == entry.identity)

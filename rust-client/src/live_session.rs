@@ -2111,16 +2111,9 @@ impl ReceivedWorld {
             return Ok(());
         }
         let scope = self.core.scope().ok_or("remote-session-scope-missing")?;
-        let local_owner = match (self.local_player(), self.core.world_view()) {
-            (Ok(Some(player)), Some(view)) => local_network_owner(
-                &view,
-                &player,
-                &mut self.own_character_children,
-                &self.rpc_class_parents,
-                &mut self.server_network_owner,
-            ),
-            _ => None,
-        };
+        // The own root's network owner, which touch requests need: found on the
+        // first touch of this flush (it walks the character), not on every flush.
+        let mut local_owner: Option<Option<u64>> = None;
         let schema = self.core.schema().ok_or("world-schema-unavailable")?;
         let view = self.core.world_view().ok_or("world-view-unavailable")?;
         let rpc = self.rpc.as_mut().ok_or("remote-session-missing")?;
@@ -2183,6 +2176,17 @@ impl ReceivedWorld {
                     }
                     // A touch the server wouldn't accept from this client is
                     // dropped (and counted), never a reason to end the session.
+                    let local_owner = *local_owner.get_or_insert_with(|| {
+                        local_player_id(&view, &self.player_ids, self.user_id).ok().flatten().and_then(|player| {
+                            local_network_owner(
+                                &view,
+                                &player,
+                                &mut self.own_character_children,
+                                &self.rpc_class_parents,
+                                &mut self.server_network_owner,
+                            )
+                        })
+                    });
                     match touch_request(touch, &view, scope, local_owner, &self.rpc_class_parents) {
                         Ok(contact) => contacts.push(contact),
                         Err(reason) => {
@@ -2801,16 +2805,7 @@ impl ReceivedWorld {
         let Some(world) = self.core.world_view() else {
             return Ok(None);
         };
-        let mut matches = self.player_ids.iter().filter(|id| {
-            world.class_name(id) == Some("Player")
-                && world.get_property(id, "UserId").and_then(|v| v.as_f64())
-                    == Some(self.user_id as f64)
-        });
-        let result = matches.next().cloned();
-        if matches.next().is_some() {
-            return Err("ambiguous-session-player");
-        }
-        Ok(result)
+        local_player_id(&world, &self.player_ids, self.user_id)
     }
     fn finish_engine(&mut self) -> Option<Value> {
         self.engine.take().map(|engine| {
@@ -3177,6 +3172,23 @@ fn locate_character_root(
 /// whose name matches the player when the reference has not arrived yet.
 /// This client's session-local network id: the owner the server gave its own
 /// character root, unless that is the server itself (Terrain's owner).
+/// The session's own Player among the known player ids (by UserId).
+fn local_player_id<'a>(
+    world: &rove_client_core::world::WorldView,
+    player_ids: impl IntoIterator<Item = &'a String>,
+    user_id: u64,
+) -> Result<Option<String>, &'static str> {
+    let mut matches = player_ids.into_iter().filter(|id| {
+        world.class_name(id) == Some("Player")
+            && world.get_property(id, "UserId").and_then(|v| v.as_f64()) == Some(user_id as f64)
+    });
+    let result = matches.next().cloned();
+    if matches.next().is_some() {
+        return Err("ambiguous-session-player");
+    }
+    Ok(result)
+}
+
 fn local_network_owner(
     view: &rove_client_core::world::WorldView,
     player: &str,

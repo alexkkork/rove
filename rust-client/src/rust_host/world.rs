@@ -39,6 +39,7 @@ mod world_nodes;
 pub mod world_snapshot_meta;
 pub use world_snapshot_meta::SnapshotMeta;
 pub use world_nodes::NodeMap;
+pub(crate) use world_nodes::HeaderMark;
 #[path = "world_data.rs"]
 mod world_data;
 pub use world_data::NodeData;
