@@ -4372,6 +4372,63 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
     Ok(())
 }
 
+/// Executed code's `script`: one LocalScript per VM, parented to nothing, as
+/// executors give their code (getgenv().script). It is created on this client
+/// only (Rove never sends instance creations to the server) and, being a nil
+/// parented LocalScript, never runs. It is an executor global, not part of the
+/// job environment table, so getcallingscript and the scheduler (which read a
+/// thread's own environment and context) still see executor threads as having
+/// no script. The first execution also gives the Instance metatable its native
+/// __namecall (getrawmetatable(game).__namecall is a C function, as on Roblox).
+/// Returns the chunk name executed code is loaded with: the script's full
+/// name, as a Roblox script's chunk is named after it, so errors, tracebacks
+/// and debug.info read "LocalScript:12" like any nil-parented LocalScript.
+pub(super) fn executor_chunk_name(lua: &Lua) -> String {
+    const FALLBACK: &str = "LocalScript";
+    let script = match executor_script(lua) {
+        Ok(script @ Value::UserData(_)) => script,
+        _ => return format!("={FALLBACK}"),
+    };
+    let full_name = lua
+        .load("local script = ...; return script:GetFullName()")
+        .set_name("=[C]")
+        .call::<String>(script);
+    match full_name {
+        Ok(name) if !name.is_empty() => format!("={name}"),
+        _ => format!("={FALLBACK}"),
+    }
+}
+
+fn executor_script(lua: &Lua) -> mlua::Result<Value> {
+    const KEY: &str = "Rove.ExecutorScript";
+    if let Some(script) = lua.named_registry_value::<Option<Value>>(KEY)? {
+        if !script.is_nil() {
+            return Ok(script);
+        }
+    }
+    let globals = lua.globals();
+    if let Ok(Value::UserData(game)) = globals.get::<Value>("game") {
+        unsafe {
+            lua.exec_raw::<()>((game,), |state| {
+                unsafe extern "C-unwind" {
+                    fn rove_vm_install_default_namecall(state: *mut mlua::ffi::lua_State, index: std::os::raw::c_int);
+                }
+                rove_vm_install_default_namecall(state, -1);
+                mlua::ffi::lua_settop(state, mlua::ffi::lua_gettop(state) - 1);
+            })?;
+        }
+    }
+    let instance: Table = globals.get("Instance")?;
+    let new: Function = instance.get("new")?;
+    let script: Value = new.call("LocalScript")?;
+    lua.set_named_registry_value(KEY, script.clone())?;
+    // A script that cleared or replaced getgenv().script keeps its choice.
+    if globals.raw_get::<Value>("script")?.is_nil() {
+        globals.raw_set("script", script.clone())?;
+    }
+    Ok(script)
+}
+
 /// Give each authored source job the Luau sandbox-thread style environment:
 /// ordinary writes live in this overlay, while reads can see executor globals.
 pub(super) fn executor_job_environment(lua: &Lua) -> mlua::Result<Table> {

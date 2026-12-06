@@ -308,6 +308,12 @@ typedef struct global_State
     uint32_t lastprotoid;
     uint32_t lastclassid;
 
+    // Rove: the Instance metatable whose __namecall is the default native
+    // dispatcher (vm_closures.cpp). It is kept alive in the registry for the
+    // VM's life. LOP_NAMECALL marks __namecall absent in its tmcache while the
+    // default dispatcher is installed; writes to it and hooks clear that bit.
+    struct LuaTable* rovedefaultnamecallmt;
+
 #ifdef LUAI_GCMETRICS
     GCMetrics gcmetrics;
 #endif

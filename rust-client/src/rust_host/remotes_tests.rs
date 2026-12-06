@@ -342,7 +342,7 @@ fn incoming_server_callback_runs_and_serializes_real_results() {
 fn incoming_server_callback_error_preserves_raw_multiline_message() {
     let (lua, ctx, scheduler_ref) = runtime();
     lua.load("workspace.Function.OnClientInvoke = function() error('expected failure\\nsecond line') end")
-        .set_name("=persistent-source")
+        .set_name("=LocalScript")
         .exec()
         .unwrap();
     super::queue_client_invocation(&lua, &ctx, "function", 42, json!([])).unwrap();
@@ -360,7 +360,7 @@ fn incoming_server_callback_error_preserves_raw_multiline_message() {
             "node":"function",
             "request_id":42,
             "ok":false,
-            "error":"persistent-source:1: expected failure\nsecond line"
+            "error":"LocalScript:1: expected failure\nsecond line"
         })]
     );
 }

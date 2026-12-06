@@ -32,6 +32,9 @@ extern "C" void rove_mark_host_frame(lua_State* L); // vendor/luau ldo.cpp
 // vendor/luau ldo.cpp / lvmexecute.cpp). Used so a wrapped function's frame is
 // invisible to debug.info/getfenv/debug.traceback, as in native executors.
 extern "C" void rove_hide_next_frame(lua_State* L); // vendor/luau ldo.cpp
+// The default Instance __namecall's C function; LOP_NAMECALL dispatches a
+// closure running it through __index (vendor/luau lvmexecute.cpp).
+extern "C" lua_CFunction rove_default_namecall;
 
 namespace {
 char executor_prototype;
@@ -52,6 +55,22 @@ void registry_table(lua_State* L, const char* name) {
     lua_setmetatable(L, -2);
     lua_pushvalue(L, -1);
     lua_rawsetfield(L, LUA_REGISTRYINDEX, name);
+}
+
+// A C closure's function is about to change (hookfunction/restorefunction):
+// the VM may be caching the Instance metatable's default __namecall as absent
+// (see LOP_NAMECALL), so drop that one bit and let the next call look it up.
+// Only that bit, and only while __namecall is present: a frozen table keeps a
+// snapshot of its metamethods (readonly & 2), and fasttm reads the snapshot
+// for every clear bit, so a clear bit for a missing metamethod (zeroing the
+// whole cache) would hand back a nil "metamethod" (`a == b` then fails with
+// "attempt to call a nil value").
+void forget_default_namecall(lua_State* L) {
+    LuaTable* mt = L->global->rovedefaultnamecallmt;
+    if (!mt || !(mt->tmcache & (1u << TM_NAMECALL))) return;
+    const TValue* namecall = hasmetacache(mt) ? getmetacache(mt, TM_NAMECALL)
+                                              : luaH_getstr(mt, L->global->tmname[TM_NAMECALL]);
+    if (!ttisnil(namecall)) mt->tmcache &= cast_byte(~(1u << TM_NAMECALL));
 }
 
 void copy_entry(lua_State* L, const char* name, int from, int to) {
@@ -107,6 +126,7 @@ int call_wrapped(lua_State* L) {
 }
 
 void copy_body(lua_State* L, Closure* to, Closure* from) {
+    if (to->isC) forget_default_namecall(L);
     to->inactive = from->inactive;
     to->env = from->env;
     to->stacksize = from->stacksize;
@@ -282,6 +302,7 @@ int hookfunction(lua_State* L) {
         lua_pushvalue(L, route);
         lua_rawset(L, -3);
         lua_pop(L, 2);
+        forget_default_namecall(L);
         target->c.f = hook_target;
         target->c.cont = continuation;
         deoptimize_safe_environments(L);
@@ -439,6 +460,22 @@ int isexecutorclosure(lua_State* L) {
     return 1;
 }
 
+// Pushes a C closure that forwards to the Lua function at fn exactly like
+// newcclosure (same registry, environment and executor mark), without a
+// debug name, for hookmetamethod's replacement.
+void push_hook_wrapper(lua_State* L, int fn) {
+    fn = lua_absindex(L, fn);
+    lua_pushcclosurek(L, call_wrapped, nullptr, 0, wrapped_continuation);
+    registry_table(L, kWrapped);
+    lua_pushvalue(L, -2);
+    lua_pushvalue(L, fn);
+    lua_rawset(L, -3);
+    lua_pop(L, 1);
+    lua_getfenv(L, fn);
+    lua_setfenv(L, -2);
+    rove_vm_closures_mark(L, -1);
+}
+
 int hookmetamethod(lua_State* L) {
     luaL_checkany(L, 1);
     luaL_checktype(L, 2, LUA_TSTRING);
@@ -468,55 +505,39 @@ int hookmetamethod(lua_State* L) {
         if (was_readonly) lua_setreadonly(L, metatable, 1);
         return 1;
     }
+    // The value returned to the hooking script is the previous metamethod.
+    // A userdata with no __namecall yet (the default dispatcher was not
+    // installed) gets a native dispatcher as its previous callback, so
+    // sUNC-style hooks (`return original(...)`) still forward correctly.
     if (lua_isnil(L, -1) && lua_type(L, 1) == LUA_TUSERDATA &&
         std::strcmp(lua_tostring(L, 2), "__namecall") == 0) {
-        lua_pop(L, 1); // drop the nil old value
-        // The previous namecall callback returned to the hooking script: a C
-        // closure that performs the real method dispatch, so sUNC-style hooks
-        // (`return original(...)`) forward correctly. It is a C closure, which
-        // is what getrawmetatable(target).__namecall reports in a native
-        // executor both before and after a hook.
-        lua_pushcclosurek(L, instance_namecall, "Rove.__namecall", 0, continuation);
-        rove_vm_closures_mark(L, -1);
-        const int previous = lua_gettop(L);
-        // Install a C closure that wraps the Lua hook, exactly like
-        // newcclosure: the metatable keeps a C closure (not the raw Lua
-        // function), and call_wrapped hides the hook's Lua frame from the
-        // debug level walk. This is the frame the sUNC AWP trap walks for.
-        lua_pushcclosurek(L, call_wrapped, "Rove.__namecall", 0, wrapped_continuation);
-        registry_table(L, kWrapped);
-        lua_pushvalue(L, -2); // the wrapper
-        lua_pushvalue(L, 3);  // the Lua hook it forwards to
-        lua_rawset(L, -3);
-        lua_pop(L, 1); // drop the kWrapped table
-        lua_getfenv(L, 3);
-        lua_setfenv(L, -2);
-        rove_vm_closures_mark(L, -1);
-        lua_pushvalue(L, 2);  // key "__namecall"
-        lua_pushvalue(L, -2); // the wrapper
-        lua_rawset(L, metatable);
-        lua_pop(L, 1); // drop the wrapper (kept live in the metatable)
-        if (was_readonly) lua_setreadonly(L, metatable, 1);
-        // Reassign the same metatable so the VM's absent-metamethod negative
-        // cache for __namecall is invalidated after the raw write.
-        lua_pushvalue(L, metatable);
-        lua_setmetatable(L, 1);
-        lua_pushvalue(L, previous);
-        return 1;
+        lua_pop(L, 1);
+        lua_pushcclosurek(L, instance_namecall, nullptr, 0, continuation);
     }
-    // A Lua metamethod field that already existed on a userdata or table
-    // metatable is replaced in place; nil is a valid old value for a field no
-    // metatable had yet.
+    const int previous = lua_gettop(L);
+    // A Lua replacement is installed behind a C closure, like newcclosure, as
+    // native executors do: the metatable keeps a C function before, during and
+    // after the hook (iscclosure, debug.info "s" = "[C]"), and call_wrapped
+    // hides the hook's Lua frame from debug.info/getfenv/debug.traceback (the
+    // frame the sUNC place's AWP trap walks for). A C replacement (a
+    // newcclosure, or the original handed back to remove the hook) is stored
+    // as is.
+    if (lua_isLfunction(L, 3)) {
+        push_hook_wrapper(L, 3);
+    } else {
+        lua_pushvalue(L, 3);
+    }
     lua_pushvalue(L, 2);
-    lua_pushvalue(L, 3);
-    lua_rawset(L, -4);
+    lua_insert(L, -2);
+    lua_rawset(L, metatable);
     if (was_readonly) {
         lua_setreadonly(L, metatable, 1);
     }
     // The VM caches absent metamethods in the table flags. Reassigning the
     // same metatable invalidates those negative-cache bits after the raw write.
-    lua_pushvalue(L, -2);
+    lua_pushvalue(L, metatable);
     lua_setmetatable(L, 1);
+    lua_pushvalue(L, previous);
     return 1;
 }
 
@@ -845,6 +866,36 @@ extern "C" void rove_vm_closures_mark(lua_State* L, int index) {
     lua_pop(L, 1);
 }
 
+// Gives the metatable of the value at index (an Instance) a native
+// __namecall, as Roblox's Instance metatable has: getrawmetatable(game)
+// .__namecall is a C function before any hook. Calls still dispatch through
+// __index (see rove_default_namecall), so method calls keep their speed and
+// error messages. Not an executor closure: it stands for Roblox's own.
+extern "C" void rove_vm_install_default_namecall(lua_State* L, int index) {
+    index = lua_absindex(L, index);
+    rove_default_namecall = instance_namecall;
+    if (!lua_getmetatable(L, index)) return;
+    const int metatable = lua_gettop(L);
+    lua_rawgetfield(L, metatable, "__namecall");
+    const bool absent = lua_isnil(L, -1);
+    lua_pop(L, 1);
+    if (absent) {
+        const bool was_readonly = lua_getreadonly(L, metatable) != 0;
+        if (was_readonly) lua_setreadonly(L, metatable, 0);
+        lua_pushcclosurek(L, instance_namecall, nullptr, 0, continuation);
+        lua_rawsetfield(L, metatable, "__namecall");
+        if (was_readonly) lua_setreadonly(L, metatable, 1);
+        lua_pushvalue(L, metatable);
+        lua_setmetatable(L, index);
+    }
+    // Remember it for LOP_NAMECALL's absent cache, and keep it alive in the
+    // registry so the pointer stays valid for this VM's life.
+    lua_pushvalue(L, metatable);
+    lua_rawsetfield(L, LUA_REGISTRYINDEX, "Rove.DefaultNamecallMetatable");
+    L->global->rovedefaultnamecallmt = hvalue(luaA_toobject(L, metatable));
+    lua_settop(L, metatable - 1);
+}
+
 extern "C" void rove_vm_deoptimize_safe_environments(lua_State* L) {
     deoptimize_safe_environments(L);
 }
@@ -882,6 +933,7 @@ extern "C" void rove_vm_closures_install(lua_State* L) {
         rove_vm_closures_mark(L, -1);
         lua_setglobal(L, item.first);
     }
+    rove_default_namecall = instance_namecall;
     // hookfunc is the same function object as hookfunction (alias checks
     // compare them).
     lua_getglobal(L, "hookfunction");

@@ -1128,6 +1128,70 @@ mod tests {
         assert!(runtime.take_remote_server_events().is_empty());
     }
 
+    /// Executed code looks like a native executor's: its `script` is a
+    /// nil-parented LocalScript named in its chunk (errors, debug.info), not
+    /// the calling script; the Instance metatable has a native __namecall
+    /// before any hook; and every way of hooking that __namecall (assigning
+    /// the field, hookfunction on it, hookmetamethod) takes effect even after
+    /// plain method calls cached the default as absent, and undoes cleanly.
+    #[test]
+    fn executed_code_has_an_executor_script_and_a_native_namecall() {
+        let mut runtime = Runtime::new(fixture(), 32).unwrap();
+        let probe = runtime
+            .call(json!({"op":"execute","timeout_ms":1000,"source":r#"
+                local out = {}
+                local function add(v) out[#out + 1] = v end
+                add(script.ClassName); add(script.Parent == nil); add(script:GetFullName())
+                add(getcallingscript() == nil); add(debug.info(1, "s"))
+                add((select(2, pcall(function() error("boom") end))))
+                add(rawequal(getgenv().script, script))
+                local mt = getrawmetatable(game)
+                local default = mt.__namecall
+                add(iscclosure(default)); add(debug.info(default, "s")); add(isexecutorclosure(default))
+                local ok, missing = pcall(function() return game:NoSuchMember() end)
+                add(missing)
+                for i = 1, 50 do game:GetService("Workspace") end -- caches the default as absent
+                local seen = 0
+                setreadonly(mt, false)
+                mt.__namecall = newcclosure(function(self, ...) seen += 1; return default(self, ...) end)
+                setreadonly(mt, true)
+                game:GetService("Workspace")
+                add(seen)
+                setreadonly(mt, false); mt.__namecall = default; setreadonly(mt, true)
+                game:GetService("Workspace")
+                add(seen)
+                local old; old = hookfunction(default, newcclosure(function(self, ...) seen += 10; return old(self, ...) end))
+                local ws = game:GetService("Workspace")
+                add(seen); add(ws == workspace)
+                restorefunction(default)
+                game:GetService("Workspace")
+                add(seen)
+                local method
+                local original; original = hookmetamethod(game, "__namecall", function(...)
+                    method = getnamecallmethod(); return original(...)
+                end)
+                add(iscclosure(mt.__namecall)); add(rawequal(original, default))
+                game:GetService("Workspace")
+                add(method)
+                hookmetamethod(game, "__namecall", original)
+                add(rawequal(mt.__namecall, default))
+                return table.unpack(out)
+            "#}))
+            .unwrap();
+        successful(&probe).unwrap();
+        assert_eq!(
+            probe["values"],
+            json!([
+                "LocalScript", true, "LocalScript", true, "LocalScript",
+                "LocalScript:6: boom", true,
+                true, "[C]", false,
+                "NoSuchMember is not a valid member of DataModel \"Game\"",
+                1.0, 1.0, 11.0, true, 11.0,
+                true, true, "GetService", true
+            ])
+        );
+    }
+
     #[test]
     fn humanoid_move_intents_are_drained_from_real_luau() {
         let mut snapshot = fixture();
@@ -1146,11 +1210,14 @@ mod tests {
         // Humanoid:Move carries the Humanoid's facing settings for the predictor.
         let facing = intents[0].as_object_mut().unwrap().remove("facing").unwrap();
         assert_eq!(facing["humanoid_id"], "scope:humanoid");
+        // The cursor counts the world mutations before the intent: the first
+        // execution creates executed code's `script` (a nil-parented local
+        // LocalScript), which is one mutation row.
         assert_eq!(
             intents[0],
             json!({
                 "sequence":1,"kind":"Move","instance_id":"scope:humanoid",
-                "vector":[2.0,0.0,1.0],"relative_to_camera":false,"mutation_cursor":0
+                "vector":[2.0,0.0,1.0],"relative_to_camera":false,"mutation_cursor":1
             })
         );
         assert_eq!(intents[1]["sequence"], 2);
