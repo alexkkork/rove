@@ -6628,8 +6628,9 @@ mod runtime_tests {
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        let mut expected = vec![131, 7, 1, 3, 0, 0, 0, 2, 0, 13, 37];
-        expected.extend(b"persistent-source:1: expected failure");
+        // Executed code is named after its `script` (a nil-parented LocalScript).
+        let mut expected = vec![131, 7, 1, 3, 0, 0, 0, 2, 0, 13, 31];
+        expected.extend(b"LocalScript:1: expected failure");
         expected.push(0);
         assert_eq!(
             world.ready_rpc_outbound,

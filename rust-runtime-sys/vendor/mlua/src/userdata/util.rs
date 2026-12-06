@@ -455,7 +455,12 @@ unsafe fn init_userdata_metatable_index(state: *mut ffi::lua_State) -> Result<()
                     if field_getter ~= nil then
                         local value = field_getter(self)
                         if instance and not isfunction(value) and isnamecall(key) then
-                            error(key .. " is not a valid member of " .. self.ClassName .. " \"" .. self:GetFullName() .. "\"")
+                            -- The class name comes straight from its getter: self.ClassName
+                            -- would come back here, and for game:ClassName() the caller's
+                            -- namecall still matches, so it recursed to a C stack overflow.
+                            local class_getter = field_getters.ClassName
+                            local class_name = if class_getter then class_getter(self) else self.ClassName
+                            error(key .. " is not a valid member of " .. class_name .. " \"" .. self:GetFullName() .. "\"")
                         end
                         return value
                     end

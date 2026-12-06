@@ -281,7 +281,7 @@ export async function mockCall(cmd: string, a: Record<string, any>): Promise<unk
         setTimeout(() => {
           const prints = [...src.matchAll(/print\(([^\n]*)\)/g)].slice(0, 3);
           for (const p of prints) log(id, "print", p[1].replace(/["']/g, "").slice(0, 80) || "(empty)");
-          if (/error\(/.test(src)) log(id, "error", `persistent-source:1: ${src.match(/error\(["'](.*?)["']/)?.[1] ?? "error"}`);
+          if (/error\(/.test(src)) log(id, "error", `LocalScript:1: ${src.match(/error\(["'](.*?)["']/)?.[1] ?? "error"}`);
           if (/return /.test(src)) log(id, "result", String(Math.floor(200 + Math.random() * 400)));
         }, 300 + Math.random() * 400);
         return { id, state: "sent" };

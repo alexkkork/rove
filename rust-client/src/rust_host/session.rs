@@ -440,7 +440,8 @@ impl Vm {
         if self.jobs.len() >= 128 {
             return Err("too many active source jobs".into());
         }
-        let function = super::integrity::load_source(&self.lua, "=persistent-source", source)
+        let chunk_name = source_helpers::executor_chunk_name(&self.lua);
+        let function = super::integrity::load_source(&self.lua, &chunk_name, source)
             .map_err(|e| e.to_string())?;
         super::closures::mark_executor_closure(&self.lua, &function)
             .map_err(|e| e.to_string())?;
