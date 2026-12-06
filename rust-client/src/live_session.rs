@@ -2072,7 +2072,13 @@ impl ReceivedWorld {
         if frame.as_ref().is_some_and(|f| f.fixed_steps > 0) {
             self.milestones.mark("first_character_frame");
         }
-        if let (Some(engine), Some(feedback)) = (self.engine.as_mut(), self.prediction.feedback()) {
+        if let (Some(engine), Some(mut feedback)) = (self.engine.as_mut(), self.prediction.feedback()) {
+            // The seats the character touches now: the VM's seats ask the
+            // server to seat it, as a Roblox client's Seat does on its touch.
+            let seats = self.owned_parts.seat_contacts(&view);
+            if !seats.is_empty() {
+                feedback["seat_contacts"] = json!(seats);
+            }
             engine
                 .queue_physics_feedback(view.sequence(), feedback)
                 .map_err(|_| "physics-feedback-queue-failed")?;

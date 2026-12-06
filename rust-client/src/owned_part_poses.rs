@@ -373,6 +373,10 @@ impl OwnedPartPoses {
         self.simulation
             .character_contacts(view, parents, root_workspace, parts, now)
     }
+    /// The seats the own character touches now.
+    pub fn seat_contacts(&self, view: &WorldView) -> Vec<String> {
+        self.simulation.seat_contacts(view)
+    }
     pub fn report(&self) -> Value {
         json!({"authored_pose_writes":self.accepted,"records_prepared":self.prepared,
             "pending_parts":self.pending.len(),"coalesced":self.coalesced,"rejected":self.rejected,

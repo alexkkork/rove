@@ -394,6 +394,7 @@ impl Vm {
         let authored_environment = source_helpers::executor_job_environment(&lua)
             .map_err(|e| e.to_string())?;
         super::idle::refresh(&lua, &world, Instant::now()).map_err(|e| e.to_string())?;
+        super::seats::sync_all(&lua, &world).map_err(|e| e.to_string())?;
         super::actors::set_memory_limit(&lua, memory as usize * 1024 * 1024)
             .map_err(|e| e.to_string())?;
         let started = Instant::now();

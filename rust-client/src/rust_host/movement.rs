@@ -1072,6 +1072,21 @@ fn set_humanoid_pose_bool(
     }
     Ok(true)
 }
+/// The local Humanoid sat down or got up by itself (a seat weld came or
+/// went, it jumped): Sit, replicated like a script's write, and the
+/// predictor's facing follows.
+pub(super) fn set_sit(lua: &Lua, ctx: &WorldRef, id: &str, sit: bool) -> mlua::Result<()> {
+    if world::get_property(ctx, id, "Sit").ok().and_then(|v| v.as_bool()).unwrap_or(false) == sit {
+        return Ok(());
+    }
+    world::set_property(lua, ctx, id, "Sit", json!(sit))?;
+    super::client_replication::sit(ctx, id, sit);
+    humanoid_facing::queue(lua, ctx, id, Default::default())
+}
+
+pub(super) fn end_sit(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
+    set_sit(lua, ctx, id, false)
+}
 fn get_humanoid_pose_bool(
     _lua: &Lua,
     ctx: &WorldRef,
@@ -1158,6 +1173,16 @@ fn set_humanoid_jump(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> mlua:
     if previous.as_ref().and_then(Json::as_bool) != Some(requested) {
         world::set_property(lua, ctx, id, "Jump", json!(requested))?;
         super::client_replication::jump(ctx, id, requested);
+    }
+    // A sitting Humanoid told to jump gets up (Roblox: the Seated state
+    // jumps out and Sit turns false), so the jump and every later Move carry
+    // Sit false. A dead or platform-standing one stays put.
+    if requested
+        && super::seats::is_local_humanoid(ctx, id)
+        && world::get_property(ctx, id, "PlatformStand").ok().and_then(|v| v.as_bool()) != Some(true)
+        && world::get_property(ctx, id, "Health").ok().and_then(|v| v.as_f64()).is_none_or(|h| h > 0.0)
+    {
+        end_sit(lua, ctx, id)?;
     }
     if requested {
         let mut settings = Json::Object(Default::default());
