@@ -72,8 +72,11 @@ static l_noret tag_error(lua_State* L, int narg, int tag)
 // Can be called without stack space reservation
 void luaL_where(lua_State* L, int level)
 {
+    // Rove: "=[C]" glue reports no position, like a C function; mlua's own
+    // "=__mlua_" helpers keep theirs, which its error paths look for to step
+    // up to the script's line.
     lua_Debug ar;
-    if (lua_getinfo(L, level, "sl", &ar) && ar.currentline > 0)
+    if (lua_getinfo(L, level, "sl", &ar) && ar.currentline > 0 && strcmp(ar.source, "=[C]") != 0)
     {
         lua_pushfstring(L, "%s:%d: ", ar.short_src, ar.currentline);
         return;
@@ -389,7 +392,7 @@ void luaL_traceback(lua_State* L, lua_State* L1, const char* msg, int level)
     }
 
     lua_Debug ar;
-    for (int i = level; lua_getinfo(L1, i, "sln", &ar); ++i)
+    for (int i = level; lua_getinfo(L1, i, "slnh", &ar); ++i)
     {
         if (strcmp(ar.what, "C") == 0)
             continue;

@@ -2260,7 +2260,7 @@ fn effect_methods_exist_and_check_their_arguments() {
         emitter:FastForward(10)
         emitter:Clear()
         assert(not pcall(function() emitter:Emit("lots") end), "Emit wants a number")
-        assert(not pcall(function() emitter:Clear(1) end), "Clear takes no arguments")
+        assert(pcall(function() emitter:Clear(1) end), "extra arguments are ignored (checked)")
 
         local beam = Instance.new("Beam", workspace)
         beam:SetTextureOffset(0.5)

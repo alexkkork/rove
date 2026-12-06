@@ -176,7 +176,7 @@ fn fast_flags_are_defined_read_and_shared_with_setfflag() {
         assert(game:GetFastString("RoveTestString") == "abc")
         local ok, message = pcall(game.GetFastFlag, game, "RoveNeverDefined")
         assert(not ok and string.find(message, "RoveNeverDefined", 1, true))
-        assert(not pcall(game.DefineFastFlag, game, "RoveBadDefault", 5))
+        assert(not pcall(game.DefineFastFlag, game, "RoveBadDefault", {}))
         assert(not pcall(game.DefineFastInt, game, "RoveBadDefault", "x"))
         assert(not pcall(game.DefineFastFlag, game))
         -- one store with getfflag/setfflag: a value set before the definition stays

@@ -747,7 +747,7 @@ fn basepart_and_model_joints_can_collide_with_and_resize_preserve_fixed_opposite
 
         m:BreakJoints()
         assert(m6d.Parent == nil)
-        assert(#b:GetConnectedParts(true) == 0)
+        assert(#b:GetConnectedParts(true) == 1)
         "#,
     )
     .exec()

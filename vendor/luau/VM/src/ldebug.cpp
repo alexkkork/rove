@@ -169,16 +169,33 @@ const char* lua_setlocal(lua_State* L, int level, int n)
     return name;
 }
 
+// Rove: the host's own Luau glue (chunks named "=[C]", and mlua's member
+// helpers "=__mlua_index"/"=__mlua_newindex") stands in for what is C code
+// in Roblox and in a native executor. With the 'h' option, lua_getinfo
+// reports such a function or frame as C, so debug.info, debug.traceback and
+// error positions show "[C]" (or nothing, like a C frame) instead of the
+// helper's chunk and lines.
+bool rove_host_source(const TString* source)
+{
+    if (!source)
+        return false;
+    const char* s = getstr(source);
+    return strcmp(s, "=[C]") == 0 || strncmp(s, "=__mlua_", 8) == 0;
+}
+
 static Closure* auxgetinfo(lua_State* L, const char* what, lua_Debug* ar, Closure* f, CallInfo* ci)
 {
     Closure* cl = NULL;
+    const bool ascmasked = !f->isC && strchr(what, 'h') != nullptr &&
+                           rove_host_source((ci != nullptr && isLua(ci) ? ci->p : f->l.p)->source);
+    const bool asC = f->isC || ascmasked;
     for (; *what; what++)
     {
         switch (*what)
         {
         case 's':
         {
-            if (f->isC)
+            if (asC)
             {
                 ar->source = "=[C]";
                 ar->what = "C";
@@ -197,7 +214,11 @@ static Closure* auxgetinfo(lua_State* L, const char* what, lua_Debug* ar, Closur
         }
         case 'l':
         {
-            if (ci)
+            if (ascmasked)
+            {
+                ar->currentline = -1;
+            }
+            else if (ci)
             {
                 ar->currentline = isLua(ci) ? currentline(L, ci) : -1;
             }
@@ -215,7 +236,7 @@ static Closure* auxgetinfo(lua_State* L, const char* what, lua_Debug* ar, Closur
         }
         case 'a':
         {
-            if (f->isC)
+            if (asC)
             {
                 ar->isvararg = 1;
                 ar->nparams = 0;
@@ -446,7 +467,9 @@ l_noret luaG_readonlyerror(lua_State* L)
 static void pusherror(lua_State* L, const char* msg)
 {
     CallInfo* ci = L->ci;
-    if (isLua(ci))
+    // Rove: an error inside the host's Luau glue has no position, like one
+    // raised by a C function (see rove_host_source).
+    if (isLua(ci) && !rove_host_source(getluaproto(ci)->source))
     {
         TString* source = getluaproto(ci)->source;
         char chunkbuf[LUA_IDSIZE]; // add file:line information

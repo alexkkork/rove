@@ -53,6 +53,7 @@ pub(crate) struct RawUserDataRegistry {
     #[cfg(feature = "async")]
     pub(crate) async_meta_methods: Vec<(String, AsyncCallback)>,
 
+    #[cfg_attr(feature = "luau", allow(dead_code))] // Rove: no __gc under Luau
     pub(crate) destructor: ffi::lua_CFunction,
     pub(crate) type_id: Option<TypeId>,
     pub(crate) type_name: String,

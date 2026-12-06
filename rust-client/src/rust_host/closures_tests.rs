@@ -1671,3 +1671,40 @@ fn setnamecallmethod_redirects_restores_across_nested_namecalls_chains_and_gc() 
         .expect("setnamecallmethod redirect, nested save/restore, chaining, and GC safety");
     assert!(ok);
 }
+
+#[test]
+fn host_glue_chunks_read_as_c_functions() {
+    // Rove's own Luau helpers are named "=[C]"; scripts see them as C
+    // functions, as an executor's built-ins are: no chunk, no lines, no
+    // position in their errors, no frame in a traceback.
+    let lua = runtime();
+    let glue: mlua::Function = lua
+        .load("return function(f, ...) return f(...) end")
+        .set_name("=[C]")
+        .call(())
+        .unwrap();
+    let raise: mlua::Function = lua.load("return function() error('boom') end").set_name("=[C]").call(()).unwrap();
+    lua.globals().set("glue", glue).unwrap();
+    lua.globals().set("raise", raise).unwrap();
+    let (source, line, params, vararg, trace, message, level, getinfo): (
+        String, i64, i64, bool, String, String, String, String,
+    ) = lua
+        .load(
+            r#"
+            local s, l, p, v = debug.info(glue, "sla")
+            local trace = glue(function() return debug.traceback() end)
+            local _, message = pcall(raise)
+            local level = glue(function() return debug.info(2, "s") end)
+            return s, l, p, v, trace, message, level, debug.getinfo(glue).what
+        "#,
+        )
+        .set_name("=Probe")
+        .eval()
+        .unwrap();
+    assert_eq!((source.as_str(), line, params, vararg), ("[C]", -1, 0, true));
+    assert!(!trace.contains("[C]"), "{trace}");
+    assert!(trace.contains("Probe"), "{trace}");
+    assert_eq!(message, "boom");
+    assert_eq!(level, "[C]");
+    assert_eq!(getinfo, "C");
+}

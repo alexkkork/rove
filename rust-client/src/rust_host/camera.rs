@@ -1087,7 +1087,7 @@ fn part_render_cframe(lua: &Lua, ctx: &WorldRef, id: &str, _args: MultiValue) ->
     if !world::is_a(ctx, id, "BasePart") {
         return Err(error("Expected ':' not '.' calling member function GetRenderCFrame"));
     }
-    let read: mlua::Function = lua.load("local part = ...; return part.CFrame").set_name("=GetRenderCFrame").into_function()?;
+    let read: mlua::Function = lua.load("local part = ...; return part.CFrame").set_name("=[C]").into_function()?;
     let value: Value = read.call(world::instance(lua, ctx, id)?)?;
     Ok(MultiValue::from_vec(vec![value]))
 }

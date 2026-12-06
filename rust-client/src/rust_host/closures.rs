@@ -22,10 +22,17 @@ fn function_env(lua: &Lua, function: &Function) -> mlua::Result<Table> {
 fn info_table(lua: &Lua, function: Function, current_line: i32) -> mlua::Result<Table> {
     let info = function.info();
     let table = lua.create_table()?;
-    let is_c = info.what == "C";
-    table.set("what", info.what)?;
-    table.set("source", info.source.unwrap_or_default())?;
-    table.set("short_src", info.short_src.unwrap_or_default())?;
+    // Rove's own Luau glue ("=[C]" chunks, mlua's "=__mlua_" helpers) stands
+    // in for C code and reads as C, as debug.info reports it (ldebug.cpp).
+    let host_glue = info
+        .source
+        .as_deref()
+        .is_some_and(|source| source == "=[C]" || source.starts_with("=__mlua_"));
+    let is_c = info.what == "C" || host_glue;
+    let current_line = if host_glue { -1 } else { current_line };
+    table.set("what", if is_c { "C" } else { info.what })?;
+    table.set("source", if is_c { "=[C]".to_owned() } else { info.source.unwrap_or_default().to_string() })?;
+    table.set("short_src", if is_c { "[C]".to_owned() } else { info.short_src.unwrap_or_default().to_string() })?;
     table.set("name", info.name.unwrap_or_default())?;
     table.set("namewhat", "")?;
     // Like Luau's lua_getinfo: C functions have no lines (-1). Host
@@ -37,10 +44,11 @@ fn info_table(lua: &Lua, function: Function, current_line: i32) -> mlua::Result<
     table.set("nups", nups)?;
     table.set("nupvals", nups)?;
     // UNC names and Luau's own names for the same fields.
-    table.set("numparams", info.num_params)?;
-    table.set("nparams", info.num_params)?;
-    table.set("is_vararg", u8::from(info.is_vararg))?;
-    table.set("isvararg", u8::from(info.is_vararg))?;
+    let (num_params, is_vararg) = if host_glue { (0, true) } else { (info.num_params, info.is_vararg) };
+    table.set("numparams", num_params)?;
+    table.set("nparams", num_params)?;
+    table.set("is_vararg", u8::from(is_vararg))?;
+    table.set("isvararg", u8::from(is_vararg))?;
     table.set("func", function)?;
     Ok(table)
 }

@@ -1348,6 +1348,23 @@ pub fn cast_enum_arg(lua: &Lua, enum_name: &str, value: Option<&Value>, position
     }
 }
 
+/// The item of `enum_name` whose value is `value` (from `cast_enum_arg`).
+pub(crate) fn enum_item_by_value(lua: &Lua, enum_name: &str, value: i32) -> Result<Option<AnyUserData>> {
+    let Some(name) = catalog()
+        .get(enum_name)
+        .and_then(|list| list.iter().find(|it| it.value == value))
+        .map(|it| it.name.clone())
+    else {
+        return Ok(None);
+    };
+    cached_enum_item_opt(lua, enum_name, &name)
+}
+
+/// Whether Rove knows the items of `enum_name`.
+pub(crate) fn enum_known(enum_name: &str) -> bool {
+    catalog().get(enum_name).is_some()
+}
+
 /// Older names a string still casts to (checked on Roblox): Axis takes the
 /// face names ("Top" is Y), NormalId takes its names in lower case.
 fn legacy_enum_name(enum_name: &str, text: &str) -> Option<i32> {

@@ -12,6 +12,7 @@ use mlua::{
     UserDataFields, UserDataMethods, Value,
 };
 use rove_client_core::world::ReadOnlyField;
+use super::arg_cast::{RBool, RObject, RString};
 use serde_json::{json, Map as JsonMap, Value as Json};
 use std::collections::hash_map::RandomState;
 use std::hash::{Hash, Hasher};
@@ -2904,9 +2905,17 @@ pub fn register_method_closure<F>(
     if !world.method_names.contains(name) {
         world.method_names.insert(name.into());
     }
+    // Roblox (checked): its reflection layer casts a method's declared
+    // parameters before the method runs, and ignores extra arguments.
+    let callback: MethodCallback = match super::method_params::spec(class, name) {
+        Some(spec) => Rc::new(move |lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue| {
+            method(lua, ctx, id, spec.apply(lua, args)?)
+        }),
+        None => Rc::new(method),
+    };
     world
         .methods
-        .insert(MethodKey(class.into(), name.into()), Rc::new(method));
+        .insert(MethodKey(class.into(), name.into()), callback);
 }
 
 #[derive(Clone)]
@@ -8352,7 +8361,8 @@ impl UserData for InstanceHandle {
                 None => Ok(Value::Nil),
             }
         });
-        methods.add_method("IsPropertyModified", |lua, this, raw_key: String| {
+        methods.add_method("IsPropertyModified", |lua, this, raw_key: RString| {
+            let raw_key = raw_key.text(lua, 1)?;
             let ctx = this.ctx()?;
             let class = ctx
                 .borrow()
@@ -8360,6 +8370,16 @@ impl UserData for InstanceHandle {
                 .class_name(&this.id)
                 .map(interned_or_owned_class)
                 .ok_or_else(|| mlua::Error::RuntimeError("instance is not in this world".into()))?;
+            // Roblox (checked): "Invalid argument to IsPropertyModified(): Class Model has
+            // no property named `x`".
+            if super::reflection::class(&class).is_some()
+                && super::reflection::property(&class, &raw_key).is_none()
+                && super::reflection::property(&class, canonical_member(&class, &raw_key)).is_none()
+            {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "Invalid argument to IsPropertyModified(): Class {class} has no property named `{raw_key}`"
+                )));
+            }
             let key = canonical_member(&class, &raw_key);
             let (default, _) = constructor_default(&class, key).map_err(|error| {
                 mlua::Error::RuntimeError(format!("IsPropertyModified failed: {error}"))
@@ -8383,7 +8403,8 @@ impl UserData for InstanceHandle {
             })?;
             Ok(!json_property_equal(&current, &expected))
         });
-        methods.add_method("ResetPropertyToDefault", |lua, this, raw_key: String| {
+        methods.add_method("ResetPropertyToDefault", |lua, this, raw_key: RString| {
+            let raw_key = raw_key.text(lua, 1)?;
             let ctx = this.ctx()?;
             let class = ctx
                 .borrow()
@@ -8391,6 +8412,16 @@ impl UserData for InstanceHandle {
                 .class_name(&this.id)
                 .map(interned_or_owned_class)
                 .ok_or_else(|| mlua::Error::RuntimeError("instance is not in this world".into()))?;
+            // Roblox (checked): "Invalid argument to ResetPropertyToDefault(): Class Model has
+            // no property named `x`".
+            if super::reflection::class(&class).is_some()
+                && super::reflection::property(&class, &raw_key).is_none()
+                && super::reflection::property(&class, canonical_member(&class, &raw_key)).is_none()
+            {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "Invalid argument to ResetPropertyToDefault(): Class {class} has no property named `{raw_key}`"
+                )));
+            }
             let key = canonical_member(&class, &raw_key);
             let (default, writable) = constructor_default(&class, key).map_err(|error| {
                 mlua::Error::RuntimeError(format!("ResetPropertyToDefault failed: {error}"))
@@ -8430,9 +8461,10 @@ impl UserData for InstanceHandle {
         });
         methods.add_method(
             "FindFirstChild",
-            |lua, this, (name, recursive): (String, Option<bool>)| {
+            |lua, this, (name, recursive): (RString, RBool)| {
+                let name = name.text(lua, 1)?;
+                let recursive = recursive.get(lua)?;
                 let ctx = this.ctx()?;
-                let recursive = recursive.unwrap_or(false);
                 // Roblox (checked): attributes are no children, so
                 // `FindFirstChild("$AttributeX")` finds only a real child of
                 // that name, like any other name.
@@ -8463,9 +8495,13 @@ impl UserData for InstanceHandle {
         );
         methods.add_method(
             "FindFirstChildOfClass",
-            |lua, this, (class, recursive): (String, Option<bool>)| {
+            |lua, this, class: RString| {
+                // Roblox's FindFirstChildOfClass has one parameter: a second
+                // argument is ignored and only children are searched.
+                let class = class.text(lua, 1)?;
+                let recursive = false;
                 let ctx = this.ctx()?;
-                let candidates = if recursive.unwrap_or(false) {
+                let candidates = if recursive {
                     descendants(&ctx, &this.id)
                 } else {
                     children(&ctx, &this.id)
@@ -8484,9 +8520,11 @@ impl UserData for InstanceHandle {
         );
         methods.add_method(
             "FindFirstChildWhichIsA",
-            |lua, this, (class, recursive): (String, Option<bool>)| {
+            |lua, this, (class, recursive): (RString, RBool)| {
+                let class = class.text(lua, 1)?;
+                let recursive = recursive.get(lua)?;
                 let ctx = this.ctx()?;
-                let candidates = if recursive.unwrap_or(false) {
+                let candidates = if recursive {
                     descendants(&ctx, &this.id)
                 } else {
                     children(&ctx, &this.id)
@@ -8506,12 +8544,27 @@ impl UserData for InstanceHandle {
                 }
             },
         );
+        // Roblox (checked on a live server): the method exists but is turned
+        // off; its argument is still read first ("Argument 1 missing or nil").
+        methods.add_method("FindFirstDescendant", |lua, _, name: RString| -> mlua::Result<()> {
+            name.text(lua, 1)?;
+            Err(mlua::Error::RuntimeError("FindFirstDescendant is not enabled".into()))
+        });
         methods.add_method("GetFullName", |_, this, ()| {
             let ctx = this.ctx()?;
             let world = ctx.borrow();
             instance_full_name(&world, &this.id)
         });
-        methods.add_method("IsDescendantOf", |_, this, other: AnyUserData| {
+        methods.add_method("IsDescendantOf", |lua, this, args: MultiValue| {
+            // Roblox (checked): no argument is "Argument 1 missing or nil",
+            // but nil (or a value it reads as null) is no Instance: every
+            // instance descends from nil, none is its ancestor.
+            let Some(other) = args.into_iter().next() else {
+                return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()));
+            };
+            let Some(other) = RObject::from_value(other).get(lua)? else {
+                return Ok(true);
+            };
             let ctx = this.ctx()?;
             let other_value = Value::UserData(other.clone());
             if !instance_belongs_to(&other_value, &ctx) {
@@ -8539,7 +8592,16 @@ impl UserData for InstanceHandle {
             }
             Ok(false)
         });
-        methods.add_method("IsAncestorOf", |_, this, other: AnyUserData| {
+        methods.add_method("IsAncestorOf", |lua, this, args: MultiValue| {
+            // Roblox (checked): no argument is "Argument 1 missing or nil",
+            // but nil (or a value it reads as null) is no Instance: every
+            // instance descends from nil, none is its ancestor.
+            let Some(other) = args.into_iter().next() else {
+                return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()));
+            };
+            let Some(other) = RObject::from_value(other).get(lua)? else {
+                return Ok(false);
+            };
             let ctx = this.ctx()?;
             let other_value = Value::UserData(other.clone());
             if !instance_belongs_to(&other_value, &ctx) {
@@ -8617,10 +8679,12 @@ impl UserData for InstanceHandle {
             set_property(lua, &ctx, &this.id, "Parent", Json::Null)?;
             Ok(MultiValue::new())
         });
-        methods.add_method("IsA", |_, this, class: String| {
+        methods.add_method("IsA", |lua, this, class: RString| {
+            let class = class.text(lua, 1)?;
             Ok(is_a(&this.ctx()?, &this.id, &class))
         });
-        methods.add_method("FindFirstAncestor", |lua, this, name: String| {
+        methods.add_method("FindFirstAncestor", |lua, this, name: RString| {
+            let name = name.text(lua, 1)?;
             let ctx = this.ctx()?;
             let found = {
                 let world = ctx.borrow();
@@ -8633,7 +8697,8 @@ impl UserData for InstanceHandle {
                 None => Ok(Value::Nil),
             }
         });
-        methods.add_method("FindFirstAncestorOfClass", |lua, this, class: String| {
+        methods.add_method("FindFirstAncestorOfClass", |lua, this, class: RString| {
+            let class = class.text(lua, 1)?;
             let ctx = this.ctx()?;
             let found = {
                 let world = ctx.borrow();
@@ -8646,7 +8711,8 @@ impl UserData for InstanceHandle {
                 None => Ok(Value::Nil),
             }
         });
-        methods.add_method("FindFirstAncestorWhichIsA", |lua, this, class: String| {
+        methods.add_method("FindFirstAncestorWhichIsA", |lua, this, class: RString| {
+            let class = class.text(lua, 1)?;
             let ctx = this.ctx()?;
             let found = {
                 let world = ctx.borrow();
@@ -8659,7 +8725,8 @@ impl UserData for InstanceHandle {
                 None => Ok(Value::Nil),
             }
         });
-        methods.add_method("GetAttribute", |lua, this, name: String| {
+        methods.add_method("GetAttribute", |lua, this, name: RString| {
+            let name = name.text(lua, 1)?;
             let ctx = this.ctx()?;
             let (value, known, class_name, tolerate_unknown_sets) = {
                 let world = ctx.borrow();
@@ -8686,7 +8753,8 @@ impl UserData for InstanceHandle {
             }
             Ok(Value::Nil)
         });
-        methods.add_method("GetPropertyChangedSignal", |lua, this, property: String| {
+        methods.add_method("GetPropertyChangedSignal", |lua, this, property: RString| {
+            let property = property.text(lua, 1)?;
             // Roblox (checked): an unknown property name errors.
             let ctx = this.ctx()?;
             let class = ctx.borrow().nodes.class_name(&this.id).map(str::to_owned);
@@ -8703,7 +8771,8 @@ impl UserData for InstanceHandle {
         });
         methods.add_method(
             "GetAttributeChangedSignal",
-            |lua, this, attribute: String| {
+            |lua, this, attribute: RString| {
+                let attribute = attribute.text(lua, 1)?;
                 super::signals::signal(
                     lua,
                     &this.ctx()?,
@@ -8744,7 +8813,26 @@ impl UserData for InstanceHandle {
         });
         methods.add_method(
             "SetAttribute",
-            |lua, this, (name, value): (String, Value)| {
+            |lua, this, (name, value): (RString, Value)| {
+                let name = name.text(lua, 1)?;
+                // Roblox (checked): clearing an attribute (nil, or a value
+                // read as nil) under a name no attribute can have is a no-op;
+                // only the RBX prefix still errors.
+                let clears = match &value {
+                    Value::Nil | Value::Thread(_) => true,
+                    Value::UserData(_) | Value::LightUserData(_) => {
+                        matches!(luau_typeof(lua, &value).as_str(), "Enum" | "Enums" | "userdata")
+                    }
+                    _ => false,
+                };
+                if clears
+                    && !name.starts_with("RBX")
+                    && (name.is_empty()
+                        || name.len() > 100
+                        || name.chars().any(|c| !(c.is_ascii_alphanumeric() || "_./-".contains(c))))
+                {
+                    return Ok(());
+                }
                 // Roblox's own messages (checked on a live server).
                 if name.is_empty() {
                     return Err(mlua::Error::RuntimeError("Attribute name cannot be empty (\"\")".into()));

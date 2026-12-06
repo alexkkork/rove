@@ -1175,6 +1175,11 @@ mod tests {
                 add(method)
                 hookmetamethod(game, "__namecall", original)
                 add(rawequal(mt.__namecall, default))
+                -- Roblox's metatable is read-only and has no __gc; a bare
+                -- newcclosure has no debug name, like other [C] functions.
+                add(isreadonly(mt)); add(rawget(mt, "__gc") == nil)
+                add(pcall(function() mt.__index = nil end) == false)
+                add(debug.info(newcclosure(function() end), "n"))
                 return table.unpack(out)
             "#}))
             .unwrap();
@@ -1187,7 +1192,8 @@ mod tests {
                 true, "[C]", false,
                 "NoSuchMember is not a valid member of DataModel \"Game\"",
                 1.0, 1.0, 11.0, true, 11.0,
-                true, true, "GetService", true
+                true, true, "GetService", true,
+                true, true, true, ""
             ])
         );
     }

@@ -53,8 +53,17 @@ static int db_info(lua_State* L)
 
     const char* options = luaL_checkstring(L, arg + 2);
 
+    // Rove: 'h' reports the host's Luau glue as C (see rove_host_source).
+    char hidden[64];
+    const char* query = options;
+    if (strlen(options) + 2 <= sizeof(hidden) && !strchr(options, 'h'))
+    {
+        snprintf(hidden, sizeof(hidden), "%sh", options);
+        query = hidden;
+    }
+
     lua_Debug ar;
-    if (!lua_getinfo(L1, level, options, &ar))
+    if (!lua_getinfo(L1, level, query, &ar))
         return 0;
 
     int results = 0;

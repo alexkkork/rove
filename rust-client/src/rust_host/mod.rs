@@ -10,6 +10,7 @@ pub mod actor_shadow;
 mod actor_movement;
 pub mod actors;
 pub(crate) mod arg_cast;
+pub(crate) mod method_params;
 pub(crate) mod attribute_events;
 pub(crate) mod property_events;
 pub mod bindables;

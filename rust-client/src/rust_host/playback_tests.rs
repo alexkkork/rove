@@ -416,13 +416,13 @@ fn tween_service_get_value_evaluates_real_curves_and_validates_inputs() {
             end
         end
 
-        assert(not pcall(function() ts:GetValue(0/0, Enum.EasingStyle.Linear, Enum.EasingDirection.In) end))
-        assert(not pcall(function() ts:GetValue(math.huge, Enum.EasingStyle.Linear, Enum.EasingDirection.In) end))
-        assert(not pcall(function() ts:GetValue("0.5", Enum.EasingStyle.Linear, Enum.EasingDirection.In) end))
+        assert(ts:GetValue(0/0, Enum.EasingStyle.Linear, Enum.EasingDirection.In) ~= ts:GetValue(0/0, Enum.EasingStyle.Linear, Enum.EasingDirection.In)) -- NaN (checked)
+        assert(ts:GetValue(math.huge, Enum.EasingStyle.Linear, Enum.EasingDirection.In) == 1) -- clamped (checked)
+        assert(pcall(function() ts:GetValue("0.5", Enum.EasingStyle.Linear, Enum.EasingDirection.In) end)) -- checked: 0.5
         assert(not pcall(function() ts:GetValue(0.5, Enum.Material.Plastic, Enum.EasingDirection.In) end))
         assert(not pcall(function() ts:GetValue(0.5, Enum.EasingStyle.Linear, Enum.Material.Plastic) end))
-        assert(not pcall(function() ts:GetValue(0.5, Enum.EasingStyle.Linear) end))
-        assert(not pcall(function() ts:GetValue(0.5, Enum.EasingStyle.Linear, Enum.EasingDirection.In, 99) end))
+        assert(select(2, pcall(function() ts:GetValue(0.5, Enum.EasingStyle.Linear) end)) == "Argument 3 missing or nil")
+        assert(ts:GetValue(0.5, Enum.EasingStyle.Linear, Enum.EasingDirection.In, 99) == 0.5) -- extra ignored (checked)
         assert(not pcall(function() ts.GetValue(workspace, 0.5, Enum.EasingStyle.Linear, Enum.EasingDirection.In) end))
     "#,
     )

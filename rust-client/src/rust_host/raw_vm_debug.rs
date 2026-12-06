@@ -244,7 +244,7 @@ fn install_vm_inspection(lua: &Lua, debug: &Table) -> mlua::Result<()> {
 
     let userdata_eq = lua
         .load("local a, b = ...; return a == b")
-        .set_name("=filtergc-userdata-eq")
+        .set_name("=[C]")
         .into_function()?;
     super::mark_executor_closure(lua, &userdata_eq)?;
 

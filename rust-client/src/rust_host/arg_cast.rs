@@ -11,7 +11,7 @@
 //!   missing or nil argument is "Argument 1 missing or nil", any other wrong
 //!   value is "Unable to cast <source> to <target>".
 
-use mlua::{Lua, MultiValue, Value};
+use mlua::{AnyUserData, FromLua, Lua, MultiValue, Value};
 
 fn err(message: impl Into<String>) -> mlua::Error {
     mlua::Error::RuntimeError(message.into())
@@ -373,6 +373,97 @@ fn hex_float(s: &[u8]) -> Option<f64> {
         }
     }
     Some(mantissa as f64 * 2f64.powi(exponent.clamp(-100_000, 100_000) as i32))
+}
+
+/// A reflection `string` parameter of an Instance method (checked on a
+/// server): nil is "Argument N missing or nil" (mlua's conversion error,
+/// counted without self), anything else is read like `reflected_string_arg`
+/// (numbers as "%.20g", a table as "{}", an Instance as "Instance", ...,
+/// with Roblox's "argument #N expects a string" warning for non-strings).
+pub(crate) struct RString(Value);
+
+impl FromLua for RString {
+    fn from_lua(value: Value, _: &Lua) -> mlua::Result<Self> {
+        match value {
+            Value::Nil => Err(mlua::Error::FromLuaConversionError {
+                from: "nil",
+                to: "string".into(),
+                message: None,
+            }),
+            value => Ok(Self(value)),
+        }
+    }
+}
+
+impl RString {
+    /// The text; `position` is the argument number warnings name (self not counted).
+    pub(crate) fn text(&self, lua: &Lua, position: usize) -> mlua::Result<String> {
+        super::services::reflected_string_arg(lua, &self.0, position)
+    }
+}
+
+/// A reflection `bool` parameter (checked on a server): nil or absent is
+/// false, a number is true unless 0, a string is "true" or "false" in any
+/// case, anything else is "Unable to cast <type> to bool".
+pub(crate) struct RBool(Value);
+
+impl FromLua for RBool {
+    fn from_lua(value: Value, _: &Lua) -> mlua::Result<Self> {
+        Ok(Self(value))
+    }
+}
+
+impl RBool {
+    pub(crate) fn get(&self, lua: &Lua) -> mlua::Result<bool> {
+        reflect_bool_value(lua, &self.0)
+    }
+}
+
+pub(crate) fn reflect_bool_value(lua: &Lua, value: &Value) -> mlua::Result<bool> {
+    match value {
+        Value::Nil => Ok(false),
+        Value::Boolean(b) => Ok(*b),
+        Value::Integer(n) => Ok(*n != 0),
+        Value::Number(n) => Ok(*n != 0.0),
+        Value::String(s) => {
+            let bytes = s.as_bytes();
+            if bytes.eq_ignore_ascii_case(b"true") {
+                Ok(true)
+            } else if bytes.eq_ignore_ascii_case(b"false") {
+                Ok(false)
+            } else {
+                Err(err("Unable to cast string to bool"))
+            }
+        }
+        other => Err(err(format!("Unable to cast {} to bool", cast_source_name(lua, other)))),
+    }
+}
+
+/// A reflection `Object` (Instance) parameter (checked on a server): nil and
+/// values the reflection layer reads as null (a thread, newproxy(), Enum, an
+/// Enum type) are no Instance; any other non-Instance is "Unable to cast
+/// value to Object".
+pub(crate) struct RObject(Value);
+
+impl FromLua for RObject {
+    fn from_lua(value: Value, _: &Lua) -> mlua::Result<Self> {
+        Ok(Self(value))
+    }
+}
+
+impl RObject {
+    pub(crate) fn from_value(value: Value) -> Self {
+        Self(value)
+    }
+
+    pub(crate) fn get(&self, lua: &Lua) -> mlua::Result<Option<AnyUserData>> {
+        match &self.0 {
+            Value::Nil => Ok(None),
+            Value::UserData(ud) if super::world::instance_id(&self.0).is_some() => Ok(Some(ud.clone())),
+            other if cast_source_name(lua, other) == "null" => Ok(None),
+            _ => Err(err("Unable to cast value to Object")),
+        }
+    }
 }
 
 #[cfg(test)]

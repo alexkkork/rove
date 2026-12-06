@@ -4154,7 +4154,7 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
             end
         "#,
         )
-        .set_name("=saveinstance")
+        .set_name("=[C]")
         .into_function()?;
     super::closures::mark_executor_closure(lua, &save_wrapper_factory)?;
     let save_fn: Function = save_wrapper_factory.call((collect_scripts_fn, finish_save_fn))?;
@@ -4167,7 +4167,7 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
     // and as the fallback whenever the script cannot run.
     let synsave_factory: Function = lua
         .load(SYNSAVEINSTANCE_LOADER)
-        .set_name("=saveinstance")
+        .set_name("=[C]")
         .into_function()?;
     let source_text = lua.create_function(|lua, ()| lua.create_string(SYNSAVEINSTANCE_SOURCE))?;
     let helper_texts = lua.create_function(|lua, ()| {
@@ -4309,7 +4309,7 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
             end
         "#,
         )
-        .set_name("=saveinstance")
+        .set_name("=[C]")
         .into_function()?;
     let routed: Function = routed_factory.call((save_fn.clone(), synsave.clone()))?;
     super::closures::mark_executor_closure(lua, &routed)?;
