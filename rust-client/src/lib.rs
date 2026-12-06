@@ -15,6 +15,8 @@ pub mod capture_replay;
 pub mod dashboard;
 mod codecs;
 mod json_bounds;
+#[cfg(test)]
+mod json_map_tests;
 pub mod connection_probe;
 mod decompiler;
 pub mod executor_identity;
