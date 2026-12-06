@@ -1010,22 +1010,19 @@ fn collection_method(
     match method {
         "AddTag" | "RemoveTag" | "HasTag" | "GetTags" => {
             let Some(target_value) = values.first() else {
-                return Err(mlua::Error::RuntimeError(
-                    "expected tag target Instance".into(),
-                ));
+                return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()));
             };
-            if !world::instance_belongs_to(target_value, ctx) {
-                return Err(mlua::Error::RuntimeError(
-                    "tag target belongs to a different world".into(),
-                ));
-            }
-            let target = world::instance_id(target_value)
-                .ok_or_else(|| mlua::Error::RuntimeError("expected tag target Instance".into()))?;
-            if !ctx.borrow().nodes.contains_key(&target) {
-                return Err(mlua::Error::RuntimeError(
-                    "tag target belongs to a different world".into(),
-                ));
-            }
+            // Roblox (checked): a nil target is no error; AddTag and
+            // RemoveTag do nothing and GetTags answers an empty table.
+            let Some(target) = world::instance_id(target_value)
+                .filter(|_| world::instance_belongs_to(target_value, ctx))
+                .filter(|id| ctx.borrow().nodes.contains_key(id))
+            else {
+                if method == "GetTags" {
+                    out.push_back(Value::Table(lua.create_table()?));
+                }
+                return Ok(out);
+            };
             match method {
                 "GetTags" => {
                     if values.len() != 1 {
@@ -1550,29 +1547,19 @@ fn players(
             });
         }
         "GetPlayerFromCharacter" => {
-            let Some(character_value) = values.first() else {
-                return Err(mlua::Error::RuntimeError(
-                    "GetPlayerFromCharacter expects an Instance".into(),
-                ));
+            // Roblox (checked): nil, a destroyed Model or anything that is no
+            // player's character answers nil; games call it on hit.Parent.
+            // (No argument at all and non-Instances are refused by the
+            // argument casts before this runs.)
+            let Some(character) = values
+                .first()
+                .filter(|value| world::instance_belongs_to(value, ctx))
+                .and_then(world::instance_id)
+                .filter(|id| ctx.borrow().nodes.contains_key(id))
+            else {
+                result.push_back(Value::Nil);
+                return Ok(result);
             };
-            if !world::instance_belongs_to(character_value, ctx) {
-                return Err(mlua::Error::RuntimeError(
-                    "character belongs to a different world".into(),
-                ));
-            }
-            let character = world::instance_id(character_value).ok_or_else(|| {
-                mlua::Error::RuntimeError("GetPlayerFromCharacter expects an Instance".into())
-            })?;
-            if values.len() != 1 {
-                return Err(mlua::Error::RuntimeError(
-                    "GetPlayerFromCharacter expects one argument".into(),
-                ));
-            }
-            if !ctx.borrow().nodes.contains_key(&character) {
-                return Err(mlua::Error::RuntimeError(
-                    "character belongs to a different world".into(),
-                ));
-            }
             if !world::is_a(ctx, &character, "Model") {
                 result.push_back(Value::Nil);
                 return Ok(result);
@@ -2092,7 +2079,10 @@ fn players_thumbnail(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> m
             _ => None,
         })
         .ok_or_else(|| {
-            mlua::Error::RuntimeError("GetUserThumbnailAsync expects a UserId integer".into())
+            mlua::Error::RuntimeError(match values.first() {
+                None | Some(Value::Nil) => "Argument 1 missing or nil".into(),
+                _ => "GetUserThumbnailAsync expects a UserId integer".into(),
+            })
         })?;
     let size = match values.get(2) {
         Some(Value::UserData(item)) => {
@@ -3790,6 +3780,55 @@ fn log_service_signal_getter(
     Ok(Some(super::signals::signal(lua, ctx, id, "MessageOut")?))
 }
 
+/// LogService:Log/Info/Warn/Output/Error, which scripts use to write their
+/// own lines (Roblox, checked): the line goes to the output, MessageOut and
+/// GetLogHistory with its MessageType. Error, and Log with MessageError,
+/// raise the message instead of logging it. (Roblox raises a table
+/// {message, stack} whose __tostring is the message; Rove raises the text.)
+/// The argument casts (string, MessageType by item, name or value) have run.
+fn log_service_write(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    method: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
+    {
+        let world = ctx.borrow();
+        if world.nodes.class_name(id) != Some("LogService") || !world.nodes.is_live(id) {
+            return Err(expected("LogService", method));
+        }
+    }
+    let args: Vec<Value> = args.into_iter().collect();
+    let (message_type, text) = match method {
+        "Log" => {
+            // MessageOutput 0, MessageInfo 1, MessageWarning 2, MessageError 3.
+            let value = super::enums::cast_enum_arg(lua, "MessageType", args.first(), 1)?;
+            let message_type = match value {
+                1 => "MessageInfo",
+                2 => "MessageWarning",
+                3 => "MessageError",
+                _ => "MessageOutput",
+            };
+            (message_type, args.get(1))
+        }
+        "Info" => ("MessageInfo", args.first()),
+        "Warn" => ("MessageWarning", args.first()),
+        "Error" => ("MessageError", args.first()),
+        _ => ("MessageOutput", args.first()),
+    };
+    let text = match text {
+        Some(Value::String(text)) => text.as_bytes().to_vec(),
+        _ => Vec::new(),
+    };
+    if message_type == "MessageError" {
+        return Err(mlua::Error::RuntimeError(String::from_utf8_lossy(&text).into_owned()));
+    }
+    let _ = ensure_log_listener(lua, ctx)?;
+    super::source_helpers::engine_log(lua, ctx, &text, message_type)?;
+    Ok(MultiValue::new())
+}
+
 fn log_service_method(
     lua: &Lua,
     ctx: &WorldRef,
@@ -3864,27 +3903,20 @@ fn policy_service_method(
     if method != "GetPolicyInfoForPlayerAsync" {
         return Err(expected("PolicyService", method));
     }
+    // Roblox's messages (checked): nil is a missing argument, any other
+    // Instance "Instance was not a player".
     let values = collect_args(args);
-    if values.len() != 1 {
-        return Err(mlua::Error::RuntimeError(
-            "GetPolicyInfoForPlayerAsync expects one Player".into(),
-        ));
-    }
-    let target = &values[0];
-    let Some(player_id) = world::instance_id(target) else {
-        return Err(mlua::Error::RuntimeError(
-            "GetPolicyInfoForPlayerAsync expects a Player Instance".into(),
-        ));
+    let Some(target) = values.first().filter(|value| !value.is_nil()) else {
+        return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()));
     };
-    if !world::instance_belongs_to(target, ctx) || !ctx.borrow().nodes.contains_key(&player_id) {
-        return Err(mlua::Error::RuntimeError(
-            "player belongs to a different world".into(),
-        ));
-    }
+    let Some(player_id) = world::instance_id(target)
+        .filter(|_| world::instance_belongs_to(target, ctx))
+        .filter(|id| ctx.borrow().nodes.contains_key(id))
+    else {
+        return Err(mlua::Error::RuntimeError("Unable to cast value to Object".into()));
+    };
     if !world::is_a(ctx, &player_id, "Player") {
-        return Err(mlua::Error::RuntimeError(
-            "GetPolicyInfoForPlayerAsync expects a Player".into(),
-        ));
+        return Err(mlua::Error::RuntimeError("Instance was not a player".into()));
     }
     if !ctx.borrow().nodes.is_live(&player_id) {
         return Err(mlua::Error::RuntimeError("Player is destroyed".into()));
@@ -6073,6 +6105,11 @@ method_wrapper!(instance_get_tags, instance_tag_method, "GetTags");
 method_wrapper!(stats_get_value, stats_item_method, "GetValue");
 method_wrapper!(stats_get_value_string, stats_item_method, "GetValueString");
 method_wrapper!(log_get_history, log_service_method, "GetLogHistory");
+method_wrapper!(log_write_log, log_service_write, "Log");
+method_wrapper!(log_write_info, log_service_write, "Info");
+method_wrapper!(log_write_warn, log_service_write, "Warn");
+method_wrapper!(log_write_output, log_service_write, "Output");
+method_wrapper!(log_write_error, log_service_write, "Error");
 method_wrapper!(log_clear_output, log_service_method, "ClearOutput");
 method_wrapper!(
     policy_get_info,
@@ -7651,6 +7688,10 @@ fn marketplace_service_method(
                     "UserOwnsGamePassAsync expects (userId, gamePassId)".into(),
                 ));
             }
+            // Roblox (checked): a nil userId is a missing argument.
+            if values.first().is_none_or(Value::is_nil) {
+                return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()));
+            }
             let user_id = service_i64_arg(values.first(), method, "userId")?;
             let pass_id = nonnegative_i64_arg(values.get(1), method, "gamePassId")?;
             let state_override = with_marketplace_service_state(lua, ctx, |state| {
@@ -7677,6 +7718,10 @@ fn marketplace_service_method(
                 return Err(mlua::Error::RuntimeError(format!(
                     "{method} expects (player, assetId)"
                 )));
+            }
+            // Roblox (checked): a nil player is a missing argument here.
+            if values.first().is_none_or(Value::is_nil) {
+                return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()));
             }
             let player_id = live_player_arg(ctx, values.first(), method)?;
             let asset_id = nonnegative_i64_arg(values.get(1), method, "assetId")?;
@@ -8381,18 +8426,13 @@ fn chat_service_method(
                     "{method} expects (partOrCharacter, message, color?)"
                 )));
             }
-            let Some(target_id) = world::instance_id(&values[0]) else {
-                return Err(mlua::Error::RuntimeError(format!(
-                    "{method} expects a BasePart or Model Instance"
-                )));
+            // Roblox's message for a nil partOrCharacter (checked).
+            let Some(target_id) = world::instance_id(&values[0])
+                .filter(|_| world::instance_belongs_to(&values[0], ctx))
+                .filter(|id| ctx.borrow().nodes.contains_key(id))
+            else {
+                return Err(mlua::Error::RuntimeError("partOrCharacter must be non-nil".into()));
             };
-            if !world::instance_belongs_to(&values[0], ctx)
-                || !ctx.borrow().nodes.contains_key(&target_id)
-            {
-                return Err(mlua::Error::RuntimeError(
-                    "partOrCharacter belongs to a different world".into(),
-                ));
-            }
             if !ctx.borrow().nodes.is_live(&target_id)
                 || (!world::is_a(ctx, &target_id, "BasePart")
                     && !world::is_a(ctx, &target_id, "Model"))
@@ -9288,6 +9328,11 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_keyed_getter(ctx, "MessageOut", log_service_signal_getter);
     world::register_method(ctx, "LogService", "GetLogHistory", log_get_history);
     world::register_method(ctx, "LogService", "ClearOutput", log_clear_output);
+    world::register_method(ctx, "LogService", "Log", log_write_log);
+    world::register_method(ctx, "LogService", "Info", log_write_info);
+    world::register_method(ctx, "LogService", "Warn", log_write_warn);
+    world::register_method(ctx, "LogService", "Output", log_write_output);
+    world::register_method(ctx, "LogService", "Error", log_write_error);
     world::register_method(
         ctx,
         "PolicyService",

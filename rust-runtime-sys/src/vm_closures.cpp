@@ -1208,8 +1208,10 @@ int rove_task_wait(lua_State* L) {
     double seconds = 0;
     const int type = lua_type(L, 1);
     if (type != LUA_TNONE && type != LUA_TNIL) {
-        if (type != LUA_TNUMBER) luaL_typeerrorL(L, 1, "number");
-        seconds = lua_tonumber(L, 1);
+        // Roblox (checked) takes a numeric string too, as luaL_checknumber does.
+        int isnum = 0;
+        seconds = lua_tonumberx(L, 1, &isnum);
+        if (!isnum) luaL_typeerrorL(L, 1, "number");
     }
     if (!(seconds >= 0)) seconds = 0;  // negative or NaN: next resumption
     if (seconds > 1e7) seconds = 1e7;  // about 115 days

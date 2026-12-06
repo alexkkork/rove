@@ -56,6 +56,10 @@ pub(crate) struct Spec {
     variadic: bool,
     /// Whether every required argument is checked for before any is cast.
     presence_first: bool,
+    /// Added to argument numbers in errors: LogService's script-facing
+    /// writers count the service itself as argument 1 (checked:
+    /// LogService:Info() is "Argument 2 missing or nil").
+    offset: usize,
 }
 
 fn parse_kind(text: &'static str) -> Kind {
@@ -118,13 +122,21 @@ pub(crate) fn spec(class: &str, name: &str) -> Option<Spec> {
         .iter()
         .find_map(|ancestor| table.get(&(ancestor.as_str(), name)).copied())?;
     let presence_first = name == "Create" && super::world::class_chain(class).iter().any(|c| c == "TweenService");
-    let mut spec = Spec { params: Vec::new(), variadic: false, presence_first };
+    let offset = usize::from(
+        matches!(name, "Log" | "Info" | "Warn" | "Error" | "Output")
+            && super::world::class_chain(class).iter().any(|c| c == "LogService"),
+    );
+    let mut spec = Spec { params: Vec::new(), variadic: false, presence_first, offset };
     for raw in params.split(',').filter(|raw| !raw.is_empty()) {
         let (text, optional) = match raw.strip_suffix('?') {
             Some(text) => (text, true),
             None => (raw, false),
         };
-        let kind = parse_kind(text);
+        let mut kind = parse_kind(text);
+        // LogService's writers take any context value (checked: Info("x", 5)).
+        if offset > 0 && matches!(kind, Kind::Table(_)) {
+            kind = Kind::Unchecked;
+        }
         if kind == Kind::Tuple {
             spec.variadic = true;
             break;
@@ -172,7 +184,7 @@ impl Spec {
         }
         for index in 0..self.params.len() {
             let param = &self.params[index];
-            let position = index + 1;
+            let position = index + 1 + self.offset;
             let value = values.get(index).cloned().unwrap_or(Value::Nil);
             let missing = || err(format!("Argument {position} missing or nil"));
             // A required bool or enum is "missing or nil" too (checked:

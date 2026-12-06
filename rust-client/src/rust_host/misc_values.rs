@@ -1487,12 +1487,12 @@ macro_rules! add_common_query_methods {
             Ok(b.borrow::<Self>().map(|b| a == &*b).unwrap_or(false))
         });
         $m.add_method_mut("AddToFilter", |_, v, args: mlua::Variadic<Value>| {
-            if args.len() != 1 {
-                return Err(err(
-                    "AddToFilter expects an Instance or an array of Instances",
-                ));
+            // Roblox (checked): extra arguments are ignored.
+            let first = args.into_iter().next().unwrap_or(Value::Nil);
+            if world::instance_id(&first).is_none() && !matches!(first, Value::Table(_)) {
+                return Err(err("Expected a table or Instance"));
             }
-            let ids = parse_ids_single_or_table(args.into_iter().next().unwrap(), &v.world)?;
+            let ids = parse_ids_single_or_table(first, &v.world)?;
             if v.legacy.len() + ids.len() > 4096 {
                 return Err(err("spatial query filter limit exceeded"));
             }
@@ -1589,34 +1589,37 @@ impl UserData for OverlapParamsValue {
 fn parse_ids(v: Value, w: &Weak<RefCell<World>>) -> Result<Vec<String>> {
     let t = match v {
         Value::Table(t) => t,
-        _ => return Err(err("filter requires an array of Instances")),
+        _ => return Err(err("Invalid value type; expected a table")),
     };
     let owner = w.upgrade().ok_or_else(|| err("world released"))?;
     let mut ids = Vec::new();
-    for p in t.pairs::<Value, Value>() {
-        let (k, x) = p?;
-        let idx = parse_dense_index(k, 4096, "filter requires dense array")?;
-        if ids.len() >= 4096 {
-            return Err(err("spatial query filter limit exceeded"));
-        }
-        if world::instance_id(&x).is_none() {
-            return Err(err("filter requires Instances"));
-        }
-        if !world::instance_belongs_to(&x, &owner) {
-            return Err(err("filter Instance belongs to another world"));
-        }
-        ids.push((
-            idx,
-            world::instance_id(&x).ok_or_else(|| err("filter requires Instances"))?,
-        ));
+    collect_filter_ids(&t, &owner, &mut ids, 0)?;
+    validate_world_ids(&ids, w)?;
+    Ok(ids)
+}
+/// Roblox's reading of a filter list (checked): the array items 1..#t in
+/// order, nils skipped, nested tables flattened, keyed entries ignored;
+/// anything else in the array is refused.
+fn collect_filter_ids(t: &mlua::Table, owner: &WorldRef, ids: &mut Vec<String>, depth: usize) -> Result<()> {
+    if depth > 64 {
+        return Err(err("spatial query filter limit exceeded"));
     }
-    ids.sort_unstable_by_key(|x| x.0);
-    if ids.iter().enumerate().any(|(i, x)| x.0 != i + 1) {
-        return Err(err("filter requires dense array"));
+    for index in 1..=t.raw_len() {
+        match t.raw_get::<Value>(index)? {
+            Value::Nil => {}
+            Value::Table(inner) => collect_filter_ids(&inner, owner, ids, depth + 1)?,
+            x => {
+                let id = world::instance_id(&x)
+                    .filter(|_| world::instance_belongs_to(&x, owner))
+                    .ok_or_else(|| err("Invalid value type; table must only contain Instances and other tables"))?;
+                if ids.len() >= 4096 {
+                    return Err(err("spatial query filter limit exceeded"));
+                }
+                ids.push(id);
+            }
+        }
     }
-    let out: Vec<String> = ids.into_iter().map(|x| x.1).collect();
-    validate_world_ids(&out, w)?;
-    Ok(out)
+    Ok(())
 }
 fn parse_ids_single_or_table(v: Value, w: &Weak<RefCell<World>>) -> Result<Vec<String>> {
     if let Some(id) = world::instance_id(&v) {

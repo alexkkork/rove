@@ -1792,6 +1792,10 @@ pub(crate) fn can_collide_with(
     Ok(MultiValue::from_vec(vec![Value::Boolean(collidable)]))
 }
 
+fn make_joints(_: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::Result<MultiValue> {
+    Ok(MultiValue::new())
+}
+
 pub(crate) fn install(ctx: &WorldRef) {
     for class in [
         "BasePart",
@@ -1812,6 +1816,10 @@ pub(crate) fn install(ctx: &WorldRef) {
     }
     world::register_method(ctx, "BasePart", "BreakJoints", break_joints);
     world::register_method(ctx, "Model", "BreakJoints", break_joints);
+    // Deprecated surface welding: Roblox (checked) runs MakeJoints without
+    // error. Rove makes no surface joints, so it does nothing here.
+    world::register_method(ctx, "BasePart", "MakeJoints", make_joints);
+    world::register_method(ctx, "Model", "MakeJoints", make_joints);
     if ctx
         .borrow()
         .methods

@@ -40,6 +40,37 @@ fn setup() -> (Lua, WorldRef) {
 }
 
 #[test]
+fn nil_arguments_answer_as_roblox_does() {
+    // Roblox (checked): games call GetPlayerFromCharacter(hit.Parent), and a
+    // nil target is no error for the tag methods either.
+    let (lua, _world) = setup();
+    let out: String = lua
+        .load(
+            r#"
+        local players = game:GetService("Players")
+        local tags = game:GetService("CollectionService")
+        local part = game:FindFirstChild("TaggedPart")
+        local results = {
+            tostring(players:GetPlayerFromCharacter(nil)),
+            tostring(players:GetPlayerFromCharacter(part, 1)),
+            tostring(select(2, pcall(players.GetPlayerFromCharacter, players))),
+            tostring(select(2, pcall(players.GetPlayerFromCharacter, players, 5))),
+            tostring(pcall(tags.AddTag, tags, nil, "x")),
+            tostring(pcall(tags.RemoveTag, tags, nil, "x")),
+            tostring(#tags:GetTags(nil)),
+        }
+        return table.concat(results, "|")
+    "#,
+        )
+        .eval()
+        .unwrap();
+    assert_eq!(
+        out,
+        "nil|nil|Argument 1 missing or nil|Unable to cast value to Object|true|true|0"
+    );
+}
+
+#[test]
 fn http_service_json_and_url_methods_use_bounded_codec() {
     let (lua, _world) = setup();
     let encoded: String = lua

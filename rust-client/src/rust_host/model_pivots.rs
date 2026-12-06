@@ -857,7 +857,7 @@ fn legacy_move(
     let mut delta = Frame::identity();
     let mut exact = None;
     if primary_mode {
-        let primary = primary(ctx, id)?.ok_or_else(|| err("model has no PrimaryPart"))?;
+        let primary = primary(ctx, id)?.ok_or_else(|| err("Model:SetPrimaryPartCFrame() failed because no PrimaryPart has been set, or the PrimaryPart no longer exists. Please set Model.PrimaryPart before using this."))?;
         if !ids.contains(&primary) {
             return Err(err("PrimaryPart must be inside the model"));
         }

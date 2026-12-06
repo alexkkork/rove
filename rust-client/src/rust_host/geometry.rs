@@ -4170,7 +4170,11 @@ fn region_query(
     let minmax = args
         .first()
         .and_then(misc_values::region3_bounds)
-        .ok_or_else(|| err("region query requires Region3"))?;
+        .ok_or_else(|| match args.first() {
+            // Roblox's casts (checked: FindPartsInRegion3(nil)).
+            None | Some(Value::Nil) => err("Argument 1 missing or nil"),
+            Some(_) => err("Unable to cast value to Region3"),
+        })?;
     let (mut low, mut high) = minmax;
     if !low.iter().chain(high.iter()).all(|v| v.is_finite()) || (0..3).any(|i| low[i] > high[i]) {
         return Err(err("region query requires finite ordered bounds"));
