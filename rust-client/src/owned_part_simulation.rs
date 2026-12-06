@@ -9,6 +9,12 @@ use crate::character_contacts::CharacterPart;
 use rove_client_core::replication_out::contact_step_batch;
 use scene::PosedPrimitive;
 
+/// How near a character part may come to a Seat and still touch it: a
+/// character standing or landing on a seat (a CanCollide one holds it on top,
+/// face to face) sits down in Roblox; Rove's controller can rest a hair above
+/// the face.
+const SEAT_CONTACT_MARGIN: f64 = 0.1;
+
 struct Body {
     intent: Value,
     frame: PartFrame,
@@ -288,6 +294,7 @@ impl Simulation {
                 skip(c, "listener_shape_unknown");
                 continue;
             }
+            let seat = view.class_name(&target.id).is_some_and(scene::is_seat);
             for part in parts {
                 if group_filtered
                     && !(defaults_collide
@@ -298,7 +305,13 @@ impl Simulation {
                     continue;
                 }
                 let pair = (part.id.clone(), target.id.clone());
-                let overlap = target.overlaps(&part.pose);
+                let overlap = if seat {
+                    let mut near = part.pose;
+                    near.size = near.size.map(|v| v + 2. * SEAT_CONTACT_MARGIN);
+                    target.overlaps(&near)
+                } else {
+                    target.overlaps(&part.pose)
+                };
                 if overlap {
                     updated.insert(pair.clone(), (part.generation, target_generation));
                 }
@@ -557,6 +570,21 @@ impl Simulation {
         }
         output
     }
+    /// The Seats and VehicleSeats the own character touches (as of the last
+    /// contact check). A Roblox client's seat hears its own character's
+    /// touch locally and asks the server to seat it; the VM does that.
+    pub fn seat_contacts(&self, view: &WorldView) -> Vec<String> {
+        let mut seats: Vec<String> = self
+            .character
+            .active
+            .keys()
+            .map(|(_, target)| target)
+            .filter(|target| view.class_name(target).is_some_and(scene::is_seat))
+            .cloned()
+            .collect();
+        seats.dedup();
+        seats
+    }
     pub fn report(&self, submitted: bool) -> Value {
         json!({"model":if submitted {"python_submitted_owned_box_overlap"} else {"isolated_boxes_gravity_single_body_velocity_static_contacts"},
             "scene_builds":self.scene_builds,"scene_pose_refreshes":self.scene_pose_refreshes,"active_bodies":self.bodies.len(),"physical_steps":self.steps,"simulated_body_seconds":self.seconds,
@@ -704,6 +732,19 @@ mod scene_cache_tests {
         // The disabled seat seats no one, so its touch isn't reported.
         assert_eq!(sim.character_contacts(&view, &parents, "1:1", &[root(10.)], 3.).unwrap(),
             rove_client_core::replication_out::contact_batch(&[((2,5),(1,8),false)]).unwrap());
+        // Standing on the seat's top face, a hair above it (a CanCollide seat
+        // holds the body on top), still touches it: the seat's top is y 1.5.
+        let standing = |y: f64| crate::character_contacts::CharacterPart {
+            id: "2:5".into(), generation: 4,
+            pose: PosedPrimitive {position:[0.,y,0.],rotation:[1.,0.,0.,0.,1.,0.,0.,0.,1.],size:[2.,2.,1.],shape:1},
+        };
+        assert_eq!(sim.character_contacts(&view, &parents, "1:1", &[standing(2.55)], 4.).unwrap(),
+            rove_client_core::replication_out::contact_batch(&[((2,5),(1,8),true)]).unwrap());
+        assert_eq!(sim.seat_contacts(&view), vec!["1:8".to_owned()]);
+        // Half a stud above it is off the seat.
+        assert_eq!(sim.character_contacts(&view, &parents, "1:1", &[standing(3.0)], 5.).unwrap(),
+            rove_client_core::replication_out::contact_batch(&[((2,5),(1,8),false)]).unwrap());
+        assert!(sim.seat_contacts(&view).is_empty());
     }
 
     #[test]

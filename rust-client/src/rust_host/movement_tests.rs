@@ -866,3 +866,36 @@ fn physics_feedback_applies_every_state_transition_in_order_once() {
         .iter().filter(|r| r["property"] == "NetworkHumanoidState").map(|r| r["value"].clone()).collect();
     assert_eq!(&states[states.len() - 4..], &[json!(3), json!(5), json!(7), json!(8)]);
 }
+
+#[test]
+fn a_seated_frame_from_before_the_seat_weld_left_does_not_sit_the_humanoid_again() {
+    // A game ejects the player by destroying its SeatWeld: Sit is false and
+    // SeatPart nil, but a simulation frame made before the removal reached it
+    // still says Seated. The Humanoid stays standing (live WSD gate, 6 Dec
+    // 2026: Rove briefly sat again with Seated(true, nil)).
+    let lua = Lua::new();
+    let world = fixture();
+    let sched = std::rc::Rc::new(std::cell::RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &sched).unwrap();
+    signals::install(&lua, &world).unwrap();
+    world::install(&lua, &world).unwrap();
+    numeric::install(&lua).unwrap();
+    enums::install(&lua).unwrap();
+    cframe::install(&lua).unwrap();
+    install(&lua, &world).unwrap();
+    let feedback = |state: i32, name: &str, rows: serde_json::Value| json!({"humanoid_id":"hum","state":{"name":name,"value":state},
+        "state_transitions":rows});
+    super::apply_physics_feedback(&lua, &world, &feedback(8, "Running", json!([]))).unwrap();
+    super::apply_physics_feedback(&lua, &world, &feedback(13, "Seated", json!([[1,13]]))).unwrap();
+    let state: String = lua.load("return game:GetService('Players'):FindFirstChild('LocalPlayer').Character.Humanoid:GetState().Name").eval().unwrap();
+    assert_eq!(state, "Running");
+    // Sitting (a script's Sit = true) still sits.
+    lua.load("game:GetService('Players'):FindFirstChild('LocalPlayer').Character.Humanoid.Sit = true").exec().unwrap();
+    super::apply_physics_feedback(&lua, &world, &feedback(13, "Seated", json!([[1,13],[2,13]]))).unwrap();
+    let state: String = lua.load("return game:GetService('Players'):FindFirstChild('LocalPlayer').Character.Humanoid:GetState().Name").eval().unwrap();
+    assert_eq!(state, "Seated");
+    // A sitting Humanoid does not climb (a table edge read as a ladder).
+    super::apply_physics_feedback(&lua, &world, &feedback(12, "Climbing", json!([[1,13],[2,13],[3,12]]))).unwrap();
+    let state: String = lua.load("return game:GetService('Players'):FindFirstChild('LocalPlayer').Character.Humanoid:GetState().Name").eval().unwrap();
+    assert_eq!(state, "Seated");
+}

@@ -106,7 +106,7 @@ fn remote_argument_diagnostic(
     )
 }
 
-fn record_remote_diagnostic(lua: &Lua, text: &str) {
+pub(super) fn record_remote_diagnostic(lua: &Lua, text: &str) {
     // This writes directly to the bounded host console queue. It deliberately
     // avoids calling the replaceable global `warn` or firing MessageOut while
     // processing authenticated transport input.

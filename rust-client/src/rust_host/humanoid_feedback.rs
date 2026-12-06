@@ -74,12 +74,22 @@ fn prepare<'a>(ctx: &WorldRef, feedback: &'a Json) -> mlua::Result<Option<Observ
     // A seated humanoid stays Seated while the simulation reports it standing
     // or falling in place (Humanoid.Sit is the client's own state).
     let seated = property(ctx, id, "Sit").ok().and_then(|v| v.as_bool()).unwrap_or(false);
-    let seat = |state: i32| if seated && matches!(state, 5 | 7 | 8) { 13 } else { state };
+    // Not sitting and on no seat: a Seated frame is one the simulation made
+    // before the seat weld's removal reached it (a game ejecting the player).
+    let stale_seated = !seated
+        && property(ctx, id, "SeatPart").ok().is_none_or(|v| v.is_null());
+    // (A sitting Humanoid does not climb either: walking into a chair at a
+    // table edge, the controller can take the edge for a ladder.)
+    let seat = |state: i32| if seated && matches!(state, 5 | 7 | 8 | 12) { 13 } else { state };
+    let state = state.map(|s| if stale_seated && s == 13 { 8 } else { s });
+    let raw_state = state;
     let state = state.map(seat);
     // The simulation's numbered state changes since the last applied one, so a
     // short state (Jumping, Landed) is not lost when feedback frames coalesce.
     let mut path = Vec::new();
     let mut path_cursor = None;
+    // A jump gets it up: the states after one are its own (Sit ends with it).
+    let mut jumped = false;
     if let (Some(rows), Some(last)) = (feedback.get("state_transitions"), state) {
         let rows = rows.as_array().filter(|rows| rows.len() <= 64)
             .ok_or_else(|| err("invalid physics state transitions"))?;
@@ -91,16 +101,20 @@ fn prepare<'a>(ctx: &WorldRef, feedback: &'a Json) -> mlua::Result<Option<Observ
             let sequence = row[0].as_u64().filter(|n| *n > previous)
                 .ok_or_else(|| err("physics state transitions must be ordered"))?;
             let value = humanoid_state::decode(&row[1])?;
+            let value = if stale_seated && value == 13 { 8 } else { value };
             previous = sequence;
             if sequence > cursor {
-                path.push(seat(value));
+                jumped |= value == 3;
+                path.push(if jumped { value } else { seat(value) });
                 path_cursor = Some(sequence);
             }
         }
+        let last = if jumped { raw_state.unwrap_or(last) } else { last };
         if path.last() != Some(&last) {
             path.push(last);
         }
     }
+    let state = if jumped { raw_state } else { state };
     let old_state = if state.is_some() {
         humanoid_state::observed(ctx, id)?
     } else {
@@ -233,13 +247,20 @@ fn commit(lua: &Lua, ctx: &WorldRef, o: &Observation<'_>) -> mlua::Result<()> {
         world::set_property(lua, ctx, o.id, "Jump", json!(false))?;
         crate::rust_host::client_replication::jump(ctx, o.id, false);
     }
+    // Jumping ends a sit (Roblox: the Seated state jumps out, Sit = false).
+    if took_off {
+        crate::rust_host::movement::end_sit(lua, ctx, o.id)?;
+    }
     // Running fires when the speed changes and, like Roblox, whenever the
     // humanoid enters the Running state (landing at speed 0 after a jump),
     // which is what returns the Animate script from its fall pose.
     let entered_running = entered_running && o.state == Some(8);
+    // A seated Humanoid does not run: its speed dropping to 0 as the seat
+    // takes it fires no Running (which would turn the Animate script's sit
+    // pose back to idle).
     let running_speed = o.speed.filter(|v| Some(*v) != o.old_speed).or_else(|| {
         entered_running.then(|| o.speed.or(o.old_speed).unwrap_or(0.0))
-    });
+    }).filter(|_| o.state != Some(13));
     if let Some(speed) = running_speed {
         signals::fire(
             lua,
@@ -269,6 +290,7 @@ pub fn apply(lua: &Lua, ctx: &WorldRef, feedback: &Json) -> mlua::Result<()> {
         return Ok(());
     };
     commit(lua, ctx, &observation)?;
+    crate::rust_host::seats::local_feedback(lua, ctx, observation.id, feedback.get("seat_contacts"))?;
     if actors::has_live_vms(lua) {
         actors::for_each_actor(lua, |_, actor_lua, actor_world, _| {
             if actor_world.borrow().nodes.is_live(observation.id) {

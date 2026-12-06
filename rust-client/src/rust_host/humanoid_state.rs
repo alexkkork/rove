@@ -80,10 +80,12 @@ pub(super) fn emit(
             movement::state_item(lua, next)?,
         ]),
     )?;
-    // Seated(active, seatPart) carries the seat as its second argument.
+    // Seated(active, seatPart) carries the seat as its second argument
+    // while sitting, nil when getting up.
     if old == 13 || next == 13 {
         let seat = world::get_property(ctx, id, "SeatPart")
             .ok()
+            .filter(|_| next == 13)
             .and_then(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned))
             .map(|seat| world::instance(lua, ctx, &seat))
             .transpose()?

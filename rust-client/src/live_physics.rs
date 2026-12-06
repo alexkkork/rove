@@ -800,6 +800,16 @@ impl LivePhysicsSimulator {
         Ok(jumped)
     }
 
+    /// Jump out of a seat: the seat held the body still, so it takes off
+    /// from where it sits, whatever is under it.
+    fn jump_off_seat(&mut self, speed: f64) {
+        self.apply_humanoid_state(8);
+        self.sync_motion_from_body();
+        self.motion.jump(speed);
+        self.state.velocity[1] = speed;
+        self.state.grounded = false;
+    }
+
     pub fn apply_jump(&mut self, speed: f64) -> Result<bool, LivePhysicsError> {
         if self.invalidated {
             return Err(LivePhysicsError::Invalidated);
@@ -2100,7 +2110,8 @@ fn jump_speed(settings: &serde_json::Value, gravity: f64) -> Option<f64> {
             .map(serde_json::Value::as_bool)
             .unwrap_or(Some(default))
     };
-    if boolean("PlatformStand", false)? || boolean("Sit", false)? {
+    // A sitting Humanoid jumps: that is how it gets up (out of a seat too).
+    if boolean("PlatformStand", false)? || boolean("Sit", false).is_none() {
         return None;
     }
     let number = |name, default| {
@@ -2271,6 +2282,14 @@ pub struct LocalPrediction {
     seat_welds: Vec<String>,
     /// The seat holding this character, while seated.
     seated_on: Option<String>,
+    /// The SeatWeld holding it then.
+    seat_weld: Option<String>,
+    /// A SeatWeld this client let go of by jumping: a Roblox client breaks
+    /// the weld on its side at once and asks the server to destroy it, so
+    /// the jump is not held back until the server's removal arrives.
+    released_seat_weld: Option<String>,
+    /// Jumped out of the seat this tick: the jump's state stands.
+    jumped_off_seat: bool,
     /// Server-authority prediction (`prediction_rewind`).
     rewind: prediction_rewind::Rewind,
     server_authority: bool,
@@ -2362,6 +2381,9 @@ impl Default for LocalPrediction {
             last_rejected: None,
             seat_welds: Vec::new(),
             seated_on: None,
+            seat_weld: None,
+            released_seat_weld: None,
+            jumped_off_seat: false,
             rewind: prediction_rewind::Rewind::default(),
             server_authority: false,
             input_target: None,
@@ -3121,6 +3143,21 @@ impl LocalPrediction {
                         Some(speed) if speed>0. && !simulator.free_motion && server_authority => {
                             self.jump_hold=Some((speed, JUMP_HOLD_TICKS)); true
                         }
+                        Some(speed) if speed>0. && self.seated_on.is_some() => {
+                            // Jumping out of a seat (Roblox: the Seated state
+                            // jumps, the client breaks its SeatWeld at once).
+                            self.released_seat_weld = self.seat_weld.clone();
+                            self.jumped_off_seat = true;
+                            // Up from the seat: no longer sitting, until the
+                            // VM's next facing says otherwise.
+                            self.facing.sit = false;
+                            if self.facing.state == Some(humanoid_motion::SEATED) {
+                                self.facing.state = None;
+                            }
+                            simulator.facing = self.facing;
+                            simulator.jump_off_seat(speed);
+                            true
+                        }
                         Some(speed) if speed>0. && !simulator.free_motion => simulator.apply_jump(speed)?,
                         _=>false,
                     };
@@ -3209,12 +3246,13 @@ impl LocalPrediction {
         // welds the occupant's root to it); the Humanoid neither walks nor
         // falls until the weld goes (a jump, Sit = false or the server).
         let root_id = StackInstanceKey::new(simulator.binding().root_part_id);
-        match seat_pose(view, &self.seat_welds, root_id.as_str()) {
-            Some((position, rotation, seat)) => {
+        match seat_pose(view, &self.seat_welds, root_id.as_str(), self.released_seat_weld.as_deref()) {
+            Some((position, rotation, seat, weld)) => {
                 if self.seated_on.as_deref() != Some(seat.as_str()) {
                     *self.resets.entry("seated").or_default() += 1;
                     self.seated_on = Some(seat);
                 }
+                self.seat_weld = Some(weld);
                 simulator.apply_humanoid_state(13);
                 simulator.state.center = position;
                 simulator.state.velocity = [0.0; 3];
@@ -3226,19 +3264,25 @@ impl LocalPrediction {
                 frame.velocity = [0.0; 3];
                 frame.grounded = true;
                 frame.humanoid_state = 13;
-                self.move_to = None;
+                // A MoveTo stays pending while seated: it times out after its
+                // 8 s (MoveToFinished(false)) unless the Humanoid gets up and
+                // walks there first.
                 self.intent = MovementIntent { direction: [0.0; 3] };
             }
             None if self.seated_on.take().is_some() => {
+                self.seat_weld = None;
                 // Out of the seat: the controller takes the body again from
-                // where the seat left it.
-                simulator.apply_humanoid_state(8);
-                simulator.motion.state = humanoid_motion::RUNNING;
-                frame.humanoid_state = humanoid_motion::RUNNING;
-                frame.passed_state = None;
+                // where the seat left it (in the air when it jumped out).
+                if !self.jumped_off_seat {
+                    simulator.apply_humanoid_state(8);
+                    simulator.motion.state = humanoid_motion::RUNNING;
+                    frame.humanoid_state = humanoid_motion::RUNNING;
+                    frame.passed_state = None;
+                }
             }
             None => {}
         }
+        self.jumped_off_seat = false;
         frame.pivoted = pivoted;
         self.fixed_steps = self.fixed_steps.saturating_add(frame.fixed_steps as u64);
         self.simulated_seconds += frame.simulated_seconds;
@@ -3407,10 +3451,18 @@ impl LocalPrediction {
 /// Where the server's SeatWeld holds `root`: the seat's received pose times
 /// C0 times C1 inverse (Part0 the seat, Part1 the root), and the seat. Only
 /// welds the session saw created are checked (`seat_welds`).
-fn seat_pose(view: &WorldView, welds: &[String], root: &str) -> Option<([f64; 3], [f64; 9], String)> {
+fn seat_pose(
+    view: &WorldView,
+    welds: &[String],
+    root: &str,
+    released: Option<&str>,
+) -> Option<([f64; 3], [f64; 9], String, String)> {
     use crate::character_contacts::{inverse, mul, parse_frame, received_frame};
     for weld in welds.iter().rev() {
-        if view.class_name(weld) != Some("Weld") || !received::name_is(view, weld, "SeatWeld") {
+        if view.class_name(weld) != Some("Weld")
+            || !received::name_is(view, weld, "SeatWeld")
+            || released == Some(weld.as_str())
+        {
             continue;
         }
         if received_reference(view.get_property(weld, "Part1")).as_deref() != Some(root) {
@@ -3425,7 +3477,7 @@ fn seat_pose(view: &WorldView, welds: &[String], root: &str) -> Option<([f64; 3]
         let c0 = parse_frame(&view.get_property(weld, "C0")?)?;
         let c1 = parse_frame(&view.get_property(weld, "C1")?)?;
         let pose = mul(&mul(&received_frame(view, &seat)?, &c0), &inverse(&c1));
-        return Some((pose.0, pose.1, seat));
+        return Some((pose.0, pose.1, seat, weld.clone()));
     }
     None
 }
@@ -5106,6 +5158,68 @@ mod tests {
             .unwrap()
             .expect("simulated");
         assert_ne!(frame.wire_humanoid_state(), 13);
+    }
+
+    #[test]
+    fn a_move_to_given_while_seated_times_out_after_eight_seconds() {
+        // A script's MoveTo while the character sits: it does not walk, and
+        // MoveToFinished(false) still comes after the 8 s timeout (a script
+        // waiting on it would otherwise wait forever).
+        let world = head_primary_world(7, true);
+        let mut prediction = LocalPrediction::default();
+        prediction.note_weld("1:31");
+        let walk = [serde_json::json!({"sequence":1,"kind":"MoveTo","instance_id":"1:5",
+            "vector":[40,0,40],"relative_to_camera":false})];
+        prediction.advance(&world.view(), &test_parents(), "1:2", 42, 7, true, &walk, 1.0).unwrap();
+        let mut finished = None;
+        for step in 1..200 {
+            let at = 1.0 + step as f64 * 0.05;
+            let frame = prediction
+                .advance(&world.view(), &test_parents(), "1:2", 42, 7, true, &[], at)
+                .unwrap()
+                .expect("simulated");
+            assert_eq!(frame.wire_humanoid_state(), 13);
+            if let Some(result) = prediction.feedback().and_then(|f| f.get("move_to_result").cloned()) {
+                finished = Some((at, result));
+                break;
+            }
+        }
+        let (at, result) = finished.expect("MoveToFinished");
+        assert_eq!(result["reached"], false);
+        assert!(at >= 9.0 - 1e-9 && at < 9.2, "{at}");
+    }
+
+    #[test]
+    fn a_jump_leaves_the_seat_at_once_while_the_server_weld_is_still_there() {
+        let world = head_primary_world(7, true);
+        let mut prediction = LocalPrediction::default();
+        prediction.note_weld("1:31");
+        for step in 0..5 {
+            prediction
+                .advance(&world.view(), &test_parents(), "1:2", 42, 7, true, &[], 1.0 + step as f64 * 0.05)
+                .unwrap();
+        }
+        assert_eq!(prediction.last_frame().unwrap().wire_humanoid_state(), 13);
+        // Jump: the client lets go of the weld itself (the server's removal
+        // comes a round trip later) and the body takes off from the seat.
+        // The Humanoid sits (Sit true) when it asks: sitting does not stop a jump.
+        let jump = [serde_json::json!({"sequence":1,"kind":"Jump","instance_id":"1:5",
+            "jump_settings":{"JumpPower":50,"Sit":true}})];
+        let frame = prediction
+            .advance(&world.view(), &test_parents(), "1:2", 42, 7, true, &jump, 1.3)
+            .unwrap()
+            .expect("simulated");
+        assert_ne!(frame.wire_humanoid_state(), 13);
+        let mut top = frame.position[1];
+        for step in 1..6 {
+            let frame = prediction
+                .advance(&world.view(), &test_parents(), "1:2", 42, 7, true, &[], 1.3 + step as f64 * 0.05)
+                .unwrap()
+                .expect("simulated");
+            assert_ne!(frame.wire_humanoid_state(), 13);
+            top = top.max(frame.position[1]);
+        }
+        assert!(top > 3.0 + 1.0, "rose to {top}");
     }
 
     #[test]

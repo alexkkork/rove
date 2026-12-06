@@ -2427,6 +2427,7 @@ pub fn apply_delta_with_lua(
         super::attribute_events::prepare(ctx, actions, Some(starting_sequence));
     let mut hierarchy_events =
         super::hierarchy_events::prepare(lua, ctx, actions, Some(starting_sequence))?;
+    let seats = super::seats::prepare(ctx, actions, starting_sequence);
     let mut destroyed_nodes = Vec::new();
     ctx.borrow_mut()
         .apply_delta(delta, shared)
@@ -2497,6 +2498,7 @@ pub fn apply_delta_with_lua(
         starting_sequence,
         &joint_registration,
     )?;
+    super::seats::after_delta(lua, ctx, actions, starting_sequence, seats)?;
     let result = refresh_derived_properties(lua);
     for id in &destroyed_nodes {
         ctx.borrow_mut().nodes.compact_destroyed(id);
