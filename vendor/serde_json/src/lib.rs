@@ -422,6 +422,9 @@ mod macros;
 pub mod de;
 pub mod error;
 pub mod map;
+// ROVE-PATCH: compact storage for `Map`.
+#[cfg(not(feature = "preserve_order"))]
+mod compact;
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub mod ser;

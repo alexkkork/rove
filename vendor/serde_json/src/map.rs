@@ -25,8 +25,10 @@ use core::mem;
 use core::ops;
 use serde::de;
 
+// ROVE-PATCH: small maps are a sorted vector instead of a 640-byte B-tree leaf
+// (see `compact.rs`); the B-tree names below refer to that type.
 #[cfg(not(feature = "preserve_order"))]
-use alloc::collections::{btree_map, BTreeMap};
+use crate::compact::{self as btree_map, CompactMap as BTreeMap};
 #[cfg(feature = "preserve_order")]
 use indexmap::IndexMap;
 
@@ -59,11 +61,7 @@ impl Map<String, Value> {
     pub fn with_capacity(capacity: usize) -> Self {
         Map {
             #[cfg(not(feature = "preserve_order"))]
-            map: {
-                // does not support with_capacity
-                let _ = capacity;
-                BTreeMap::new()
-            },
+            map: BTreeMap::with_capacity(capacity),
             #[cfg(feature = "preserve_order")]
             map: IndexMap::with_capacity_and_hasher(capacity, BuildHasherImpl::default()),
         }
@@ -286,7 +284,7 @@ impl Map<String, Value> {
         S: Into<String>,
     {
         #[cfg(not(feature = "preserve_order"))]
-        use alloc::collections::btree_map::Entry as EntryImpl;
+        use crate::compact::Entry as EntryImpl;
         #[cfg(feature = "preserve_order")]
         use indexmap::map::Entry as EntryImpl;
 
