@@ -263,6 +263,7 @@ struct Vm {
     actor_io: super::actor_io::ActorIoRouter,
     last_prune: Instant,
     nodes_pruned: u64,
+    wrappers_compacted: u64,
 }
 
 impl Drop for Vm {
@@ -398,6 +399,7 @@ impl Vm {
             actor_io: super::actor_io::ActorIoRouter::default(),
             last_prune: Instant::now(),
             nodes_pruned: 0,
+            wrappers_compacted: 0,
         })
     }
 
@@ -695,6 +697,7 @@ impl Vm {
         let received_changes = pending.iter().chain(received_changes).collect::<Vec<_>>();
         let mut response = self.pump(budget, &received_changes)?;
         response["far_nodes_pruned"] = json!(self.nodes_pruned);
+        response["wrappers_compacted"] = json!(self.wrappers_compacted);
         if op == "gui_action" {
             let world = self.world.borrow();
             response["textFocus"] = json!({"id":world.focused_textbox.as_deref().unwrap_or(""),"revision":world.focused_text_revision});
@@ -793,6 +796,12 @@ impl Vm {
             return;
         }
         self.last_prune = now;
+        // Reads expand received records into cached wrappers that otherwise
+        // stay for the session (Grow a Garden: ~40k, ~0.45 KB each); turn
+        // those whose header is still their record's back into the record
+        // (plus their local data). One that is read again is rebuilt then.
+        const COMPACT_PER_CALL: usize = 4096;
+        self.wrappers_compacted += self.world.borrow_mut().nodes.compact_wrappers(COMPACT_PER_CALL) as u64;
         let Some(origin) = self.own_position() else { return };
         let pruned = self.world.borrow_mut().nodes.prune_far(Some(origin), KEEP_RADIUS, PER_CALL);
 
