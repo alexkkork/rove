@@ -149,6 +149,9 @@ struct Mesh {
 enum Geometry {
     Primitive(Primitive),
     Mesh(Mesh),
+    /// Convex hulls in world space (a MeshPart's or union's decoded
+    /// PhysicalConfigData); each is solid.
+    Hulls(Vec<Vec<V3>>),
 }
 struct Body {
     geometry: Geometry,
@@ -160,12 +163,17 @@ struct Body {
 enum Piece<'a> {
     Primitive(&'a Primitive),
     Triangle([V3; 3]),
+    Hull(&'a [V3]),
 }
 impl Piece<'_> {
     fn support(self, axis: V3) -> V3 {
         match self {
             Self::Primitive(p) => primitive_world_support(&p.frame, p.half, p.kind, axis),
             Self::Triangle(v) => *v
+                .iter()
+                .max_by(|a, b| dot3(**a, axis).total_cmp(&dot3(**b, axis)))
+                .unwrap(),
+            Self::Hull(v) => *v
                 .iter()
                 .max_by(|a, b| dot3(**a, axis).total_cmp(&dot3(**b, axis)))
                 .unwrap(),
@@ -265,8 +273,43 @@ impl Body {
         let actual_frame = pose.unwrap_or_else(|| frame.clone());
         let actual_size = size.unwrap_or(original_size);
         if world::is_a(ctx, id, "TriangleMeshPart") {
-            let data = world::get_property(ctx, id, "CollisionGeometry")
-                .map_err(|_| err("decoded collision geometry is unavailable for this mesh"))?;
+            let Ok(data) = world::get_property(ctx, id, "CollisionGeometry") else {
+                // What a client receives: the hulls in PhysicalConfigData, or
+                // the part's box when they are missing or do not decode.
+                // Roblox answers GetPartsInPart(union) from its geometry
+                // (checked on a server, 6 Dec 2026: a part inside the union's
+                // box but outside its shape is not returned).
+                let hulls = world::get_property(ctx, id, "PhysicalConfigData")
+                    .ok()
+                    .and_then(|v| crate::physical_config::hulls(&v));
+                let Some(hulls) = hulls else {
+                    return Ok(Self::primitive(actual_frame, scale3(actual_size, 0.5), 1));
+                };
+                let r = actual_frame.rotation;
+                let world_hulls: Vec<Vec<V3>> = hulls
+                    .scaled_to(actual_size)
+                    .into_iter()
+                    .map(|hull| {
+                        hull.into_iter()
+                            .map(|p| {
+                                [0, 1, 2].map(|i| {
+                                    actual_frame.position[i]
+                                        + r[i * 3] * p[0]
+                                        + r[i * 3 + 1] * p[1]
+                                        + r[i * 3 + 2] * p[2]
+                                })
+                            })
+                            .collect()
+                    })
+                    .collect();
+                charge(work, world_hulls.iter().map(Vec::len).sum())?;
+                let all: Vec<V3> = world_hulls.iter().flatten().copied().collect();
+                return Ok(Self {
+                    center: actual_frame.position,
+                    bounds: vertex_bounds(&all),
+                    geometry: Geometry::Hulls(world_hulls),
+                });
+            };
             if data.get("kind").and_then(Json::as_str) != Some("triangle_mesh") {
                 return Err(err(
                     "spatial query requires decoded triangle_mesh collision geometry",
@@ -468,12 +511,14 @@ impl Body {
         match &self.geometry {
             Geometry::Primitive(_) => 1,
             Geometry::Mesh(m) => m.faces.len(),
+            Geometry::Hulls(h) => h.len(),
         }
     }
     fn piece(&self, index: usize) -> Piece<'_> {
         match &self.geometry {
             Geometry::Primitive(p) => Piece::Primitive(p),
             Geometry::Mesh(m) => Piece::Triangle(m.faces[index].map(|i| m.vertices[i])),
+            Geometry::Hulls(h) => Piece::Hull(&h[index]),
         }
     }
     fn contains(&self, p: V3, work: &mut usize) -> mlua::Result<bool> {
@@ -481,15 +526,21 @@ impl Body {
             return Ok(false);
         }
         match &self.geometry {
-            Geometry::Primitive(_) => {
-                let witness = cast_distance(
-                    |axis| CastVertex {
-                        delta: sub3(p, self.piece(0).support(scale3(axis, -1.))),
-                        target: p,
-                    },
-                    work,
-                )?;
-                Ok(witness.distance <= CONTACT_EPS)
+            Geometry::Primitive(_) | Geometry::Hulls(_) => {
+                for i in 0..self.piece_count() {
+                    let piece = self.piece(i);
+                    let witness = cast_distance(
+                        |axis| CastVertex {
+                            delta: sub3(p, piece.support(scale3(axis, -1.))),
+                            target: p,
+                        },
+                        work,
+                    )?;
+                    if witness.distance <= CONTACT_EPS {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
             }
             Geometry::Mesh(m) if m.closed => {
                 // Odd/even containment preserves cavities and disconnected
@@ -609,6 +660,14 @@ fn overlap(a: &Body, b: &Body, tolerance: f64, work: &mut usize) -> mlua::Result
             }
             Geometry::Mesh(m) => {
                 for p in &m.vertices {
+                    charge(work, 1)?;
+                    if target.contains(*p, work)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Geometry::Hulls(hulls) => {
+                for p in hulls.iter().filter_map(|h| h.first()) {
                     charge(work, 1)?;
                     if target.contains(*p, work)? {
                         return Ok(true);
@@ -1218,6 +1277,9 @@ fn piece_normals(piece: Piece<'_>) -> ([V3; 5], usize) {
                 count += 1;
             }
         }
+        // A hull keeps no faces: separation is only tested along the other
+        // piece's normals.
+        Piece::Hull(_) => {}
     }
     (out, count)
 }
@@ -1275,6 +1337,14 @@ fn overlap_beyond(
             }
             Geometry::Mesh(m) => {
                 for p in &m.vertices {
+                    charge(work, 1)?;
+                    if target.contains(*p, work)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Geometry::Hulls(hulls) => {
+                for p in hulls.iter().filter_map(|h| h.first()) {
                     charge(work, 1)?;
                     if target.contains(*p, work)? {
                         return Ok(true);

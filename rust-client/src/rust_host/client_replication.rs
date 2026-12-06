@@ -146,6 +146,50 @@ pub(super) fn tool_parent(ctx: &WorldRef, tool: &str, parent: &str) {
     }
 }
 
+/// An instance the local client made that Roblox's client replicates to the
+/// server: the RightGrip weld of a tool it equipped (`tool_grip`). Its
+/// references must be received instances; the live session gives it a GUID
+/// in the client's scope and sends it as a New Instance item.
+pub(super) fn new_instance(
+    ctx: &WorldRef,
+    node: &str,
+    class: &str,
+    parent: &str,
+    properties: Vec<(&str, Json)>,
+) {
+    let received = |id: &str| ctx.borrow().nodes.get(id).is_some_and(|n| n.server_owned);
+    let refs_received = properties.iter().all(|(_, v)| {
+        v.get("$ref").and_then(Json::as_str).is_none_or(received)
+    });
+    if !received(parent) || !refs_received {
+        return;
+    }
+    let mut world = ctx.borrow_mut();
+    let rows = world.effects.entry(QUEUE).or_insert_with(|| Json::Array(vec![]));
+    let Json::Array(rows) = rows else { return };
+    if rows.len() >= QUEUE_ROWS {
+        return;
+    }
+    let properties: Vec<Json> = properties.into_iter().map(|(k, v)| json!([k, v])).collect();
+    rows.push(json!({"new_instance":node,"class":class,"parent":{"$ref":parent},
+        "properties":properties,"best_effort":true}));
+}
+
+/// The local client destroyed an instance it replicated with `new_instance`.
+pub(super) fn remove_instance(ctx: &WorldRef, node: &str) {
+    let mut world = ctx.borrow_mut();
+    let rows = world.effects.entry(QUEUE).or_insert_with(|| Json::Array(vec![]));
+    let Json::Array(rows) = rows else { return };
+    // Made and destroyed within one frame: neither is sent.
+    if let Some(at) = rows.iter().position(|row| row["new_instance"] == node) {
+        rows.remove(at);
+        return;
+    }
+    if rows.len() < QUEUE_ROWS {
+        rows.push(json!({"remove_instance":node,"best_effort":true}));
+    }
+}
+
 /// The received schema's argument types of `class.event`, if it has one.
 fn signature(ctx: &WorldRef, class: &str, event: &str) -> Option<Vec<Json>> {
     ctx.borrow().snapshot["class_event_signatures"][class][event].as_array().cloned()
@@ -361,6 +405,103 @@ mod tests {
         assert_eq!(parents.len(), 2, "{parents:?}");
         assert_eq!(parents[0], json!({"node":"held","property":"Parent","value":{"$ref":"backpack"},"best_effort":true}));
         assert_eq!(parents[1], json!({"node":"sword","property":"Parent","value":{"$ref":"backpack"},"best_effort":true}));
+    }
+
+    #[test]
+    fn an_equipped_tool_is_welded_into_the_hand_and_the_weld_goes_to_the_server() {
+        // R6: RightGrip in the Right Arm, C0 = (0,-1,0) looking down the arm,
+        // C1 = Tool.Grip (RobloxPlayer sub_103ED8C90 / sub_10308A1AC). The
+        // Handle (a union with a WeldConstraint-attached part, like weird
+        // strict dad's Raw Noodle) follows the hand.
+        let frame = |p: [f64; 3]| json!({"$cframe":{"position":p,"rotation":[1,0,0,0,1,0,0,0,1]}});
+        let snapshot = json!({
+            "version": 1, "sequence": 0, "local_player": "player",
+            "services": {"Workspace": "workspace", "Players": "players"},
+            "nodes": [
+                {"id":"game","class_name":"DataModel","name":"game"},
+                {"id":"workspace","class_name":"Workspace","name":"Workspace","parent":"game","server_owned":true},
+                {"id":"players","class_name":"Players","name":"Players","parent":"game","server_owned":true},
+                {"id":"player","class_name":"Player","name":"Mover","parent":"players","server_owned":true,"received_creation_complete":true,
+                 "properties":{"Character":{"$ref":"char"}}},
+                {"id":"char","class_name":"Model","name":"Mover","parent":"workspace","server_owned":true},
+                {"id":"hum","class_name":"Humanoid","name":"Humanoid","parent":"char","server_owned":true,"received_creation_complete":true,
+                 "properties":{"RigType":{"$enum":{"type":"HumanoidRigType","value":0}}}},
+                {"id":"arm","class_name":"Part","name":"Right Arm","parent":"char","server_owned":true,"received_creation_complete":true,
+                 "properties":{"Anchored":false,"Size":{"$vector3":[1,2,1]},"CFrame":frame([1.5,3.,0.])}},
+                {"id":"backpack","class_name":"Backpack","name":"Backpack","parent":"player","server_owned":true},
+                {"id":"tool","class_name":"Tool","name":"Raw Noodle","parent":"backpack","server_owned":true,"received_creation_complete":true,
+                 "properties":{"Grip":frame([0.,0.,0.5])}},
+                {"id":"handle","class_name":"UnionOperation","name":"Handle","parent":"tool","server_owned":true,"received_creation_complete":true,
+                 "properties":{"Anchored":false,"Size":{"$vector3":[1,1,1]},"CFrame":frame([40.,0.,0.])}},
+                {"id":"lid","class_name":"Part","name":"Lid","parent":"tool","server_owned":true,"received_creation_complete":true,
+                 "properties":{"Anchored":false,"Size":{"$vector3":[1,0.2,1]},"CFrame":frame([40.,0.6,0.])}},
+                {"id":"wc","class_name":"WeldConstraint","name":"WeldConstraint","parent":"handle","server_owned":true,"received_creation_complete":true,
+                 "properties":{"Enabled":true,"Part0":{"$ref":"handle"},"Part1":{"$ref":"lid"}}}
+            ]
+        });
+        let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&snapshot, None).unwrap()));
+        let lua = Lua::new();
+        install_bindings(&lua, &ctx).unwrap();
+        lua.load(
+            r#"
+            local char = workspace.Mover
+            local tool = game.Players.Mover.Backpack["Raw Noodle"]
+            char.Humanoid:EquipTool(tool)
+            local arm = char["Right Arm"]
+            local grip = arm:FindFirstChild("RightGrip")
+            assert(grip and grip:IsA("Weld"), "RightGrip made")
+            assert(grip.Part0 == arm and grip.Part1 == tool.Handle)
+            assert(grip.C0 == CFrame.new(0, -1, 0, 1, 0, 0, 0, 0, 1, 0, -1, 0), tostring(grip.C0))
+            assert(grip.C1 == tool.Grip)
+            "#,
+        )
+        .exec()
+        .unwrap();
+        // Joint offsets settle in the frame's joint flush.
+        super::super::movement::flush_joint_poses(&lua, &ctx).unwrap();
+        lua.load(
+            r#"
+            local char = workspace.Mover
+            local tool = char["Raw Noodle"]
+            local arm = char["Right Arm"]
+            local grip = arm.RightGrip
+            assert((arm.Position - Vector3.new(1.5, 3, 0)).Magnitude < 1e-3, "the arm stays")
+            local want = arm.CFrame * grip.C0 * grip.C1:Inverse()
+            assert((tool.Handle.Position - want.Position).Magnitude < 1e-3, tostring(tool.Handle.Position))
+            -- The WeldConstraint keeps the lid where it sat on the handle.
+            assert((tool.Lid.Position - want:PointToWorldSpace(Vector3.new(0, 0.6, 0))).Magnitude < 1e-3, tostring(tool.Lid.Position))
+            "#,
+        )
+        .exec()
+        .unwrap();
+        let queue = ctx.borrow().effects.get(QUEUE).and_then(Json::as_array).cloned().unwrap_or_default();
+        let made: Vec<&Json> = queue.iter().filter(|r| r.get("new_instance").is_some()).collect();
+        assert_eq!(made.len(), 1, "{queue:?}");
+        // The tool's Parent change is queued ahead of its weld, once.
+        let parent_at = queue.iter().position(|r| r["node"] == "tool" && r["property"] == "Parent");
+        let weld_at = queue.iter().position(|r| r.get("new_instance").is_some());
+        assert!(parent_at.is_some() && parent_at < weld_at, "{queue:?}");
+        assert_eq!(queue.iter().filter(|r| r["property"] == "Parent" && r["node"] == "tool").count(), 1);
+        assert_eq!(made[0]["class"], "Weld");
+        assert_eq!(made[0]["parent"], json!({"$ref":"arm"}));
+        let props = made[0]["properties"].as_array().unwrap();
+        assert!(props.contains(&json!(["Part1", {"$ref":"handle"}])), "{props:?}");
+        // Unequipping removes the weld; one made and removed before it was
+        // sent is never sent at all.
+        lua.load("workspace.Mover.Humanoid:UnequipTools() assert(workspace.Mover['Right Arm']:FindFirstChild('RightGrip') == nil)")
+            .exec()
+            .unwrap();
+        let queue = ctx.borrow().effects.get(QUEUE).and_then(Json::as_array).cloned().unwrap_or_default();
+        assert!(queue.iter().all(|r| r.get("new_instance").is_none() && r.get("remove_instance").is_none()), "{queue:?}");
+        // A weld already sent is removed with its own row.
+        lua.load("workspace.Mover.Humanoid:EquipTool(game.Players.Mover.Backpack['Raw Noodle'])").exec().unwrap();
+        let weld = ctx.borrow_mut().effects.remove(QUEUE).and_then(|q| {
+            q.as_array()?.iter().find_map(|r| r["new_instance"].as_str().map(str::to_owned))
+        });
+        let weld = weld.expect("weld queued again");
+        lua.load("workspace.Mover.Humanoid:UnequipTools()").exec().unwrap();
+        let queue = ctx.borrow().effects.get(QUEUE).and_then(Json::as_array).cloned().unwrap_or_default();
+        assert!(queue.iter().any(|r| r["remove_instance"] == weld.as_str()), "{queue:?}");
     }
 
     #[test]

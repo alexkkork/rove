@@ -1041,6 +1041,13 @@ struct ReceivedWorld {
     property_acks: PropertyAcknowledgments,
     client_property_versions: rove_client_core::client_properties::ClientPropertyVersions,
     client_properties_sent: u64,
+    /// Instances this client made and replicated (a tool's RightGrip), by
+    /// local id: their GUIDs in the client's scope.
+    client_instances: HashMap<String, String>,
+    client_instance_next: u32,
+    client_instances_sent: u64,
+    client_instance_failures: u64,
+    last_client_instance_failure: Option<String>,
     simulation_clock: SimulationStepClock,
     ready_property_ack: Option<PreparedPropertyAcks>,
     streaming_ready_sent: bool,
@@ -1174,6 +1181,11 @@ impl ReceivedWorld {
             property_acks: PropertyAcknowledgments::new(),
             client_property_versions: Default::default(),
             client_properties_sent: 0,
+            client_instances: HashMap::new(),
+            client_instance_next: 0,
+            client_instances_sent: 0,
+            client_instance_failures: 0,
+            last_client_instance_failure: None,
             simulation_clock: SimulationStepClock::new(),
             ready_property_ack: None,
             streaming_ready_sent: false,
@@ -2194,6 +2206,58 @@ impl ReceivedWorld {
                             self.last_touch_request_rejection = Some(reason);
                         }
                     }
+                } else if let Some(local) = event.get("new_instance").and_then(Value::as_str) {
+                    // An instance the client makes and replicates itself (a
+                    // tool's RightGrip): a GUID in this client's scope.
+                    let Ok(client_scope) = u32::try_from(scope) else { continue };
+                    self.client_instance_next = self.client_instance_next.wrapping_add(1).max(1);
+                    let guid = format!("{client_scope}:{}", self.client_instance_next);
+                    let properties: Vec<(String, Value)> = event["properties"]
+                        .as_array()
+                        .map(|rows| {
+                            rows.iter()
+                                .filter_map(|row| Some((row[0].as_str()?.to_owned(), row[1].clone())))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let class = event["class"].as_str().unwrap_or("");
+                    let parent = event["parent"]["$ref"].as_str().unwrap_or("");
+                    let encoded = rove_client_core::client_properties::encode_new_instance(
+                        schema, &view, &guid, class, &properties, parent,
+                    );
+                    match encoded {
+                        Ok(payload) => {
+                            if self.client_instances.len() >= 4096 {
+                                self.client_instances.clear();
+                            }
+                            self.client_instances.insert(local.to_owned(), guid.clone());
+                            self.client_instances_sent += 1;
+                            let summary = log.then(|| format!("New {class} {guid} in {}", path_of(parent)));
+                            self.ready_rpc_outbound.push(EncodedRpcPacket {
+                                channel: 1,
+                                kind: RpcOutboundKind::ServerEvent,
+                                payload,
+                                category: Category::Replication,
+                                summary,
+                            });
+                        }
+                        Err(error) => {
+                            self.client_instance_failures += 1;
+                            self.last_client_instance_failure = Some(format!("{class}: {error}"));
+                        }
+                    }
+                } else if let Some(local) = event.get("remove_instance").and_then(Value::as_str) {
+                    let Some(guid) = self.client_instances.remove(local) else { continue };
+                    if let Ok(payload) = rove_client_core::client_properties::encode_removal(&guid) {
+                        let summary = log.then(|| format!("Removed {guid}"));
+                        self.ready_rpc_outbound.push(EncodedRpcPacket {
+                            channel: 1,
+                            kind: RpcOutboundKind::ServerEvent,
+                            payload,
+                            category: Category::Replication,
+                            summary,
+                        });
+                    }
                 } else if let Some(property) = event.get("property").and_then(Value::as_str) {
                     // The local Humanoid's own client-replicated properties. One
                     // whose Humanoid already left, or that this server's schema
@@ -2752,6 +2816,9 @@ impl ReceivedWorld {
         report["input_clock_late_reports"] = json!({"count":late,"max_steps_behind":behind});
         report["last_physics_warning"] = json!(self.last_physics_warning);
         report["client_property_changes_sent"] = json!(self.client_properties_sent);
+        report["client_instances_sent"] = json!(self.client_instances_sent);
+        report["client_instance_failures"] = json!(self.client_instance_failures);
+        report["last_client_instance_failure"] = json!(self.last_client_instance_failure);
         report["physics_warnings"] = json!(self.physics_warnings);
         report["remote_client_callback_successes"] = json!(self.remote_client_callback_successes);
         report["remote_client_callback_errors"] = json!(self.remote_client_callback_errors);

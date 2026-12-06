@@ -1767,3 +1767,58 @@ fn shape_casts_skip_parts_they_start_overlapping() -> mlua::Result<()> {
     Ok(())
 }
 
+
+#[test]
+fn a_union_answers_spatial_queries_with_its_replicated_hulls_or_its_box() -> mlua::Result<()> {
+    // weird strict dad's house hitbox: a 69 x 25 x 59 union whose
+    // PhysicalConfigData holds six hulls with the garage (x 17..35, z 9..29
+    // in its space) cut out. Roblox (checked on a server, 6 Dec 2026): a part
+    // inside the union's box but outside its shape is not in
+    // GetPartsInPart(union), and the union is not in GetPartsInPart(part).
+    let hitbox = json!({"id":"1:50","class_name":"UnionOperation","name":"HouseHitbox","parent":"ws",
+        "server_owned":true,"received_creation_complete":true,
+        "properties":{"Anchored":true,"CanCollide":false,
+            "Size":{"$vector3":[69.13855743408203,25.416210174560547,58.92287063598633]},
+            "CFrame":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+            "PhysicalConfigData":{"$bytes_hex": crate::physical_config::tests::HOUSE_HITBOX}}});
+    // The same union with data Rove cannot decode answers as its box.
+    let plain = json!({"id":"1:51","class_name":"UnionOperation","name":"Plain","parent":"ws",
+        "server_owned":true,"received_creation_complete":true,
+        "properties":{"Anchored":true,"CanCollide":false,
+            "Size":{"$vector3":[10,10,10]},
+            "CFrame":{"$cframe":{"position":[200,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+            "PhysicalConfigData":{"$bytes_hex":"43534750485300000000424c4f434b"}}});
+    let (lua, _world) = spatial_test_world(vec![hitbox, plain]);
+    let ok: bool = lua
+        .load(
+            r#"
+            local hitbox = workspace.HouseHitbox
+            local function probe(position)
+                local p = Instance.new("Part", workspace)
+                p.Anchored = true
+                p.Size = Vector3.new(1, 1, 1)
+                p.CFrame = CFrame.new(position)
+                local inUnion = table.find(workspace:GetPartsInPart(hitbox), p) ~= nil
+                local unionIn = table.find(workspace:GetPartsInPart(p), hitbox) ~= nil
+                p:Destroy()
+                assert(inUnion == unionIn, "both directions agree")
+                return inUnion
+            end
+            assert(probe(Vector3.new(25, -9, 4)) == true, "inside the house")
+            assert(probe(Vector3.new(25, -9, 20)) == false, "in the garage notch")
+            assert(probe(Vector3.new(-20, 0, 0)) == true, "in the west half")
+            assert(probe(Vector3.new(50, 0, 0)) == false, "outside the box")
+            -- Undecodable data: the box.
+            local plain = workspace.Plain
+            local p = Instance.new("Part", workspace)
+            p.Anchored = true
+            p.Size = Vector3.new(1, 1, 1)
+            p.CFrame = CFrame.new(204, 4, 4)
+            assert(#workspace:GetPartsInPart(plain) == 1)
+            return true
+            "#,
+        )
+        .eval()?;
+    assert!(ok);
+    Ok(())
+}
