@@ -255,6 +255,8 @@ impl Session {
 
 struct Vm {
     deferred_receipts: Vec<Json>,
+    /// An upper bound on the summed compact JSON sizes of `deferred_receipts`.
+    deferred_receipt_bytes: usize,
     stage_timings: BTreeMap<&'static str, crate::stage_timing::StageTiming>,
     lua: Lua,
     authored_environment: mlua::Table,
@@ -360,6 +362,7 @@ impl Vm {
         let started = Instant::now();
         Ok(Self {
             deferred_receipts: Vec::new(),
+            deferred_receipt_bytes: 0,
             lua,
             authored_environment,
             world,
@@ -657,16 +660,32 @@ impl Vm {
         // A bounded receive batch applies each revision with its own view.
         // Keep notification receipts until its final script step, matching the
         // Python owner's apply-then-poll boundary without merging world views.
-        if op == "update" && command["defer_script_step"] == true
-            && self.deferred_receipts.len() + received_changes.len() <= 2048
-        {
-            let mut pending = self.deferred_receipts.clone();
-            pending.extend(received_changes.iter().map(|row| (*row).clone()));
-            if json_fits(&Json::Array(pending.clone()), 4 * 1024 * 1024) {
-                self.deferred_receipts = pending;
+        // The pending rows must stay within 2048 and 4 MiB as one JSON array. Their
+        // sizes are summed as they come (bounds first, exact only near the limit),
+        // instead of copying and measuring the whole list for every delta.
+        const DEFERRED_RECEIPT_LIMIT: usize = 4 * 1024 * 1024;
+        let rows = self.deferred_receipts.len() + received_changes.len();
+        if op == "update" && command["defer_script_step"] == true && rows <= 2048 {
+            let array = |sum: usize| sum.saturating_add(2 + rows.saturating_sub(1));
+            let added = received_changes.iter().fold(0usize, |sum, row| {
+                sum.saturating_add(crate::json_bounds::upper_bound(row, DEFERRED_RECEIPT_LIMIT)
+                    .unwrap_or(DEFERRED_RECEIPT_LIMIT + 1))
+            });
+            let bound = self.deferred_receipt_bytes.saturating_add(added);
+            let bytes = if array(bound) <= DEFERRED_RECEIPT_LIMIT {
+                Some(bound)
+            } else {
+                let exact = self.deferred_receipts.iter().chain(received_changes.iter().copied())
+                    .map(crate::json_bounds::encoded_len).sum::<usize>();
+                (array(exact) <= DEFERRED_RECEIPT_LIMIT).then_some(exact)
+            };
+            if let Some(bytes) = bytes {
+                self.deferred_receipts.extend(received_changes.iter().map(|row| (*row).clone()));
+                self.deferred_receipt_bytes = bytes;
                 return Ok(json!({"ok":true,"values":[],"script_step_deferred":true}));
             }
         }
+        self.deferred_receipt_bytes = 0;
         let pending = std::mem::take(&mut self.deferred_receipts);
         let received_changes = pending.iter().chain(received_changes).collect::<Vec<_>>();
         let mut response = self.pump(budget, &received_changes)?;
