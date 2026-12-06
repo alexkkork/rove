@@ -385,6 +385,22 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
     )
 }
 
+/// `LocalPlayer.Character` when the live session's simulator drives it, so local physics
+/// leaves it out (see `live_detached_character_root`); `None` otherwise.
+pub(super) fn live_driven_character(lua: &Lua, ctx: &world::WorldRef) -> Option<String> {
+    let state = lua.app_data_ref::<LocalPhysicsRef>().map(|state| state.0.clone());
+    let detached = match state {
+        Some(state) => live_detached_character_root(ctx, &state.borrow()),
+        None => live_detached_character_root(ctx, &LocalPhysicsState::default()),
+    };
+    detached?;
+    let local_player = ctx.borrow().snapshot.get("local_player").and_then(Json::as_str).map(str::to_owned)?;
+    world::get_property(ctx, &local_player, "Character")
+        .ok()
+        .and_then(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned))
+        .filter(|id| ctx.borrow().nodes.is_live(id))
+}
+
 #[derive(Clone)]
 struct ExcludedLiveCharacter {
     humanoid_id: Option<String>,
@@ -4481,7 +4497,7 @@ fn read_attachment_world_frame(ctx: &world::WorldRef, att_id: &str) -> Option<([
     Some(compose_frame(pp, pr, lp, lr))
 }
 
-fn read_bool(ctx: &world::WorldRef, id: &str, key: &str) -> Option<bool> {
+pub(super) fn read_bool(ctx: &world::WorldRef, id: &str, key: &str) -> Option<bool> {
     world::get_property(ctx, id, key)
         .ok()
         .and_then(|v| v.as_bool())
@@ -4584,13 +4600,13 @@ fn read_vec3_allow_inf(ctx: &world::WorldRef, id: &str, key: &str) -> Option<[f6
         })
 }
 
-fn read_part_size(ctx: &world::WorldRef, id: &str) -> Option<[f64; 3]> {
+pub(super) fn read_part_size(ctx: &world::WorldRef, id: &str) -> Option<[f64; 3]> {
     read_vec3_prop(ctx, id, "Size")
         .or_else(|| read_vec3_prop(ctx, id, "size"))
         .filter(|s| s.iter().all(|c| c.is_finite() && *c >= 0.0))
 }
 
-fn read_part_frame(ctx: &world::WorldRef, id: &str) -> Option<([f64; 3], [f64; 9])> {
+pub(super) fn read_part_frame(ctx: &world::WorldRef, id: &str) -> Option<([f64; 3], [f64; 9])> {
     if let Some(cf) = read_cframe_prop(ctx, id, "CFrame") {
         return Some(cf);
     }

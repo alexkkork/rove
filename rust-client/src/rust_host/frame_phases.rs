@@ -1,6 +1,8 @@
 //! A shared frame order for the root VM and Actor VMs.
 #[path = "local_physics.rs"]
 pub(crate) mod local_physics;
+#[path = "character_touch.rs"]
+mod character_touch;
 
 /// The last frame's measured times (seconds), read by Stats.FrameTime, HeartbeatTime
 /// and PhysicsStepTime and their *Ms twins. Roblox measures these every frame (a
@@ -230,6 +232,7 @@ pub(crate) fn step(
     observe(lua, "pre_simulation", stage);
     let physics_started = Instant::now();
     local_physics::step_auto(lua, ctx, elapsed)?;
+    character_touch::step(lua, ctx)?;
     let physics_time = physics_started.elapsed().as_secs_f64();
     let stage = Instant::now();
     movement::flush_joint_poses(lua, ctx)?;
