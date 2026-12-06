@@ -20,6 +20,8 @@ mod owner_check;
 mod owner_rpc;
 mod reports;
 mod bot;
+/// The public API (/api/v1): personal keys for people's own code and bots.
+mod api;
 #[path = "../../src-tauri/src/instances.rs"]
 mod instances;
 #[path = "../../src-tauri/src/library.rs"]
@@ -363,6 +365,8 @@ struct App {
     /// Owner mode: the vault, and the one session every tab shares.
     owner: Option<Arc<owner::OwnerVault>>,
     owner_session: Mutex<Option<Arc<Session>>>,
+    /// The public API's keys, limits, runs and webhooks (api.rs).
+    api: api::Api,
 }
 
 impl App {
@@ -2390,6 +2394,7 @@ async fn main() {
     });
     let reports = reports::Reports::from_env();
     let bot = bot::Bot::new(reports.dir());
+    let api = api::Api::new(reports.dir());
     let app = Arc::new(App {
         owner,
         owner_session: Mutex::new(None),
@@ -2402,6 +2407,7 @@ async fn main() {
         cache: Mutex::new(HashMap::new()),
         pending: tokio::sync::Mutex::new(HashMap::new()),
         public_limit: PublicLimit::new(env_num("ROVE_ROBLOX_PUBLIC_RPM", 100)),
+        api,
     });
 
     // The bot's own messages (new reports to the admins' channel, replies to
@@ -2428,6 +2434,7 @@ async fn main() {
         }
     });
     tokio::spawn(bot::gateway::run(app.clone()));
+    tokio::spawn(api::background(app.clone()));
 
     let reaper = app.clone();
     tokio::spawn(async move {
@@ -2479,6 +2486,7 @@ async fn main() {
         .route("/api/tickets", post(tickets_get))
         .route("/api/ticket/message", post(ticket_message))
         .route("/api/ticket/priority", post(ticket_priority))
+        .merge(api::routes())
         .layer(RequestBodyLimitLayer::new(2 * 1024 * 1024))
         .route("/api/vault/export", get(owner_rpc::export))
         .merge(
