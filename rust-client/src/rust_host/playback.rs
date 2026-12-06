@@ -200,6 +200,7 @@ struct Store {
     animation_clips: HashMap<String, Rc<animation_clip::Clip>>,
     animation_poses: animation_poses::State,
     animation_clip_bytes: usize,
+    last_clip_sweep: f64,
     next_animation_intent: u64,
     next_tween_id: u64,
 }
@@ -2849,6 +2850,45 @@ fn complete_loaded_one(lua: &Lua, response: &Json) -> mlua::Result<()> {
     Ok(())
 }
 
+/// Seconds of playback clock between looks for clips nobody plays.
+const CLIP_SWEEP_SECONDS: f64 = 5.;
+/// A clip no active track has sampled for this long keeps its channels packed
+/// until it is read again (`Clip::sweep`).
+const CLIP_IDLE_SECONDS: f64 = 30.;
+
+/// Packs the channels of clips no active track has played for a while: an
+/// idle client keeps a few in use (idle, walk) of the dozens its characters
+/// loaded. Values read back are the same, so playback does not change.
+fn sweep_clips(store: &mut Store) {
+    let now = store.clock;
+    for track in &store.tracks {
+        let Ok(t) = track.try_borrow() else { continue };
+        if t.active || t.playing {
+            if let Some(clip) = store.animation_clips.get(&t.reference) {
+                clip.touch(now);
+            }
+        }
+    }
+    // ROVE_ANIMATION_IDLE_SECONDS: a shorter idle time (0: every frame), to
+    // check that packing changes nothing.
+    static IDLE: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    let idle = *IDLE.get_or_init(|| {
+        std::env::var("ROVE_ANIMATION_IDLE_SECONDS").ok()?.parse().ok().filter(|v: &f64| *v >= 0.)
+    });
+    if now - store.last_clip_sweep < idle.map_or(CLIP_SWEEP_SECONDS, |v| v.min(CLIP_SWEEP_SECONDS)) {
+        return;
+    }
+    store.last_clip_sweep = now;
+    for clip in store.animation_clips.values() {
+        // Held elsewhere (a KeyframeSequence being built from it): in use.
+        if Rc::strong_count(clip) > 1 {
+            clip.touch(now);
+            continue;
+        }
+        clip.sweep(now, idle.unwrap_or(CLIP_IDLE_SECONDS));
+    }
+}
+
 /// Bytes of loaded animation clips one VM may hold.
 const ANIMATION_CLIP_BUDGET: usize = 128 * 1024 * 1024;
 
@@ -3408,6 +3448,7 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
     prune_tweens(&mut store.tweens);
     prune_sounds(&mut store.sounds, false);
     prune_tracks(&mut store.tracks);
+    sweep_clips(&mut store);
     drop(store);
     drain_retired_signals(lua);
     for (sound_id, event_name, args, playing_update, pos_update, loaded_duration) in sound_events {

@@ -1,15 +1,37 @@
 //! Compact pose channels. The JSON timeline keeps markers, not a second pose tree.
 use super::{err, Json};
 use crate::rust_host::cframe::{self, CFrameValue};
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
+#[path = "animation_clip_cold.rs"]
+mod cold;
+
 pub(super) struct Clip {
-    /// Clip fields other than `keyframes`.
+    /// Clip fields other than `keyframes` and an array `rig_data`.
     timeline: Json,
+    /// `rig_data`, when it is an array. Clips for one rig carry the same
+    /// (about 50 KB as JSON), so a VM keeps one copy (`shared_rig_data`).
+    rig_data: Option<Rc<[Json]>>,
     keyframes: Vec<KeyframeMeta>,
+    /// The keyframe times, shared by the narrow key columns.
+    times: Rc<[f64]>,
+    /// The pose channels: as columns while the clip is in use, else packed
+    /// and compressed (`cold`), unpacked again on the next read.
+    poses: RefCell<Poses>,
+    /// Playback clock time this clip was last seen in use (`Clip::sweep`).
+    last_used: Cell<f64>,
+}
+/// A clip's channels, ready to sample.
+pub(super) struct PoseData {
     pub channels: Vec<Channel>,
     pub numbers: Vec<NumberChannel>,
+}
+enum Poses {
+    Hot(PoseData),
+    /// `PoseData` encoded by `cold::encode` (`len` bytes) and compressed.
+    Cold { len: usize, bytes: Box<[u8]> },
 }
 /// A keyframe without its poses. Dense default animations have thousands of
 /// keyframes; as JSON objects each took ~700 bytes (a map node plus two empty
@@ -106,14 +128,20 @@ enum Keys {
     Narrow(Columns),
     Wide(Box<[Key]>),
 }
-/// Float32 keys by column: about 49 bytes a key on real clips instead of 72.
+/// Float32 keys by column: about 20 bytes a key on real clips (49 before the
+/// frames and the rotation's third column were dropped, 72 as keys).
 /// A key's time is its keyframe's (`times`, shared by the clip's channels), and
 /// a column whose every value is the default is not stored.
+/// Each column holds a value per key, or one value for all keys when they
+/// all have it (`at`).
 struct Columns {
     times: Rc<[f64]>,
-    frames: Box<[u32]>,
-    /// As authored, before orthonormalizing.
-    rotation: Box<[[f32; 9]]>,
+    frames: Frames,
+    /// The authored rotation's first two columns, row by row (`m[0], m[1],
+    /// m[3], m[4], m[6], m[7]` of the row-major matrix), before
+    /// orthonormalizing: `orthonormalize` reads only those, and makes the
+    /// third column from them.
+    rotation: Box<[[f32; 6]]>,
     /// `None`: every position is +0.
     position: Option<Box<[[f32; 3]]>>,
     /// `None`: every weight is 1.
@@ -123,20 +151,88 @@ struct Columns {
     /// `style | direction << 4`; `None`: all 0.
     easing: Option<Box<[u8]>>,
 }
+/// The keyframe index of each key, in order. Most channels of a dense clip
+/// have a key in every keyframe of a run, so those keep only the run.
+enum Frames {
+    /// Keys at keyframes `start`, `start + 1`, ..., `start + len - 1`.
+    Run { start: u32, len: u32 },
+    Short(Box<[u16]>),
+    Long(Box<[u32]>),
+}
+impl Frames {
+    fn new(frames: &[u32]) -> Self {
+        let start = frames.first().copied().unwrap_or(0);
+        if frames.iter().enumerate().all(|(i, f)| u64::from(*f) == u64::from(start) + i as u64) {
+            return Self::Run { start, len: frames.len() as u32 };
+        }
+        match frames.iter().map(|f| u16::try_from(*f)).collect::<Result<Box<[u16]>, _>>() {
+            Ok(short) => Self::Short(short),
+            Err(_) => Self::Long(frames.into()),
+        }
+    }
+    fn len(&self) -> usize {
+        match self {
+            Self::Run { len, .. } => *len as usize,
+            Self::Short(frames) => frames.len(),
+            Self::Long(frames) => frames.len(),
+        }
+    }
+    fn get(&self, index: usize) -> Option<u32> {
+        match self {
+            Self::Run { start, len } => (index < *len as usize).then(|| start + index as u32),
+            Self::Short(frames) => frames.get(index).map(|f| u32::from(*f)),
+            Self::Long(frames) => frames.get(index).copied(),
+        }
+    }
+    /// The number of leading keys for which `pred` holds (as `partition_point`).
+    fn partition_point(&self, pred: impl Fn(u32) -> bool) -> usize {
+        match self {
+            Self::Run { start, len } => {
+                let (mut low, mut high) = (0usize, *len as usize);
+                while low < high {
+                    let mid = low + (high - low) / 2;
+                    if pred(start + mid as u32) {
+                        low = mid + 1;
+                    } else {
+                        high = mid;
+                    }
+                }
+                low
+            }
+            Self::Short(frames) => frames.partition_point(|f| pred(u32::from(*f))),
+            Self::Long(frames) => frames.partition_point(|f| pred(*f)),
+        }
+    }
+    fn find(&self, frame: usize) -> Option<usize> {
+        match self {
+            Self::Run { start, len } => frame
+                .checked_sub(*start as usize)
+                .filter(|index| *index < *len as usize),
+            Self::Short(frames) => frames.binary_search_by_key(&frame, |f| usize::from(*f)).ok(),
+            Self::Long(frames) => frames.binary_search_by_key(&frame, |f| *f as usize).ok(),
+        }
+    }
+}
+/// The full authored matrix from its first two columns; the third is left 0,
+/// as `orthonormalize` never reads it.
+fn authored_rotation(columns: [f32; 6]) -> [f64; 9] {
+    let [a, b, c, d, e, f] = columns.map(f64::from);
+    [a, b, 0., c, d, 0., e, f, 0.]
+}
 impl Columns {
     fn key(&self, index: usize) -> Option<Key> {
-        let frame_index = *self.frames.get(index)?;
-        let rotation = self.rotation[index].map(f64::from);
-        let easing = self.easing.as_ref().map_or(0, |e| e[index]);
+        let frame_index = self.frames.get(index)?;
+        let easing = self.easing.as_ref().map_or(0, |e| at(e, index));
         Some(Key {
             time: self.times[frame_index as usize],
             frame: KeyFrame {
-                position: self.position.as_ref().map_or([0.; 3], |p| p[index].map(f64::from)),
-                // Succeeded on this same input when the clip was compiled.
-                rotation: orthonormalize(rotation).unwrap_or(rotation),
+                position: self.position.as_ref().map_or([0.; 3], |p| at(p, index).map(f64::from)),
+                // Succeeded on this same input when the clip was compiled
+                // (`Keys::pack` keeps no other).
+                rotation: orthonormalize(authored_rotation(at(&self.rotation, index)))?,
             },
-            weight: self.weight.as_ref().map_or(1., |w| f64::from(w[index])),
-            mask_weight: self.mask_weight.as_ref().map_or(0., |w| f64::from(w[index])),
+            weight: self.weight.as_ref().map_or(1., |w| f64::from(at(w, index))),
+            mask_weight: self.mask_weight.as_ref().map_or(0., |w| f64::from(at(w, index))),
             frame_index,
             style: easing & 15,
             direction: easing >> 4,
@@ -146,12 +242,27 @@ impl Columns {
 fn f32_exact(value: f64) -> bool {
     f64::from(value as f32) == value
 }
-/// A column, unless every value is `default` (compared by bits).
+fn narrow_rotation(authored: &[f64; 9]) -> [f32; 6] {
+    [0, 1, 3, 4, 6, 7].map(|i| authored[i] as f32)
+}
+/// A column, unless every value is `default` (compared by bits); a single
+/// value when every value is the same (see `at`).
 fn column<T: Copy, const N: usize>(values: &[[T; N]], default: [u32; N], bits: impl Fn(T) -> u32) -> Option<Box<[[T; N]]>> {
     values
         .iter()
         .any(|v| v.iter().zip(default).any(|(x, d)| bits(*x) != d))
-        .then(|| values.into())
+        .then(|| constant_or_all(values, |v| v.map(&bits)))
+}
+/// `[v]` when every value has the bits of the first, else all of them.
+fn constant_or_all<T: Copy, B: PartialEq>(values: &[T], bits: impl Fn(T) -> B) -> Box<[T]> {
+    match values.first() {
+        Some(first) if values.iter().all(|v| bits(*v) == bits(*first)) => Box::new([*first]),
+        _ => values.into(),
+    }
+}
+/// Value `index` of a column of one value per key, or of a single value for all.
+fn at<T: Copy>(column: &[T], index: usize) -> T {
+    column[if column.len() == 1 { 0 } else { index }]
 }
 impl Keys {
     fn pack(keys: Vec<(Key, [f64; 9])>, times: &Rc<[f64]>) -> Self {
@@ -162,6 +273,10 @@ impl Keys {
                 && key.style < 16
                 && key.direction < 16
                 && times.get(key.frame_index as usize).is_some_and(|t| t.to_bits() == key.time.to_bits())
+                // What `Columns::key` will give back: the same rotation
+                // from the two columns it keeps.
+                && orthonormalize(authored_rotation(narrow_rotation(authored)))
+                    .is_some_and(|r| r.iter().zip(key.frame.rotation).all(|(a, b)| a.to_bits() == b.to_bits()))
         });
         if !narrow {
             // Collected from a borrowing iterator: collecting `into_iter()` reuses
@@ -174,12 +289,15 @@ impl Keys {
         let easing: Vec<u8> = keys.iter().map(|(k, _)| k.style | k.direction << 4).collect();
         Self::Narrow(Columns {
             times: times.clone(),
-            frames: keys.iter().map(|(k, _)| k.frame_index).collect(),
-            rotation: keys.iter().map(|(_, authored)| authored.map(|v| v as f32)).collect(),
+            frames: Frames::new(&keys.iter().map(|(k, _)| k.frame_index).collect::<Vec<_>>()),
+            rotation: constant_or_all(
+                &keys.iter().map(|(_, authored)| narrow_rotation(authored)).collect::<Vec<_>>(),
+                |r| r.map(f32::to_bits),
+            ),
             position: column(&position, [0; 3], f32::to_bits),
             weight: column(&weight, [1f32.to_bits()], f32::to_bits).map(|w| w.iter().map(|[v]| *v).collect()),
             mask_weight: column(&mask, [0], f32::to_bits).map(|w| w.iter().map(|[v]| *v).collect()),
-            easing: easing.iter().any(|e| *e != 0).then(|| easing.into()),
+            easing: easing.iter().any(|e| *e != 0).then(|| constant_or_all(&easing, |e| e)),
         })
     }
     #[cfg(test)]
@@ -198,13 +316,13 @@ impl Keys {
     /// Keys at or before `time`.
     fn count_until(&self, time: f64) -> usize {
         match self {
-            Self::Narrow(keys) => keys.frames.partition_point(|f| keys.times[*f as usize] <= time),
+            Self::Narrow(keys) => keys.frames.partition_point(|f| keys.times[f as usize] <= time),
             Self::Wide(keys) => keys.partition_point(|k| k.time <= time),
         }
     }
     fn find_frame(&self, frame_index: usize) -> Option<usize> {
         match self {
-            Self::Narrow(keys) => keys.frames.binary_search_by_key(&frame_index, |f| *f as usize).ok(),
+            Self::Narrow(keys) => keys.frames.find(frame_index),
             Self::Wide(keys) => keys.binary_search_by_key(&frame_index, |k| k.frame_index as usize).ok(),
         }
     }
@@ -290,6 +408,25 @@ impl NumberKeys {
             direction: i32::from(easing >> 4),
         })
     }
+}
+
+/// One copy of each distinct `rig_data` among this thread's live clips.
+fn shared_rig_data(rigs: &[Json]) -> Rc<[Json]> {
+    thread_local! {
+        static RIGS: std::cell::RefCell<Vec<std::rc::Weak<[Json]>>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    RIGS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.retain(|weak| weak.strong_count() > 0);
+        if let Some(shared) = cache.iter().filter_map(std::rc::Weak::upgrade).find(|shared| **shared == *rigs) {
+            return shared;
+        }
+        let shared: Rc<[Json]> = rigs.into();
+        if cache.len() < 64 {
+            cache.push(Rc::downgrade(&shared));
+        }
+        shared
+    })
 }
 
 fn optional_array<'a>(value: &'a Json, key: &str) -> mlua::Result<&'a [Json]> {
@@ -503,14 +640,19 @@ impl Clip {
                 .as_object()
                 .ok_or_else(|| err("invalid animation clip"))?
                 .iter()
-                .filter(|(key, _)| {
+                .filter(|(key, value)| {
                     key.as_str() != "keyframes"
+                        && !(key.as_str() == "rig_data" && value.is_array())
                         && !(table.is_some()
                             && [animation_codec::packed::PATHS, crate::animation_assets::PLAIN_LEN].contains(&key.as_str()))
                 })
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect(),
         );
+        let rig_data = match input.get("rig_data") {
+            Some(Json::Array(rigs)) => Some(shared_rig_data(rigs)),
+            _ => None,
+        };
         let mut names = HashMap::new();
         let mut keyframes = input["keyframes"]
             .as_array()
@@ -564,9 +706,7 @@ impl Clip {
             }
         }
         let times: Rc<[f64]> = times.into();
-        Ok(Self {
-            timeline,
-            keyframes,
+        let poses = PoseData {
             channels: channels
                 .into_iter()
                 .map(|(path, keys)| Channel { path, keys: Keys::pack(keys, &times) })
@@ -575,6 +715,14 @@ impl Clip {
                 .into_iter()
                 .map(|(path, keys)| NumberChannel { keys: NumberKeys::pack(&keys, &times), path })
                 .collect(),
+        };
+        Ok(Self {
+            timeline,
+            rig_data,
+            keyframes,
+            times,
+            poses: RefCell::new(Poses::Hot(poses)),
+            last_used: Cell::new(f64::NEG_INFINITY),
         })
     }
 }
@@ -585,7 +733,68 @@ impl Clip {
     }
     /// Keyframe `index` as the clip JSON had it, without `poses`.
     pub fn keyframe_json(&self, index: usize) -> Option<Json> {
-        self.keyframes.get(index).map(|frame| frame.json(&self.numbers))
+        let frame = self.keyframes.get(index)?;
+        Some(match frame.numbers {
+            Some(_) => frame.json(&self.poses().numbers),
+            None => frame.json(&[]),
+        })
+    }
+    /// The clip's `rig_data` rows (none when it has none). Err when the clip
+    /// has a `rig_data` field that is not an array.
+    pub fn rig_data(&self) -> mlua::Result<&[Json]> {
+        match &self.rig_data {
+            Some(rigs) => Ok(rigs),
+            None => optional_array(&self.timeline, "rig_data"),
+        }
+    }
+    /// The pose channels, unpacked first if the clip went cold.
+    pub fn poses(&self) -> Ref<'_, PoseData> {
+        if matches!(*self.poses.borrow(), Poses::Cold { .. }) {
+            let mut poses = self.poses.borrow_mut();
+            if let Poses::Cold { len, bytes } = &*poses {
+                // Checked when it was packed: it gives back exactly these channels.
+                let data = cold::decode(bytes, *len, &self.times).expect("a packed animation clip unpacks");
+                *poses = Poses::Hot(data);
+            }
+        }
+        Ref::map(self.poses.borrow(), |poses| match poses {
+            Poses::Hot(data) => data,
+            Poses::Cold { .. } => unreachable!("unpacked above"),
+        })
+    }
+    /// Notes that the clip is in use at playback clock `now`.
+    pub fn touch(&self, now: f64) {
+        self.last_used.set(now);
+    }
+    /// Packs the channels of a clip not in use since `now - idle` (bytes of
+    /// columns become a few compressed bytes). Reading it again unpacks it,
+    /// with the same values, so this changes no result. Returns true if it
+    /// packed the clip.
+    pub fn sweep(&self, now: f64, idle: f64) -> bool {
+        if now - self.last_used.get() < idle {
+            return false;
+        }
+        let Ok(mut poses) = self.poses.try_borrow_mut() else {
+            return false;
+        };
+        let Poses::Hot(data) = &*poses else {
+            return false;
+        };
+        match cold::pack(data, &self.times) {
+            Some((len, bytes)) => {
+                *poses = Poses::Cold { len, bytes };
+                true
+            }
+            None => {
+                // Not worth it or not exact: keep it as it is, and don't retry.
+                self.last_used.set(f64::INFINITY);
+                false
+            }
+        }
+    }
+    #[cfg(test)]
+    pub fn is_cold(&self) -> bool {
+        matches!(*self.poses.borrow(), Poses::Cold { .. })
     }
 }
 impl NumberChannel {
