@@ -889,3 +889,39 @@ fn raycasts_and_paths_see_parts_turned_by_a_received_rotation_id() -> mlua::Resu
     }
     Ok(())
 }
+
+/// A server-made WeldConstraint replicates its parts as Part0Internal and
+/// Part1Internal (weird strict dad's doors: the leaf is welded that way to an
+/// anchored hinge); Part0, Part1 and the assembly read them.
+#[test]
+fn received_weld_constraint_parts_read_back_and_join_the_assembly() -> mlua::Result<()> {
+    let part = |id: &str, position: [f64; 3], anchored: bool| {
+        json!({"id": id, "class_name": "Part", "name": id, "parent": "ws", "properties": {
+            "Size": {"$vector3": [1.0, 8.0, 1.0]},
+            "CFrame": {"$cframe": {"position": position, "rotation_id": 2}},
+            "Anchored": anchored, "CanCollide": true
+        }, "received_creation_complete": true})
+    };
+    let snapshot = json!({"version": 1, "sequence": 1, "services": {"Workspace": "ws"}, "nodes": [
+        {"id": "game", "class_name": "DataModel", "name": "game", "parent": null},
+        {"id": "ws", "class_name": "Workspace", "name": "Workspace", "parent": "game", "properties": {}},
+        part("Hinge", [0.0, 5.0, 0.0], true),
+        part("Leaf", [3.0, 5.0, 0.0], false),
+        {"id": "weld", "class_name": "WeldConstraint", "name": "WeldConstraint", "parent": "Leaf", "properties": {
+            "Part0Internal": {"$ref": "Hinge"}, "Part1Internal": {"$ref": "Leaf"}, "Enabled": true
+        }, "received_creation_complete": true}
+    ]});
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(Scheduler::new()));
+    scheduler::install(&lua, &sched)?;
+    install_bindings(&lua, &world)?;
+    lua.load(
+        r#"
+        local weld = workspace.Leaf.WeldConstraint
+        assert(weld.Part0 == workspace.Hinge and weld.Part1 == workspace.Leaf, tostring(weld.Part0) .. " " .. tostring(weld.Part1))
+        assert(workspace.Leaf.AssemblyRootPart == workspace.Hinge, tostring(workspace.Leaf.AssemblyRootPart))
+        "#,
+    )
+    .exec()
+}

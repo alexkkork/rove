@@ -64,6 +64,17 @@ pub(crate) fn property_in_world(ctx: &world::World, id: &str, key: &str) -> mlua
     if let Some(value) = projected.property(key).map_err(mlua::Error::RuntimeError)? {
         return Ok(value);
     }
+    // A property replicated under its wire name (WeldConstraint.Part0 as
+    // Part0Internal), as the Lua read resolves it.
+    if let Some(wire_key) = super::world_aliases::wire_key(class, key) {
+        if let Some(value) = projected.property(wire_key).map_err(mlua::Error::RuntimeError)? {
+            if let Some(value) = super::world_aliases::from_wire(class, wire_key, &value)
+                .map_err(mlua::Error::RuntimeError)?
+            {
+                return Ok(value);
+            }
+        }
+    }
     if projected.raw().record_field("received_creation_complete") == Some(json!(true)) {
         if let Ok((value, _)) = world::constructor_default(class, key) {
             return Ok(value);

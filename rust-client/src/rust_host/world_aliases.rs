@@ -8,6 +8,7 @@ pub(crate) fn from_wire(class: &str, key: &str, value: &Value) -> Result<Option<
         (_, "Color3uint8") if is_part(class) => Ok(Some(color3uint8(value)?)),
         (_, "CollisionGroupReplicate") if is_part(class) => Ok(Some(collision_group(value)?)),
         ("Humanoid", "MoveDirectionInternal") => Ok(Some(value.clone())),
+        ("WeldConstraint", "Part0Internal" | "Part1Internal") => Ok(Some(value.clone())),
         _ => Ok(None),
     }
 }
@@ -127,6 +128,13 @@ fn is_part(class: &str) -> bool {
 pub(crate) fn canonical_key(class: &str, wire_key: &str) -> Option<&'static str> {
     if wire_key == "archivable" { return Some("Archivable"); }
     if class == "Humanoid" && wire_key == "MoveDirectionInternal" { return Some("MoveDirection"); }
+    if class == "WeldConstraint" {
+        match wire_key {
+            "Part0Internal" => return Some("Part0"),
+            "Part1Internal" => return Some("Part1"),
+            _ => {}
+        }
+    }
     let key = match wire_key {
         "Color3uint8" => "Color",
         "CollisionGroupReplicate" => "CollisionGroup",
@@ -141,6 +149,17 @@ pub(crate) fn canonical_key(class: &str, wire_key: &str) -> Option<&'static str>
 pub(crate) fn wire_key(class: &str, public_key: &str) -> Option<&'static str> {
     if public_key == "Archivable" { return Some("archivable"); }
     if class == "Humanoid" && public_key == "MoveDirection" { return Some("MoveDirectionInternal"); }
+    // A WeldConstraint replicates its parts as Part0Internal and Part1Internal
+    // (Part0 and Part1 are their accessors); read without them, a server-made
+    // weld had no parts, so weird strict dad's door leaf never followed its
+    // hinge when the server swung the door open.
+    if class == "WeldConstraint" {
+        match public_key {
+            "Part0" => return Some("Part0Internal"),
+            "Part1" => return Some("Part1Internal"),
+            _ => {}
+        }
+    }
     let key = match public_key {
         "Color" => "Color3uint8",
         "CollisionGroup" => "CollisionGroupReplicate",
