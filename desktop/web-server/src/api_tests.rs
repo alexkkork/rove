@@ -48,6 +48,13 @@ done
 
 /// A whole rove-web without a listener, with the stand-in worker.
 fn test_app() -> Arc<App> {
+    // Fields not set below come from the environment's defaults; any that
+    // name a folder on disk point into the temp folder instead.
+    static ENV: std::sync::Once = std::sync::Once::new();
+    ENV.call_once(|| {
+        let scratch = std::env::temp_dir().join("rove-api-test-env");
+        std::env::set_var("ROVE_WEB_LOGS", scratch.join("session-logs"));
+    });
     let dir = temp();
     let reports = reports::Reports::for_tests(&dir.join("reports"));
     let bot = bot::Bot::new(reports.dir());
@@ -67,6 +74,7 @@ fn test_app() -> Arc<App> {
             origins: vec![],
             peers: vec![],
             owner_vault: None,
+            ..Config::from_env()
         },
         rbx: Arc::new(Rbx::for_server()),
         cache: Mutex::new(HashMap::new()),
