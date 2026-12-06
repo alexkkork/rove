@@ -1060,6 +1060,8 @@ struct ReceivedWorld {
     remote_receive_error: Option<String>,
     prediction: LocalPrediction,
     own_character_children: crate::character_children::CharacterChildren,
+    /// The own character's touch parts between physics ticks (see `CharacterPartsCache`).
+    character_parts_cache: crate::character_contacts::CharacterPartsCache,
     touch_requests_rejected: u64,
     last_touch_request_rejection: Option<&'static str>,
     /// The server's session-local network id (Terrain's NetworkOwnerV3).
@@ -1191,6 +1193,7 @@ impl ReceivedWorld {
             remote_receive_error: None,
             prediction: LocalPrediction::default(),
             own_character_children: crate::character_children::CharacterChildren::default(),
+            character_parts_cache: Default::default(),
             touch_requests_rejected: 0,
             last_touch_request_rejection: None,
             server_network_owner: None,
@@ -2079,7 +2082,7 @@ impl ReceivedWorld {
                     && network_owner_id(view, &root) == Some(local_owner))
                 .then_some(())?;
                 let workspace = crate::owned_part_scene::workspace(view, &root)?;
-                let parts = crate::character_contacts::character_parts(
+                let parts = self.character_parts_cache.character_parts(
                     view,
                     &self.rpc_class_parents,
                     &character,
@@ -2335,7 +2338,10 @@ impl ReceivedWorld {
             &mut transport,
             16,
         )
-        .map_err(|_| "remote-reply-encode-failed")?;
+        .map_err(|error| {
+            eprintln!("remote outbound encode failed: {error}");
+            "remote-reply-encode-failed"
+        })?;
         // Requests and replies drained together: all chat if only chat was queued.
         if queued_requests > 0 && queued_chat == queued_requests {
             for packet in &mut transport.payloads {

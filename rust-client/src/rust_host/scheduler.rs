@@ -1385,6 +1385,11 @@ pub fn snapshot(scheduler: &SchedulerRef) -> SchedulerSnapshot {
     scheduler.borrow().snapshot()
 }
 
+/// When the earliest sleeping task (task.wait, task.delay) is due, if any.
+pub(crate) fn next_wake_at(scheduler: &SchedulerRef) -> Option<Instant> {
+    scheduler.borrow().next_wake_at
+}
+
 pub fn drain_errors(scheduler: &SchedulerRef) -> Vec<String> {
     scheduler.borrow_mut().errors.drain(..).collect()
 }

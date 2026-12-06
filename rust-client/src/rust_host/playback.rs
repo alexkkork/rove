@@ -3131,6 +3131,12 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
 }
 
 /// Advance local engine timelines by a deterministic host-frame delta.
+/// (cache hits, rebuilds) of playing Animators' rigs so far in this process.
+pub fn animation_rig_cache_stats() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (animation_poses::RIG_CACHE_HITS.load(Relaxed), animation_poses::RIG_BUILDS.load(Relaxed))
+}
+
 pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
     if !elapsed.is_finite() || elapsed < 0. || elapsed > 86400. {
         return Err(err(

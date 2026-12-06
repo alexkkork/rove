@@ -1491,7 +1491,13 @@ impl World {
             return Err(error);
         }
         if let Some(before) = assembly_before {
-            let after = super::assembly_history::capture(self, assembly_causes.as_ref().unwrap());
+            // An overflowed before-image records overflow whatever the after-image
+            // is (see `AssemblyHistory::record`): skip building the second graph.
+            let after = if before.overflowed() {
+                super::assembly_history::Snapshot::overflow()
+            } else {
+                super::assembly_history::capture(self, assembly_causes.as_ref().unwrap())
+            };
             self.assembly_history.record(before, after, self.sequence);
         }
         if let Some(before) = material_before {

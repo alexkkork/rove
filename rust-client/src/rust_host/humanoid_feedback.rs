@@ -138,14 +138,17 @@ fn prepare<'a>(ctx: &WorldRef, feedback: &'a Json) -> mlua::Result<Option<Observ
                     && n.parent.as_deref() == Some(character.as_str())
                     && (n.name == "HumanoidRootPart" || primary.as_deref() == Some(root))
             });
+            // The simulation can still name a root the game has just removed or
+            // destroyed (fallen below FallenPartsDestroyHeight, or a respawn the
+            // VM applied first): its velocity has nowhere to go, like a Roblox
+            // client's, and the rest of the observation still applies.
             if !is_basepart(ctx, root) || !valid {
-                return Err(err(
-                    "physics feedback root is not the current local character",
-                ));
+                return Ok(None);
             }
-            Ok((root, json!({"$vector3":velocity})))
+            Ok::<_, mlua::Error>(Some((root, json!({"$vector3":velocity}))))
         })
-        .transpose()?;
+        .transpose()?
+        .flatten();
     let move_input = feedback.get("move_input").map(|value| {
         let input = humanoid_move_observation::decode(value)?;
         let sequence = feedback["move_sequence"].as_u64()

@@ -165,6 +165,8 @@ struct QueueState {
     large_shared_inflight: bool,
     closed: bool,
     failed: bool,
+    /// Set by `poke`: the owner's next wait returns at once (AFK wake-up).
+    poked: bool,
 }
 #[derive(Default)]
 struct Mailbox {
@@ -224,12 +226,15 @@ impl Mailbox {
     }
     fn next_queued_with_wait(&self, wait: Duration) -> Result<Option<Vec<Queued>>, String> {
         let mut state = self.state.lock().map_err(|_| "VM queue poisoned")?;
-        if state.records.is_empty() && !state.closed && !state.failed {
+        if std::mem::take(&mut state.poked) {
+            // Woken for user input: run a step now.
+        } else if state.records.is_empty() && !state.closed && !state.failed {
             let pair = self
                 .changed
                 .wait_timeout(state, wait)
                 .map_err(|_| "VM queue poisoned")?;
             state = pair.0;
+            state.poked = false;
         }
         if state.failed {
             return Err("VM queue stopped after failure".into());
@@ -307,6 +312,13 @@ impl Mailbox {
         !state.records.is_empty()
             && (state.records.len() >= record_limit || state.bytes >= QUEUE_BYTES - QUEUE_BYTES / 8)
     }
+    /// Ends the owner's current wait (user input reached an AFK session).
+    fn poke(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.poked = true;
+            self.changed.notify_all();
+        }
+    }
     fn release_batch(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.large_shared_inflight = false;
@@ -357,12 +369,20 @@ impl SharedDrainBudget {
 /// at the next frame instead of a full interval after the last request finished.
 struct FramePacing {
     next: Instant,
+    /// When the last frame ran.
+    last: Instant,
 }
 impl FramePacing {
     /// A request this close to the deadline runs the frame instead of deferring it.
     const EARLY: Duration = Duration::from_millis(1);
     fn new() -> Self {
-        Self { next: Instant::now() }
+        let now = Instant::now();
+        Self { next: now, last: now }
+    }
+    /// The next frame comes no later than one `interval` after the last one
+    /// (an AFK session waking up returns to the normal frame cadence).
+    fn pull_in(&mut self, interval: Duration) {
+        self.next = self.next.min(self.last + interval);
     }
     fn due(&self, now: Instant, interval: Duration) -> bool {
         now + Self::EARLY.min(interval / 2) >= self.next
@@ -372,6 +392,7 @@ impl FramePacing {
     }
     /// A frame ran at `now`.
     fn stepped(&mut self, now: Instant, interval: Duration) {
+        self.last = now;
         if !self.due(now, interval) {
             // Ran early (data that could not wait): count the interval from here.
             self.next = now + interval;
@@ -383,6 +404,210 @@ impl FramePacing {
             }
         }
     }
+}
+
+/// AFK (low-power) mode, a launch option: the worker's `--afk` (`--afk-fps N`), or
+/// `ROVE_AFK=1`, 10 frames a second while idle unless `ROVE_AFK_FPS` gives 2 to 30
+/// (`ROVE_AFK_FPS=0` keeps the rest of the AFK profile at the normal frame rate).
+///
+/// While nothing happens, the root VM runs frames at the AFK rate instead of 60 a
+/// second, as a client on a slow device would; each frame still runs in full and
+/// Heartbeat's step grows to match. Only the VM's frames change: the character's
+/// physics frames, input frames, pings, property acknowledgements and received
+/// data keep their own threads and cadence. It returns to the normal frame rate
+/// at once, for at least `AfkPacing::HOLD`, when something happens: an
+/// InvokeServer reply or an InvokeClient request arrives, or an event of a remote
+/// this client answers (one whose events were followed by remote traffic in at
+/// least a quarter of the frames that handled them), the character moves or its
+/// movement intents change, the local player changes, a submitted script runs, or
+/// the user acts (console, GUI or display input). Other server events and the
+/// client's own remotes wait for the next frame, as on a slow device. A sleeping task (task.wait, task.delay) due
+/// later than `TIMER_MIN` after the last frame gets a frame at its own time, so
+/// timed loops (a remote every second) keep the timing they have at 60 FPS.
+pub(crate) fn afk_frame_interval() -> Option<Duration> {
+    static INTERVAL: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *INTERVAL.get_or_init(|| {
+        if !matches!(std::env::var("ROVE_AFK").as_deref().map(str::trim), Ok("1" | "on" | "true")) {
+            return None;
+        }
+        let fps = match std::env::var("ROVE_AFK_FPS").as_deref().map(str::trim) {
+            Err(_) | Ok("") => 10.0,
+            Ok("0" | "off" | "false") => return None,
+            Ok(other) => other.parse::<f64>().ok().filter(|fps| (2.0..=30.0).contains(fps))?,
+        };
+        Some(Duration::from_secs_f64(1.0 / fps))
+    })
+}
+
+struct AfkPacing {
+    /// The idle frame interval; None when AFK mode is off.
+    idle_interval: Option<Duration>,
+    awake_until: Option<Instant>,
+    /// The dashboard's activity count last seen.
+    activity: u64,
+    frames_idle: u64,
+    frames_awake: u64,
+    timer_frames: u64,
+    /// Idle frames a received delta ran before the idle frame was due, by cause.
+    early_frames: std::collections::BTreeMap<&'static str, u64>,
+    /// Wake-ups from idle, by cause.
+    wakes: std::collections::BTreeMap<&'static str, u64>,
+    /// Every activity seen (also while already awake), by cause.
+    activity_seen: std::collections::BTreeMap<&'static str, u64>,
+    /// The last Humanoid:Move direction per Humanoid.
+    last_moves: HashMap<String, Value>,
+    /// Per remote: frames that handled its events, and how many of those sent
+    /// remote traffic. A remote answered in at least a quarter of them is one
+    /// this client answers: its events get a frame at the normal cadence.
+    answers: HashMap<String, (u32, u32)>,
+    /// Remotes whose events arrived since the last frame.
+    pending_events: HashSet<String>,
+}
+impl AfkPacing {
+    /// How long the normal frame rate holds after the last activity.
+    const HOLD: Duration = Duration::from_secs(3);
+    /// Timers due sooner than this after the last frame wait for the next idle
+    /// frame (task.wait() and short waits), as on a slow client.
+    const TIMER_MIN: Duration = Duration::from_millis(40);
+    fn new(idle_interval: Option<Duration>) -> Self {
+        Self {
+            idle_interval,
+            awake_until: None,
+            activity: 0,
+            frames_idle: 0,
+            frames_awake: 0,
+            timer_frames: 0,
+            early_frames: Default::default(),
+            wakes: Default::default(),
+            activity_seen: Default::default(),
+            last_moves: HashMap::new(),
+            answers: HashMap::new(),
+            pending_events: HashSet::new(),
+        }
+    }
+    fn enabled(&self) -> bool {
+        self.idle_interval.is_some()
+    }
+    fn idle(&self, now: Instant) -> bool {
+        self.enabled() && self.awake_until.is_none_or(|until| now >= until)
+    }
+    /// The frame interval now: the idle one, or the normal one while awake.
+    fn interval(&self, now: Instant, normal: Duration) -> Duration {
+        match self.idle_interval {
+            Some(idle) if self.idle(now) => idle.max(normal),
+            _ => normal,
+        }
+    }
+    /// Something happened: back to the normal frame rate from the last frame on.
+    fn wake(&mut self, why: &'static str, now: Instant, pacing: &mut FramePacing, normal: Duration) {
+        if !self.enabled() {
+            return;
+        }
+        *self.activity_seen.entry(why).or_default() += 1;
+        if self.idle(now) {
+            *self.wakes.entry(why).or_default() += 1;
+        }
+        self.awake_until = Some(now + Self::HOLD);
+        pacing.pull_in(normal);
+    }
+    /// A received delta: InvokeClient requests, and events of remotes this client
+    /// answers, wake it; other server events wait for the next frame, as on a
+    /// slow client.
+    fn received(&mut self, delta: &Value, now: Instant, pacing: &mut FramePacing, normal: Duration) {
+        if !self.enabled() {
+            return;
+        }
+        let Some(actions) = delta["actions"].as_array() else { return };
+        for action in actions.iter().filter(|a| a.get("kind").and_then(Value::as_str) == Some("event")) {
+            let id = action["id"].as_str().unwrap_or("");
+            if action["name"] == "RemoteOnInvokeClient" {
+                self.wake("invoke_client", now, pacing, normal);
+                continue;
+            }
+            // Every handled event keeps counting, so a remote stops waking
+            // frames once its events mostly go unanswered.
+            if self.pending_events.len() < 256 {
+                self.pending_events.insert(id.to_owned());
+            }
+            if self.answered(id) {
+                self.wake("answered_remote_event", now, pacing, normal);
+            } else {
+                *self.activity_seen.entry("remote_event_deferred").or_default() += 1;
+            }
+        }
+    }
+    fn answered(&self, id: &str) -> bool {
+        self.answers.get(id).is_some_and(|&(handled, answered)| answered >= 2 && answered * 4 >= handled)
+    }
+    /// What a frame sent on. Remotes count as answers to the events that frame
+    /// handled but do not wake it: games fire remotes every few seconds on their
+    /// own (Brookhaven), and a reply the client waits for wakes it when it comes.
+    /// A movement intent that differs from the last one of its kind for its
+    /// instance wakes it (a Move direction, a Facing, a Jump ...).
+    fn forwarded(&mut self, forwarded: &Forwarded, now: Instant, pacing: &mut FramePacing, normal: Duration) {
+        if !self.enabled() {
+            return;
+        }
+        for id in std::mem::take(&mut self.pending_events) {
+            if self.answers.len() < 1024 || self.answers.contains_key(&id) {
+                let entry = self.answers.entry(id).or_default();
+                entry.0 = entry.0.saturating_add(1);
+                entry.1 = entry.1.saturating_add(u32::from(forwarded.remotes > 0));
+            }
+        }
+        if forwarded.remotes > 0 {
+            *self.activity_seen.entry("remote_sent").or_default() += 1;
+        }
+        if forwarded.other_intents > 0 {
+            self.wake("movement_intent", now, pacing, normal);
+        }
+        for (id, vector) in &forwarded.moves {
+            if self.last_moves.get(id) != Some(vector) {
+                if self.last_moves.len() < 64 || self.last_moves.contains_key(id) {
+                    self.last_moves.insert(id.clone(), vector.clone());
+                }
+                self.wake("intent_changed", now, pacing, normal);
+            }
+        }
+    }
+    /// How long the owner may wait for data before the next frame.
+    fn wait(&self, now: Instant, pacing: &FramePacing, normal: Duration, timer: Option<Instant>) -> Duration {
+        let wait = pacing.wait(now, self.interval(now, normal));
+        match timer.filter(|due| self.idle(now) && *due >= pacing.last + Self::TIMER_MIN) {
+            // A millisecond past the due time, so the timer is due when the frame runs.
+            Some(due) => wait.min(due.saturating_duration_since(now) + Duration::from_millis(1)),
+            None => wait,
+        }
+    }
+    /// Counts a frame that ran at `now`.
+    fn stepped(&mut self, now: Instant, pacing: &FramePacing, timer: Option<Instant>) {
+        if !self.enabled() {
+            return;
+        }
+        if !self.idle(now) {
+            self.frames_awake += 1;
+        } else if timer.is_some_and(|due| due <= now && due >= pacing.last + Self::TIMER_MIN) {
+            self.timer_frames += 1;
+        } else {
+            self.frames_idle += 1;
+        }
+    }
+    fn report(&self) -> Value {
+        json!({"enabled":self.enabled(),
+            "idle_frame_interval_ms":self.idle_interval.map(|i| i.as_secs_f64() * 1000.0),
+            "frames_idle":self.frames_idle,"frames_awake":self.frames_awake,
+            "timer_frames":self.timer_frames,"early_frames":self.early_frames,
+            "wakes":self.wakes,"activity_seen":self.activity_seen})
+    }
+}
+
+/// Whether a received delta carries a server event for scripts (OnClientEvent,
+/// OnClientInvoke and the like).
+#[cfg_attr(not(test), allow(dead_code))]
+fn delta_has_server_event(delta: &Value) -> bool {
+    delta["actions"].as_array().is_some_and(|actions| {
+        actions.iter().any(|action| action.get("kind").and_then(Value::as_str) == Some("event"))
+    })
 }
 
 struct BatchCompletion<'a>(&'a Mailbox);
@@ -1088,6 +1313,17 @@ impl LiveRuntime {
             .map_err(|_| "pinned class metadata unavailable")?;
         let mailbox = Arc::new(Mailbox::default());
         let queue = mailbox.clone();
+        if afk_frame_interval().is_some() {
+            // An AFK session sleeps past frames while idle: user input ends the wait.
+            if let Some(dashboard) = &config.dashboard {
+                let weak = Arc::downgrade(&mailbox);
+                dashboard.set_waker(Box::new(move || {
+                    if let Some(mailbox) = weak.upgrade() {
+                        mailbox.poke();
+                    }
+                }));
+            }
+        }
         let integrity = Arc::new(Mutex::new(observer));
         let integrity_for_vm = integrity.clone();
         let remote_client_replies = Arc::new(Mutex::new(Vec::new()));
@@ -1432,7 +1668,7 @@ fn forward_remote_values(
     shared: &Arc<Mutex<Vec<Value>>>,
     kind: &str,
     take: fn(&mut Runtime) -> Vec<Value>,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let mut pending = shared
         .lock()
         .map_err(|_| format!("Remote {kind} queue poisoned"))?;
@@ -1440,14 +1676,15 @@ fn forward_remote_values(
     if pending.len() + values.len() > 512 {
         return Err(format!("Remote {kind} queue limit exceeded"));
     }
+    let count = values.len();
     pending.extend(values);
-    Ok(())
+    Ok(count)
 }
 
 fn forward_remote_client_replies(
     vm: &mut Runtime,
     remote_client_replies: &Arc<Mutex<Vec<Value>>>,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     forward_remote_values(
         vm,
         remote_client_replies,
@@ -1459,7 +1696,7 @@ fn forward_remote_client_replies(
 fn forward_remote_server_events(
     vm: &mut Runtime,
     remote_server_events: &Arc<Mutex<Vec<Value>>>,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     forward_remote_values(
         vm,
         remote_server_events,
@@ -1471,21 +1708,38 @@ fn forward_remote_server_events(
 fn forward_movement_intents(
     vm: &mut Runtime,
     movement_intents: &Arc<Mutex<Vec<Value>>>,
-) -> Result<(), String> {
+) -> Result<(Vec<(String, Value)>, usize), String> {
     let mut pending = movement_intents
         .lock()
         .map_err(|_| "Movement intent queue poisoned")?;
     // Leave overflow on the VM owner until the physics thread makes room.
     // Draining first and then checking capacity would lose accepted commands.
     let available = crate::movement_queue::PENDING_LIMIT.saturating_sub(pending.len());
-    pending.extend(vm.take_movement_intents_up_to(available));
-    Ok(())
+    let taken = vm.take_movement_intents_up_to(available);
+    let mut summary = (Vec::new(), 0usize);
+    for intent in &taken {
+        match (intent["kind"].as_str(), intent["instance_id"].as_str()) {
+            (Some("Move"), Some(id)) => summary.0.push((format!("Move:{id}"), intent["vector"].clone())),
+            (Some(kind), Some(id)) => {
+                // The intent's content without its queue bookkeeping.
+                let mut content = intent.clone();
+                if let Some(fields) = content.as_object_mut() {
+                    fields.remove("sequence");
+                    fields.remove("mutation_cursor");
+                }
+                summary.0.push((format!("{kind}:{id}"), content));
+            }
+            _ => summary.1 += 1,
+        }
+    }
+    pending.extend(taken);
+    Ok(summary)
 }
 
 fn forward_remote_server_calls(
     vm: &mut Runtime,
     remote_server: &Arc<Mutex<RemoteServerState>>,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let calls = vm.take_remote_server_calls();
     let active = vm.active_remote_server_requests().into_iter().collect();
     let mut state = remote_server
@@ -1495,8 +1749,21 @@ fn forward_remote_server_calls(
         return Err("RemoteFunction call queue limit exceeded".into());
     }
     state.active = active;
+    let count = calls.len();
     state.calls.extend(calls);
-    Ok(())
+    Ok(count)
+}
+
+/// What one reply sent on: remote traffic for the server and movement intents.
+#[derive(Default)]
+struct Forwarded {
+    remotes: usize,
+    /// Movement intents by kind and instance, with what they ask for: a Move's
+    /// direction, the whole intent for other kinds. Control and camera scripts
+    /// send the same Move and Facing every frame.
+    moves: Vec<(String, Value)>,
+    /// Intents for no instance.
+    other_intents: usize,
 }
 
 fn forward_remote_io(
@@ -1506,14 +1773,15 @@ fn forward_remote_io(
     movement_intents: &Arc<Mutex<Vec<Value>>>,
     input_actions: &Arc<Mutex<Option<Value>>>,
     remote_server: &Arc<Mutex<RemoteServerState>>,
-) -> Result<(), String> {
-    forward_remote_client_replies(vm, remote_client_replies)?;
-    forward_remote_server_events(vm, remote_server_events)?;
-    forward_movement_intents(vm, movement_intents)?;
+) -> Result<Forwarded, String> {
+    let mut remotes = forward_remote_client_replies(vm, remote_client_replies)?;
+    remotes += forward_remote_server_events(vm, remote_server_events)?;
+    let (moves, other_intents) = forward_movement_intents(vm, movement_intents)?;
     if let Some(actions) = vm.take_input_actions() {
         *input_actions.lock().map_err(|_| "Input action state poisoned")? = Some(actions);
     }
-    forward_remote_server_calls(vm, remote_server)
+    remotes += forward_remote_server_calls(vm, remote_server)?;
+    Ok(Forwarded { remotes, moves, other_intents })
 }
 
 fn deliver_remote_server_results(
@@ -2093,10 +2361,41 @@ fn deliver_remote_physics_poses(
     }
 }
 
+/// The own character's motion as the VM last saw it (AFK wake-ups).
+#[derive(Default)]
+struct MotionWatch {
+    /// The newest feedback showed motion or a new Humanoid state.
+    moving: bool,
+    /// The newest Humanoid state transition seen.
+    state_sequence: u64,
+}
+
+/// Whether the character's predicted state is moving or changing: it has speed
+/// or move input, a MoveTo finished, or its Humanoid state changed since `watch`
+/// last looked.
+fn feedback_shows_motion(feedback: &Value, watch: &mut MotionWatch) -> bool {
+    const STILL: f64 = 0.05;
+    let newest = feedback["state_transitions"]
+        .as_array()
+        .and_then(|rows| rows.last())
+        .and_then(|row| row[0].as_u64())
+        .unwrap_or(0);
+    let state_changed = newest > watch.state_sequence;
+    watch.state_sequence = watch.state_sequence.max(newest);
+    let speed = feedback["motion"]["linear_velocity"]
+        .as_array()
+        .map_or(0.0, |v| v.iter().filter_map(Value::as_f64).map(f64::abs).fold(0.0, f64::max));
+    let input = feedback["move_input"]
+        .as_array()
+        .map_or(0.0, |v| v.iter().filter_map(Value::as_f64).map(f64::abs).fold(0.0, f64::max));
+    speed > STILL || input > 0.0 || state_changed || feedback.get("move_to_result").is_some()
+}
+
 fn deliver_physics_feedback(
     vm: &mut Runtime,
     pending: &Arc<Mutex<PhysicsFeedbackQueue>>,
     sequence: u64,
+    motion: &mut MotionWatch,
 ) -> Result<bool, String> {
     let item = {
         let mut slot = pending
@@ -2107,6 +2406,7 @@ fn deliver_physics_feedback(
     let Some(feedback) = item else {
         return Ok(false);
     };
+    motion.moving = feedback_shows_motion(&feedback, motion);
     let mut feedback = feedback;
     // Server authority: the pose is the client's prediction, which received
     // (older) server poses of the root must not replace in the VM.
@@ -2170,22 +2470,45 @@ fn vm_loop(
     let mut stage_timings = std::collections::BTreeMap::<&'static str, crate::stage_timing::StageTiming>::new();
     let mut milestones = crate::stage_timing::Milestones::default();
     let mut pacing = FramePacing::new();
+    let mut afk = AfkPacing::new(afk_frame_interval());
+    let mut motion = MotionWatch::default();
     // A delta applied between frames whose frame has not run yet.
     let mut deferred_pending = false;
     let result = (|| -> Result<(), String> {
-        while let Some(batch) = queue.next_queued_with_wait(
-            vm.as_ref()
-                .map_or(Duration::from_millis(20), |vm| pacing.wait(Instant::now(), vm.idle_poll_interval())),
-        )? {
+        while let Some(batch) = queue.next_queued_with_wait(vm.as_ref().map_or(Duration::from_millis(20), |vm| {
+            let normal = vm.idle_poll_interval();
+            if afk.enabled() {
+                afk.wait(Instant::now(), &pacing, normal, vm.next_timer_wake())
+            } else {
+                pacing.wait(Instant::now(), normal)
+            }
+        }))? {
             crate::memory_maintenance::between_batches();
             let _completion = (!batch.is_empty()).then(|| BatchCompletion(queue));
             if let Some(vm) = vm.as_mut() {
+                if afk.enabled() {
+                    let now = Instant::now();
+                    let normal = vm.idle_poll_interval();
+                    if !(ready && bound) {
+                        afk.wake("joining", now, &mut pacing, normal);
+                    }
+                    if vm.has_active_jobs() {
+                        afk.wake("script", now, &mut pacing, normal);
+                    }
+                    if let Some(activity) = dashboard.as_ref().map(crate::dashboard::DashboardPump::activity) {
+                        if activity != afk.activity {
+                            afk.activity = activity;
+                            afk.wake("input", now, &mut pacing, normal);
+                        }
+                    }
+                }
                 if let Some(dashboard) = dashboard.as_mut() {
                     dashboard.poll(vm, ready && bound)?;
                 }
                 if let Some(response) =
                     deliver_remote_server_results(vm, remote_server, VM_SLICE_MS)?
                 {
+                    afk.wake("remote_reply", Instant::now(), &mut pacing, vm.idle_poll_interval());
                     shared_drain.observe(false, Instant::now());
                     observe_integrity_response(integrity, &response);
                     forward_remote_io(
@@ -2202,15 +2525,32 @@ fn vm_loop(
             if batch.is_empty() {
                 if let Some(vm) = vm.as_mut() {
                     physics_feedback_applied +=
-                        u64::from(deliver_physics_feedback(vm, physics_feedback, sequence)?);
+                        u64::from(deliver_physics_feedback(vm, physics_feedback, sequence, &mut motion)?);
                     remote_physics_poses_applied +=
                         deliver_remote_physics_poses(vm, physics_feedback)?;
+                    let normal = vm.idle_poll_interval();
+                    if motion.moving {
+                        afk.wake("moving", Instant::now(), &mut pacing, normal);
+                    }
+                    let timer = afk.enabled().then(|| vm.next_timer_wake()).flatten();
+                    let interval = afk.interval(Instant::now(), normal);
+                    if afk.enabled() && !pacing.due(Instant::now(), interval)
+                        && !timer.is_some_and(|due| due <= Instant::now() && due >= pacing.last + AfkPacing::TIMER_MIN)
+                    {
+                        // Woken before the next frame (only an AFK session sleeps
+                        // past one, and only user input pokes it): input that
+                        // just arrived woke it, so the frame runs at the normal
+                        // cadence from the last one.
+                        continue;
+                    }
                     let response = vm.poll_with_budget(VM_SLICE_MS)?;
-                    pacing.stepped(Instant::now(), vm.idle_poll_interval());
+                    let now = Instant::now();
+                    afk.stepped(now, &pacing, timer);
+                    pacing.stepped(now, afk.interval(now, normal));
                     deferred_pending = false;
                     shared_drain.observe(false, Instant::now());
                     observe_integrity_response(integrity, &response);
-                    forward_remote_io(
+                    let forwarded = forward_remote_io(
                         vm,
                         remote_client_replies,
                         remote_server_events,
@@ -2218,6 +2558,7 @@ fn vm_loop(
                         input_actions,
                         remote_server,
                     )?;
+                    afk.forwarded(&forwarded, now, &mut pacing, normal);
                     successful(&response)?;
                 }
                 continue;
@@ -2242,6 +2583,8 @@ fn vm_loop(
             let continuable_shared =
                 matches!(&frame, Frame::SharedDelta(..)) && frame_charge < LARGE_SHARED_BYTES;
             let (initialization, mut value, view) = frame.into_parts()?;
+            // Any received delta with its world view, large or packed included.
+            let shared_delta = !initialization && view.is_some();
             if let Some(view) = view.as_ref() {
                 if let Some(catalog) = script_catalog.update(view, &value, initialization)? {
                     value["script_sources"] = catalog;
@@ -2284,20 +2627,33 @@ fn vm_loop(
                 sequence = delta["sequence"]
                     .as_u64()
                     .ok_or("VM delta sequence missing")?;
+                if afk.enabled() {
+                    let normal = vm.as_ref().map_or(Duration::from_micros(16_667), Runtime::idle_poll_interval);
+                    afk.received(&delta, Instant::now(), &mut pacing, normal);
+                    if delta.get("local_player").is_some() {
+                        afk.wake("local_player", Instant::now(), &mut pacing, normal);
+                    }
+                }
                 let mut command = json!({"op":"update","timeout_ms":VM_SLICE_MS});
                 let more_shared = continuable_shared && delta.get("local_player").is_none()
                     && (!final_frame || queue.next_shared_compatible(&delta)?);
                 // Received data between two frames is applied now and seen by
                 // scripts at the next frame, as a Roblox client processes it once
-                // per frame: a delta must not run a frame of its own.
-                let between_frames = continuable_shared
+                // per frame: a delta must not run a frame of its own, however large
+                // (the VM still runs the frame when the receipts it would hold for
+                // the next one pass their bound).
+                let between_frames = shared_delta
                     && delta.get("local_player").is_none()
-                    && vm.as_ref().is_some_and(|vm| !pacing.due(Instant::now(), vm.idle_poll_interval()));
+                    && vm.as_ref().is_some_and(|vm| {
+                        let now = Instant::now();
+                        !pacing.due(now, afk.interval(now, vm.idle_poll_interval()))
+                    });
                 if cfg!(feature = "rust-host")
                     && ((more_shared && shared_drain.permits(Instant::now())) || between_frames)
                 {
                     command["defer_script_step"] = json!(true);
                 }
+                let command_deferred = command["defer_script_step"] == true;
                 command["delta"] = delta;
                 let runtime = vm.as_mut().ok_or("VM update before initialization")?;
                 let stage = Instant::now();
@@ -2310,7 +2666,14 @@ fn vm_loop(
                 deferred_pending = response["script_step_deferred"] == true;
                 if !deferred_pending {
                     let runtime = vm.as_ref().unwrap();
-                    pacing.stepped(Instant::now(), runtime.idle_poll_interval());
+                    let now = Instant::now();
+                    if afk.idle(now) && !pacing.due(now, afk.interval(now, runtime.idle_poll_interval())) {
+                        let why = if !shared_delta { "unshared" }
+                            else if command_deferred { "vm_declined" } else { "other" };
+                        *afk.early_frames.entry(why).or_default() += 1;
+                    }
+                    afk.stepped(now, &pacing, None);
+                    pacing.stepped(now, afk.interval(now, runtime.idle_poll_interval()));
                 }
                 if response["script_runtime"]["local_scripts"].as_u64().is_some_and(|n| n > 0) {
                     milestones.mark("vm_game_scripts_started");
@@ -2318,7 +2681,7 @@ fn vm_loop(
                 if response["script_step_deferred"] != true {
                     observe_integrity_response(integrity, &response);
                 }
-                forward_remote_io(
+                let forwarded = forward_remote_io(
                     vm.as_mut().unwrap(),
                     remote_client_replies,
                     remote_server_events,
@@ -2326,6 +2689,10 @@ fn vm_loop(
                     input_actions,
                     remote_server,
                 )?;
+                if afk.enabled() && !deferred_pending {
+                    let normal = vm.as_ref().unwrap().idle_poll_interval();
+                    afk.forwarded(&forwarded, Instant::now(), &mut pacing, normal);
+                }
                 successful(&response)?;
                 batches += 1;
             }
@@ -2334,7 +2701,12 @@ fn vm_loop(
                 vm.as_mut().unwrap(),
                 physics_feedback,
                 sequence,
+                &mut motion,
             )?);
+            if motion.moving {
+                let normal = vm.as_ref().unwrap().idle_poll_interval();
+                afk.wake("moving", Instant::now(), &mut pacing, normal);
+            }
             remote_physics_poses_applied +=
                 deliver_remote_physics_poses(vm.as_mut().unwrap(), physics_feedback)?;
             if final_frame && ready && bound {
@@ -2409,6 +2781,12 @@ fn vm_loop(
     report["vm_stage_timings"] = json!(stage_timings);
     report["join_milestones_unix_ms"] = json!(milestones);
     report["remote_physics_poses_applied"] = json!(remote_physics_poses_applied);
+    report["afk"] = afk.report();
+    #[cfg(feature = "rust-host")]
+    {
+        let (hits, builds) = crate::rust_host::playback::animation_rig_cache_stats();
+        report["animation_rig_cache"] = json!({"hits":hits,"builds":builds});
+    }
     if let Ok(queue) = physics_feedback.lock() {
         report["physics_feedback_submitted"] = json!(queue.submitted);
         report["physics_feedback_coalesced"] = json!(queue.coalesced);
@@ -2448,6 +2826,133 @@ fn vm_loop(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn afk_pacing_sleeps_while_idle_and_wakes_to_the_normal_cadence() {
+        use super::*;
+        let normal = Duration::from_micros(16_667);
+        let idle = Duration::from_millis(100);
+        let mut pacing = FramePacing::new();
+        let start = pacing.last;
+        // Off: exactly the normal pacing.
+        let off = AfkPacing::new(None);
+        assert_eq!(off.interval(start, normal), normal);
+        assert_eq!(off.wait(start, &pacing, normal, Some(start + Duration::from_millis(500))), pacing.wait(start, normal));
+        let mut afk = AfkPacing::new(Some(idle));
+        assert!(afk.idle(start));
+        pacing.stepped(start, afk.interval(start, normal));
+        // Idle: the next frame is one idle interval after the last.
+        assert_eq!(pacing.next, start + idle);
+        assert_eq!(afk.wait(start, &pacing, normal, None), idle);
+        // A timer due well after the last frame gets a frame at its own time...
+        let due = start + Duration::from_millis(60);
+        assert_eq!(afk.wait(start, &pacing, normal, Some(due)), Duration::from_millis(61));
+        // ...a task.wait() (due at once) or a short wait follows the idle frames.
+        assert_eq!(afk.wait(start, &pacing, normal, Some(start)), idle);
+        assert_eq!(afk.wait(start, &pacing, normal, Some(start + Duration::from_millis(20))), idle);
+        // Something happens 5 ms after the frame: the next frame comes one normal
+        // interval after the last, as without AFK mode, and stays at that rate.
+        let event = start + Duration::from_millis(5);
+        afk.wake("remote_event", event, &mut pacing, normal);
+        assert_eq!(pacing.next, start + normal);
+        assert_eq!(afk.interval(event, normal), normal);
+        assert_eq!(afk.wakes.get("remote_event"), Some(&1));
+        let frame = start + normal;
+        afk.stepped(frame, &pacing, None);
+        pacing.stepped(frame, afk.interval(frame, normal));
+        assert_eq!(pacing.next, start + normal * 2);
+        assert_eq!(afk.frames_awake, 1);
+        // A wake while awake extends the hold without counting a new wake-up.
+        afk.wake("remote_event", frame, &mut pacing, normal);
+        assert_eq!(afk.wakes.get("remote_event"), Some(&1));
+        // After the hold it is idle again.
+        let later = frame + AfkPacing::HOLD;
+        assert!(afk.idle(later));
+        assert_eq!(afk.interval(later, normal), idle);
+        // An FPS cap slower than the idle rate keeps the cap.
+        assert_eq!(afk.interval(later, Duration::from_millis(200)), Duration::from_millis(200));
+    }
+
+    #[test]
+    fn afk_broadcast_events_wait_but_invokes_and_answered_remotes_wake() {
+        use super::*;
+        let normal = Duration::from_micros(16_667);
+        let mut pacing = FramePacing::new();
+        let start = pacing.last;
+        let mut afk = AfkPacing::new(Some(Duration::from_millis(100)));
+        pacing.stepped(start, afk.interval(start, normal));
+        let event = |id: &str, name: &str| json!({"actions":[{"kind":"event","id":id,"name":name,"sequence":5}]});
+        // A broadcast event waits for the next idle frame.
+        afk.received(&event("vr", "OnClientEvent"), start, &mut pacing, normal);
+        assert!(afk.idle(start));
+        assert_eq!(pacing.next, start + Duration::from_millis(100));
+        // The frame that handled it sent nothing: still idle, not learned.
+        afk.forwarded(&Forwarded::default(), start, &mut pacing, normal);
+        assert!(afk.idle(start) && !afk.answered("vr"));
+        // An event whose frames sent a remote twice is learned as answered...
+        afk.received(&event("ping", "OnClientEvent"), start, &mut pacing, normal);
+        afk.forwarded(&Forwarded { remotes: 1, ..Default::default() }, start, &mut pacing, normal);
+        // Sending a remote does not wake the client by itself.
+        assert!(afk.idle(start) && !afk.answered("ping"));
+        afk.received(&event("ping", "OnClientEvent"), start, &mut pacing, normal);
+        afk.forwarded(&Forwarded { remotes: 1, ..Default::default() }, start, &mut pacing, normal);
+        assert!(afk.answered("ping"));
+        // A broadcast that coincided with one remote among many frames is not answered.
+        for frame in 0..8 {
+            afk.received(&event("vr", "OnClientEvent"), start, &mut pacing, normal);
+            afk.forwarded(&Forwarded { remotes: usize::from(frame == 0), ..Default::default() }, start, &mut pacing, normal);
+        }
+        assert!(!afk.answered("vr"));
+        let later = start + AfkPacing::HOLD * 2;
+        pacing.stepped(later, afk.interval(later, normal));
+        assert!(afk.idle(later));
+        // ...and its next event gets a frame at the normal cadence.
+        afk.received(&event("ping", "OnClientEvent"), later, &mut pacing, normal);
+        assert!(!afk.idle(later));
+        assert_eq!(pacing.next, later + normal);
+        // InvokeClient always wakes.
+        let mut afk = AfkPacing::new(Some(Duration::from_millis(100)));
+        afk.received(&event("rf", "RemoteOnInvokeClient"), start, &mut pacing, normal);
+        assert_eq!(afk.wakes.get("invoke_client"), Some(&1));
+        // The same Move direction every frame does not wake; a changed one does.
+        let mut afk = AfkPacing::new(Some(Duration::from_millis(100)));
+        let still = Forwarded { moves: vec![("h".into(), json!([0.0, 0.0, 0.0]))], ..Default::default() };
+        afk.forwarded(&still, start, &mut pacing, normal);
+        assert_eq!(afk.wakes.get("intent_changed"), Some(&1));
+        afk.awake_until = None;
+        afk.forwarded(&still, start, &mut pacing, normal);
+        assert!(afk.idle(start));
+        let walk = Forwarded { moves: vec![("h".into(), json!([1.0, 0.0, 0.0]))], ..Default::default() };
+        afk.forwarded(&walk, start, &mut pacing, normal);
+        assert!(!afk.idle(start));
+        afk.awake_until = None;
+        afk.forwarded(&Forwarded { other_intents: 1, ..Default::default() }, start, &mut pacing, normal);
+        assert!(!afk.idle(start));
+    }
+
+    #[test]
+    fn afk_wake_ups_see_server_events_and_character_motion() {
+        use super::*;
+        assert!(delta_has_server_event(&json!({"actions":[{"kind":"set"},{"kind":"event","name":"OnClientEvent"}]})));
+        assert!(!delta_has_server_event(&json!({"actions":[{"kind":"set"}]})));
+        assert!(!delta_has_server_event(&json!({"actions":[]})));
+        let mut watch = MotionWatch::default();
+        let still = json!({"motion":{"linear_velocity":[0.0,0.0,0.0]},"move_input":[0.0,0.0,0.0],
+            "state_transitions":[[3,8]]});
+        // The first look sees the state log's newest transition as new.
+        assert!(feedback_shows_motion(&still, &mut watch));
+        assert!(!feedback_shows_motion(&still, &mut watch));
+        let falling = json!({"motion":{"linear_velocity":[0.0,-12.0,0.0]},"move_input":[0.0,0.0,0.0],
+            "state_transitions":[[3,8]]});
+        assert!(feedback_shows_motion(&falling, &mut watch));
+        let walking = json!({"motion":{"linear_velocity":[0.0,0.0,0.0]},"move_input":[1.0,0.0,0.0],
+            "state_transitions":[[3,8]]});
+        assert!(feedback_shows_motion(&walking, &mut watch));
+        let landed = json!({"motion":{"linear_velocity":[0.0,0.0,0.0]},"move_input":[0.0,0.0,0.0],
+            "state_transitions":[[3,8],[4,7]]});
+        assert!(feedback_shows_motion(&landed, &mut watch));
+        assert!(!feedback_shows_motion(&landed, &mut watch));
+    }
+
     #[test]
     fn session_echo_statistics_reach_luau_without_invented_defaults() {
         use super::*;
@@ -2575,7 +3080,7 @@ mod tests {
         // A game LocalScript places the character before the first prediction.
         let early = vm.execute_control("local c=game:GetService('Players').LocalPlayer.Character; c.HumanoidRootPart.CFrame = CFrame.new(98.5,5.51,92.2)*CFrame.Angles(0,math.pi,0); return c.HumanoidRootPart.Position.Z".into(), 50).unwrap();
         assert_eq!(early["values"][0].as_f64().map(|z| (z * 10.).round() / 10.), Some(92.2), "{early}");
-        assert!(deliver_physics_feedback(&mut vm, &pending, 10).unwrap());
+        assert!(deliver_physics_feedback(&mut vm, &pending, 10, &mut MotionWatch::default()).unwrap());
         let result = vm.execute_control("local r=game:GetService('Players').LocalPlayer.Character.HumanoidRootPart; local y0=r.Position.Y; r.CFrame=r.CFrame+Vector3.new(0,15,0); return y0, r.Position.Y, r.Position.Z".into(), 50).unwrap();
         assert_eq!(result["values"], json!([5.5, 20.5, 96.0]), "{result}");
         let queue = Arc::new(Mutex::new(Vec::new()));
@@ -3001,7 +3506,7 @@ mod tests {
         prediction.advance(&world.view(), &parents, "1:2", 42, 7, true,
             &vm.take_movement_intents(), 1.).unwrap().unwrap();
         pending.lock().unwrap().push(1, prediction.feedback().unwrap()).unwrap();
-        assert!(deliver_physics_feedback(&mut vm, &pending, 1).unwrap());
+        assert!(deliver_physics_feedback(&mut vm, &pending, 1, &mut MotionWatch::default()).unwrap());
         successful(&vm.poll_with_budget(100).unwrap()).unwrap();
         let result = vm.execute_control("return table.concat(results,','),waited".into(),100).unwrap();
         assert_eq!(result["values"], json!(["true",true]));
@@ -3014,7 +3519,7 @@ mod tests {
         assert_eq!(feedback["move_to_result"]["reached"], false);
         pending.lock().unwrap().push(1, feedback.clone()).unwrap();
         pending.lock().unwrap().push(1, feedback).unwrap();
-        assert!(deliver_physics_feedback(&mut vm, &pending, 1).unwrap());
+        assert!(deliver_physics_feedback(&mut vm, &pending, 1, &mut MotionWatch::default()).unwrap());
         successful(&vm.poll_with_budget(100).unwrap()).unwrap();
         let result = vm.execute_control("return table.concat(results,',')".into(),100).unwrap();
         assert_eq!(result["values"], json!(["true,false"]));
@@ -3120,10 +3625,10 @@ mod tests {
             "engine_poses":{"character_id":"character","root_id":"root","frames":[
                 {"id":"root","cframe":{"$cframe":{"position":[10,6,20],"rotation":[1,0,0,0,1,0,0,0,1]}}}]}}),
         ).unwrap();
-        assert!(!deliver_physics_feedback(&mut vm, &pending, 9).unwrap());
+        assert!(!deliver_physics_feedback(&mut vm, &pending, 9, &mut MotionWatch::default()).unwrap());
         assert!(pending.lock().unwrap().next.is_some());
-        assert!(deliver_physics_feedback(&mut vm, &pending, 10).unwrap());
-        assert!(!deliver_physics_feedback(&mut vm, &pending, 10).unwrap());
+        assert!(deliver_physics_feedback(&mut vm, &pending, 10, &mut MotionWatch::default()).unwrap());
+        assert!(!deliver_physics_feedback(&mut vm, &pending, 10, &mut MotionWatch::default()).unwrap());
         let result=vm.execute_control("local c=game:GetService('Players').LocalPlayer.Character; local v=c.HumanoidRootPart.AssemblyLinearVelocity; return c.Humanoid:GetState().Name,v.X,v.Y,v.Z,c.HumanoidRootPart.Position.Y".into(),50).unwrap();
         assert_eq!(result["values"], json!(["Freefall", 3., -4., 4., 6.]));
     }

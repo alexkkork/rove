@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
 };
@@ -33,6 +33,12 @@ struct Shared {
     state: Mutex<State>,
     /// The app's UI preview, when the frontend attached one.
     ui: std::sync::OnceLock<Arc<crate::ui_preview::UiPreview>>,
+    /// Counts user requests that act on the game (console scripts, GUI and
+    /// display input); an AFK session returns to full frame rate on a change.
+    activity: AtomicU64,
+    /// Wakes the VM owner when such a request arrives (set by each AFK session's
+    /// runtime; a teleport replaces it).
+    waker: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 /// A frontend can submit work without ever owning or blocking the VM thread.
@@ -73,7 +79,29 @@ impl DashboardControl {
     pub fn ui_request(&self, op: &str, request: Value) -> Result<(), String> {
         let ui = self.ui().ok_or("UI preview is unavailable")?;
         ui.submit(op, request, self.ready() && !self.leave_requested());
+        // A render sample only reads the current state; input acts on the game.
+        if matches!(op, "ui_gui" | "ui_display") {
+            self.note_activity();
+        }
         Ok(())
+    }
+    /// How many user requests that act on the game have arrived so far.
+    pub fn activity(&self) -> u64 {
+        self.0.activity.load(Ordering::Acquire)
+    }
+    /// Set by a session that sleeps between frames while idle (AFK mode).
+    pub fn set_waker(&self, waker: Box<dyn Fn() + Send + Sync>) {
+        if let Ok(mut slot) = self.0.waker.lock() {
+            *slot = Some(waker);
+        }
+    }
+    fn note_activity(&self) {
+        self.0.activity.fetch_add(1, Ordering::AcqRel);
+        if let Ok(slot) = self.0.waker.lock() {
+            if let Some(wake) = slot.as_ref() {
+                wake();
+            }
+        }
     }
     fn enqueue(&self, command: Command) -> Result<(), String> {
         if self.leave_requested() {
@@ -92,6 +120,8 @@ impl DashboardControl {
             return Err("Console queue is full; wait for the current scripts".into());
         }
         state.commands.push_back(command);
+        drop(state);
+        self.note_activity();
         Ok(())
     }
     pub fn update(&self, fields: Value) {
@@ -151,6 +181,10 @@ impl DashboardPump {
     pub fn new(control: DashboardControl) -> Self {
         Self { control, cursor: 0 }
     }
+    /// See `DashboardControl::activity`.
+    pub fn activity(&self) -> u64 {
+        self.control.activity()
+    }
     pub fn poll(&mut self, vm: &mut Runtime, ready: bool) -> Result<(), String> {
         let ready = ready && !self.control.leave_requested();
         self.control.0.ready.store(ready, Ordering::Release);
@@ -194,8 +228,9 @@ impl DashboardPump {
                 self.control.emit(json!({"kind":"runtime","reply":row}));
             }
         }
-        let summary = vm.summary();
-        self.control.update(json!({"active_jobs":summary["active_jobs"],"vm_requests":summary["vm_requests"],"pending_tasks":events["pending_tasks"]}));
+        // The two counters only: `summary()` copies every diagnostic, and this runs
+        // on each pass of the VM loop.
+        self.control.update(json!({"active_jobs":vm.active_job_count(),"vm_requests":vm.calls,"pending_tasks":events["pending_tasks"]}));
         Ok(())
     }
 }

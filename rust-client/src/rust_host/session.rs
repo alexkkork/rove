@@ -155,6 +155,11 @@ impl Session {
             .and_then(|vm| super::frame_phases::fps_cap_handle(&vm.lua))
     }
 
+    /// When the root VM's earliest sleeping task is due (see `scheduler::next_wake_at`).
+    pub fn next_timer_wake(&self) -> Option<Instant> {
+        self.vm.as_ref().and_then(|vm| scheduler::next_wake_at(&vm.scheduler))
+    }
+
     pub(crate) fn with_host_world<R>(
         &mut self,
         f: impl FnOnce(&Lua, &world::WorldRef) -> Result<R, String>,
@@ -250,6 +255,8 @@ impl Session {
 
 struct Vm {
     deferred_receipts: Vec<Json>,
+    /// An upper bound on the summed compact JSON sizes of `deferred_receipts`.
+    deferred_receipt_bytes: usize,
     stage_timings: BTreeMap<&'static str, crate::stage_timing::StageTiming>,
     lua: Lua,
     authored_environment: mlua::Table,
@@ -263,6 +270,8 @@ struct Vm {
     actor_io: super::actor_io::ActorIoRouter,
     last_prune: Instant,
     nodes_pruned: u64,
+    /// When the reply last carried the diagnostic-only fields (see `pump`).
+    last_diagnostics: Option<Instant>,
 }
 
 impl Drop for Vm {
@@ -385,6 +394,7 @@ impl Vm {
         let started = Instant::now();
         Ok(Self {
             deferred_receipts: Vec::new(),
+            deferred_receipt_bytes: 0,
             lua,
             authored_environment,
             world,
@@ -397,6 +407,7 @@ impl Vm {
             memory_limit: memory as usize * 1024 * 1024,
             actor_io: super::actor_io::ActorIoRouter::default(),
             last_prune: Instant::now(),
+            last_diagnostics: None,
             nodes_pruned: 0,
         })
     }
@@ -681,16 +692,32 @@ impl Vm {
         // A bounded receive batch applies each revision with its own view.
         // Keep notification receipts until its final script step, matching the
         // Python owner's apply-then-poll boundary without merging world views.
-        if op == "update" && command["defer_script_step"] == true
-            && self.deferred_receipts.len() + received_changes.len() <= 2048
-        {
-            let mut pending = self.deferred_receipts.clone();
-            pending.extend(received_changes.iter().map(|row| (*row).clone()));
-            if json_fits(&Json::Array(pending.clone()), 4 * 1024 * 1024) {
-                self.deferred_receipts = pending;
+        // The pending rows must stay within 2048 and 4 MiB as one JSON array. Their
+        // sizes are summed as they come (bounds first, exact only near the limit),
+        // instead of copying and measuring the whole list for every delta.
+        const DEFERRED_RECEIPT_LIMIT: usize = 4 * 1024 * 1024;
+        let rows = self.deferred_receipts.len() + received_changes.len();
+        if op == "update" && command["defer_script_step"] == true && rows <= 2048 {
+            let array = |sum: usize| sum.saturating_add(2 + rows.saturating_sub(1));
+            let added = received_changes.iter().fold(0usize, |sum, row| {
+                sum.saturating_add(crate::json_bounds::upper_bound(row, DEFERRED_RECEIPT_LIMIT)
+                    .unwrap_or(DEFERRED_RECEIPT_LIMIT + 1))
+            });
+            let bound = self.deferred_receipt_bytes.saturating_add(added);
+            let bytes = if array(bound) <= DEFERRED_RECEIPT_LIMIT {
+                Some(bound)
+            } else {
+                let exact = self.deferred_receipts.iter().chain(received_changes.iter().copied())
+                    .map(crate::json_bounds::encoded_len).sum::<usize>();
+                (array(exact) <= DEFERRED_RECEIPT_LIMIT).then_some(exact)
+            };
+            if let Some(bytes) = bytes {
+                self.deferred_receipts.extend(received_changes.iter().map(|row| (*row).clone()));
+                self.deferred_receipt_bytes = bytes;
                 return Ok(json!({"ok":true,"values":[],"script_step_deferred":true}));
             }
         }
+        self.deferred_receipt_bytes = 0;
         let pending = std::mem::take(&mut self.deferred_receipts);
         let received_changes = pending.iter().chain(received_changes).collect::<Vec<_>>();
         let mut response = self.pump(budget, &received_changes)?;
@@ -987,6 +1014,13 @@ impl Vm {
             "running_tasks":queues.running,"done_tasks":queues.done,"cancelled_tasks":queues.cancelled,
             "ready_queue_entries":queues.ready_queue_entries,"sleeping_queue_entries":queues.sleeping_queue_entries,
             "callback_task_limit":queues.active_task_limit,"callback_ready_queue_limit":queues.queue_limit});
+        // Diagnostic-only fields (read from the session's end report, never by
+        // scripts or the server): sorting every script and sampled line each frame
+        // cost real time, so they are refreshed at most once a second, and the
+        // owner keeps the last copy.
+        let diagnostics_due = self.last_diagnostics.is_none_or(|at| at.elapsed() >= DIAGNOSTICS_INTERVAL);
+        if diagnostics_due {
+        self.last_diagnostics = Some(Instant::now());
         // The scripts that have used the most of this client's time so far.
         response["script_cpu_ms"] = {
             let world = self.world.borrow();
@@ -1012,6 +1046,7 @@ impl Vm {
         response["host_stage_timings"] = json!(self.stage_timings);
         response["frame_stage_timings"] = super::frame_phases::timings(&self.lua);
         response["actor_stage_timings"] = super::actors::diagnostics(&self.lua).map_err(|e|e.to_string())?;
+        }
         response["root_ready_owners"] = json!({"available":queues.ready_owner_attribution_available,
             "owners":[],"total_ready_tasks":queues.ready,"unmapped_queue_entries":queues.ready_queue_entries});
         for key in [
@@ -1061,6 +1096,9 @@ impl Vm {
         Ok(response)
     }
 }
+
+/// How often a reply carries the diagnostic-only fields.
+const DIAGNOSTICS_INTERVAL: Duration = Duration::from_secs(1);
 
 #[allow(dead_code)]
 fn empty_snapshot(job_id: &str) -> Json {

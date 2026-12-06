@@ -32,7 +32,10 @@ pub struct Options {
     pub lightweight: bool,
     /// AFK profile: lightweight, and a StreamingEnabled server is told this client has
     /// little memory, so it streams only its minimum radius around the character.
+    /// Also low-power: fewer script frames while nothing happens (`afk_frame_interval`).
     pub afk: bool,
+    /// The AFK idle frame rate (2..30, default 10).
+    pub afk_fps: Option<u32>,
     /// A specific public server (job id) of the target place.
     pub job_id: Option<String>,
 }
@@ -45,6 +48,7 @@ impl Default for Options {
             physics: true,
             lightweight: false,
             afk: false,
+            afk_fps: None,
             job_id: None,
         }
     }
@@ -111,6 +115,9 @@ impl Backend {
         }
         if options.afk {
             command.arg("--afk");
+        }
+        if let Some(fps) = options.afk_fps {
+            command.args(["--afk-fps", &fps.to_string()]);
         }
         if let Some(job) = &options.job_id {
             command.args(["--job-id", job]);
@@ -298,6 +305,10 @@ fn net_reply(request: &Value) -> Value {
 pub fn worker(target: Target, options: Options) -> Result<(), String> {
     if options.afk {
         std::env::set_var("ROVE_AFK", "1");
+    }
+    if let Some(fps) = options.afk_fps {
+        // Read once by the client (`afk_frame_interval`), before any session starts.
+        std::env::set_var("ROVE_AFK_FPS", fps.to_string());
     }
     if options.lightweight || options.afk {
         std::env::set_var("ROVE_LIGHTWEIGHT", "1");
@@ -569,6 +580,11 @@ fn join(
             for key in ["frame_stage_timings", "actor_stage_timings"] { public[key] = report["engine_runtime"]["runtime"]["diagnostics"][key].clone(); }
             public["host_stage_timings"] = report["engine_runtime"]["runtime"]["diagnostics"]["host_stage_timings"].clone();
             public["vm_stage_timings"] = report["engine_runtime"]["vm_stage_timings"].clone();
+            // AFK mode's frame counts and wake-ups; the animation rig cache.
+            public["afk"] = report["engine_runtime"]["afk"].clone();
+            public["animation_rig_cache"] = report["engine_runtime"]["animation_rig_cache"].clone();
+            // Which scripts and Luau lines used the VM's time (diagnostics, refreshed once a second).
+            for key in ["script_cpu_ms", "lua_hot_lines"] { public[key] = report["engine_runtime"]["runtime"]["diagnostics"][key].clone(); }
             public["script_runtime"] = report["engine_runtime"]["runtime"]["diagnostics"]["script_runtime"].clone();
             public["engine_runtime_error"] = report["engine_runtime"]["error"].clone();
             if !teleports.is_empty() {

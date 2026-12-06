@@ -48,6 +48,10 @@ fn stored_ref_is(ctx: &WorldRef, id: &str, key: &str, expected: &Option<Json>) -
         })
         .unwrap_or(expected.is_none())
 }
+/// How often a playing Animator's rig came from the cache and how often it was
+/// rebuilt, for this process (diagnostics: the session's end report).
+pub(crate) static RIG_CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static RIG_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn cached_rig(
     ctx: &WorldRef,
     cache: &mut HashMap<String, CachedRig>,
@@ -63,9 +67,11 @@ fn cached_rig(
                 .iter()
                 .all(|(id, key, value)| stored_ref_is(ctx, id, key, value))
         {
+            RIG_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(entry.rig.clone());
         }
     }
+    RIG_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut refs = Vec::new();
     let rig = rig(ctx, animator, &mut refs)?.map(Rc::new);
     // Building reads nothing that writes, but stay exact if it ever does.
