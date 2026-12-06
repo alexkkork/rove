@@ -354,6 +354,10 @@ fn luau_heap_report(lua: &Lua, label: &str) {
         let _ = unsafe { lua.exec_raw::<()>((), |state| rove_vm_heap_report(state, label.as_ptr())) };
     };
     report(lua, label);
+    let (records, with_creator, distinct, finished, errored) = super::signals::creator_thread_stats(lua);
+    eprintln!(
+        "MEMORY_DIAG_SIGNALS {{\"label\":\"{label}\",\"records\":{records},\"with_creator\":{with_creator},\"creator_threads\":{distinct},\"finished_creator_threads\":{finished},\"errored_creator_threads\":{errored}}}"
+    );
     let _ = super::actors::for_each_actor(lua, |id, actor_lua, _, _| {
         report(actor_lua, &format!("{label} actor {id}"));
         Ok(())
@@ -991,6 +995,7 @@ impl Vm {
                 }
             }
         }
+        super::signals::end_frame(&self.lua);
         super::gc_pacing::after_frame(&self.lua, root_frame_budget, report.execution_time);
         let actor_memory = super::actors::memory_used(&self.lua);
         super::movement::flush_move_to_target(&self.lua, &self.world).map_err(|e| e.to_string())?;

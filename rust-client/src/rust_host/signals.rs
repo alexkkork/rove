@@ -105,6 +105,12 @@ pub struct SignalHub {
     next_id: u64,
     /// The last full diagnostics pass, reused by `periodic_diagnostics`.
     last_report: Option<(std::time::Instant, SignalDiagnostics)>,
+    /// The thread that made the last connection. A script that connects
+    /// many events from one thread (hooking every GUI object) then shares
+    /// one handle to it instead of taking a new registry slot per
+    /// connection. Cleared every frame (`end_frame`), so it never keeps a
+    /// thread alive longer than its connections do, past the frame.
+    last_creator: Option<Thread>,
 }
 
 impl Default for SignalHub {
@@ -116,6 +122,7 @@ impl Default for SignalHub {
             closed_sweep_at: INITIAL_CLOSED_SWEEP,
             next_id: 0,
             last_report: None,
+            last_creator: None,
         }
     }
 }
@@ -228,6 +235,30 @@ impl SignalHub {
 
     fn records_mut(&mut self, key: &SignalKey) -> &mut Vec<ConnectionRecord> {
         self.signals.entry(key.clone()).or_default()
+    }
+
+    /// A handle to the running thread for a record's `creator_thread`.
+    fn creator(&mut self, lua: &Lua) -> Thread {
+        let current = lua.current_thread();
+        match &self.last_creator {
+            Some(last) if last.to_pointer() == current.to_pointer() => last.clone(),
+            _ => {
+                self.last_creator = Some(current.clone());
+                current
+            }
+        }
+    }
+
+    /// Add a record. Most signals hold one or two connections (a game that
+    /// hooks ChildAdded on every GUI object has tens of thousands of such
+    /// lists), so short lists grow one slot at a time instead of jumping to
+    /// Vec's minimum of four 128-byte records; longer lists double as usual.
+    fn push_record(&mut self, key: &SignalKey, record: ConnectionRecord) {
+        let records = self.records_mut(key);
+        if records.len() == records.capacity() && records.len() < 4 {
+            records.reserve_exact(1);
+        }
+        records.push(record);
     }
 
     /// Prune dead records only when a signal's record count reaches a power of
@@ -384,6 +415,80 @@ impl ConnectionRecord {
     fn engine_internal(&self) -> bool {
         self.owner.is_some() && !self.native
     }
+}
+
+/// Frame end: drop the hub's handle to the last connecting thread (see
+/// `SignalHub::last_creator`).
+pub(crate) fn end_frame(lua: &Lua) {
+    if let Some(hub) = lua.app_data_ref::<SignalHubRef>() {
+        if let Ok(mut hub) = hub.try_borrow_mut() {
+            hub.last_creator = None;
+        }
+    }
+}
+
+/// Memory diagnostics: (connection records, records that keep a creator
+/// thread, distinct creator threads, of those finished, of those ended by an error).
+pub(crate) fn creator_thread_stats(lua: &Lua) -> (usize, usize, usize, usize, usize) {
+    let Ok(hub) = app_hub(lua) else { return (0, 0, 0, 0, 0) };
+    let hub = hub.borrow();
+    let mut records = 0;
+    let mut with_creator = 0;
+    let mut distinct = std::collections::HashMap::new();
+    for list in hub.signals.values() {
+        for record in list {
+            records += 1;
+            if let Some(thread) = &record.creator_thread {
+                with_creator += 1;
+                distinct.entry(thread.to_pointer() as usize).or_insert_with(|| thread.status());
+            }
+        }
+    }
+    // Which events hold the most connections, and how many sit on instances
+    // the world no longer has.
+    let world = lua.app_data_ref::<std::rc::Weak<RefCell<World>>>().and_then(|weak| weak.upgrade());
+    let mut by_event: std::collections::HashMap<String, (usize, usize, usize, usize)> = std::collections::HashMap::new();
+    for (key, list) in hub.signals.iter() {
+        let live = world.as_ref().map_or(true, |world| world.try_borrow().map_or(true, |world| world.nodes.is_live(&key.1)));
+        let entry = by_event.entry(key.2.to_string()).or_default();
+        entry.0 += list.len();
+        entry.2 += 1;
+        entry.3 = entry.3.max(list.len());
+        if !live {
+            entry.1 += list.len();
+        }
+    }
+    let mut rows: Vec<_> = by_event.into_iter().collect();
+    rows.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+    let rows: Vec<String> = rows.iter().take(12).map(|(name, (n, dead, keys, max))| format!("[\"{name}\",{n},{dead},{keys},{max}]")).collect();
+    eprintln!("MEMORY_DIAG_SIGNAL_EVENTS [{}]", rows.join(","));
+    let mut keys: Vec<_> = hub.signals.iter().map(|(key, list)| (list.len(), key)).collect();
+    keys.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut classes: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    if let Some(world) = world.as_ref().and_then(|world| world.try_borrow().ok()) {
+        for (n, key) in &keys {
+            if key.2.as_ref() == "ChildAdded" {
+                *classes.entry(world.nodes.class_name(&key.1).unwrap_or("?").to_string()).or_default() += n;
+            }
+        }
+        let top: Vec<String> = keys.iter().take(5).map(|(n, key)| {
+            let mut path = Vec::new();
+            let mut id = Some(key.1.to_string());
+            while let Some(current) = id.take() {
+                path.push(world.nodes.class_name(&current).unwrap_or("?").to_string());
+                id = world.nodes.parent(&current).flatten().map(|p| p.to_string());
+                if path.len() > 12 { break; }
+            }
+            format!("[{n},\"{}\",\"{}\"]", key.2, path.join("<"))
+        }).collect();
+        let mut classes: Vec<_> = classes.into_iter().collect();
+        classes.sort_by(|a, b| b.1.cmp(&a.1));
+        classes.truncate(8);
+        eprintln!("MEMORY_DIAG_SIGNAL_KEYS {{\"top\":[{}],\"childadded_by_class\":{:?}}}", top.join(","), classes);
+    }
+    let finished = distinct.values().filter(|status| **status == crate::rust_host::lua_api::thread::ThreadStatus::Finished).count();
+    let errored = distinct.values().filter(|status| **status == crate::rust_host::lua_api::thread::ThreadStatus::Error).count();
+    (records, with_creator, distinct.len(), finished, errored)
 }
 
 fn app_hub(lua: &Lua) -> Result<SignalHubRef> {
@@ -567,11 +672,12 @@ pub fn connect_owned(
     hub.next_id = hub.next_id.wrapping_add(1).max(1);
     let conn_id = hub.next_id;
     let owner_str: String = owner.into();
-    hub.records_mut(&signal_key).push(ConnectionRecord {
+    let creator = hub.creator(lua);
+    hub.push_record(&signal_key, ConnectionRecord {
         id: conn_id,
         callback: Some(callback),
         waiter: None,
-        creator_thread: Some(lua.current_thread()),
+        creator_thread: Some(creator),
         connected: true,
         enabled: true,
         once,
@@ -628,7 +734,7 @@ pub fn connect_native(
     hub.next_id = hub.next_id.wrapping_add(1).max(1);
     let conn_id = hub.next_id;
     let owner_str: String = owner.into();
-    hub.records_mut(&signal_key).push(ConnectionRecord {
+    hub.push_record(&signal_key, ConnectionRecord {
         id: conn_id,
         callback: None,
         waiter: None,
@@ -1136,7 +1242,7 @@ fn register_waiter(lua: &Lua, key: SignalKey, hub: Weak<RefCell<SignalHub>>) -> 
         }
         state.next_id = state.next_id.wrapping_add(1).max(1);
         let id = state.next_id;
-        state.records_mut(&key).push(ConnectionRecord {
+        state.push_record(&key, ConnectionRecord {
             id,
             callback: None,
             waiter: Some(thread.clone()),
@@ -1329,11 +1435,12 @@ fn connect_to(
     state.next_id = state.next_id.wrapping_add(1).max(1);
     let id = state.next_id;
     let gate = Rc::new(Cell::new(true));
-    state.records_mut(key).push(ConnectionRecord {
+    let creator = state.creator(lua);
+    state.push_record(key, ConnectionRecord {
         id,
         callback,
         waiter: None,
-        creator_thread: Some(lua.current_thread()),
+        creator_thread: Some(creator),
         connected: true,
         enabled: true,
         once,

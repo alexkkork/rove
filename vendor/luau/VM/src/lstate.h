@@ -12,9 +12,13 @@
 // extra stack space to handle TM calls and some other extras
 #define EXTRA_STACK 5
 
-#define BASIC_CI_SIZE 8
+// Rove: new threads start smaller (Luau: 8 frames, 2 * LUA_MINSTACK slots).
+// Every event handler call and task.spawn makes a thread and most finish
+// within a few frames, so most threads never need more; the arrays still grow
+// on demand. Base frame keeps its LUA_MINSTACK guarantee.
+#define BASIC_CI_SIZE 4
 
-#define BASIC_STACK_SIZE (2 * LUA_MINSTACK)
+#define BASIC_STACK_SIZE (LUA_MINSTACK + 4)
 
 // clang-format off
 typedef struct stringtable

@@ -593,6 +593,60 @@ fn local_thread_identity_defaults_inherits_isolates_and_prints_to_console() {
 }
 
 #[test]
+fn threads_that_share_a_context_still_change_identity_alone() {
+    // Children start with their parent's context table; a change in one of
+    // them (or in the parent) must stay with that thread.
+    let (lua, scheduler) = runtime();
+    let function = lua.load(r#"
+        setthreadidentity(6)
+        local order = {}
+        task.spawn(function()
+            setthreadidentity(3)
+            order.a = getthreadidentity()
+            task.spawn(function() order.a_child = getthreadidentity() end)
+        end)
+        task.spawn(function() order.b = getthreadidentity() end)
+        order.parent = getthreadidentity()
+        task.defer(function() order.deferred = getthreadidentity() end)
+        setthreadidentity(2)
+        task.spawn(function() order.after = getthreadidentity() end)
+        order.parent_after = getthreadidentity()
+        results = order
+    "#).into_function().unwrap();
+    let policy =
+        TaskPolicy::new(Duration::from_millis(5), Duration::from_millis(100), true).unwrap();
+    scheduler::enqueue_with_policy(&lua, function, MultiValue::new(), policy).unwrap();
+    for _ in 0..3 {
+        scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(10));
+    }
+    let results: mlua::Table = lua.globals().get("results").unwrap();
+    let get = |key: &str| results.get::<i64>(key).unwrap();
+    assert_eq!(get("a"), 3);
+    assert_eq!(get("a_child"), 3);
+    assert_eq!(get("b"), 6);
+    assert_eq!(get("parent"), 6);
+    assert_eq!(get("deferred"), 6);
+    assert_eq!(get("after"), 2);
+    assert_eq!(get("parent_after"), 2);
+
+    // Event handlers start from their creator's context; one handler changing
+    // identity leaves the creator and the next handler alone.
+    let function = lua.load("setthreadidentity(5)").into_function().unwrap();
+    let creator =
+        scheduler::enqueue_with_policy(&lua, function, MultiValue::new(), policy).unwrap();
+    scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(10));
+    let callback = lua
+        .load("return function(n) seen = (seen or '') .. getthreadidentity(); setthreadidentity(n) end")
+        .eval::<mlua::Function>()
+        .unwrap();
+    for n in [1i64, 7, 4] {
+        scheduler::enqueue_from(&lua, callback.clone(), MultiValue::from_vec(vec![mlua::Value::Integer(n)]), Some(&creator)).unwrap();
+        scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(10));
+    }
+    assert_eq!(lua.globals().get::<String>("seen").unwrap(), "555");
+}
+
+#[test]
 fn callback_keeps_creator_identity_after_creator_task_finishes() {
     let (lua, scheduler) = runtime();
     let function = lua.load("setthreadidentity(5)").into_function().unwrap();

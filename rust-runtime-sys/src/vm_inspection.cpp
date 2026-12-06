@@ -545,7 +545,65 @@ struct HeapTotals {
     std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> code_hashes;
     std::map<std::string, std::pair<uint64_t, uint64_t>> udata_types;
     std::map<std::string, uint64_t> thread_sites;
+    // Second report line: tables grouped by shape (metatable + up to five
+    // string keys), Lua closures by their function's source line, C closures
+    // by debug name. Shows which code made the objects.
+    std::unordered_map<std::string, std::pair<uint64_t, uint64_t>> table_shapes;
+    std::unordered_map<std::string, std::pair<uint64_t, uint64_t>> lclosure_sites;
+    std::unordered_map<std::string, std::pair<uint64_t, uint64_t>> cclosure_names;
+    std::unordered_map<const void*, int> metatable_ids;
+    std::unordered_map<std::string, std::pair<uint64_t, uint64_t>> other_threads;
 };
+std::string clean(const char* s, size_t max) {
+    std::string out;
+    for (size_t i = 0; s[i] && out.size() < max; ++i) {
+        char c = s[i];
+        if (c != '"' && c != '\\' && (unsigned char)c >= 32 && (unsigned char)c < 127) out += c;
+    }
+    return out;
+}
+std::string table_shape(HeapTotals& t, LuaTable* h) {
+    std::vector<std::string> keys;
+    int nkeys = 0;
+    if (h->node != &luaH_dummynode)
+        for (int i = 0; i < sizenode(h); ++i) {
+            const LuaNode& n = h->node[i];
+            if (ttisnil(gval(&n))) continue;
+            ++nkeys;
+            if (ttisstring(&n.key)) keys.push_back(clean(svalue(&n.key), 24));
+            else if (ttisnumber(&n.key)) keys.push_back("#n");
+            else if (ttisuserdata(&n.key)) keys.push_back("#ud");
+            else if (ttisthread(&n.key)) keys.push_back("#thread");
+            else if (ttistable(&n.key)) keys.push_back("#table");
+            else if (ttisfunction(&n.key)) keys.push_back("#fn");
+            else keys.push_back("#other");
+        }
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+    std::string shape;
+    if (h->metatable) {
+        auto it = t.metatable_ids.find(h->metatable);
+        int id = it == t.metatable_ids.end() ? (t.metatable_ids[h->metatable] = int(t.metatable_ids.size()) + 1) : it->second;
+        shape += "mt" + std::to_string(id);
+        // A metatable's own string keys, for recognising it.
+        LuaTable* m = h->metatable;
+        int shown = 0;
+        if (m->node != &luaH_dummynode)
+            for (int i = 0; i < sizenode(m) && shown < 3; ++i)
+                if (ttisstring(&m->node[i].key) && !ttisnil(gval(&m->node[i]))) {
+                    shape += (shown ? "," : "(") + clean(svalue(&m->node[i].key), 16);
+                    ++shown;
+                }
+        if (shown) shape += ")";
+        shape += " ";
+    }
+    shape += "a" + std::string(h->sizearray ? (h->sizearray > 8 ? "+" : "1") : "0");
+    shape += " n" + std::to_string(nkeys > 16 ? 17 : nkeys) + " {";
+    for (size_t i = 0; i < keys.size() && i < 5; ++i) shape += (i ? "," : "") + keys[i];
+    if (keys.size() > 5) shape += ",...";
+    return shape + "}";
+}
+
 uint64_t proto_bytes(Proto* p) {
     return sizeof(Proto) + sizeof(Instruction) * p->sizecode + sizeof(Proto*) * p->sizep + sizeof(TValue) * p->sizek +
            p->sizelineinfo + sizeof(LocVar) * p->sizelocvars + sizeof(TString*) * p->sizeupvalues + p->sizetypeinfo +
@@ -572,12 +630,20 @@ bool heap_visit(void* context, lua_Page*, GCObject* o) {
         t.table_array += arr; t.table_node += node;
         if (h->metatable) t.table_meta++;
         if (!node && !arr) t.table_empty++;
+        auto& e = t.table_shapes[table_shape(t, h)]; e.first++; e.second += size;
         break;
     }
     case LUA_TFUNCTION: {
         Closure* cl = gco2cl(o);
-        if (cl->isC) { size = sizeCclosure(cl->nupvalues); t.cclosures++; t.cclosure_bytes += size; }
-        else { size = sizeLclosure(cl->nupvalues); t.lclosures++; t.lclosure_bytes += size; }
+        if (cl->isC) {
+            size = sizeCclosure(cl->nupvalues); t.cclosures++; t.cclosure_bytes += size;
+            auto& e = t.cclosure_names[cl->c.debugname ? clean(getstr(cl->c.debugname), 40) : std::string("?")]; e.first++; e.second += size;
+        } else {
+            size = sizeLclosure(cl->nupvalues); t.lclosures++; t.lclosure_bytes += size;
+            Proto* p = cl->l.p;
+            std::string key = (p->source ? clean(getstr(p->source), 110) : std::string("?")) + ":" + std::to_string(p->linedefined);
+            auto& e = t.lclosure_sites[key]; e.first++; e.second += size;
+        }
         break;
     }
     case LUA_TUSERDATA: {
@@ -602,6 +668,23 @@ bool heap_visit(void* context, lua_Page*, GCObject* o) {
                            : (th->status == LUA_OK && th->ci == th->base_ci && th->top == th->base) ? t.thread_finished
                                                                                                   : t.thread_other;
         bucket[0]++; bucket[1] += size;
+        if (bucket == t.thread_other) {
+            // Neither yielded nor finished: not started yet, running/normal, or ended by an error.
+            const char* where = "?";
+            int line = 0;
+            for (CallInfo* ci = th->ci; ci >= th->base_ci; --ci)
+                if (ci->func >= th->stack && ci->func < th->stack + th->stacksize && ttisfunction(ci->func) && !clvalue(ci->func)->isC) {
+                    Proto* p = clvalue(ci->func)->l.p;
+                    where = p->source ? getstr(p->source) : "?";
+                    line = p->linedefined;
+                    break;
+                }
+            char key[240];
+            snprintf(key, sizeof(key), "status=%d ci=%d top=%d stack=%s %s:%d", int(th->status), int(th->ci - th->base_ci),
+                     int(th->top - th->base), th->stacksize > 1000 ? ">1000" : th->stacksize > 100 ? ">100" : "small",
+                     clean(where, 120).c_str(), line);
+            auto& e = t.other_threads[key]; e.first++; e.second += size;
+        }
         if (bucket != t.thread_finished) {
             // Where the thread waits: its innermost Luau function.
             const char* where = "?";
@@ -705,6 +788,20 @@ extern "C" void rove_vm_heap_report(lua_State* L, const char* label) {
             (unsigned long long)t.thread_yielded[0], (unsigned long long)t.thread_yielded[1],
             (unsigned long long)t.thread_finished[0], (unsigned long long)t.thread_finished[1],
             (unsigned long long)t.thread_other[0], (unsigned long long)t.thread_other[1], sites.c_str(), ud.c_str());
+    auto top = [](const std::unordered_map<std::string, std::pair<uint64_t, uint64_t>>& m, size_t n) {
+        std::vector<std::pair<uint64_t, const std::string*>> rows;
+        for (auto& [k, e] : m) rows.push_back({e.second, &k});
+        std::sort(rows.begin(), rows.end(), [](auto& a, auto& b) { return a.first > b.first; });
+        std::string out;
+        for (size_t i = 0; i < rows.size() && i < n; ++i) {
+            const auto& e = m.at(*rows[i].second);
+            out += (i ? "," : "") + std::string("[\"") + *rows[i].second + "\"," + std::to_string(e.first) + "," + std::to_string(e.second) + "]";
+        }
+        return out;
+    };
+    fprintf(stderr, "MEMORY_DIAG_LUAU_SHAPES {\"label\":\"%s\",\"tables\":[%s],\"lua_closures\":[%s],\"c_closures\":[%s],\"other_threads\":[%s]}\n", label,
+            top(t.table_shapes, 40).c_str(), top(t.lclosure_sites, 25).c_str(), top(t.cclosure_names, 15).c_str(),
+            top(t.other_threads, 12).c_str());
 }
 
 // Idle-time collection. Luau's collector only advances when scripts
