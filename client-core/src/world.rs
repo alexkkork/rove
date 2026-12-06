@@ -2664,6 +2664,19 @@ pub enum ReadOnlyField<T> {
     Value(T),
 }
 
+/// Which record a cached per-node result came from (see
+/// `ReadOnlyNode::record_mark`). It holds only the record's allocation, not
+/// its contents, and that allocation cannot be reused for another record
+/// while the mark exists, so a match is never a stale one.
+#[derive(Clone, Debug, Default)]
+pub struct RecordMark(std::sync::Weak<NodeRecord>);
+
+impl RecordMark {
+    pub fn is(&self, node: &ReadOnlyNode) -> bool {
+        std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(&node.0))
+    }
+}
+
 /// a read-only handle to one packed node. cloning it keeps that record,
 /// its strings and its property buffers alive, without pinning the whole world.
 #[derive(Clone, Debug)]
@@ -2678,6 +2691,12 @@ impl ReadOnlyNode {
     /// results keyed on it.
     pub fn same_record(&self, other: &ReadOnlyNode) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// This record's identity for a cache, without keeping its properties,
+    /// strings or buffers alive once the world replaces or drops it.
+    pub fn record_mark(&self) -> RecordMark {
+        RecordMark(Arc::downgrade(&self.0))
     }
 
     pub fn id(&self) -> &str {

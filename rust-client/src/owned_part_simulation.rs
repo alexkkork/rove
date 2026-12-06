@@ -159,6 +159,20 @@ impl Simulation {
     }
     fn observe_scene_actions(&mut self, rows: &[Value]) {
         self.listeners.observe(rows);
+        self.note_scene_actions(rows);
+        if self.dirty {
+            // The next refresh rebuilds the scene from the world: pose
+            // updates are moot, and the old colliders (every collidable part)
+            // need not stay in memory while no owned body asks for them.
+            if self.pose_changes.capacity() != 0 {
+                self.pose_changes = HashSet::new();
+            }
+            if self.scene.colliders.capacity() != 0 {
+                self.scene.colliders = Vec::new();
+            }
+        }
+    }
+    fn note_scene_actions(&mut self, rows: &[Value]) {
         for action in rows {
             if matches!(action["kind"].as_str(), Some("create" | "remove")) {
                 self.dirty = true;
@@ -698,7 +712,8 @@ mod scene_cache_tests {
         for id in 0..5000 {
             simulation.observe_scene_actions(&[json!({"kind":"set","id":id.to_string(),"fields":{"CFrame":null}})]);
         }
-        assert_eq!(simulation.pose_changes.len(), 4096);
+        // Past the bound the scene is rebuilt instead, so the ids are dropped.
+        assert!(simulation.pose_changes.is_empty());
         assert!(simulation.dirty);
     }
 }
