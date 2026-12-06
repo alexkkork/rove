@@ -691,6 +691,14 @@ impl World {
             if !root.nodes.contains_key(id) || actor_node.local_overrides.is_empty() {
                 continue;
             }
+            // Root's own record (shared, or an older copy of root's overrides)
+            // needs no overlay: copying it would give every Actor a private copy
+            // of every instance root's scripts made or changed.
+            if self.nodes.same_entry(id, &root.nodes)
+                || root.nodes.peek(id).is_some_and(|root_node| actor_overlay_is_noop(root_node, actor_node))
+            {
+                continue;
+            }
             let Some(root_revision) = merged.local_revision(id) else {
                 continue;
             };
@@ -919,6 +927,9 @@ impl World {
         let root_revision = root.nodes.local_revision(id).unwrap_or(0);
         if let Some(stale_topology) = stale_actor_overlay(actor_node, root_revision) {
             return stale_topology;
+        }
+        if root.nodes.peek(id).is_some_and(|root_node| actor_overlay_is_noop(root_node, actor_node)) {
+            return false;
         }
         if let Some(node) = self.nodes.get_mut(id) {
             apply_actor_overlay(node, actor_node);
@@ -2670,23 +2681,32 @@ fn stale_actor_overlay(actor_node: &Node, root_revision: u64) -> Option<bool> {
     })
 }
 
+/// Overlay keys root owns: an Actor's copy never replaces root's.
+fn root_owned_overlay_key(node: &Node, key: &str) -> bool {
+    // Physics observations are root-owned. In particular, a newer
+    // received state can remove the old feedback override entirely.
+    matches!(key, "__HumanoidStateFeedback" | "__HumanoidRunningFeedback")
+        || node.class_name == "Humanoid"
+            && matches!(key, "MoveDirection" | "__HumanoidMoveInput" | "__HumanoidMoveSequence")
+}
+
+/// Whether `apply_actor_overlay(root_node, actor_node)` would leave root's record
+/// as it is: the Actor holds no write of its own, only root's overrides (the
+/// record it got from root before root replaced it, or its own write after root
+/// committed it). Then the Actor keeps sharing root's record.
+fn actor_overlay_is_noop(root_node: &Node, actor_node: &Node) -> bool {
+    root_node.local_revision == actor_node.local_revision
+        && actor_node.local_overrides.iter().all(|(key, value)| {
+            root_owned_overlay_key(root_node, key) || root_node.local_overrides.get(key) == Some(value)
+        })
+        && (!actor_node.local_overrides.contains_key("Name") || root_node.name == actor_node.name)
+        && (!actor_node.local_overrides.contains_key("Parent") || root_node.parent == actor_node.parent)
+}
+
 /// Lay an Actor's overlay onto root's copy of the instance.
 fn apply_actor_overlay(node: &mut Node, actor_node: &Node) {
     for (key, value) in &actor_node.local_overrides {
-        // Physics observations are root-owned. In particular, a newer
-        // received state can remove the old feedback override entirely.
-        if matches!(
-            key.as_str(),
-            "__HumanoidStateFeedback" | "__HumanoidRunningFeedback"
-        ) {
-            continue;
-        }
-        if node.class_name == "Humanoid"
-            && matches!(
-                key.as_str(),
-                "MoveDirection" | "__HumanoidMoveInput" | "__HumanoidMoveSequence"
-            )
-        {
+        if root_owned_overlay_key(node, key) {
             continue;
         }
         node.local_overrides.insert(key.clone(), value.clone());
@@ -3044,6 +3064,16 @@ pub(crate) fn sync_attribute_child(
             // resolved the child keeps a live reference and `.Value` never
             // reads as nil mid-swap.
             if is_synthetic_attribute_holder_id(&child) {
+                // Already up to date (an Actor fork's holders, made by root, at
+                // install): leave the record shared instead of copying it.
+                let current = ctx.borrow().nodes.peek(&child).is_some_and(|node| {
+                    node.class_name == class
+                        && node.properties.get("Value") == Some(&encoded)
+                        && !node.local_overrides.contains_key("Value")
+                });
+                if current {
+                    return Ok(());
+                }
                 let changed = {
                     let mut world = ctx.borrow_mut();
                     if let Some(node) = world.nodes.get_mut(&child) {
