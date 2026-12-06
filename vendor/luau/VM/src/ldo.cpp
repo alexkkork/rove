@@ -278,6 +278,19 @@ extern "C" void rove_mark_host_frame(lua_State* L)
         L->ci->flags |= ROVE_CALLINFO_HOST;
 }
 
+// Rove: set by an executor wrapper (vm_closures.cpp call_wrapped / the
+// __namecall hook dispatch) immediately before it calls the wrapped Lua
+// function. luau_precall consumes it onto the callee's CallInfo flags as
+// ROVE_CALLINFO_STACKHIDDEN, so the wrapped frame is hidden from the debug
+// level walk. One-shot: only the very next frame created is marked.
+thread_local unsigned rove_stack_hide_pending = 0;
+
+extern "C" void rove_hide_next_frame(lua_State* L)
+{
+    (void)L;
+    rove_stack_hide_pending = ROVE_CALLINFO_STACKHIDDEN;
+}
+
 extern "C" void rove_host_call_enter(lua_State* L)
 {
     (void)L;

@@ -78,6 +78,13 @@ typedef struct CallInfo
 #define LUA_CALLINFO_OPYIELD (1 << 3) // call frame has yielded on a non-call opcode and requires luau_finishop
 #define LUA_CALLINFO_PCALL (1 << 4)   // call frame was setup by a synthetic protected call and requires luau_pospcallsuccess
 
+// Rove: this call frame is an executor wrapper's invocation of a hooked/wrapped
+// Lua function (newcclosure, hookmetamethod __namecall). The debug level walk
+// (debug.info/getfenv/debug.traceback) skips it so the frame is invisible to a
+// script walking the stack, as in native executors (MacSploit). It never hides
+// the running frame itself (level 0), and never changes what a call returns.
+#define ROVE_CALLINFO_STACKHIDDEN (1u << 6)
+
 #define TAGGED_PAGESET_BASE (LUA_TSTRING)
 #define TAGGED_PAGESET_SIZE (LUA_T_COUNT - TAGGED_PAGESET_BASE)
 

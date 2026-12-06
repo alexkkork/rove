@@ -44,12 +44,40 @@ static Proto* getluaproto(CallInfo* ci)
     return cast_to(Proto*, ci->p);
 }
 
+// Rove: map a positive debug level (as a script sees it) to a real CallInfo
+// distance, skipping frames marked ROVE_CALLINFO_STACKHIDDEN. These are the
+// Lua frames an executor wrapper (newcclosure / a __namecall hook) runs the
+// wrapped function in; native executors keep those frames out of the stack a
+// script can walk with debug.info/getfenv/debug.traceback. The running frame
+// (distance 0) is never hidden, so getfenv(0)/debug.info of the caller behave
+// as before. Returns -1 when the level is past the top of the stack.
+static int rove_level_to_distance(lua_State* L, int level)
+{
+    if (level < 0)
+        return level;
+    int depth = int(L->ci - L->base_ci);
+    int visible = 0;
+    for (int distance = 0; distance < depth; ++distance)
+    {
+        CallInfo* ci = L->ci - distance;
+        bool hidden = distance > 0 && (ci->flags & ROVE_CALLINFO_STACKHIDDEN) != 0;
+        if (!hidden)
+        {
+            if (visible == level)
+                return distance;
+            ++visible;
+        }
+    }
+    return -1;
+}
+
 int lua_getargument(lua_State* L, int level, int n)
 {
-    if (unsigned(level) >= unsigned(L->ci - L->base_ci))
+    int distance = rove_level_to_distance(L, level);
+    if (distance < 0)
         return 0;
 
-    CallInfo* ci = L->ci - level;
+    CallInfo* ci = L->ci - distance;
     // changing tables in native functions externally may invalidate safety contracts wrt table state (metatable/size/readonly)
     if (ci->flags & LUA_CALLINFO_NATIVE)
         return 0;
@@ -99,10 +127,11 @@ int lua_getargument(lua_State* L, int level, int n)
 
 const char* lua_getlocal(lua_State* L, int level, int n)
 {
-    if (unsigned(level) >= unsigned(L->ci - L->base_ci))
+    int distance = rove_level_to_distance(L, level);
+    if (distance < 0)
         return NULL;
 
-    CallInfo* ci = L->ci - level;
+    CallInfo* ci = L->ci - distance;
     // changing tables in native functions externally may invalidate safety contracts wrt table state (metatable/size/readonly)
     if (ci->flags & LUA_CALLINFO_NATIVE)
         return NULL;
@@ -122,10 +151,11 @@ const char* lua_setlocal(lua_State* L, int level, int n)
 {
     api_check(L, L->top - L->base >= 1);
 
-    if (unsigned(level) >= unsigned(L->ci - L->base_ci))
+    int distance = rove_level_to_distance(L, level);
+    if (distance < 0)
         return NULL;
 
-    CallInfo* ci = L->ci - level;
+    CallInfo* ci = L->ci - distance;
     // changing registers in native functions externally may invalidate safety contracts wrt register type tags
     if (ci->flags & LUA_CALLINFO_NATIVE)
         return NULL;
@@ -268,11 +298,15 @@ int lua_getinfo(lua_State* L, int level, const char* what, lua_Debug* ar)
 
         f = clvalue(func);
     }
-    else if (unsigned(level) < unsigned(L->ci - L->base_ci))
+    else
     {
-        ci = L->ci - level;
-        LUAU_ASSERT(ttisfunction(ci->func));
-        f = clvalue(ci->func);
+        int distance = rove_level_to_distance(L, level);
+        if (distance >= 0)
+        {
+            ci = L->ci - distance;
+            LUAU_ASSERT(ttisfunction(ci->func));
+            f = clvalue(ci->func);
+        }
     }
     if (f)
     {

@@ -28,6 +28,10 @@ extern "C" void rove_vm_wrap_builtin_checked(lua_State* L, int index, int check,
 extern "C" void rove_vm_make_register_then_yield(lua_State* L, int index, const char* name);
 
 extern "C" void rove_mark_host_frame(lua_State* L); // vendor/luau ldo.cpp
+// Marks the next Lua frame created hidden from the debug level walk (see
+// vendor/luau ldo.cpp / lvmexecute.cpp). Used so a wrapped function's frame is
+// invisible to debug.info/getfenv/debug.traceback, as in native executors.
+extern "C" void rove_hide_next_frame(lua_State* L); // vendor/luau ldo.cpp
 
 namespace {
 char executor_prototype;
@@ -95,6 +99,10 @@ int call_wrapped(lua_State* L) {
         return 0;
     }
     lua_insert(L, 1);
+    // Hide the wrapped Lua function's frame from the debug level walk, so a
+    // script walking debug.info/getfenv/debug.traceback sees only this C
+    // wrapper, as it would in a native executor (newcclosure, hookmetamethod).
+    rove_hide_next_frame(L);
     return lua_callyieldable(L, argc, LUA_MULTRET);
 }
 
@@ -462,17 +470,43 @@ int hookmetamethod(lua_State* L) {
     }
     if (lua_isnil(L, -1) && lua_type(L, 1) == LUA_TUSERDATA &&
         std::strcmp(lua_tostring(L, 2), "__namecall") == 0) {
-        lua_pop(L, 1);
+        lua_pop(L, 1); // drop the nil old value
+        // The previous namecall callback returned to the hooking script: a C
+        // closure that performs the real method dispatch, so sUNC-style hooks
+        // (`return original(...)`) forward correctly. It is a C closure, which
+        // is what getrawmetatable(target).__namecall reports in a native
+        // executor both before and after a hook.
         lua_pushcclosurek(L, instance_namecall, "Rove.__namecall", 0, continuation);
         rove_vm_closures_mark(L, -1);
-        lua_pushvalue(L, 2);
-        lua_pushvalue(L, -2);
-        lua_rawset(L, -4);
-        // The inserted forwarding closure is the previous namecall callback.
-        // The common replacement code below returns it to the hooking script.
+        const int previous = lua_gettop(L);
+        // Install a C closure that wraps the Lua hook, exactly like
+        // newcclosure: the metatable keeps a C closure (not the raw Lua
+        // function), and call_wrapped hides the hook's Lua frame from the
+        // debug level walk. This is the frame the sUNC AWP trap walks for.
+        lua_pushcclosurek(L, call_wrapped, "Rove.__namecall", 0, wrapped_continuation);
+        registry_table(L, kWrapped);
+        lua_pushvalue(L, -2); // the wrapper
+        lua_pushvalue(L, 3);  // the Lua hook it forwards to
+        lua_rawset(L, -3);
+        lua_pop(L, 1); // drop the kWrapped table
+        lua_getfenv(L, 3);
+        lua_setfenv(L, -2);
+        rove_vm_closures_mark(L, -1);
+        lua_pushvalue(L, 2);  // key "__namecall"
+        lua_pushvalue(L, -2); // the wrapper
+        lua_rawset(L, metatable);
+        lua_pop(L, 1); // drop the wrapper (kept live in the metatable)
+        if (was_readonly) lua_setreadonly(L, metatable, 1);
+        // Reassign the same metatable so the VM's absent-metamethod negative
+        // cache for __namecall is invalidated after the raw write.
+        lua_pushvalue(L, metatable);
+        lua_setmetatable(L, 1);
+        lua_pushvalue(L, previous);
+        return 1;
     }
-    // Native clients commonly add a first __namecall hook to a userdata
-    // metatable where no Lua field existed yet; nil is a valid old value.
+    // A Lua metamethod field that already existed on a userdata or table
+    // metatable is replaced in place; nil is a valid old value for a field no
+    // metatable had yet.
     lua_pushvalue(L, 2);
     lua_pushvalue(L, 3);
     lua_rawset(L, -4);
