@@ -45,4 +45,4 @@ upstream code and notices are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
 
 for the terminal ui, see [terminal/README.md](terminal/README.md). the optional `decompile` helper needs the separately installed, pinned Tovek backend; its executable isn't included here.
 
-original rove code is licensed under [MIT](LICENSE), copyright (c) 2026 alexkkork. you can modify, redistribute and sell it; keep the copyright and license notice with copies or substantial portions. third-party code and assets keep their own licenses.
+original rove code is licensed under the [Rove License (MIT with attribution)](LICENSE), copyright (c) 2026 alexkkork. you can use, modify, redistribute and sell it, but if you share, sell or host it (or anything built from it) you have to credit it clearly, in the product and on its website or store page: "Based on Rove by alexkkork - https://github.com/alexkkork/rove". versions released before this change stay under MIT. third-party code and assets keep their own licenses.

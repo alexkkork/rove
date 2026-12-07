@@ -1,4 +1,4 @@
-MIT License
+Rove License (MIT with Attribution)
 
 Copyright (c) 2026 alexkkork
 
@@ -6,11 +6,35 @@ Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights
 to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+copies of the Software, subject to the following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. Notice. The above copyright notice and this permission notice shall be
+   included in all copies or substantial portions of the Software.
+
+2. Attribution. If you distribute, sell, host or otherwise make available to
+   anyone else the Software or any work based on it (including a modified
+   version, a fork, a hosted service, or a product that contains a substantial
+   portion of it), you must give clear and visible credit to the original
+   author with this line, or an equivalent that names the author and links to
+   the original project:
+
+       Based on Rove by alexkkork - https://github.com/alexkkork/rove
+
+   The credit must appear:
+   (a) in the product itself, where users will see it (for example a title
+       screen, an "About" or credits page, or the first output of a
+       command-line tool); and
+   (b) on the product's main website, store page or download page, and in its
+       README or documentation.
+
+   The credit must be at least as prominent as any other author or creator
+   credit in the product, and must not be removed, hidden or made misleading.
+   Using it privately, without making it available to anyone else, does not
+   require the credit.
+
+3. No endorsement. You may not say or imply that alexkkork endorses or
+   supports your version, and modified versions must not be presented as the
+   original Rove.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
