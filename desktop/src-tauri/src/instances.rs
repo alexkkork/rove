@@ -1377,7 +1377,8 @@ mod tests {
     /// UI preview plumbing against a stand-in worker (a shell script that
     /// answers like the real one): replies matched by id when many are in
     /// flight, worker errors, request checks, a timeout, an old worker, and a
-    /// client that exits mid-request.
+    /// client that exits mid-request. The fake worker is a /bin/sh script.
+    #[cfg(unix)]
     #[test]
     fn ui_requests_match_replies_time_out_and_end_with_the_client() {
         let dir = std::env::temp_dir().join(format!("rove-ui-test-{}", uuid::Uuid::new_v4().simple()));
