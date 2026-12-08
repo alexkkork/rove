@@ -1451,6 +1451,18 @@ impl Receiver {
         self.applied += prepared.stamps.len() as u64;
         self.stamps.extend(prepared.stamps);
     }
+    /// Whether this client may send PV in the legacy encoding. The received
+    /// config can announce the legacy format while the server's own records
+    /// are AdaptivePV (Crossroads, 8 Dec 2026); such a server reads the
+    /// client's records as AdaptivePV too and ends the session with
+    /// DisconnectReceivePacketError (260) on a legacy one. Any AdaptivePV-only
+    /// evidence rules legacy out; no evidence yet keeps the received config.
+    pub fn legacy_pv_sendable(&self) -> bool {
+        let PvEvidence { adaptive_only, legacy_only } = self.pv_evidence;
+        self.legacy
+            && self.pv_format != Some(PvDecodeMode::AdaptiveStrict)
+            && !(adaptive_only > 0 && legacy_only == 0)
+    }
     pub fn report(&self) -> Value {
         json!({"packets_received":self.received,"packets_decoded":self.decoded,"packets_rejected":self.rejected,
             "packets_before_world":self.unavailable,"records_applied":self.applied,"unresolved_records":self.unresolved,

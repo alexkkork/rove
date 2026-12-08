@@ -2001,7 +2001,7 @@ impl ReceivedWorld {
             &view,
             &self.rpc_class_parents,
             local_owner,
-            self.core.instance_state_report()["legacy_pv_enabled"].as_bool() == Some(true),
+            self.core.instance_state_legacy_pv_sendable(),
             self.prediction_started.elapsed().as_secs_f64(),
         );
         self.stage_timings
@@ -7195,4 +7195,5 @@ mod rejected_packet_reason_tests {
         assert_eq!(reasons.get("other"), Some(&10));
     }
 }
+
 
