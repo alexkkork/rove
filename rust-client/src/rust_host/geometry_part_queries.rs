@@ -5,6 +5,9 @@ use std::collections::{HashMap, HashSet};
 
 type V3 = [f64; 3];
 const CONTACT_EPS: f64 = 1e-8;
+/// How far apart two shapes may still read when the sweep can no longer
+/// advance and their support gap says they touch.
+const STALL_CONTACT_EPS: f64 = 1e-6;
 /// Roblox (measured on a server): a block-shaped cast (Blockcast, or Shapecast
 /// with a block part) treats a part it starts within ~0.000347 studs of as
 /// initially touching and ignores it; 0.000345 is ignored, 0.00035 is hit,
@@ -732,7 +735,7 @@ fn sweep_pair(
             }
         };
         let closest = cast_distance(support, work)?;
-        if closest.distance <= r_sum + CONTACT_EPS {
+        let contact = |previous: V3| {
             let normal = if r_sum > 0. && closest.distance > 1e-12 {
                 scale3(closest.delta, 1. / closest.distance)
             } else {
@@ -743,11 +746,14 @@ fn sweep_pair(
             } else {
                 closest.target
             };
-            return Ok(Some(ConvexHit {
+            ConvexHit {
                 distance: travel,
                 point,
                 normal,
-            }));
+            }
+        };
+        if closest.distance <= r_sum + CONTACT_EPS {
+            return Ok(Some(contact(previous)));
         }
         let normal = scale3(closest.delta, 1. / closest.distance);
         let core_radial = if is_moving_sphere {
@@ -775,6 +781,14 @@ fn sweep_pair(
             return Ok(None);
         }
         if next <= travel {
+            // The support gap along this normal is already zero or below: the
+            // shapes touch, and the distance left over is rounding in the
+            // distance query (it differs in the last bits between platforms; a
+            // flat rotated cylinder against a block ends 1.3e-8 short on
+            // Windows). Report the contact instead of failing the cast.
+            if closest.distance <= r_sum + STALL_CONTACT_EPS {
+                return Ok(Some(contact(if previous == [0.; 3] { normal } else { previous })));
+            }
             return Err(err("shape sweep could not advance"));
         }
         travel = next.min(limit);
