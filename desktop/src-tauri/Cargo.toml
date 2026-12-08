@@ -30,6 +30,14 @@ tokio = { version = "1", features = ["time", "sync", "macros"] }
 futures = "0.3"
 url = "2"
 
+# The sign-in handoff gets the private ACL the session worker checks.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+
+# Tests read the handoff with the worker's own check.
+[target.'cfg(windows)'.dev-dependencies]
+rove-client-core = { path = "../../client-core" }
+
 # Demo-mode window recorder (WebKit snapshots); macOS only.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

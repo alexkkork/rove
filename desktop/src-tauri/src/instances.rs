@@ -566,7 +566,7 @@ impl Manager {
         }
         let mut handoff = None;
         if let Some(cookie) = &inst.cookie {
-            util::private_dir(&handoff_dir)?;
+            util::private_handoff_dir(&handoff_dir)?;
             let path = handoff_dir.join(format!("{}.cookie", uuid::Uuid::new_v4().simple()));
             util::create_private_file(&path, cookie.as_bytes())?;
             command.arg("--credential-file").arg(&path);

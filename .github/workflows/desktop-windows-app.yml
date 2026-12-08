@@ -59,6 +59,15 @@ jobs:
           New-Item -ItemType Directory -Force desktop/src-tauri/binaries | Out-Null
           Copy-Item terminal/target/release/rove-terminal.exe desktop/src-tauri/binaries/rove-session-worker-x86_64-pc-windows-msvc.exe -Force
 
+      # Includes the sign-in handoff tests: the app makes the handoff folder
+      # and file, then client-core's windows_private::open_read (the check the
+      # worker runs) must accept them, including over an older Rove's folder.
+      - name: Test the desktop app
+        shell: pwsh
+        run: |
+          cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --lib -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'desktop tests failed' }
+
       - name: Build the installers
         shell: pwsh
         working-directory: desktop

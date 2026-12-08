@@ -5,6 +5,8 @@ mod recorder;
 mod library;
 mod roblox;
 mod util;
+#[cfg(windows)]
+mod windows_private;
 mod vault;
 
 use instances::{LaunchOptions, LaunchSpec, Manager};

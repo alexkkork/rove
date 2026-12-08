@@ -262,7 +262,7 @@ fn read_private_cookie(path: &Path) -> Result<String, AccountError> {
     #[cfg(windows)]
     {
         let mut file = rove_client_core::windows_private::open_read(path, COOKIE_LIMIT as u64)
-            .map_err(|_| AccountError::new("Credential file and directory must be private, regular Windows files under 32 KiB"))?;
+            .map_err(|_| AccountError::new("Credential file and directory must be private, regular Windows files under 32 KiB. In the Rove app: update to the latest Rove, or quit Rove, delete the handoff folder in %APPDATA%\\wtf.rove.desktop and open Rove again. With --credential-file: keep the file in a folder only your Windows account can open"))?;
         read_cookie_bytes(&mut file)
     }
     #[cfg(not(any(unix, windows)))]

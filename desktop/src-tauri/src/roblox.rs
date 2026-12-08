@@ -1852,10 +1852,8 @@ mod tests {
             let made = rbx.private_server_create(cookie, user_id, universe, "rove", 0).await.unwrap();
             println!("created {} '{}' place {} link valid {}", made.id, made.name, made.place_id, valid_share_link(&made.link));
             if let Ok(out) = std::env::var("ROVE_LIVE_LINK_OUT") {
-                use std::os::unix::fs::OpenOptionsExt;
-                use std::io::Write;
-                let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(out).unwrap();
-                write!(f, "{}", json!({"url": made.link})).unwrap();
+                let link = json!({"url": made.link}).to_string();
+                crate::util::create_private_file(std::path::Path::new(&out), link.as_bytes()).unwrap();
             }
             let again = rbx.private_server_info(cookie, user_id, universe).await.unwrap();
             println!("after create: owned {:?}; a second free create is refused: {:?}", again.owned.iter().map(|o| o.id).collect::<Vec<_>>(), check_create(&again, 0).is_err());
