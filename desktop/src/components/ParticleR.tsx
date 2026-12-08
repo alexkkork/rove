@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { glDots } from "./particleGl";
 
 // The dotted 3D R from rove.wtf's hero: sampled from the Rove mark, extruded,
 // rotated toward the pointer, and drawn back to front. It renders only while
@@ -42,11 +43,87 @@ function sample(): Pt[] {
   return pts;
 }
 
-export function ParticleR({ size = 320, interactive = true, className }: { size?: number; interactive?: boolean; className?: string }) {
+/** Sorts `order` by `depth`, far first, in place; gives up (false) after `budget` moves. */
+function insertionSort(order: Uint32Array, depth: Float32Array, budget: number): boolean {
+  for (let i = 1; i < order.length; i++) {
+    const v = order[i];
+    const z = depth[v];
+    let j = i - 1;
+    while (j >= 0 && depth[order[j]] < z) {
+      order[j + 1] = order[j];
+      j--;
+      if (--budget < 0) {
+        order[j + 1] = v;
+        return false;
+      }
+    }
+    order[j + 1] = v;
+  }
+  return true;
+}
+
+/** Draws every dot, back to front, into `out` (the canvas's RGBA bytes); sets `box` to the area touched. */
+function splat(out: Uint8ClampedArray, W: number, H: number, covX: Float32Array, px: Float32Array, py: Float32Array, pz: Float32Array,
+  pf: Float32Array, order: Uint32Array, faces: Uint8Array, side: Float32Array, red: Float32Array, green: Float32Array,
+  blue: Float32Array, box: Int32Array) {
+  let minX = W, minY = H, maxX = 0, maxY = 0;
+  for (let k = 0; k < order.length; k++) {
+    const i = order[k];
+    const face = faces[i];
+    const near = Math.min(1, Math.max(0, (6 - pz[i]) / 12));
+    const light = face === 1 ? 0.6 + 0.4 * near : face === 0 ? 0.16 + 0.2 * near : 0.3 + 0.35 * near;
+    const d = Math.max(1, side[i] * pf[i]);
+    // An axis-aligned square with fractional edges, blended by coverage the
+    // way fillRect antialiases it.
+    const x0 = px[i] - d / 2, x1 = x0 + d, y0 = py[i] - d / 2, y1 = y0 + d;
+    const ix0 = Math.max(0, Math.floor(x0)), ix1 = Math.min(W - 1, Math.ceil(x1) - 1);
+    const iy0 = Math.max(0, Math.floor(y0)), iy1 = Math.min(H - 1, Math.ceil(y1) - 1);
+    if (ix0 > ix1 || iy0 > iy1) continue;
+    if (ix0 < minX) minX = ix0;
+    if (iy0 < minY) minY = iy0;
+    if (ix1 > maxX) maxX = ix1;
+    if (iy1 > maxY) maxY = iy1;
+    const r = red[i], g = green[i], b = blue[i];
+    const cols = Math.min(covX.length, ix1 - ix0 + 1);
+    for (let c = 0; c < cols; c++) covX[c] = light * (Math.min(x1, ix0 + c + 1) - Math.max(x0, ix0 + c));
+    for (let y = iy0; y <= iy1; y++) {
+      const covY = Math.min(y1, y + 1) - Math.max(y0, y);
+      let k4 = (y * W + ix0) * 4;
+      for (let c = 0; c < cols; c++, k4 += 4) {
+        const a = covY * covX[c];
+        const da = out[k4 + 3];
+        if (da === 0) {
+          out[k4] = r;
+          out[k4 + 1] = g;
+          out[k4 + 2] = b;
+          out[k4 + 3] = a * 255 + 0.5;
+        } else {
+          // Source-over in straight alpha, as the canvas blends a fillRect.
+          const below = (da / 255) * (1 - a);
+          const inv = 1 / (a + below);
+          out[k4] = (r * a + out[k4] * below) * inv;
+          out[k4 + 1] = (g * a + out[k4 + 1] * below) * inv;
+          out[k4 + 2] = (b * a + out[k4 + 2] * below) * inv;
+          out[k4 + 3] = (a + below) * 255 + 0.5;
+        }
+      }
+    }
+  }
+  box[0] = minX;
+  box[1] = minY;
+  box[2] = maxX;
+  box[3] = maxY;
+}
+
+/** `paused` holds it still (say, while something covers it). */
+export function ParticleR({ size = 320, interactive = true, paused = false, className }: { size?: number; interactive?: boolean; paused?: boolean; className?: string }) {
   const ref = useRef<HTMLCanvasElement>(null);
+  const pause = useRef<(paused: boolean) => void>(() => {});
+  const pausedNow = useRef(paused);
+  pausedNow.current = paused;
+  useEffect(() => pause.current(paused), [paused]);
   useEffect(() => {
     const canvas = ref.current!;
-    const g = canvas.getContext("2d")!;
     // 1.5x is plenty for 1-2 px dots and keeps the canvas backing store small.
     const dpr = Math.min(1.5, window.devicePixelRatio || 1);
     canvas.width = size * dpr;
@@ -59,13 +136,49 @@ export function ParticleR({ size = 320, interactive = true, className }: { size?
     let yaw = -0.45, pitch = 0.14, tYaw = yaw, tPitch = pitch;
     let raf = 0;
     let visible = true;
-    const proj = new Float32Array(pts.length * 5);
-    const order = new Uint32Array(pts.length);
+    let held = pausedNow.current;
+    const running = () => visible && !held && !reduced;
+    // At most one frame queued, however often visibility flips. (A frame
+    // already queued while stopped still draws once, then the loop ends.)
+    const wake = () => {
+      if (!running()) return;
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(draw);
+    };
+    const n = pts.length;
+    const W = canvas.width, H = canvas.height;
+    // Static per-dot data: colour (the accent, some dots lifted toward white) and size.
+    const red = new Float32Array(n), green = new Float32Array(n), blue = new Float32Array(n), side = new Float32Array(n);
+    const ox = new Float32Array(n), oy = new Float32Array(n), oz = new Float32Array(n), faces = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      [ox[i], oy[i], oz[i]] = pts[i];
+      faces[i] = pts[i][3] === 1 ? 1 : pts[i][3] === 0 ? 0 : 2;
+      const r1 = pts[i][4];
+      const spark = r1 > 0.988 ? 0.8 : r1 * 0.22;
+      red[i] = Math.round(base[0] + (242 - base[0]) * spark);
+      green[i] = Math.round(base[1] + (239 - base[1]) * spark);
+      blue[i] = Math.round(base[2] + (247 - base[2]) * spark);
+      side[i] = size * dpr * 0.0072 * (pts[i][3] === 1 ? 1 : 0.8);
+    }
+    const px = new Float32Array(n), py = new Float32Array(n), pz = new Float32Array(n), pf = new Float32Array(n);
+    const order = new Uint32Array(n).map((_, i) => i);
+    let sorted = false;
+    const cam = 46, scale = (size * dpr * 0.78) / 19, cx0 = size * dpr / 2, cy0 = size * dpr / 2;
+    // Drawing 8,000 dots with fillRect, each with its own rgba() string, took
+    // most of a CPU core while the R was on screen. The GPU draws them now;
+    // without WebGL they are drawn straight into the canvas's pixels.
+    const gpu = glDots(canvas, { x: ox, y: oy, z: oz, face: faces, red, green, blue, side }, scale);
+    const g = gpu ? null : canvas.getContext("2d");
+    const image = g?.createImageData(W, H);
+    const out = image?.data;
+    const out32 = out && new Uint32Array(out.buffer);
+    const covX = new Float32Array(64);
+    const box = new Int32Array([W, H, 0, 0]); // the last frame's painted area
     let last = 0;
     const draw = (time: number) => {
       // ~30 fps: the motion is slow, so this halves the work at no visible cost.
       if (time - last < 32 && last !== 0) {
-        if (visible && !reduced) raf = requestAnimationFrame(draw);
+        if (running()) raf = requestAnimationFrame(draw);
         return;
       }
       last = time;
@@ -73,37 +186,40 @@ export function ParticleR({ size = 320, interactive = true, className }: { size?
       yaw += (tYaw + idle - yaw) * 0.06;
       pitch += (tPitch - pitch) * 0.06;
       const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
-      const cam = 46, scale = (size * dpr * 0.78) / 19, cx0 = size * dpr / 2, cy0 = size * dpr / 2;
-      for (let i = 0; i < pts.length; i++) {
-        const [x, y, z] = pts[i];
+      if (gpu) {
+        // Only the depth, for the draw order; the GPU projects.
+        for (let i = 0; i < n; i++) pz[i] = oy[i] * sp + (oz[i] * cy - ox[i] * sy) * cp;
+      } else for (let i = 0; i < n; i++) {
+        const x = ox[i], y = oy[i], z = oz[i];
         const X = x * cy + z * sy;
         let Z = -x * sy + z * cy;
         const Y = y * cp - Z * sp;
         Z = y * sp + Z * cp;
         const f = cam / (cam + Z);
-        const o = i * 5;
-        proj[o] = cx0 + X * f * scale;
-        proj[o + 1] = cy0 + Y * f * scale;
-        proj[o + 2] = Z;
-        proj[o + 3] = f;
-        order[i] = i;
+        px[i] = cx0 + X * f * scale;
+        py[i] = cy0 + Y * f * scale;
+        pz[i] = Z;
+        pf[i] = f;
       }
-      order.sort((a, b) => proj[b * 5 + 2] - proj[a * 5 + 2]);
-      g.clearRect(0, 0, canvas.width, canvas.height);
-      for (let n = 0; n < order.length; n++) {
-        const i = order[n];
-        const o = i * 5;
-        const face = pts[i][3];
-        const r1 = pts[i][4];
-        const z = proj[o + 2];
-        const near = Math.min(1, Math.max(0, (6 - z) / 12));
-        const light = face === 1 ? 0.6 + 0.4 * near : face === 0 ? 0.16 + 0.2 * near : 0.3 + 0.35 * near;
-        const spark = r1 > 0.988 ? 0.8 : r1 * 0.22;
-        g.fillStyle = `rgba(${Math.round(base[0] + (242 - base[0]) * spark)},${Math.round(base[1] + (239 - base[1]) * spark)},${Math.round(base[2] + (247 - base[2]) * spark)},${light.toFixed(3)})`;
-        const d = Math.max(1, size * dpr * 0.0072 * proj[o + 3] * (face === 1 ? 1 : 0.8));
-        g.fillRect(proj[o] - d / 2, proj[o + 1] - d / 2, d, d);
+      // Back to front. The view turns a little each frame, so last frame's
+      // order is nearly right: an insertion sort fixes it in about one pass.
+      sorted = sorted && insertionSort(order, pz, n * 8);
+      if (!sorted) {
+        order.sort((a, b) => pz[b] - pz[a]);
+        sorted = true;
       }
-      if (visible && !reduced) raf = requestAnimationFrame(draw);
+      if (gpu) gpu.draw(cy, sy, cp, sp, order);
+      else if (g && image && out && out32) {
+        // The painted area: this frame's plus last frame's, so whatever the R
+        // no longer covers is cleared.
+        const [px0, py0, px1, py1] = box;
+        for (let y = py0; y <= py1; y++) out32.fill(0, y * W + px0, y * W + px1 + 1);
+        splat(out, W, H, covX, px, py, pz, pf, order, faces, side, red, green, blue, box);
+        const bx0 = Math.min(px0, box[0]), by0 = Math.min(py0, box[1]);
+        const bx1 = Math.max(px1, box[2]), by1 = Math.max(py1, box[3]);
+        if (bx0 <= bx1 && by0 <= by1) g.putImageData(image, 0, 0, bx0, by0, bx1 - bx0 + 1, by1 - by0 + 1);
+      }
+      if (running()) raf = requestAnimationFrame(draw);
     };
     const onMove = (e: PointerEvent) => {
       if (!interactive) return;
@@ -113,22 +229,29 @@ export function ParticleR({ size = 320, interactive = true, className }: { size?
       tYaw = -0.45 + nx * 1.4;
       tPitch = 0.14 + ny * 0.7;
     };
+    let onScreen = true;
+    pause.current = (p) => {
+      held = p;
+      wake();
+    };
     const io = new IntersectionObserver(([entry]) => {
-      const was = visible;
-      visible = entry.isIntersecting && document.visibilityState === "visible";
-      if (visible && !was && !reduced) raf = requestAnimationFrame(draw);
+      onScreen = entry.isIntersecting;
+      visible = onScreen && document.visibilityState === "visible";
+      wake();
     });
     io.observe(canvas);
     const onVis = () => {
-      const was = visible;
-      visible = document.visibilityState === "visible";
-      if (visible && !was && !reduced) raf = requestAnimationFrame(draw);
+      visible = onScreen && document.visibilityState === "visible";
+      wake();
     };
     document.addEventListener("visibilitychange", onVis);
     window.addEventListener("pointermove", onMove);
     raf = requestAnimationFrame(draw);
     return () => {
+      pause.current = () => {};
+      held = true;
       cancelAnimationFrame(raf);
+      gpu?.dispose();
       io.disconnect();
       document.removeEventListener("visibilitychange", onVis);
       window.removeEventListener("pointermove", onMove);

@@ -10,7 +10,7 @@ import type { VoiceId } from "./lines";
 import { hush, say as speak } from "./voice";
 import { Finale, PixelStar } from "./Finale";
 import { unlockAudio } from "./sfx";
-import { savedProgress, useTour, type Stage, type Track } from "./state";
+import { fullscreenStage, savedProgress, useTour, type Stage, type Track } from "./state";
 import { stepsFor } from "./steps";
 import { Rich, useTyped, WizardSprite, type Pose } from "./Wizard";
 
@@ -51,7 +51,7 @@ export function Tour() {
     void saveSettings({ onboarding: { completed: true, skipped: false } });
   };
 
-  const fullscreen = stage === "welcome" || stage === "explain" || stage === "setup" || stage === "path";
+  const fullscreen = fullscreenStage(stage);
 
   // Music while the tour is open; a whoosh between its full-screen screens.
   const lastStage = useRef<Stage>("off");

@@ -1,20 +1,21 @@
 import { AnimatePresence, motion } from "motion/react";
+import { memo } from "react";
 import { AreaChart, Sparkline } from "../components/Charts";
 import { Avatar, StatusPill } from "../components/Controls";
 import { Icon } from "../components/Icon";
 import { Odometer } from "../components/Odometer";
 import { ParticleR } from "../components/ParticleR";
 import { duration, mb, shortJob, tagColor } from "../lib/format";
-import { ramSeries, useNow } from "../lib/hooks";
+import { ramSeries, Ticking } from "../lib/hooks";
 import { accountLabel, live, useStore } from "../lib/store";
 import type { Instance } from "../lib/types";
+import { fullscreenStage, useTour } from "../tour/state";
 
 export function Home() {
   const instances = useStore((s) => s.instances);
   const accounts = useStore((s) => s.accounts);
   const info = useStore((s) => s.info);
   const running = instances.filter(live);
-  useNow(1000);
   if (!instances.length) return <HomeEmpty />;
   const total = running.reduce((sum, i) => sum + i.rss, 0);
   const peak = running.reduce((sum, i) => sum + i.peak, 0);
@@ -114,7 +115,18 @@ export function useSandbox() {
   };
 }
 
-function ClientCard({ inst, account }: { inst: Instance; account?: ReturnType<typeof useStore.getState>["accounts"][number] }) {
+/** True when a card would look the same: every update brings new objects, but a client that has left doesn't change. */
+function sameCard(a: Instance, b: Instance): boolean {
+  for (const key of Object.keys(a) as (keyof Instance)[]) {
+    if (key === "ram") {
+      if (a.ram.length !== b.ram.length || a.ram[0] !== b.ram[0] || a.ram[a.ram.length - 1] !== b.ram[b.ram.length - 1]) return false;
+    } else if (a[key] !== b[key]) return false;
+  }
+  return true;
+}
+
+// Memoised: a long session's ended clients would otherwise all re-render twice a second.
+const ClientCard = memo(function ClientCard({ inst, account }: { inst: Instance; account?: ReturnType<typeof useStore.getState>["accounts"][number] }) {
   const avatars = useStore((s) => s.avatars);
   const saved = useStore((s) => s.saved);
   const go = useStore((s) => s.go);
@@ -123,7 +135,7 @@ function ClientCard({ inst, account }: { inst: Instance; account?: ReturnType<ty
   const icon = [...saved.favorites, ...saved.recents].find((g) => g.place_id === inst.place_id)?.icon;
   const name = inst.sandbox ? "Local sandbox" : inst.display_name ?? inst.label;
   const ended = !!inst.ended_at;
-  const uptime = (inst.ended_at ?? Date.now()) - (inst.connected_at ?? inst.started_at);
+  const since = inst.connected_at ?? inst.started_at;
   return (
     <motion.article layout className={`card client ${ended ? "ended" : ""}`} initial={{ opacity: 0, y: 14 }} animate={{ opacity: 1, y: 0 }}
       exit={{ opacity: 0, scale: 0.97 }} transition={{ type: "spring", stiffness: 380, damping: 34 }}>
@@ -145,11 +157,11 @@ function ClientCard({ inst, account }: { inst: Instance; account?: ReturnType<ty
       <div className="client-metrics">
         <div className="metric"><span className="label">memory</span><span className="metric-v"><b className="num">{ended ? "—" : mb(inst.rss)}</b>{!ended && <small>MB</small>}</span></div>
         <div className="metric"><span className="label">ping</span><span className="metric-v"><b className="num">{inst.rtt_ms != null && !ended ? Math.round(inst.rtt_ms) : "—"}</b>{inst.rtt_ms != null && !ended && <small>ms</small>}</span></div>
-        <div className="metric"><span className="label">{ended ? "ran" : "uptime"}</span><span className="metric-v"><b className="num">{duration(uptime)}</b></span></div>
+        <div className="metric"><span className="label">{ended ? "ran" : "uptime"}</span><span className="metric-v"><b className="num">{ended ? duration(inst.ended_at! - since) : <Ticking render={(now) => duration(now - since)} />}</b></span></div>
         <div className="spark"><Sparkline values={inst.ram.slice(-60)} width={112} height={34} color={tagColor(inst.id)} /></div>
       </div>
       {ended && inst.end_reason && <div className={`client-reason ${inst.failed ? "bad" : ""}`}>{inst.end_reason}</div>}
-      {inst.rejoin_at && <div className="client-reason">Rejoining in {Math.max(0, Math.ceil((inst.rejoin_at - Date.now()) / 1000))} s</div>}
+      {inst.rejoin_at && <div className="client-reason">Rejoining in <Ticking render={(now) => String(Math.max(0, Math.ceil((inst.rejoin_at! - now) / 1000)))} /> s</div>}
       <div className="client-actions">
         <button className="btn sm" disabled={ended} onClick={() => { setTargets([inst.id]); go("execute"); }}>
           <Icon name="code" size={14} /> run script
@@ -166,7 +178,7 @@ function ClientCard({ inst, account }: { inst: Instance; account?: ReturnType<ty
       </div>
     </motion.article>
   );
-}
+}, (a, b) => a.account === b.account && sameCard(a.inst, b.inst));
 
 function HomeEmpty() {
   const go = useStore((s) => s.go);
@@ -174,10 +186,12 @@ function HomeEmpty() {
   const saved = useStore((s) => s.saved);
   const info = useStore((s) => s.info);
   const launchSandbox = useSandbox();
+  // The tour's full-window scenes cover the R: no need to keep drawing it.
+  const covered = useTour((s) => fullscreenStage(s.stage));
   return (
     <div className="page home-empty">
       <div className="hero">
-        <ParticleR size={340} />
+        <ParticleR size={340} paused={covered} />
         <h1 className="hero-title">
           no clients running<span className="accent">.</span>
         </h1>

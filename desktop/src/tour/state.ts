@@ -4,6 +4,9 @@ import { create } from "zustand";
 export type Stage = "off" | "welcome" | "explain" | "setup" | "path" | "coach" | "finale";
 export type Track = "account" | "sandbox" | "existing";
 
+/** Stages drawn over the whole window, hiding the app. */
+export const fullscreenStage = (stage: Stage) => stage === "welcome" || stage === "explain" || stage === "setup" || stage === "path";
+
 export interface Facts {
   account?: string;
   game?: string;
