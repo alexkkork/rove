@@ -23,6 +23,37 @@ export function dropModel(id: string) {
   views.delete(id);
 }
 
+interface Handlers {
+  onRun: (source: string, selection: boolean) => void;
+  onDirty: (id: string) => void;
+  onSaved: (id: string) => void;
+  onCursor?: (line: number, col: number) => void;
+}
+
+// Models outlive the editor, so their listeners reach the mounted editor's
+// callbacks through module state. (Closures made inside the component would
+// keep its first instance, and the page around it, alive for good.)
+const NO_HANDLERS: Handlers = { onRun: () => {}, onDirty: () => {}, onSaved: () => {} };
+const handlers: { current: Handlers } = { current: NO_HANDLERS };
+const timers = new Map<string, number>();
+
+async function save(id: string) {
+  const model = models.get(id);
+  if (!model) return;
+  window.clearTimeout(timers.get(id));
+  await call("script_save", { id, source: model.getValue() });
+  handlers.current.onSaved(id);
+}
+
+/** Autosave: 700 ms after the last edit. */
+function watch(model: Monaco.editor.ITextModel, id: string) {
+  model.onDidChangeContent(() => {
+    handlers.current.onDirty(id);
+    window.clearTimeout(timers.get(id));
+    timers.set(id, window.setTimeout(() => void save(id), 700));
+  });
+}
+
 /** Monaco with the Luau language, one model per script, autosave and ⌘↵. */
 export function Editor({ scriptId, onRun, onDirty, onSaved, onCursor }: {
   scriptId: string | null;
@@ -34,21 +65,12 @@ export function Editor({ scriptId, onRun, onDirty, onSaved, onCursor }: {
   const host = useRef<HTMLDivElement>(null);
   const editor = useRef<Monaco.editor.IStandaloneCodeEditor | null>(null);
   const current = useRef<string | null>(null);
-  const timers = useRef(new Map<string, number>());
-  const handlers = useRef({ onRun, onDirty, onSaved, onCursor });
   handlers.current = { onRun, onDirty, onSaved, onCursor };
   const [ready, setReady] = useState(false);
 
-  const save = async (id: string) => {
-    const model = models.get(id);
-    if (!model) return;
-    window.clearTimeout(timers.current.get(id));
-    await call("script_save", { id, source: model.getValue() });
-    handlers.current.onSaved(id);
-  };
-
   useEffect(() => {
     let disposed = false;
+    const actions: Monaco.IDisposable[] = [];
     (async () => {
       await Promise.all([document.fonts.load("13px RoveCode"), document.fonts.load("500 13px RoveCode")]).catch(() => {});
       const { setupLuau } = await import("../lib/luau");
@@ -95,22 +117,40 @@ export function Editor({ scriptId, onRun, onDirty, onSaved, onCursor }: {
       });
       liveEditor = ed;
       editor.current = ed;
-      ed.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => {
-        const model = ed.getModel();
-        if (!model) return;
-        const selection = ed.getSelection();
-        const selected = selection && !selection.isEmpty() ? model.getValueInRange(selection) : "";
-        handlers.current.onRun(selected || model.getValue(), !!selected);
-      });
-      ed.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
-        if (current.current) void save(current.current);
-      });
+      // Actions, disposed below, not addCommand: a standalone editor's
+      // keybindings live in a registry shared by every editor, and disposing
+      // the editor doesn't remove them. Each visit to the page kept the old
+      // editor alive, and with it the whole page it was in (console rows
+      // included): ~4,000 DOM nodes per visit with a busy console.
+      actions.push(ed.addAction({
+        id: "rove.run",
+        label: "Run in the selected clients",
+        keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter],
+        run: () => {
+          const model = ed.getModel();
+          if (!model) return;
+          const selection = ed.getSelection();
+          const selected = selection && !selection.isEmpty() ? model.getValueInRange(selection) : "";
+          handlers.current.onRun(selected || model.getValue(), !!selected);
+        },
+      }));
+      actions.push(ed.addAction({
+        id: "rove.save",
+        label: "Save the script",
+        keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS],
+        run: () => {
+          if (current.current) void save(current.current);
+        },
+      }));
       ed.onDidChangeCursorPosition((e) => handlers.current.onCursor?.(e.position.lineNumber, e.position.column));
       monaco.editor.remeasureFonts();
       setReady(true);
     })();
     return () => {
       disposed = true;
+      if (liveEditor === editor.current) liveEditor = null;
+      actions.forEach((a) => a.dispose());
+      handlers.current = NO_HANDLERS;
       editor.current?.dispose();
       editor.current = null;
     };
@@ -132,14 +172,12 @@ export function Editor({ scriptId, onRun, onDirty, onSaved, onCursor }: {
       if (!model) {
         const source = await call<string>("script_read", { id: scriptId }).catch(() => "");
         if (cancelled) return;
-        model = models.get(scriptId) ?? monaco.editor.createModel(source, "luau", monaco.Uri.parse(`rove://script/${scriptId}.luau`));
-        models.set(scriptId, model);
-        const id = scriptId;
-        model.onDidChangeContent(() => {
-          handlers.current.onDirty(id);
-          window.clearTimeout(timers.current.get(id));
-          timers.current.set(id, window.setTimeout(() => void save(id), 700));
-        });
+        model = models.get(scriptId);
+        if (!model) {
+          model = monaco.editor.createModel(source, "luau", monaco.Uri.parse(`rove://script/${scriptId}.luau`));
+          models.set(scriptId, model);
+          watch(model, scriptId);
+        }
       }
       if (cancelled || current.current !== scriptId) return;
       ed.setModel(model);
