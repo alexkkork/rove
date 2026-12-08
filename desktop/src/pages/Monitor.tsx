@@ -3,7 +3,7 @@ import { AreaChart, Sparkline, type Series } from "../components/Charts";
 import { Empty, Segmented, StatusPill } from "../components/Controls";
 import { Icon } from "../components/Icon";
 import { duration, mb, tagColor } from "../lib/format";
-import { ramSeries, useNow } from "../lib/hooks";
+import { ramSeries, Ticking, useNow } from "../lib/hooks";
 import { call } from "../lib/ipc";
 import { live, useStore } from "../lib/store";
 import type { Instance } from "../lib/types";
@@ -17,13 +17,16 @@ export function Monitor() {
   const [range, setRange] = useState<Range>("90");
   const [history, setHistory] = useState<Record<number, [number, number][]>>({});
   const running = instances.filter(live);
-  useNow(1000);
+  // The 5 and 15 min charts scroll with the clock; the 90 s one moves with
+  // each client update.
+  useNow(range === "90" ? null : 1000);
   const ids = running.map((i) => i.id).join(",");
 
   useEffect(() => {
     if (range === "90") return;
     let stop = false;
     const pull = async () => {
+      if (document.hidden) return;
       const entries = await Promise.all(running.map(async (i) => [i.id, await call<[number, number][]>("instance_history", { id: i.id })] as const));
       if (!stop) setHistory(Object.fromEntries(entries));
     };
@@ -85,7 +88,7 @@ export function Monitor() {
                 <span className="num muted">{mb(i.peak)} MB</span>
                 <span className="num muted">{i.cpu.toFixed(1)}%</span>
                 <span className="num muted">{i.rtt_ms != null ? `${Math.round(i.rtt_ms)} ms` : "—"}</span>
-                <span className="num muted">{duration(Date.now() - (i.connected_at ?? i.started_at))}</span>
+                <span className="num muted"><Ticking render={(now) => duration(now - (i.connected_at ?? i.started_at))} /></span>
                 <span><Sparkline values={i.ram.slice(-60)} width={110} height={28} color={tagColor(i.id)} /></span>
                 <span style={{ textAlign: "right" }}>
                   <button className="iconbtn" title="Leave" onClick={() => stop([i.id])}><Icon name="logout" size={15} /></button>

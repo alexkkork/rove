@@ -65,7 +65,14 @@ export function AreaChart({ series, height = 220, windowMs = 120_000, stacked = 
     for (const s of visible) for (const [, v] of s.points) max = Math.max(max, v);
   }
   const top = niceMax(max);
+  // Parents re-render on every client update (twice a second) and memory is
+  // sampled once a second: redraw only when the picture would change.
+  const drawn = useRef("");
   useEffect(() => {
+    const key = [width, height, hover, top, windowMs, stacked, Math.round(start / 1000),
+      ...visible.map((s) => `${s.label}${s.color}${s.points.length}:${s.points[0]?.[1]}:${Math.round((s.points[s.points.length - 1]?.[0] ?? 0) / 1000)},${s.points[s.points.length - 1]?.[1]}`)].join("|");
+    if (key === drawn.current) return;
+    drawn.current = key;
     const c = canvas.current!;
     const dpr = Math.min(2, devicePixelRatio || 1);
     c.width = width * dpr;

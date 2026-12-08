@@ -3,14 +3,27 @@ import type { Series } from "../components/Charts";
 import { tagColor } from "./format";
 import type { Instance } from "./types";
 
-/** Re-render every `ms` (for uptime counters). */
-export function useNow(ms = 1000): number {
+/** Re-render every `ms` (for uptime counters), but not while the window is hidden; `null` stops it. */
+export function useNow(ms: number | null = 1000): number {
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), ms);
-    return () => clearInterval(t);
+    if (ms == null) return;
+    const tick = () => {
+      if (!document.hidden) setNow(Date.now());
+    };
+    const t = setInterval(tick, ms);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener("visibilitychange", tick);
+    };
   }, [ms]);
   return now;
+}
+
+/** Text that changes with the clock, re-rendered on its own every second. */
+export function Ticking({ render, ms = 1000 }: { render: (now: number) => string; ms?: number }) {
+  return render(useNow(ms));
 }
 
 /** Per-client RAM series from the 1 Hz samples carried by instance updates. */

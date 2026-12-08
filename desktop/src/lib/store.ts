@@ -46,7 +46,6 @@ interface State {
   presence: Record<string, Presence>;
   instances: Instance[];
   logs: LogLine[];
-  totals: number[];
   batch: Batch | null;
   saved: { favorites: GameRef[]; recents: GameRef[] };
   game: GameDetails | null;
@@ -104,7 +103,6 @@ export const useStore = create<State>((set, get) => ({
   presence: {},
   instances: [],
   logs: [],
-  totals: [],
   batch: null,
   saved: { favorites: [], recents: [] },
   game: null,
@@ -138,16 +136,38 @@ export const useStore = create<State>((set, get) => ({
   init: async () => {
     if (started) return;
     started = true;
+    // While the window is hidden (minimised, another tab) client updates and
+    // output are held and applied in one go when it shows again: nobody sees
+    // the re-renders, and the host keeps sending twice a second.
+    let heard: Instance[] = [];
+    let heldInstances: Instance[] | null = null;
+    let heldLogs: LogLine[] = [];
+    const applyInstances = (list: Instance[]) => set((s) => {
+      const alive = new Set(list.filter((i) => !i.ended_at).map((i) => i.id));
+      const targets = s.targets.filter((id) => list.some((i) => i.id === id));
+      // New clients become execution targets automatically.
+      for (const inst of list) if (alive.has(inst.id) && !s.instances.some((o) => o.id === inst.id)) targets.push(inst.id);
+      return { instances: list, targets };
+    });
+    const applyLogs = (lines: LogLine[]) => set((s) => {
+      // Keep the last ~2000 lines; trim in chunks so most batches are a plain append.
+      const logs = s.logs.length + lines.length > 2500 ? [...s.logs.slice(-2000), ...lines].slice(-2500) : [...s.logs, ...lines];
+      return { logs };
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) return;
+      if (heldInstances) applyInstances(heldInstances);
+      if (heldLogs.length) applyLogs(heldLogs);
+      heldInstances = null;
+      heldLogs = [];
+    });
     await on<Instance[]>("rove://instances", (list) => {
-      if (soundsReady) clientSounds(get().instances, list);
-      const total = list.filter((i) => !i.ended_at).reduce((sum, i) => sum + i.rss, 0);
-      set((s) => {
-        const alive = new Set(list.filter((i) => !i.ended_at).map((i) => i.id));
-        const targets = s.targets.filter((id) => list.some((i) => i.id === id));
-        // New clients become execution targets automatically.
-        for (const inst of list) if (alive.has(inst.id) && !s.instances.some((o) => o.id === inst.id)) targets.push(inst.id);
-        return { instances: list, totals: [...s.totals.slice(-299), total], targets };
-      });
+      if (soundsReady) clientSounds(heard, list);
+      heard = list;
+      // With nothing running the host still checks in every 2 s.
+      if (!list.length && !get().instances.length && !heldInstances) return;
+      if (document.hidden) heldInstances = list;
+      else applyInstances(list);
     });
     // A script's setclipboard (Rove on the web: clients run on the server,
     // so this browser does the copying).
@@ -175,11 +195,9 @@ export const useStore = create<State>((set, get) => ({
     });
     await on<LogLine[]>("rove://logs", (lines) => {
       for (const line of lines) if (line.level === "error") noteError("client", `client ${line.instance}: ${line.text}`);
-      set((s) => {
-        // Keep the last ~2000 lines; trim in chunks so most batches are a plain append.
-        const logs = s.logs.length + lines.length > 2500 ? [...s.logs.slice(-2000), ...lines].slice(-2500) : [...s.logs, ...lines];
-        return { logs };
-      });
+      if (!document.hidden) return applyLogs(lines);
+      heldLogs.push(...lines);
+      if (heldLogs.length > 2500) heldLogs = heldLogs.slice(-2000);
     });
     await on<Batch>("rove://batch", (batch) => {
       set({ batch });
@@ -197,6 +215,7 @@ export const useStore = create<State>((set, get) => ({
       call<Instance[]>("instances_list"),
       call<LogLine[]>("logs_get", { limit: 1500 }),
     ]);
+    heard = instances;
     set({ info, settings, instances, logs, targets: instances.filter((i) => !i.ended_at).map((i) => i.id) });
     soundsReady = true;
     applyAppearance(settings);

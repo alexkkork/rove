@@ -26,10 +26,10 @@ export const NAV: { page: Page; label: string; key: string }[] = [
 export function TopBar() {
   const page = useStore((s) => s.page);
   const go = useStore((s) => s.go);
-  const instances = useStore((s) => s.instances);
+  // A boolean, so the bar doesn't re-render on every client update.
+  const anyRunning = useStore((s) => s.instances.some(live));
   const stopAll = useStore((s) => s.stopAll);
   const setPalette = useStore((s) => s.setPalette);
-  const running = instances.filter(live);
   const unreadTickets = useTickets((s) => s.unread.length);
   return (
     <header className="topbar" data-tauri-drag-region>
@@ -60,7 +60,7 @@ export function TopBar() {
         <button className="kbd-hint" data-tour="palette-hint" onClick={() => setPalette(true)} title="Command menu">
           ⌘K
         </button>
-        {running.length > 0 ? (
+        {anyRunning ? (
           <button className="topbar-cta danger" onClick={stopAll}>
             <Icon name="stop" size={13} /> stop all
           </button>
