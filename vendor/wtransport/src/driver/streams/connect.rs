@@ -41,6 +41,7 @@ impl ConnectStream {
                 Ok(frame) => {
                     if !matches!(frame.kind(), FrameKind::Data) {
                         debug!("Skipping non-data frame of kind {:?}", frame.kind());
+                        crate::diagnostics::note(format!("connect_stream skip frame {:?} {}B", frame.kind(), frame.payload().len()));
                         continue;
                     }
 
@@ -60,6 +61,12 @@ impl ConnectStream {
                                 frame.kind(),
                                 frame.payload().len()
                             );
+                            crate::diagnostics::note(format!(
+                                "connect_stream unknown capsule {:?} {}B head={:02x?}",
+                                Capsule::with_frame(&frame).map(|c| c.kind()),
+                                frame.payload().len(),
+                                &frame.payload()[..frame.payload().len().min(16)]
+                            ));
 
                             continue;
                         }

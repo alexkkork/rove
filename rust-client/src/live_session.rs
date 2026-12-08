@@ -5023,6 +5023,7 @@ pub fn run_with_options(
         report["last_application_message_age_seconds"]=json!(last_received.elapsed().as_secs_f64());
         report["close_kind"]=json!(close.map(|c|c.0));report["close_code"]=json!(close.and_then(|c|c.1));report["application_close"]=json!(application_close);
         report["receive_failure"]=observed_receive_failure.unwrap_or(Value::Null);
+        report["transport_driver_notes"]=json!(rove_client_core::transport::take_driver_notes());
         let mut time_sync_report=sync.public_report();
         time_sync_report["channel_frames_received"]=json!(time_sync_channel_frames);
         report["time_sync"]=time_sync_report; report["negotiated_capabilities"]=json!(format!("{negotiated:016x}"));
@@ -7194,3 +7195,4 @@ mod rejected_packet_reason_tests {
         assert_eq!(reasons.get("other"), Some(&10));
     }
 }
+

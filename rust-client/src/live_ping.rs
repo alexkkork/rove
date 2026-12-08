@@ -7,7 +7,7 @@ use crate::{
     ping_responder::{
         DeliveryRoute, IntegrityStatusEvidence, PingResponder, PingTelemetryProvider, PrepareError,
         ReplicationPingStats, TelemetryProviderError, MAX_FLUSH_BATCH, PING_APPLICATION,
-        PING_CHANNEL,
+        PING_CHANNEL, PING_RELIABLE_CHANNEL,
     },
     session_integrity::SessionIntegrity,
 };
@@ -173,7 +173,7 @@ impl PingWriter {
                         }
                     };
                     sender
-                        .send_generated(PING_APPLICATION, PING_CHANNEL, &mut prepare)
+                        .send_generated(PING_APPLICATION, PING_RELIABLE_CHANNEL, &mut prepare)
                         .await
                 }
                 DeliveryRoute::Unreliable => match responder.prepare(telemetry) {

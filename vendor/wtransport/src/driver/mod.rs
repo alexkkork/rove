@@ -303,6 +303,15 @@ mod worker {
                 .expect_err("Worker must return an error");
 
             debug!("Ended with error: {:?}", error);
+            crate::diagnostics::note(match &error {
+                DriverError::ApplicationClosed(close) => format!(
+                    "driver_end application_closed code={} reason_len={}",
+                    close.code(),
+                    close.reason().len()
+                ),
+                DriverError::Proto(code) => format!("driver_end proto {:?}", code),
+                DriverError::NotConnected => "driver_end not_connected".to_string(),
+            });
 
             match &error {
                 DriverError::ApplicationClosed(_) => {
@@ -333,34 +342,41 @@ mod worker {
                     result = Self::accept_uni(&self.quic_connection,
                                               &ready_uni_h3_streams.0,
                                               &self.ready_uni_wt_streams) => {
-                        result?;
+                        result.inspect_err(|e| crate::diagnostics::note(format!("at accept_uni {:?}", e)))?;
                     }
 
                     result = Self::accept_bi(&self.quic_connection,
                                              &ready_bi_h3_streams.0,
                                              &self.ready_bi_wt_streams) => {
-                        result?;
+                        result.inspect_err(|e| crate::diagnostics::note(format!("at accept_bi {:?}", e)))?;
                     }
 
                     result = Self::accept_datagram(&self.quic_connection,
                                                    &self.ready_datagrams) => {
-                        result?;
+                        result.inspect_err(|e| crate::diagnostics::note(format!("at accept_datagram {:?}", e)))?;
                     }
 
                     uni_h3_stream = ready_uni_h3_streams.1.recv() => {
-                        let uni_h3_stream = uni_h3_stream.expect("Sender cannot be dropped")?;
-                        self.handle_uni_h3_stream(uni_h3_stream)?;
+                        let uni_h3_stream = uni_h3_stream.expect("Sender cannot be dropped")
+                            .inspect_err(|e| crate::diagnostics::note(format!("at uni_h3_upgrade {:?}", e)))?;
+                        let kind = uni_h3_stream.kind();
+                        self.handle_uni_h3_stream(uni_h3_stream)
+                            .inspect_err(|e| crate::diagnostics::note(format!("at handle_uni_h3 kind={:?} {:?}", kind, e)))?;
                     }
 
                     bi_h3_stream = ready_bi_h3_streams.1.recv() => {
-                        let (bi_h3_stream, first_frame) = bi_h3_stream.expect("Sender cannot be dropped")?;
-                        self.handle_bi_h3_stream(bi_h3_stream, first_frame)?;
+                        let (bi_h3_stream, first_frame) = bi_h3_stream.expect("Sender cannot be dropped")
+                            .inspect_err(|e| crate::diagnostics::note(format!("at bi_h3_first_frame {:?}", e)))?;
+                        let kind = first_frame.kind();
+                        self.handle_bi_h3_stream(bi_h3_stream, first_frame)
+                            .inspect_err(|e| crate::diagnostics::note(format!("at handle_bi_h3 frame={:?} {:?}", kind, e)))?;
                     }
 
 
                     settings = remote_settings_watcher.accept_settings() => {
                         let settings = settings.expect("Channel cannot be dropped");
-                        self.handle_remote_settings(settings)?;
+                        self.handle_remote_settings(settings)
+                            .inspect_err(|e| crate::diagnostics::note(format!("at remote_settings {:?}", e)))?;
                     }
 
                     stream_session = self.ready_sessions.recv() => {
@@ -370,7 +386,10 @@ mod worker {
                                     self.connect_stream.set_stream(stream_session);
                                 }
                             }
-                            None => return Err(DriverError::NotConnected),
+                            None => {
+                                crate::diagnostics::note("at ready_sessions closed".to_string());
+                                return Err(DriverError::NotConnected);
+                            }
                         };
                     }
 
@@ -383,6 +402,7 @@ mod worker {
                     }
 
                     () = self.driver_result.closed() => {
+                        crate::diagnostics::note("at driver_result closed".to_string());
                         return Err(DriverError::NotConnected);
                     }
                 }
@@ -650,13 +670,15 @@ mod worker {
             remote_qpack_dec: &mut RemoteQPackDecStream,
             connect_stream: &mut ConnectStream,
         ) -> DriverError {
-            tokio::select! {
-                error = connect_stream.run() => error,
-                error = local_settings.run() => error,
-                error = remote_settings.run() => error,
-                error = remote_qpack_enc.run() => error,
-                error = remote_qpack_dec.run() => error,
-            }
+            let (place, error) = tokio::select! {
+                error = connect_stream.run() => ("connect_stream", error),
+                error = local_settings.run() => ("local_settings", error),
+                error = remote_settings.run() => ("remote_settings", error),
+                error = remote_qpack_enc.run() => ("remote_qpack_enc", error),
+                error = remote_qpack_dec.run() => ("remote_qpack_dec", error),
+            };
+            crate::diagnostics::note(format!("at control {} {:?}", place, error));
+            error
         }
 
         fn handle_remote_settings(&mut self, settings: Settings) -> Result<(), DriverError> {

@@ -13,6 +13,11 @@ pub const MAX_PENDING_PINGS: usize = 128;
 pub const MAX_FLUSH_BATCH: usize = 64;
 pub const PING_APPLICATION: u8 = 4;
 pub const PING_CHANNEL: u32 = 3;
+/// Reliable ping replies travel on the replicator's reliable channel. Channel 3
+/// is this client's unreliable ping channel (announced with a wire id); since
+/// 8 Dec 2026 servers end the session (reason class Protocol, code 15) when a
+/// reliable stream is opened for it as well.
+pub const PING_RELIABLE_CHANNEL: u32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PingKind {
@@ -684,7 +689,10 @@ impl PingResponder {
             let success = transport
                 .send(
                     PING_APPLICATION,
-                    PING_CHANNEL,
+                    match prepared.route() {
+                        DeliveryRoute::Reliable => PING_RELIABLE_CHANNEL,
+                        DeliveryRoute::Unreliable => PING_CHANNEL,
+                    },
                     prepared.route(),
                     prepared.payload(),
                 )
@@ -920,6 +928,8 @@ mod tests {
         assert_eq!(responder.flush(&mut provider, &mut transport, 1).sent, 1);
         assert_eq!(responder.diagnostics().replies_sent, 1);
         assert_eq!(transport.writes[0].2, DeliveryRoute::Reliable);
+        // Reliable replies never open a stream for the unreliable ping channel.
+        assert_eq!((transport.writes[0].0, transport.writes[0].1), (4, PING_RELIABLE_CHANNEL));
     }
 
     #[test]

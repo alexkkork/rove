@@ -146,3 +146,6 @@ pub use wtransport_proto as proto;
 pub use quinn;
 
 mod driver;
+
+/// Rove: driver end reasons for session reports.
+pub mod diagnostics;

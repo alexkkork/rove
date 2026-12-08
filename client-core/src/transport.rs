@@ -398,6 +398,14 @@ pub fn close_metadata(error: &wtransport::error::ConnectionError) -> (&'static s
     }
 }
 
+/// The HTTP/3 driver's own record of why it ended the connection. Its
+/// protocol errors and a CLOSE_WEBTRANSPORT_SESSION capsule both close the
+/// QUIC connection locally, so `close_metadata` alone says `locally_closed`.
+#[cfg(feature = "transport")]
+pub fn take_driver_notes() -> Vec<String> {
+    wtransport::diagnostics::take_notes()
+}
+
 /// Sample an already observed QUIC close before requesting local shutdown.
 /// This preserves numeric peer transport codes without exposing reason text.
 #[cfg(feature = "transport")]
