@@ -44,15 +44,15 @@ struct BuildKeys {
 }
 
 const BUILD: BuildKeys = BuildKeys {
-    key_rot13: "88071r6o1r714q9231nn15rsp6797343s03s7pr8",
-    a: 0x6cb6_c89c,
-    b: 0x5b46_6289,
-    c8: 0x69d2_075a,
-    mix_seed: 0xac81_39ab,
-    mix_both: 0xce47_87c0,
-    mix_both_second: 0xf11e_d076,
-    multiplier: 0x4fa9_05db,
-    a_byte_mask: 0xfe,
+    key_rot13: "p85ns4s719soo715rr06p50s11nq32628rq3pp91",
+    a: 0xc2fd_f7b3,
+    b: 0x844f_9fa4,
+    c8: 0xebff_54be,
+    mix_seed: 0xb76a_7f4f,
+    mix_both: 0x0bd2_c540,
+    mix_both_second: 0x47fd_0700,
+    multiplier: 0x763a_05dd,
+    a_byte_mask: 0x0000_00ff,
 };
 const CHECKSUM_CONSTANT: u32 = 0x557b_b5d7;
 const SUPPORTED_BYTECODE: &[u8] = &[6, 9, 13, 14];
@@ -683,10 +683,10 @@ mod tests {
 
     #[test]
     fn native_verification_nonce_vectors_match_existing_codec() {
-        // 0x3982e9dd is what the 0.749 client's own function returns (run in
+        // 0xb04e784f is what the version-9dfb6a41b3924b16 client's own function returns (run in
         // an emulator); the packet is the nonce over itself xor that value.
         for nonce in [0u32, 1, 0x8000_0000, u32::MAX] {
-            let value = (u64::from(nonce) << 32) | u64::from(nonce ^ 0x3982_e9dd);
+            let value = (u64::from(nonce) << 32) | u64::from(nonce ^ 0xb04e_784f);
             let mut expected = vec![146];
             expected.extend(encode_signed(value as i64));
             assert_eq!(verification_with_nonce(nonce), expected);
@@ -701,13 +701,13 @@ mod tests {
     fn login_values_match_the_0_749_client() {
         assert_eq!(
             build_identifier(),
-            "88071e6b1e714d9231aa15efc6797343f03f7ce8!9c5aabc0c8073987b6d281476c69acce."
+            "c85af4f719fbb715ee06c50f11ad32628ed3cc91!b3be4f40f7547fc5fdff6ad2c2ebb70b."
         );
         assert_eq!(
             protocol_sync_words(&BUILD),
-            vec![0x6cb6_c89c, 0x69d2_075a, 0xac81_39ab, 0xf11e_d076, 0x5b46_6289]
+            vec![0xc2fd_f7b3, 0xc2fd_f7b3, 0xebff_54be, 0xb76a_7f4f, 0x47fd_0700, 0x844f_9fa4]
         );
-        for (input, output) in [(0u32, 1_325_142_383u32), (1, 2_839_150_219), (0x1234_5678, 3_109_762_706)] {
+        for (input, output) in [(0u32, 3_515_135_556u32), (1, 3_515_790_916), (0x1234_5678, 649_687_797)] {
             assert_eq!(ticket_checksum(input), output);
         }
         // The rule that repeats A: Rove's previous build (A = 0x85cb1f5e) sent it twice.
