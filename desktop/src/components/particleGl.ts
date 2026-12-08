@@ -61,11 +61,19 @@ function context(canvas: HTMLCanvasElement): WebGLRenderingContext | null {
   }
 }
 
-/** True when WebGL runs on the CPU (no GPU, or a blocklisted one): the 2D path is cheaper there. */
+/**
+ * True when WebGL may run on the CPU (no GPU, or a blocklisted one): the 2D
+ * path is cheaper there. WebKit hides the real renderer and reports "Apple
+ * GPU" everywhere; that is true on a Mac, but on Linux (WebKitGTK) it could
+ * be llvmpipe, which made the dots cost three times the 2D path, so an
+ * unknown renderer off the Mac counts as software.
+ */
 function software(gl: WebGLRenderingContext): boolean {
   const info = gl.getExtension("WEBGL_debug_renderer_info");
   const name = String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER) ?? "");
-  return /swiftshader|llvmpipe|softpipe|software|basic render/i.test(name);
+  if (/swiftshader|llvmpipe|softpipe|software|basic render/i.test(name)) return true;
+  const mac = /Mac/.test(navigator.platform) || /Mac OS X/.test(navigator.userAgent);
+  return /^(Apple GPU|WebKit WebGL)$/.test(name.trim()) && !mac;
 }
 
 /** Compiles the program; null if this GPU can't draw the dots. */
