@@ -237,7 +237,9 @@ fn known_mass_observations_are_usable_without_primitive_geometry() {
     assert_eq!(h.run("local p=workspace.p;return p.Mass,p:GetMass(),p.CenterOfMass.Y,p.AssemblyMass,p.AssemblyCenterOfMass.Z"),json!([12.,12.,1.,24.,3.]));
 }
 #[test]
-fn missing_density_or_unknown_mesh_geometry_does_not_become_a_box_mass() {
+fn missing_density_has_no_mass_but_unknown_mesh_geometry_weighs_its_box() {
+    // Since 27d5d88f a MeshPart whose mesh data never arrived weighs its Size
+    // box, as Roblox weighs one with box physics (checked on a server).
     for shared in [false, true] {
         let mut p = part("p", 0.);
         p["properties"]
@@ -248,7 +250,7 @@ fn missing_density_or_unknown_mesh_geometry_does_not_become_a_box_mass() {
         let mut mesh = part("mesh", 0.);
         mesh["class_name"] = json!("MeshPart");
         let mut h = Harness::new(shared, vec![p, mesh]);
-        assert_eq!(h.run("local a=pcall(function() return workspace.p:GetMass() end);local b=pcall(function() return workspace.mesh:GetMass() end);return a,b"),json!([false,false]));
+        assert_eq!(h.run("local a=pcall(function() return workspace.p:GetMass() end);local b,m=pcall(function() return workspace.mesh:GetMass() end);return a,b,m"),json!([false,true,8.]));
         h.update(
             "p",
             json!({"CurrentPhysicalProperties":{"$physical_properties":[3,0.3,0.5,1,1]}}),
@@ -346,9 +348,18 @@ fn received_negative_center_is_valid_during_assembly_recalculation() {
 }
 #[test]
 fn invalid_inputs_and_destroyed_parts_do_not_produce_mass() {
+    // Since 1605dabc a zero or broken received size is a 0.001-stud sliver, as
+    // Roblox keeps every dimension at 0.001 or more.
+    for size in [json!({"$vector3":[0,2,2]}), json!({"$vector3":[-2,2,2]})] {
+        let mut p = part("p", 0.);
+        p["properties"]["Size"] = size;
+        let mut h = Harness::new(false, vec![p]);
+        assert_eq!(
+            h.run("return math.abs(workspace.p:GetMass()-0.004)<1e-6"),
+            json!([true])
+        );
+    }
     for (key, value) in [
-        ("Size", json!({"$vector3":[0,2,2]})),
-        ("Size", json!({"$vector3":[-2,2,2]})),
         ("Shape", json!({"$enum":{"type":"PartType","value":99}})),
         ("Shape", json!({"$enum":{"type":"Material","value":1}})),
         (
@@ -830,14 +841,19 @@ fn material_override_methods_preserve_names_and_validate_arguments() {
         h.run(
             r#"
         local s=game:GetService('MaterialService')
-        assert(s:GetBaseMaterialOverride(Enum.Material.Wood)=='')
+        -- Roblox (checked): the default is the material's own name (27d5d88f),
+        -- and the material casts from its name or value (0d44e22f).
+        assert(s:GetBaseMaterialOverride(Enum.Material.Wood)=='Wood')
         assert(select('#',s:SetBaseMaterialOverride(Enum.Material.Wood,'MissingVariant'))==0)
         assert(s:GetBaseMaterialOverride(Enum.Material.Wood)=='MissingVariant')
         assert(s:GetMaterialVariant(Enum.Material.Wood,'MissingVariant')==nil)
-        for _,v in {'Wood',512,Enum.PartType.Block,{}} do
+        for _,v in {'Wood',512} do
+            s:SetBaseMaterialOverride(v,'cast');assert(s:GetBaseMaterialOverride(Enum.Material.Wood)=='cast')
+        end
+        s:SetBaseMaterialOverride(Enum.Material.Wood,'MissingVariant')
+        for _,v in {Enum.PartType.Block,{}} do
             assert(not pcall(function() s:SetBaseMaterialOverride(v,'bad') end))
         end
-        assert(not pcall(function() s:SetBaseMaterialOverride(Enum.Material.Wood,{}) end))
         assert(s:GetBaseMaterialOverride(Enum.Material.Wood)=='MissingVariant')
         s:SetBaseMaterialOverride(Enum.Material.Wood,'')
         return s:GetBaseMaterialOverride(Enum.Material.Wood)
@@ -1065,6 +1081,7 @@ fn received_catalog_requires_known_part_inputs_and_override_configuration() {
             let mut h = Harness::new(shared, nodes);
             assert_eq!(h.run("return (pcall(function() return workspace.p.CurrentPhysicalProperties end)),(pcall(function() return workspace.p.Mass end))"),json!([false,false]),"{missing}");
         }
+        // A missing <Material>Name is Roblox's default, no override (27d5d88f).
         let mut nodes = received_material_nodes(false);
         nodes[1]["properties"]
             .as_object_mut()
@@ -1073,7 +1090,7 @@ fn received_catalog_requires_known_part_inputs_and_override_configuration() {
         let mut h = Harness::new(shared, nodes);
         assert_eq!(
             h.run("return (pcall(function() return workspace.p.CurrentPhysicalProperties end))"),
-            json!([false])
+            json!([true])
         );
         h.update("p", json!({"MaterialVariant":"Dense"}));
         assert_eq!(
@@ -1176,12 +1193,14 @@ fn completed_received_catalog_follows_variant_removal_and_restoration() {
 }
 
 #[test]
-fn received_parts_do_not_infer_server_defaults_from_a_synthesized_service() {
+fn received_parts_use_roblox_defaults_from_a_synthesized_service() {
+    // The server sends MaterialService none of its <Material>Name fields; a
+    // missing one is Roblox's default, the material's own name (27d5d88f).
     for shared in [false, true] {
         let mut nodes = received_material_nodes(false);
         nodes.truncate(1);
         let mut h = Harness::with_completion(shared, nodes, true);
-        assert_eq!(h.run("game:GetService('MaterialService');return (pcall(function() return workspace.p.Mass end))"),json!([false]));
+        assert_eq!(h.run("game:GetService('MaterialService');return (pcall(function() return workspace.p.Mass end))"),json!([true]));
         h.run("game:GetService('MaterialService'):SetBaseMaterialOverride(Enum.Material.Wood,'')");
         assert_eq!(h.run("return workspace.p.CurrentPhysicalProperties==PhysicalProperties.new(Enum.Material.Wood)"),json!([true]));
     }
@@ -1271,9 +1290,11 @@ fn unrelated_materials_and_explicit_named_variants_keep_mass_reports() {
             "separate",
             json!({"CustomPhysicalProperties":{"$physical_properties":[5,0.5,0.2,1,1,0]}}),
         );
+        // The named variant's report expires with its density, and the MeshPart
+        // (no mesh data: its Size box since 27d5d88f) weighs 5 x 8.
         assert_eq!(
-            h.run("return workspace.mesh.Mass,(pcall(function() return workspace.named.Mass end))"),
-            json!([123., false])
+            h.run("return workspace.mesh.Mass,workspace.named.Mass"),
+            json!([123., 40.])
         );
     }
 }
@@ -1511,10 +1532,12 @@ fn received_local_centers_expire_with_geometry_but_not_with_density() {
         );
         h.run("workspace.mesh.CustomPhysicalProperties=PhysicalProperties.new(2,.3,.5)");
         assert_eq!(h.run("return workspace.mesh.CenterOfMass.Y"), json!([2.]));
+        // The received centre expires with the size; without mesh data the
+        // MeshPart's box centre is its origin (27d5d88f).
         h.update("mesh", json!({"Size":{"$vector3":[4,4,4]}}));
         assert_eq!(
-            h.run("return (pcall(function() return workspace.mesh.CenterOfMass end))"),
-            json!([false])
+            h.run("return workspace.mesh.CenterOfMass==Vector3.zero"),
+            json!([true])
         );
     }
 }
@@ -1696,7 +1719,7 @@ fn redundant_joint_removal_preserves_reports_when_membership_is_unchanged() {
         h.apply(json!({"version":1,"delta":true,"sequence":1,"actions":[{"kind":"remove","id":"joint","sequence":1}]}));
         assert_eq!(
             h.run("return workspace.p.AssemblyMass,#workspace.p:GetConnectedParts(true)"),
-            json!([99., 2.])
+            json!([99., 3.])
         );
     }
 }
@@ -1765,7 +1788,7 @@ fn failed_received_joint_deletion_rolls_back_history_and_confirmation() {
         assert!(successful(&response).is_err());
         assert_eq!(
             h.run("return workspace.p.AssemblyMass,#workspace.p:GetConnectedParts(true)"),
-            json!([24., 1.])
+            json!([24., 2.])
         );
         h.update("p", json!({"AssemblyMass":89}));
         assert_eq!(h.run("return workspace.p.AssemblyMass"), json!([89.]));
@@ -1902,6 +1925,7 @@ fn angular_conversion_immovable_unknown_and_invalid_inputs() {
             local f=p.AngularAccelerationToTorque;p:Destroy()
             local dead=pcall(function() f(p,Vector3.one) end);return bad1,bad2,bad3,bad4,dead
         "#),json!([false,false,false,false,false]));
+        // A MeshPart without mesh data has box physics (27d5d88f, as on Roblox).
         let mut unknown = part("p", 0.);
         unknown["class_name"] = json!("MeshPart");
         let mut h = Harness::new(shared, vec![unknown]);
@@ -1909,7 +1933,7 @@ fn angular_conversion_immovable_unknown_and_invalid_inputs() {
             h.run(
                 "return pcall(function() workspace.p:AngularAccelerationToTorque(Vector3.one) end)"
             )[0],
-            false
+            true
         );
     }
 }

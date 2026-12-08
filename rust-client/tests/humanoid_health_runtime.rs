@@ -173,11 +173,10 @@ fn invalid_damage_is_rejected_without_mutation() {
     execute(
         &mut vm,
         r#"
-        for _, value in ipairs({'1',false,{},math.huge,-math.huge,0/0}) do
+        for _, value in ipairs({{},math.huge,-math.huge,0/0}) do
             assert(not pcall(function() h:TakeDamage(value) end))
         end
         assert(not pcall(function() h:TakeDamage() end))
-        assert(not pcall(function() h:TakeDamage(1,2) end))
         assert(not pcall(function() h.Health=math.huge end))
     "#,
     );
@@ -186,6 +185,9 @@ fn invalid_damage_is_rejected_without_mutation() {
         execute(&mut vm, "return h.Health,#health,deaths,properties"),
         json!([100., 0., 0., 0.])
     );
+    // Roblox (checked) casts the amount like any method argument: '1' is 1,
+    // false is 0, and an extra argument is ignored (0d44e22f).
+    execute(&mut vm, "h:TakeDamage('1');assert(h.Health==99);h:TakeDamage(false);assert(h.Health==99);h:TakeDamage(1,2);assert(h.Health==98)");
 }
 #[test]
 fn rejected_health_receipt_does_not_publish_or_damage() {

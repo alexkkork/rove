@@ -312,13 +312,17 @@ fn invalid_state_and_motion_feedback_never_change_root_or_actor_observations() {
         json!({"state":{"name":"Running","value":8}}),
         json!({"humanoid_id":"hum","running_speed":4,"state":{"name":"Running","value":4294967304u64}}),
         json!({"humanoid_id":"hum","running_speed":4,"state":{"name":"Running","value":3}}),
-        json!({"humanoid_id":"hum","running_speed":4,"state":{"name":"Jumping","value":3},"motion":{"root_id":"ws","linear_velocity":[1,2,3]}}),
     ] {
         let result = vm.call(json!({"op":"physics_feedback","feedback":value}));
-        assert!(result.is_err() || !result.as_ref().unwrap()["ok"].as_bool().unwrap_or(true));
+        assert!(result.is_err() || !result.as_ref().unwrap()["ok"].as_bool().unwrap_or(true), "{value} {result:?}");
     }
     settle(&mut vm);
     assert_eq!(execute(&mut vm,"return workspace.Character.Humanoid:GetState().Value,workspace.Worker.Reader:GetAttribute('States'),workspace.Worker.Reader:GetAttribute('Speeds')"),json!([8.,null,null]));
+    // Motion naming something other than the character's root (a root the game
+    // just removed, f7216c1c) drops only the velocity; the state still applies.
+    let result = vm.call(json!({"op":"physics_feedback","feedback":{"humanoid_id":"hum","running_speed":4,"state":{"name":"Jumping","value":3},"motion":{"root_id":"ws","linear_velocity":[1,2,3]}}})).unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(execute(&mut vm,"return workspace.Character.Humanoid:GetState().Value"),json!([3.]));
 }
 #[test]
 fn unknown_state_stays_unknown_until_observed_and_does_not_invent_a_transition() {

@@ -99,7 +99,7 @@ fn runtime_with_actors(count: usize) -> (Runtime, WorldStore) {
                 script:SetAttribute('IntendedX',c.Humanoid:GetMoveVelocity().X)
             end)
             script.Parent:BindToMessage('follow',function()
-                c.Humanoid:MoveTo(Vector3.new(4,0,0),workspace.Target.HumanoidRootPart)
+                c.Humanoid:MoveTo(workspace.Target.HumanoidRootPart.CFrame*Vector3.new(4,0,0),workspace.Target.HumanoidRootPart)
             end)
             script.Parent:BindToMessage('target-pose',function(x)
                 workspace.Target.HumanoidRootPart.CFrame=CFrame.new(x,2,0)
@@ -190,7 +190,7 @@ fn script_gravity_controls_fall_and_feedback_without_rewriting_received_state() 
 #[test]
 fn move_to_part_tracks_received_translation_rotation_and_newer_physics_pose() {
     let (mut vm, mut world) = runtime();
-    run(&mut vm, "workspace.Gravity=0;h=game:GetService('Players').LocalPlayer.Character.Humanoid;h:MoveTo(Vector3.new(4,0,0),workspace.Target.HumanoidRootPart);assert(h.WalkToPart==workspace.Target.HumanoidRootPart and h.WalkToPoint==Vector3.new(4,0,0))");
+    run(&mut vm, "workspace.Gravity=0;h=game:GetService('Players').LocalPlayer.Character.Humanoid;h:MoveTo(workspace.Target.HumanoidRootPart.CFrame*Vector3.new(4,0,0),workspace.Target.HumanoidRootPart);assert(h.WalkToPart==workspace.Target.HumanoidRootPart and h.WalkToPoint==Vector3.new(4,0,0))");
     let mut prediction = LocalPrediction::default();
     advance(&mut prediction, &world, &vm.take_movement_intents(), 1.);
     let frame = advance(&mut prediction, &world, &[], 1.1);
@@ -216,7 +216,7 @@ fn move_to_part_tracks_received_translation_rotation_and_newer_physics_pose() {
 #[test]
 fn unavailable_move_to_part_stops_steering_resumes_and_keeps_original_timeout() {
     let (mut vm, mut world) = runtime();
-    run(&mut vm, "workspace.Gravity=0;h=game:GetService('Players').LocalPlayer.Character.Humanoid;h:MoveTo(Vector3.zero,workspace.Target.HumanoidRootPart)");
+    run(&mut vm, "workspace.Gravity=0;h=game:GetService('Players').LocalPlayer.Character.Humanoid;h:MoveTo(workspace.Target.HumanoidRootPart.CFrame*Vector3.zero,workspace.Target.HumanoidRootPart)");
     let mut prediction = LocalPrediction::default();
     advance(&mut prediction, &world, &vm.take_movement_intents(), 1.);
     assert!(advance(&mut prediction, &world, &[], 1.1).velocity[0] > 0.);
@@ -244,7 +244,7 @@ fn unavailable_move_to_part_stops_steering_resumes_and_keeps_original_timeout() 
 #[test]
 fn relative_move_to_arrival_delivers_completion_back_to_luau() {
     let (mut vm, mut world) = runtime();
-    run(&mut vm, "local h=game:GetService('Players').LocalPlayer.Character.Humanoid;finished=0;h.MoveToFinished:Connect(function(ok) assert(ok);finished+=1 end);h:MoveTo(Vector3.new(4,0,0),workspace.Target.HumanoidRootPart)");
+    run(&mut vm, "local h=game:GetService('Players').LocalPlayer.Character.Humanoid;finished=0;h.MoveToFinished:Connect(function(ok) assert(ok);finished+=1 end);h:MoveTo(workspace.Target.HumanoidRootPart.CFrame*Vector3.new(4,0,0),workspace.Target.HumanoidRootPart)");
     // The relative destination moves near our current root before the next tick.
     world.apply_delta(&json!({"version":1,"delta":true,"sequence":2,"actions":[
         {"kind":"set","sequence":2,"id":"1:9","fields":{"CFrame":cf([-3.5,2.,0.])}}
@@ -307,7 +307,7 @@ fn walk_target_edits_cancel_old_requests_but_same_values_and_later_requests_surv
     advance(&mut prediction, &world, &[], 10.);
     assert_eq!(prediction.report()["expired_move_to"], 0);
     assert!(prediction.feedback().unwrap().get("move_to_result").is_none());
-    run(&mut vm, "h:MoveTo(Vector3.zero,workspace.Target.HumanoidRootPart);h.WalkToPart=nil;h:MoveTo(Vector3.new(-100,2,0))");
+    run(&mut vm, "h:MoveTo(workspace.Target.HumanoidRootPart.CFrame*Vector3.zero,workspace.Target.HumanoidRootPart);h.WalkToPart=nil;h:MoveTo(Vector3.new(-100,2,0))");
     let commands = vm.take_movement_intents();
     assert_eq!(commands.iter().map(|row| row["kind"].as_str().unwrap()).collect::<Vec<_>>(), vec!["MoveTo","CancelMoveTo","MoveTo"]);
     assert!(advance(&mut prediction, &world, &commands, 10.1).velocity[0] < 0.);
@@ -331,7 +331,7 @@ fn destination_edits_do_not_start_walking_or_interrupt_manual_move_input() {
 fn actor_destination_edit_cancels_once_and_root_can_restart_after_it() {
     let (mut vm, world) = runtime_with_actors(1);
     poll_actors(&mut vm);
-    run(&mut vm, "h=game:GetService('Players').LocalPlayer.Character.Humanoid;h:MoveTo(Vector3.zero,workspace.Target.HumanoidRootPart)");
+    run(&mut vm, "h=game:GetService('Players').LocalPlayer.Character.Humanoid;h:MoveTo(workspace.Target.HumanoidRootPart.CFrame*Vector3.zero,workspace.Target.HumanoidRootPart)");
     let mut prediction = LocalPrediction::default();
     advance(&mut prediction, &world, &vm.take_movement_intents(), 1.);
     assert!(advance(&mut prediction, &world, &[], 1.1).velocity[0] > 0.);
@@ -426,7 +426,10 @@ fn actor_direct_root_transforms_forward_once_after_merging() {
 }
 
 #[test]
-fn root_transform_commands_do_not_bypass_received_ownership_or_anchoring() {
+fn root_transform_commands_wait_for_received_ownership_and_anchoring() {
+    // The pivot never moves a body this client may not simulate. Since 6f64d429
+    // a script's character pivot is kept until it may, then applied once (a
+    // game's LocalScript placing its character before the client owns it).
     for (key, denied, allowed) in [("NetworkOwnerV3",json!(8),json!(7)), ("Anchored",json!(true),json!(false))] {
         let (mut vm, mut world) = runtime();
         run(&mut vm, "game:GetService('Players').LocalPlayer.Character.HumanoidRootPart.CFrame=CFrame.new(20,12,5)");
@@ -435,11 +438,14 @@ fn root_transform_commands_do_not_bypass_received_ownership_or_anchoring() {
         let mut fields = json!({}); fields[key] = denied;
         world.apply_delta(&json!({"version":1,"delta":true,"sequence":2,"actions":[{"kind":"set","sequence":2,"id":"1:6","fields":fields}]})).unwrap();
         let mut prediction = LocalPrediction::default();
-        assert!(prediction.advance(&world.view(), &parents(), "1:2",42,7,true,&commands,1.).unwrap().is_none());
+        assert!(prediction.advance(&world.view(), &parents(), "1:2",42,7,true,&commands,1.).unwrap().is_none(), "{key}");
+        assert_eq!(prediction.report()["accepted_pivots"], 0, "{key}");
         let mut fields = json!({}); fields[key] = allowed;
         world.apply_delta(&json!({"version":1,"delta":true,"sequence":3,"actions":[{"kind":"set","sequence":3,"id":"1:6","fields":fields}]})).unwrap();
-        assert_eq!(advance(&mut prediction, &world, &[], 1.1).position, [0.,2.,0.]);
-        assert_eq!(prediction.report()["accepted_pivots"], 0);
+        assert_eq!(advance(&mut prediction, &world, &[], 1.1).position, [20.,12.,5.], "{key}");
+        assert_eq!(prediction.report()["accepted_pivots"], 1, "{key}");
+        advance(&mut prediction, &world, &[], 1.2);
+        assert_eq!(prediction.report()["accepted_pivots"], 1, "{key}");
     }
 }
 
@@ -641,7 +647,7 @@ fn actor_root_transform_aliases_forward_once_in_order() {
 #[test]
 fn move_to_tracks_local_target_edits_without_restarting_its_deadline() {
     let (mut vm, mut world) = runtime();
-    run(&mut vm, "workspace.Gravity=0;h=game:GetService('Players').LocalPlayer.Character.Humanoid;t=workspace.Target.HumanoidRootPart;h:MoveTo(Vector3.new(4,0,0),t)");
+    run(&mut vm, "workspace.Gravity=0;h=game:GetService('Players').LocalPlayer.Character.Humanoid;t=workspace.Target.HumanoidRootPart;h:MoveTo(t.CFrame*Vector3.new(4,0,0),t)");
     let mut prediction=LocalPrediction::default();
     advance(&mut prediction,&world,&vm.take_movement_intents(),1.);
     run(&mut vm,"t.CFrame=CFrame.new(-100,2,0)*CFrame.Angles(0,math.pi/2,0)");
@@ -673,7 +679,7 @@ fn move_to_tracks_local_target_edits_without_restarting_its_deadline() {
 #[test]
 fn local_only_move_to_targets_rotate_disappear_and_complete() {
     let (mut vm, world) = runtime();
-    run(&mut vm,"workspace.Gravity=0;h=game:GetService('Players').LocalPlayer.Character.Humanoid;t=Instance.new('Part',workspace);t.Anchored=true;t.CFrame=CFrame.new(100,2,0);h:MoveTo(Vector3.new(10,0,0),t)");
+    run(&mut vm,"workspace.Gravity=0;h=game:GetService('Players').LocalPlayer.Character.Humanoid;t=Instance.new('Part',workspace);t.Anchored=true;t.CFrame=CFrame.new(100,2,0);h:MoveTo(t.CFrame*Vector3.new(10,0,0),t)");
     let commands=vm.take_movement_intents();
     assert_eq!(commands.iter().map(|c|c["kind"].as_str().unwrap()).collect::<Vec<_>>(),vec!["Gravity","MoveTo","MoveToTarget"]);
     assert_eq!(commands[2]["received"],false);
@@ -684,17 +690,17 @@ fn local_only_move_to_targets_rotate_disappear_and_complete() {
     assert!(frame.velocity[2]<0. && frame.velocity[0].abs()<1e-4);
     run(&mut vm,"t.Parent=nil");
     assert_eq!(advance(&mut prediction,&world,&vm.take_movement_intents(),1.2).velocity,[0.;3]);
-    run(&mut vm,"t.Parent=workspace;t.CFrame=CFrame.new(0,2,-1.6);h:MoveTo(Vector3.zero,t)");
+    run(&mut vm,"t.Parent=workspace;t.CFrame=CFrame.new(0,2,-1.6);h:MoveTo(t.CFrame*Vector3.zero,t)");
     advance(&mut prediction,&world,&vm.take_movement_intents(),1.3);
     assert_eq!(prediction.report()["completed_move_to"],1);
-    run(&mut vm,"h:MoveTo(Vector3.new(100,0,0),t);t:Destroy()");
+    run(&mut vm,"h:MoveTo(t.CFrame*Vector3.new(100,0,0),t);t:Destroy()");
     assert_eq!(advance(&mut prediction,&world,&vm.take_movement_intents(),1.4).velocity,[0.;3]);
 }
 
 #[test]
 fn newer_received_target_pose_supersedes_queued_and_active_local_observations() {
     let (mut vm, mut world) = runtime();
-    run(&mut vm,"workspace.Gravity=0;h=game:GetService('Players').LocalPlayer.Character.Humanoid;t=workspace.Target.HumanoidRootPart;t.Position=Vector3.new(-100,2,0);h:MoveTo(Vector3.zero,t)");
+    run(&mut vm,"workspace.Gravity=0;h=game:GetService('Players').LocalPlayer.Character.Humanoid;t=workspace.Target.HumanoidRootPart;t.Position=Vector3.new(-100,2,0);h:MoveTo(t.CFrame*Vector3.zero,t)");
     let mut prediction=LocalPrediction::default();
     advance(&mut prediction,&world,&vm.take_movement_intents(),1.);
     assert!(advance(&mut prediction,&world,&[],1.1).velocity[0]<0.);

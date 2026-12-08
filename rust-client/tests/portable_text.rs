@@ -168,8 +168,10 @@ fn disabled_provider_and_missing_glyphs_return_errors_without_poisoning_other_ru
         &mut good,
         r#"
         local service = game:GetService("TextService")
-        local ok, message = pcall(function() return service:GetTextSize(utf8.char(0x10ffff),20,Enum.Font.SourceSans,Vector2.zero) end)
-        assert(not ok and string.find(tostring(message), "required glyph", 1, true))
+        -- Roblox never fails a measurement over a missing glyph: it uses a fallback
+        -- font or the font's .notdef box (c3d37fae).
+        local ok, size = pcall(function() return service:GetTextSize(utf8.char(0x10ffff),20,Enum.Font.SourceSans,Vector2.zero) end)
+        assert(ok and typeof(size) == "Vector2" and size.X > 0, tostring(size))
         return true
     "#,
     );

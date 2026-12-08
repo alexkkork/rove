@@ -108,7 +108,8 @@ fn graph_alignment_and_reference_attachment_modes_register_correctly() {
             assert(f.Active and table.find(p:GetJoints(),f) and not table.find(q:GetJoints(),f))
             f.RelativeTo=Enum.ActuatorRelativeTo.Attachment1;assert(not f.Active)
             f.Attachment1=b;assert(f.Active and table.find(q:GetJoints(),f))
-            assert(#p:GetConnectedParts(true)==0)
+            -- Roblox (checked): GetConnectedParts lists the part itself; a force is no rigid edge.
+            assert(#p:GetConnectedParts(true)==1)
             f.Enabled=false;assert(not f.Active)
         end
         for _,class in {"AlignPosition","AlignOrientation"} do
@@ -127,9 +128,9 @@ fn graph_jointsservice_only_connects_workspace_parts() {
         local service=game:GetService("JointsService")
         local p=Instance.new("Part",workspace);local q=Instance.new("Part",workspace)
         local w=Instance.new("Weld",service);w.Part0=p;w.Part1=q
-        assert(w.Active and p:GetConnectedParts()[1]==q)
+        assert(w.Active and p:GetConnectedParts()[1]==p and p:GetConnectedParts()[2]==q)
         local m=Instance.new("WorldModel",workspace);p.Parent=m;q.Parent=m
-        assert(not w.Active and #p:GetConnectedParts()==0)
+        assert(not w.Active and #p:GetConnectedParts()==1)
         w.Parent=m;assert(w.Active)
     "#);
 }
@@ -396,14 +397,14 @@ for _,bad in {
  function()workspace:BulkMoveTo({[1]=a,[3]=b},{target,target,target})end,
  function()workspace:BulkMoveTo({a},{[1]=target,extra=target})end,
  function()workspace:BulkMoveTo({a},{target},Enum.NormalId.Top)end,
- function()workspace:BulkMoveTo({a},{target},0)end,
- function()workspace:BulkMoveTo({a},{target},"FireAllEvents")end,
  function()workspace:BulkMoveTo(a,{target})end,
  function()workspace:BulkMoveTo({a},target)end,
  function()workspace.BulkMoveTo(a,{a},{target})end,
  function()workspace:BulkMoveTo({a})end,
- function()workspace:BulkMoveTo({a},{target},nil,1)end,
-} do assert(not pcall(bad));frame(a.CFrame,oldA);frame(b.CFrame,oldB)end
+ } do assert(not pcall(bad));frame(a.CFrame,oldA);frame(b.CFrame,oldB)end
+-- Roblox (checked) casts the mode from a number or name and ignores extra arguments.
+for _,mode in {0,"FireAllEvents"} do workspace:BulkMoveTo({a},{CFrame.new(1,2,3)},mode);vec(a.Position,Vector3.new(1,2,3));a.CFrame=oldA end
+workspace:BulkMoveTo({a},{CFrame.new(1,2,3)},nil,1);vec(a.Position,Vector3.new(1,2,3));a.CFrame=oldA
 workspace:BulkMoveTo({a,b},{target,target});frame(a.CFrame,target);frame(b.CFrame,target)
 "###,
     ]
@@ -437,17 +438,19 @@ frame(d.CFrame,second);frame(e.CFrame,second*CFrame.new(3,0,0))
 }
 
 #[test]
-fn graph_direct_and_recursive_queries_are_symmetric_and_exclude_self() {
+fn graph_direct_and_recursive_queries_are_symmetric_and_include_self() {
+    // Roblox (checked): both forms list the part itself, the direct one first,
+    // and a non-boolean flag is cast instead of rejected.
     run(&[RIG, r###"
 assert(ab.Active and bc.Active)
-local direct=a:GetConnectedParts();assert(#direct==1 and direct[1]==b)
-local all=a:GetConnectedParts(true);assert(#all==2 and contains(all,b) and contains(all,c))
-local reverse=c:GetConnectedParts(true);assert(#reverse==2 and contains(reverse,a) and contains(reverse,b))
+local direct=a:GetConnectedParts();assert(#direct==2 and direct[1]==a and direct[2]==b)
+local all=a:GetConnectedParts(true);assert(#all==3 and contains(all,a) and contains(all,b) and contains(all,c))
+local reverse=c:GetConnectedParts(true);assert(#reverse==3 and contains(reverse,a) and contains(reverse,b) and contains(reverse,c))
 assert(#b:GetJoints()==2 and contains(b:GetJoints(),ab) and contains(b:GetJoints(),bc))
 local copy=a:GetConnectedParts(true);ab.Enabled=false
-assert(#a:GetConnectedParts(true)==0 and #copy==2 and not ab.Active)
-assert(#b:GetConnectedParts(true)==1)
-assert(not pcall(function()a:GetConnectedParts(1)end))
+assert(#a:GetConnectedParts(true)==1 and #copy==3 and not ab.Active)
+assert(#b:GetConnectedParts(true)==2)
+assert(pcall(function()a:GetConnectedParts(1)end))
 local query=a.GetJoints;assert(not pcall(query,Instance.new("Folder")))
 assert(not pcall(function()ab.Active=true end))"###].concat());
 }
@@ -461,7 +464,7 @@ ab.Enabled=false;bc.Enabled=false
 local aa=Instance.new("Attachment",a);local cc=Instance.new("Attachment",c)
 local spring=Instance.new("SpringConstraint",workspace);spring.Attachment0=aa;spring.Attachment1=cc
 assert(spring.Active and #a:GetJoints()==1 and a:GetJoints()[1]==spring)
-assert(#a:GetConnectedParts(true)==0)
+assert(#a:GetConnectedParts(true)==1)
 local old=c.CFrame;a.CFrame=CFrame.new(5,6,7);frame(c.CFrame,old)
 spring.Enabled=false;assert(not spring.Active and #a:GetJoints()==0)"###,
     ]
@@ -473,7 +476,7 @@ fn graph_single_attachment_force_registration_does_not_make_rigid_connection() {
     run(r###"local p=Instance.new("Part",workspace)
 local a=Instance.new("Attachment",p);local f=Instance.new("VectorForce",a);f.Attachment0=a
 assert(f.Active and #p:GetJoints()==1 and p:GetJoints()[1]==f)
-assert(#p:GetConnectedParts(true)==0)
+assert(#p:GetConnectedParts(true)==1)
 f.Attachment0=nil;assert(not f.Active and #p:GetJoints()==0)"###);
 }
 
@@ -485,10 +488,10 @@ fn graph_container_scope_parenting_and_destroy_rebuild_connections() {
 ab.Parent=nil;assert(not ab.Active and #a:GetJoints()==0)
 ab.Parent=a;assert(ab.Active)
 local other=Instance.new("WorldModel",workspace)
-c.Parent=other;assert(not bc.Active and #b:GetConnectedParts(true)==1)
+c.Parent=other;assert(not bc.Active and #b:GetConnectedParts(true)==2)
 b.Parent=other;bc.Parent=b;assert(bc.Active and not ab.Active)
-assert(#b:GetConnectedParts(true)==1 and b:GetConnectedParts()[1]==c)
-bc:Destroy();assert(#b:GetConnectedParts(true)==0 and #c:GetJoints()==0)
+assert(#b:GetConnectedParts(true)==2 and b:GetConnectedParts()[2]==c)
+bc:Destroy();assert(#b:GetConnectedParts(true)==1 and #c:GetJoints()==0)
 "###,
     ]
     .concat());
@@ -501,11 +504,11 @@ fn graph_duplicate_cycles_and_anchored_islands_are_deterministic() {
         r###"
 local ca=join("WeldConstraint",c,a)
 assert(ab.Active and bc.Active and not ca.Active)
-assert(#a:GetConnectedParts(true)==2)
+assert(#a:GetConnectedParts(true)==3)
 ab.Enabled=false;assert(bc.Active and ca.Active)
 a.Anchored=true;b.Anchored=true
-assert(bc.Active and not ca.Active and #a:GetConnectedParts(true)==0)
-b.Anchored=false;assert(ca.Active and #a:GetConnectedParts(true)==2)
+assert(bc.Active and not ca.Active and #a:GetConnectedParts(true)==1)
+b.Anchored=false;assert(ca.Active and #a:GetConnectedParts(true)==3)
 "###,
     ]
     .concat());
@@ -529,7 +532,7 @@ fn graph_clone_connection_queries_use_cloned_endpoints() {
 local a,b=Instance.new("Part",m),Instance.new("Part",m);a.Name="A";b.Name="B"
 local j=Instance.new("Weld",a);j.Part0=a;j.Part1=b
 local copied=m:Clone();copied.Parent=workspace
-assert(copied.A:GetConnectedParts()[1]==copied.B)
+assert(copied.A:GetConnectedParts()[2]==copied.B)
 copied.A.CFrame=CFrame.new(50,0,0)
 vec(copied.B.Position,Vector3.new(50,0,0));vec(a.Position,Vector3.zero);vec(b.Position,Vector3.zero)"###);
 }

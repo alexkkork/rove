@@ -207,10 +207,11 @@ fn nested_worlds_are_isolated_but_sweep_templates_can_be_unparented() {
     local target=part(Vector3.new(10,0,0))
     assert(workspace:Shapecast(source,Vector3.new(20,0,0))==nil)
     assert(world:Shapecast(source,Vector3.new(20,0,0)).Instance==target)
-    assert(not pcall(function() workspace:GetPartsInPart(source) end))
+    -- Roblox (checked) answers a part from another world without an error (4ebfba8d).
+    local ok,found=pcall(function() return workspace:GetPartsInPart(source) end);assert(ok and not has(found,target))
     source.Parent=nil
     assert(world:Shapecast(source,Vector3.new(20,0,0)).Instance==target)
-    assert(not pcall(function() world:GetPartsInPart(source) end))
+    ok,found=pcall(function() return world:GetPartsInPart(source) end);assert(ok and not has(found,target))
     source.Parent=world
     local nested=Instance.new("WorldModel",world)
     target.Parent=nested

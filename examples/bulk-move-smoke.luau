@@ -15,8 +15,8 @@ local ab=Instance.new("Weld",a);ab.Name="Joint";ab.Part0=a;ab.Part1=b;ab.C0=CFra
 local bc=Instance.new("Motor6D",b);bc.Part0=b;bc.Part1=c;bc.C0=CFrame.new(4,0,0)
 local at=Instance.new("Attachment",c);at.CFrame=CFrame.new(1,2,3)
 check(select('#',workspace:BulkMoveTo({},{}))==0,"empty batch")
-check(#a:GetConnectedParts()==1 and a:GetConnectedParts()[1]==b,"direct connection")
-check(#a:GetConnectedParts(true)==2,"recursive connections")
+check(#a:GetConnectedParts()==2 and a:GetConnectedParts()[1]==a and a:GetConnectedParts()[2]==b,"direct connection")
+check(#a:GetConnectedParts(true)==3,"recursive connections")
 check(#b:GetJoints()==2 and ab.Active and bc.Active,"joint registration")
 b.RootPriority=10
 check(a.AssemblyRootPart==b and c:GetRootPart()==b,"assembly root")
@@ -45,7 +45,7 @@ ab.Enabled=false;a.CFrame=CFrame.new(5,0,0)
 check(b.Position.X==50 and not ab.Active,"disabled joint splits rig")
 local aa=Instance.new("Attachment",a)
 local spring=Instance.new("SpringConstraint",m);spring.Attachment0=aa;spring.Attachment1=at
-check(spring.Active and #a:GetConnectedParts(true)==0 and table.find(a:GetJoints(),spring)~=nil,"flexible constraint lookup")
+check(spring.Active and #a:GetConnectedParts(true)==1 and table.find(a:GetJoints(),spring)~=nil,"flexible constraint lookup")
 ab.Enabled=true;task.wait()
 local sourceFrame=a.CFrame
 local clone=m:Clone();clone.Name="Copy";clone.Parent=workspace

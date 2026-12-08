@@ -478,11 +478,13 @@ fn wait_for_child_handles_local_renames_reparents_timeout_and_parent_destruction
         r#"
         parent=Instance.new('Folder'); nested=Instance.new('Folder',parent)
         child=Instance.new('Part',nested); child.Name='wanted'
-        assert(parent:WaitForChild('wanted',0)==nil) -- direct children only
-        assert(nested:WaitForChild('wanted',0)==child)
-        for _,timeout in ipairs({-1,math.huge,0/0}) do
+        assert(nested:WaitForChild('wanted',1)==child)
+        -- Roblox (checked): a timeout must be above 0 (0, negative and NaN raise
+        -- "timeOut must be greater than 0"); math.huge waits without a limit.
+        for _,timeout in ipairs({0,-1,0/0}) do
             assert(not pcall(function() parent:WaitForChild('wanted',timeout) end))
         end
+        assert(nested:WaitForChild('wanted',math.huge)==child)
         task.spawn(function() reparented=parent:WaitForChild('wanted',1) end)
         task.spawn(function() renamed=parent:WaitForChild('renamed',1) end)
         task.spawn(function() timedOut=parent:WaitForChild('missing',0.02)==nil end)

@@ -177,7 +177,8 @@ fn globals_and_services_a_save_script_starts_with() {
         -- A method the engine does not implement is still there to be passed to pcall.
         check("unimplemented method", function()
             local service = game:GetService("AssetService")
-            local method = service.GetGamePlacesAsync
+            -- (GetGamePlacesAsync, used here before, is implemented since c6f7198a.)
+            local method = service.SavePlaceAsync
             return type(method) == "function" and not pcall(method, service)
         end)
         check("no such member still fails", function()

@@ -369,10 +369,12 @@ fn malformed_inputs_and_destroyed_receivers_fail_explicitly() {
         r#"
         assert(not pcall(function() c:WorldToViewportPoint(Vector3.new(0/0,0,0)) end))
         assert(not pcall(function() c:ViewportPointToRay(math.huge,0) end))
-        assert(not pcall(function() c:ScreenPointToRay('3',0) end))
+        -- Roblox (checked) casts a numeric string argument.
+        assert(pcall(function() c:ScreenPointToRay('3',0) end))
         assert(not pcall(function() workspace.CurrentCamera=Instance.new('Part') end))
         assert(workspace.CurrentCamera==c)
-        c:Destroy();assert(not pcall(function() c:WorldToScreenPoint(Vector3.zero) end))
+        -- Roblox (checked): a destroyed camera still projects.
+        c:Destroy();assert(pcall(function() c:WorldToScreenPoint(Vector3.zero) end))
     "#,
     );
 }
@@ -389,7 +391,8 @@ fn camera_transform_aliases_commit_together_and_reject_invalid_rotations() {
             assert(c.CFrame==next and c.CoordinateFrame==next);seen+=1
         end)
         c.CoordinateFrame=next;task.wait();assert(seen==1)
-        assert(not pcall(function() c.CFrame=CFrame.new(0/0,0,0) end));assert(c.CFrame==next)
+        -- Roblox (checked) ignores a NaN camera CFrame without an error.
+        assert(pcall(function() c.CFrame=CFrame.new(0/0,0,0) end));assert(c.CFrame==next)
         for _,bad in {CFrame.new(0,0,0,-1,0,0,0,1,0,0,0,1),CFrame.new(0,0,0,2,0,0,0,1,0,0,0,1)} do
             assert(not pcall(function() c.CFrame=bad end));assert(c.CFrame==next)
         end

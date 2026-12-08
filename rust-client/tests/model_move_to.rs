@@ -104,7 +104,8 @@ fn failed_arguments_or_foreign_primary_do_not_move_any_part() {
         local original=root.CFrame
         assert(not pcall(function() m:MoveTo(CFrame.new()) end))
         assert(not pcall(function() m:MoveTo(Vector3.new(0/0,0,0)) end))
-        assert(not pcall(function() m:MoveTo(Vector3.new(),Vector3.new()) end))
+        -- Roblox (checked) ignores an extra argument (0d44e22f).
+        assert(pcall(function() m:MoveTo(original.Position,Vector3.new()) end))
         same(root.CFrame,original)
         local outside=part(workspace,CFrame.new(99,99,99));m.PrimaryPart=outside
         assert(not pcall(function() m:MoveTo(Vector3.new(1,2,3)) end))
