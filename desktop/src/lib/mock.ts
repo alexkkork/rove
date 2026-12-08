@@ -51,6 +51,7 @@ const logs: LogLine[] = [];
 function log(instance: number, level: string, text: string) {
   const line = { seq: seq++, instance, ts: Date.now(), level, text };
   logs.push(line);
+  if (logs.length > 3000) logs.splice(0, 1000);
   pendingLogs.push(line);
 }
 let pendingLogs: LogLine[] = [];
@@ -69,17 +70,25 @@ function makeInstance(label: string, accountId: string | null, game: GameCard | 
   };
 }
 
-if (!empty) {
-  const seeds: [string, string, GameCard][] = [
-    ["Orbit", "acc1", GAMES[0]], ["Lumen", "acc2", GAMES[0]], ["Quill", "acc3", GAMES[2]],
+// ?clients=N seeds N running clients (default: three games and a sandbox);
+// ?logs=N adds about N lines of output a second, for testing the console.
+const seedCount = empty ? 0 : Math.max(0, Number(params.get("clients") ?? 4) || 0);
+const logRate = Math.max(0, Number(params.get("logs") ?? 0) || 0);
+if (seedCount > 0) {
+  const seeds: [string, string | null, GameCard | null][] = [
+    ["Orbit", "acc1", GAMES[0]], ["Lumen", "acc2", GAMES[0]], ["Quill", "acc3", GAMES[2]], ["sandbox", null, null],
+    ["Nova Byte", "acc4", GAMES[3]], ["Ash", "acc5", GAMES[4]],
   ];
-  for (const [label, acc, game] of seeds) {
+  for (let n = 0; n < seedCount; n++) {
+    const [label, acc, game] = seeds[n % seeds.length];
+    if (!game) {
+      instances.push(makeInstance(label, null, null, true, 40_000));
+      continue;
+    }
     const inst = makeInstance(label, acc, game, false, 60_000 + Math.random() * 900_000);
     instances.push(inst);
     for (let i = 0; i < 90; i++) inst.ram.push(inst._target * (0.8 + 0.2 * Math.min(1, i / 30)) + Math.sin(i / 5) * 1.2e6);
   }
-  const sb = makeInstance("sandbox", null, null, true, 40_000);
-  instances.push(sb);
   log(1, "notice", "Joined Natural Disaster Survival as Orbit · server 3f2a9c1e");
   log(1, "input", 'print(("hello from %s in %s"):format(me.Name, … (14 lines)');
   log(1, "print", "hello from orbitfox in 189707");
@@ -89,9 +98,22 @@ if (!empty) {
   log(3, "warn", "Infinite yield possible on 'Workspace.CurrentRooms:WaitForChild(\"0\")'");
   log(4, "notice", "Local sandbox ready. Official Luau VM; fixture world; no Roblox connection.");
 }
+// ?ended=N adds N clients that have left (a long session's history).
+for (let n = Number(params.get("ended") ?? 0) || 0; n > 0; n--) {
+  const inst = makeInstance("Kite", "acc6", GAMES[n % GAMES.length], false, 3_600_000);
+  for (let i = 0; i < 90; i++) inst.ram.push(inst._target * (0.9 + 0.1 * Math.sin(i / 7)));
+  Object.assign(inst, { ended_at: Date.now() - n * 60_000, connected_at: inst._t0 + 2000, status: "ended", phase: "connected", end_reason: "Left the game" });
+  instances.push(inst);
+}
 
+// Like the app's host: client cards update twice a second and memory is
+// sampled once a second.
+let lastSample = 0;
+let spam = 0;
 function step() {
   const now = Date.now();
+  const sample = now - lastSample >= 1000;
+  if (sample) lastSample = now;
   for (const inst of instances) {
     if (inst.ended_at) continue;
     const t = now - inst._t0;
@@ -116,8 +138,15 @@ function step() {
     inst.peak = Math.max(inst.peak, inst.rss);
     inst.cpu = inst.luau_ready ? 2 + Math.random() * 6 : 12 + Math.random() * 20;
     inst.rtt_ms = inst.sandbox || phase !== "connected" ? null : 38 + Math.random() * 18;
-    inst.ram.push(inst.rss);
-    if (inst.ram.length > 90) inst.ram.shift();
+    if (sample) {
+      inst.ram.push(inst.rss);
+      if (inst.ram.length > 90) inst.ram.shift();
+    }
+    if (logRate && inst.luau_ready) {
+      for (spam += logRate / 2 / instances.length; spam >= 1; spam--) {
+        log(inst.id, "print", `tick ${seq} · ${(inst.rss / 1e6).toFixed(1)} MB · ${Math.random().toString(36).slice(2)}`);
+      }
+    }
   }
   emit("rove://instances", instances.map(strip));
   if (pendingLogs.length) {
@@ -125,7 +154,7 @@ function step() {
     pendingLogs = [];
   }
 }
-setInterval(step, 1000);
+setInterval(step, 500);
 setTimeout(step, 50);
 
 function strip(i: Instance & { _t0?: number; _target?: number }): Instance {
