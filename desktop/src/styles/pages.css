@@ -188,7 +188,8 @@
 .console { position: absolute; inset: 0; overflow: auto; padding: 10px 0 12px; font-family: var(--mono); font-size: 12.5px; line-height: 1.65; }
 .console-empty { padding: 14px 18px; color: var(--faint); font-family: var(--font); font-size: 13px; }
 @keyframes cl-in { from { opacity: 0; transform: translateX(-6px); } }
-.cl { animation: cl-in .18s ease-out; display: grid; grid-template-columns: 64px minmax(70px, 120px) 16px minmax(0, 1fr); gap: 10px; padding: 1px 18px; align-items: start; }
+.cl.fresh { animation: cl-in .18s ease-out; }
+.cl { display: grid; grid-template-columns: 64px minmax(70px, 120px) 16px minmax(0, 1fr); gap: 10px; padding: 1px 18px; align-items: start; }
 .cl:hover { background: #ffffff05; }
 .cl-time { color: #4b4759; font-size: 11.5px; }
 .cl-tag { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; }

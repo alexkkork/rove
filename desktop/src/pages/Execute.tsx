@@ -1,5 +1,5 @@
 import { motion } from "motion/react";
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { cachedSource, dropModel, Editor } from "../components/Editor";
 import { Check, Segmented, StatusDot } from "../components/Controls";
 import { Icon } from "../components/Icon";
@@ -23,21 +23,19 @@ function loadTabs(): { open: string[]; active: string | null } {
 export function Execute() {
   const scripts = useStore((s) => s.scripts);
   const refreshScripts = useStore((s) => s.refreshScripts);
-  const instances = useStore((s) => s.instances);
+  // Which clients are live, as a string, so memory and status updates (twice a
+  // second) don't re-render the editor page; the clients panel has its own.
+  const liveKey = useStore((s) => s.instances.filter(live).map((i) => i.id).join(","));
   const targets = useStore((s) => s.targets);
-  const setTargets = useStore((s) => s.setTargets);
-  const toggleTarget = useStore((s) => s.toggleTarget);
   const execute = useStore((s) => s.execute);
   const toast = useStore((s) => s.toast);
-  const go = useStore((s) => s.go);
   const [tabs, setTabs] = useState(loadTabs);
   const [dirty, setDirty] = useState<string[]>([]);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
-  const [cursor, setCursor] = useState<[number, number]>([1, 1]);
   const [flash, setFlash] = useState(0);
-  const running = instances.filter(live);
-  const chosen = targets.filter((id) => running.some((i) => i.id === id));
+  const liveIds = useMemo(() => (liveKey ? liveKey.split(",").map(Number) : []), [liveKey]);
+  const chosen = targets.filter((id) => liveIds.includes(id));
 
   useEffect(() => {
     localStorage.setItem("rove:tabs", JSON.stringify(tabs));
@@ -130,7 +128,6 @@ export function Execute() {
 
   const active = scripts.find((s) => s.id === tabs.active);
   const shown = scripts.filter((s) => !filter || s.name.toLowerCase().includes(filter.toLowerCase()));
-  const totalRam = running.filter((i) => chosen.includes(i.id)).reduce((n, i) => n + i.rss, 0);
 
   return (
     <div className="page exec-page">
@@ -204,52 +201,14 @@ export function Execute() {
               })}
             </div>
           }
-          actions={<span className="mono faint" style={{ fontSize: 11.5, paddingRight: 8 }}>Ln {cursor[0]}, Col {cursor[1]} · Luau</span>}>
+          actions={<CursorReadout />}>
           <Editor scriptId={active?.id ?? null} onRun={(src) => run(src)}
             onDirty={(id) => setDirty((d) => (d.includes(id) ? d : [...d, id]))}
             onSaved={(id) => setDirty((d) => d.filter((x) => x !== id))}
-            onCursor={(l, c) => setCursor([l, c])} />
+            onCursor={setCursor} />
         </Window>
 
-        <Window className="w-targets" title={<><b>clients</b> · {chosen.length}/{running.length}</>}
-          actions={running.length > 0 && (
-            <button className="link-btn" onClick={() => setTargets(chosen.length === running.length ? [] : running.map((i) => i.id))}>
-              {chosen.length === running.length ? "none" : "all"}
-            </button>
-          )}>
-          <div className="targets">
-            {running.length === 0 ? (
-              <div className="targets-empty">
-                <p>No clients are running.</p>
-                <button className="btn sm" onClick={() => go("play")}><Icon name="play" size={12} /> launch</button>
-              </div>
-            ) : (
-              running.map((i) => {
-                const on = chosen.includes(i.id);
-                return (
-                  <button key={i.id} className={`target ${on ? "on" : ""}`} onClick={() => toggleTarget(i.id)}>
-                    <Check on={on} />
-                    <span className="target-color" style={{ background: tagColor(i.id) }} />
-                    <span className="grow" style={{ minWidth: 0, textAlign: "left" }}>
-                      <span className="target-name ellipsis">{i.sandbox ? i.label : i.display_name ?? i.label}</span>
-                      <span className="target-meta ellipsis">{i.luau_ready ? i.game_name ?? "" : i.status}{i.pending ? ` · ${i.pending} queued` : ""}</span>
-                    </span>
-                    <span className="col" style={{ alignItems: "flex-end", gap: 3 }}>
-                      <span className="mono" style={{ fontSize: 11.5 }}>{mb(i.rss)}<span className="faint"> MB</span></span>
-                      <StatusDot status={i.status} />
-                    </span>
-                  </button>
-                );
-              })
-            )}
-          </div>
-          {running.length > 0 && (
-            <div className="targets-foot mono">
-              <span>{chosen.length} selected</span>
-              <span>{mb(totalRam)} MB</span>
-            </div>
-          )}
-        </Window>
+        <Targets />
 
         <Console />
       </div>
@@ -257,16 +216,89 @@ export function Execute() {
   );
 }
 
-function Console() {
-  const logs = useStore((s) => s.logs);
+// The editor's line and column: typing updates only this, not the whole page.
+let cursorPos = "Ln 1, Col 1";
+const cursorSubs = new Set<() => void>();
+function setCursor(line: number, col: number) {
+  cursorPos = `Ln ${line}, Col ${col}`;
+  cursorSubs.forEach((f) => f());
+}
+function CursorReadout() {
+  const text = useSyncExternalStore((f) => {
+    cursorSubs.add(f);
+    return () => void cursorSubs.delete(f);
+  }, () => cursorPos);
+  return <span className="mono faint" style={{ fontSize: 11.5, paddingRight: 8 }}>{text} · Luau</span>;
+}
+
+function Targets() {
   const instances = useStore((s) => s.instances);
+  const targets = useStore((s) => s.targets);
+  const setTargets = useStore((s) => s.setTargets);
+  const toggleTarget = useStore((s) => s.toggleTarget);
+  const go = useStore((s) => s.go);
+  const running = instances.filter(live);
+  const chosen = targets.filter((id) => running.some((i) => i.id === id));
+  const totalRam = running.filter((i) => chosen.includes(i.id)).reduce((n, i) => n + i.rss, 0);
+  return (
+    <Window className="w-targets" title={<><b>clients</b> · {chosen.length}/{running.length}</>}
+      actions={running.length > 0 && (
+        <button className="link-btn" onClick={() => setTargets(chosen.length === running.length ? [] : running.map((i) => i.id))}>
+          {chosen.length === running.length ? "none" : "all"}
+        </button>
+      )}>
+      <div className="targets">
+        {running.length === 0 ? (
+          <div className="targets-empty">
+            <p>No clients are running.</p>
+            <button className="btn sm" onClick={() => go("play")}><Icon name="play" size={12} /> launch</button>
+          </div>
+        ) : (
+          running.map((i) => {
+            const on = chosen.includes(i.id);
+            return (
+              <button key={i.id} className={`target ${on ? "on" : ""}`} onClick={() => toggleTarget(i.id)}>
+                <Check on={on} />
+                <span className="target-color" style={{ background: tagColor(i.id) }} />
+                <span className="grow" style={{ minWidth: 0, textAlign: "left" }}>
+                  <span className="target-name ellipsis">{i.sandbox ? i.label : i.display_name ?? i.label}</span>
+                  <span className="target-meta ellipsis">{i.luau_ready ? i.game_name ?? "" : i.status}{i.pending ? ` · ${i.pending} queued` : ""}</span>
+                </span>
+                <span className="col" style={{ alignItems: "flex-end", gap: 3 }}>
+                  <span className="mono" style={{ fontSize: 11.5 }}>{mb(i.rss)}<span className="faint"> MB</span></span>
+                  <StatusDot status={i.status} />
+                </span>
+              </button>
+            );
+          })
+        )}
+      </div>
+      {running.length > 0 && (
+        <div className="targets-foot mono">
+          <span>{chosen.length} selected</span>
+          <span>{mb(totalRam)} MB</span>
+        </div>
+      )}
+    </Window>
+  );
+}
+
+// No props: Execute's own re-renders (typing, tabs) pass it by.
+const Console = memo(function Console() {
+  const logs = useStore((s) => s.logs);
+  // Client names as one string: it changes when a client comes or goes, not
+  // on every memory update.
+  const nameKey = useStore((s) => s.instances.map((i) => `${i.id}\t${i.sandbox ? i.label : i.display_name ?? i.label}`).join("\n"));
   const clearLogs = useStore((s) => s.clearLogs);
   const consoleFilter = useStore((s) => s.consoleFilter);
   const setConsoleFilter = useStore((s) => s.setConsoleFilter);
   const [level, setLevel] = useState<Level>("all");
   const box = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
-  const names = useMemo(() => new Map(instances.map((i) => [i.id, i.sandbox ? i.label : i.display_name ?? i.label])), [instances]);
+  const names = useMemo(() => new Map(nameKey ? nameKey.split("\n").map((row) => {
+    const tab = row.indexOf("\t");
+    return [Number(row.slice(0, tab)), row.slice(tab + 1)] as const;
+  }) : []), [nameKey]);
   const lines = useMemo(() => {
     const out: LogLine[] = [];
     for (const l of logs) {
@@ -278,6 +310,19 @@ function Console() {
     }
     return out.slice(-400);
   }, [logs, consoleFilter, level]);
+  // New rows slide in when a few arrive (a script's output), not when a
+  // client floods the console or the page opens on hundreds of old lines:
+  // an entrance animation per row tripled the console's cost under load.
+  const seen = useRef<number | null>(null);
+  const fresh = useMemo(() => {
+    const after = seen.current;
+    if (after == null) return NONE;
+    const added = lines.filter((l) => l.seq > after);
+    return added.length <= 24 ? new Set(added.map((l) => l.seq)) : NONE;
+  }, [lines]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    seen.current = lines.length ? lines[lines.length - 1].seq : seen.current ?? 0;
+  }, [lines]);
   useLayoutEffect(() => {
     if (stick.current && box.current) box.current.scrollTop = box.current.scrollHeight;
   }, [lines]);
@@ -292,7 +337,7 @@ function Console() {
           ]} />
           <select className="mini-select" value={consoleFilter ?? ""} onChange={(e) => setConsoleFilter(e.target.value ? Number(e.target.value) : null)}>
             <option value="">every client</option>
-            {instances.map((i) => <option key={i.id} value={i.id}>{names.get(i.id)} #{i.id}</option>)}
+            {[...names].map(([id, name]) => <option key={id} value={id}>{name} #{id}</option>)}
           </select>
         </div>
       }
@@ -306,16 +351,18 @@ function Console() {
       }}>
         {lines.length === 0 && <div className="console-empty">Output from your clients appears here: prints, warnings, errors and returned values.</div>}
         {/* Plain rows with a CSS fade: hundreds of animated components per batch froze the app. */}
-        {lines.map((l) => <ConsoleLine key={l.seq} line={l} name={names.get(l.instance)} />)}
+        {lines.map((l) => <ConsoleLine key={l.seq} line={l} name={names.get(l.instance)} fresh={fresh.has(l.seq)} />)}
       </div>
     </Window>
   );
-}
+});
 
 // Memoised: a new batch only renders its new rows, not every row again.
-const ConsoleLine = memo(function ConsoleLine({ line: l, name }: { line: LogLine; name: string | undefined }) {
+const NONE = new Set<number>();
+
+const ConsoleLine = memo(function ConsoleLine({ line: l, name, fresh }: { line: LogLine; name: string | undefined; fresh: boolean }) {
   return (
-    <div className={`cl lv-${l.level}`}>
+    <div className={`cl lv-${l.level}${fresh ? " fresh" : ""}`}>
       <span className="cl-time">{clock(l.ts)}</span>
       <span className="cl-tag" style={{ color: tagColor(l.instance) }}>{name ?? `#${l.instance}`}</span>
       <span className="cl-glyph">{GLYPH[l.level] ?? "·"}</span>
