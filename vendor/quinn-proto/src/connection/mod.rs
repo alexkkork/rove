@@ -247,6 +247,57 @@ pub struct Connection {
     version: u32,
 }
 
+/// Rove: split an Initial ClientHello CRYPTO payload into many small, shuffled
+/// fragments to match the real Roblox 0.751 client. Roblox's rbx-rtcio server
+/// silently drops a handshake whose ClientHello arrives as a single contiguous
+/// CRYPTO frame (a non-standard anti-bot check); the real client always sends it
+/// chopped into small, out-of-order pieces. Used for both the first Initial and
+/// the post-Retry Initial.
+#[cfg(feature = "rbx-rtcio")]
+fn rbx_push_fragmented_crypto(
+    pending: &mut VecDeque<frame::Crypto>,
+    base_offset: u64,
+    data: Bytes,
+) {
+    use rand::seq::SliceRandom;
+    use rand::{Rng, RngExt};
+    #[cfg(debug_assertions)]
+    if std::env::var_os("ROVE_RBX_FRAG_DEBUG").is_some() {
+        eprintln!("[rbx-rtcio] fragmenting Initial CRYPTO: {} bytes", data.len());
+    }
+    let mut rng = rand::rng();
+    let total = data.len();
+    // The real 0.751 client splits its Initial ClientHello into a consistent
+    // count of out-of-order CRYPTO frames (observed at 11 across every capture)
+    // with randomly placed boundaries. Reproduce that shape: pick up to 10
+    // distinct interior cut points to form 11 pieces, then shuffle.
+    const PIECES: usize = 11;
+    let want_cuts = PIECES.saturating_sub(1).min(total.saturating_sub(1));
+    let mut cut_set = std::collections::BTreeSet::new();
+    let mut attempts = 0usize;
+    while cut_set.len() < want_cuts && attempts < want_cuts * 20 + 20 {
+        cut_set.insert(rng.random_range(1..total));
+        attempts += 1;
+    }
+    let mut pieces: Vec<frame::Crypto> = Vec::new();
+    let mut start = 0usize;
+    for cut in cut_set {
+        pieces.push(frame::Crypto {
+            offset: base_offset + start as u64,
+            data: data.slice(start..cut),
+        });
+        start = cut;
+    }
+    pieces.push(frame::Crypto {
+        offset: base_offset + start as u64,
+        data: data.slice(start..total),
+    });
+    pieces.shuffle(&mut rng);
+    for p in pieces {
+        pending.push_back(p);
+    }
+}
+
 impl Connection {
     pub(crate) fn new(
         endpoint_config: Arc<EndpointConfig>,
@@ -2181,6 +2232,22 @@ impl Connection {
             }
             self.spaces[space].crypto_offset += outgoing.len() as u64;
             trace!("wrote {} {:?} CRYPTO bytes", outgoing.len(), space);
+
+            // Rove: the real Roblox 0.751 client fragments its client Initial
+            // CRYPTO stream into many small, out-of-order frames; the rbx-rtcio
+            // server silently drops a handshake whose ClientHello arrives as a
+            // single contiguous CRYPTO frame (a non-standard anti-bot check).
+            // Reproduce the real client's framing: split into random small
+            // chunks and shuffle their order.
+            #[cfg(feature = "rbx-rtcio")]
+            if space == SpaceId::Initial && self.side.is_client() && outgoing.len() > 96 {
+                rbx_push_fragmented_crypto(&mut self.spaces[space].pending.crypto, offset, outgoing);
+                // The real client's Initial also carries a PING frame alongside
+                // the fragmented CRYPTO; reproduce it.
+                self.spaces[space].ping_pending = true;
+                continue;
+            }
+
             self.spaces[space].pending.crypto.push_back(frame::Crypto {
                 offset,
                 data: outgoing,
@@ -2522,13 +2589,31 @@ impl Connection {
                     crypto_offset: client_hello.len() as u64,
                     ..PacketSpace::new(now)
                 };
-                self.spaces[SpaceId::Initial]
-                    .pending
-                    .crypto
-                    .push_back(frame::Crypto {
-                        offset: 0,
-                        data: client_hello,
-                    });
+                // Rove: the post-Retry Initial is the handshake the rbx-rtcio
+                // server judges, so it must be fragmented just like the first.
+                #[cfg(feature = "rbx-rtcio")]
+                let rbx_frag = self.side.is_client() && client_hello.len() > 96;
+                #[cfg(not(feature = "rbx-rtcio"))]
+                let rbx_frag = false;
+                if rbx_frag {
+                    #[cfg(feature = "rbx-rtcio")]
+                    {
+                        rbx_push_fragmented_crypto(
+                            &mut self.spaces[SpaceId::Initial].pending.crypto,
+                            0,
+                            client_hello,
+                        );
+                        self.spaces[SpaceId::Initial].ping_pending = true;
+                    }
+                } else {
+                    self.spaces[SpaceId::Initial]
+                        .pending
+                        .crypto
+                        .push_back(frame::Crypto {
+                            offset: 0,
+                            data: client_hello,
+                        });
+                }
 
                 // Retransmit all 0-RTT data
                 let zero_rtt = mem::take(&mut self.spaces[SpaceId::Data].sent_packets);

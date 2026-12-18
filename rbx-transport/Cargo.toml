@@ -1,0 +1,28 @@
+[package]
+name = "rbx-transport"
+version = "0.1.0"
+edition = "2021"
+description = "Byte-identical Roblox rbx-rtcio QUIC/TLS transport: an OpenSSL 3.5 handshake shim, a quinn crypto backend, and 14-channel RUPP framing."
+repository = "https://github.com/alexkkork/rove"
+license-file = "../LICENSE"
+keywords = ["roblox", "quic", "tls", "transport", "quinn"]
+categories = ["network-programming"]
+
+[features]
+default = ["rbx-rtcio"]
+# The byte-identical TLS/QUIC stack: the OpenSSL 3.5 handshake shim
+# (csrc/rbx_ossl.c) plus the quinn crypto backend in src/tls.rs.
+#
+# Building this feature needs a C toolchain and OpenSSL 3.5+ **static** libs
+# (3.5 is the first release with the native QUIC-TLS callback API). Point the
+# build at them with the RBX_OPENSSL_DIR environment variable. Disable the
+# feature (`--no-default-features`) to build only the pure-Rust `channels`
+# framing with no C toolchain or OpenSSL.
+rbx-rtcio = ["quinn-proto/rbx-rtcio"]
+
+[dependencies]
+quinn-proto = { path = "../vendor/quinn-proto", default-features = false }
+bytes = "=1.11.0"
+
+[build-dependencies]
+cc = "=1.14.0"

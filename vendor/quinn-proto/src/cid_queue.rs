@@ -122,6 +122,14 @@ impl CidQueue {
         self.offset
     }
 
+    // rbx-rtcio hand-crafts transport params that advertise
+    // active_connection_id_limit=8 (matching the real 0.751 client), so the
+    // queue must be able to hold 8 of the peer's connection IDs; the stock
+    // quinn value of 5 makes the server (which honors our advertised 8) overflow
+    // the queue -> CONNECTION_ID_LIMIT_ERROR right after the handshake.
+    #[cfg(feature = "rbx-rtcio")]
+    pub(crate) const LEN: usize = 8;
+    #[cfg(not(feature = "rbx-rtcio"))]
     pub(crate) const LEN: usize = 5;
 }
 

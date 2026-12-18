@@ -40,6 +40,9 @@ features = [
 ]
 
 [features]
+# Rove: fragment + shuffle the client Initial CRYPTO stream to match the real
+# Roblox 0.751 client (its server rejects a single contiguous ClientHello frame).
+rbx-rtcio = []
 __rustls-post-quantum-test = []
 aws-lc-rs = [
     "dep:aws-lc-rs",

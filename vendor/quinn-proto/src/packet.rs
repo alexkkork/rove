@@ -298,6 +298,12 @@ impl Header {
                 src_cid.encode_long(w);
                 w.write_var(token.len() as u64);
                 w.put_slice(token);
+                // ngtcp2 (the real 0.751 client) always reserves a fixed 4-byte
+                // varint for the Length field; quinn's default minimal 2-byte
+                // encoding is a wire fingerprint. Match ngtcp2 under rbx-rtcio.
+                #[cfg(feature = "rbx-rtcio")]
+                w.write::<u32>(0); // 4-byte payload length placeholder; see `set_payload_length`
+                #[cfg(not(feature = "rbx-rtcio"))]
                 w.write::<u16>(0); // Placeholder for payload length; see `set_payload_length`
                 number.encode(w);
                 PartialEncode {
@@ -317,6 +323,9 @@ impl Header {
                 w.write(version);
                 dst_cid.encode_long(w);
                 src_cid.encode_long(w);
+                #[cfg(feature = "rbx-rtcio")]
+                w.write::<u32>(0); // 4-byte payload length placeholder (ngtcp2 parity)
+                #[cfg(not(feature = "rbx-rtcio"))]
                 w.write::<u16>(0); // Placeholder for payload length; see `set_payload_length`
                 number.encode(w);
                 PartialEncode {
@@ -483,9 +492,21 @@ impl PartialEncode {
         let pn_pos = header_len - pn_len;
         if write_len {
             let len = buf.len() - header_len + pn_len;
-            assert!(len < 2usize.pow(14)); // Fits in reserved space
-            let mut slice = &mut buf[pn_pos - 2..pn_pos];
-            slice.put_u16(len as u16 | (0b01 << 14));
+            // Backfill the Length varint. Under rbx-rtcio the placeholder is a
+            // fixed 4-byte varint (ngtcp2 parity); otherwise quinn's minimal
+            // 2-byte encoding.
+            #[cfg(feature = "rbx-rtcio")]
+            {
+                assert!(len < 2usize.pow(30)); // Fits in 4-byte varint
+                let mut slice = &mut buf[pn_pos - 4..pn_pos];
+                slice.put_u32(len as u32 | (0b10 << 30));
+            }
+            #[cfg(not(feature = "rbx-rtcio"))]
+            {
+                assert!(len < 2usize.pow(14)); // Fits in reserved space
+                let mut slice = &mut buf[pn_pos - 2..pn_pos];
+                slice.put_u16(len as u16 | (0b01 << 14));
+            }
         }
 
         if let Some((number, crypto)) = crypto {
