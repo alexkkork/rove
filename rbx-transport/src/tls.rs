@@ -8,8 +8,6 @@
 //!
 //! Enabled by the `rbx-rtcio` feature (requires OpenSSL 3.5+ statics).
 
-#![cfg(feature = "rbx-rtcio")]
-
 use std::os::raw::{c_char, c_int, c_void};
 use std::sync::Arc;
 
@@ -560,7 +558,7 @@ impl RbxSession {
 }
 
 thread_local! {
-    static STASH: std::cell::RefCell<Vec<(usize, u32, Vec<u8>)>> = std::cell::RefCell::new(Vec::new());
+    static STASH: std::cell::RefCell<Vec<(usize, u32, Vec<u8>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 // ---- client config ----

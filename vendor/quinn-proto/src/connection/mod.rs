@@ -260,7 +260,7 @@ fn rbx_push_fragmented_crypto(
     data: Bytes,
 ) {
     use rand::seq::SliceRandom;
-    use rand::{Rng, RngExt};
+    use rand::RngExt;
     #[cfg(debug_assertions)]
     if std::env::var_os("ROVE_RBX_FRAG_DEBUG").is_some() {
         eprintln!("[rbx-rtcio] fragmenting Initial CRYPTO: {} bytes", data.len());
