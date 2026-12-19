@@ -12,7 +12,7 @@ export interface SeenError {
   text: string;
 }
 
-const MAX_ERRORS = 40;
+const MAX_ERRORS = 80;
 const seen: SeenError[] = [];
 
 export function noteError(source: SeenError["source"], text: string) {
@@ -244,6 +244,14 @@ export async function ticketPriority(id: string, priority: Priority): Promise<vo
  *  state, so they can't end up here. Trimmed to fit the 1 MB report limit,
  *  dropping the oldest log lines first. */
 export function buildReportContext(): Record<string, unknown> {
+  const now = Date.now();
+  const mb = (b: number | null | undefined) => Math.round((b ?? 0) / 1048576);
+  // Count how many times each value appears, e.g. clients per phase/end-reason.
+  const tally = (xs: (string | null | undefined)[]): Record<string, number> => {
+    const out: Record<string, number> = {};
+    for (const x of xs) if (x) out[x] = (out[x] ?? 0) + 1;
+    return out;
+  };
   // Imported lazily: the store imports this module.
   const s = (window as unknown as { __roveStore?: () => Record<string, any> }).__roveStore?.() ?? {};
   const instances = (s.instances ?? []) as Record<string, any>[];
@@ -282,13 +290,44 @@ export function buildReportContext(): Record<string, unknown> {
       cpu: i.cpu,
       ping_ms: i.rtt_ms,
       running_scripts: i.active_jobs,
+      pending: i.pending ?? 0,
       log_lines: logs.filter((l) => l.client === i.id).length,
+      // Timings make a failure legible: how long the join took, how long the
+      // client lived, and — for a failure — how fast it died (a sub-second
+      // connection-failed points at transport/build rejection, not a timeout).
+      connect_ms: i.connected_at && i.started_at ? i.connected_at - i.started_at : null,
+      alive_ms: i.started_at ? (i.ended_at ?? now) - i.started_at : null,
+      fail_after_ms: i.failed && i.ended_at && i.started_at ? i.ended_at - i.started_at : null,
+      last_log_at: (() => {
+        const mine = logs.filter((l) => l.client === i.id);
+        return mine.length ? mine[mine.length - 1].at : null;
+      })(),
+      // RAM trajectory (MB) across the samples the app kept — a climb or spike
+      // is visible even when the single rss/peak numbers look fine.
+      memory_trend: Array.isArray(i.ram) && i.ram.length
+        ? { first_mb: mb(i.ram[0]), peak_mb: mb(Math.max(...i.ram)), last_mb: mb(i.ram[i.ram.length - 1]), samples: i.ram.length }
+        : null,
     };
   });
   const context: Record<string, unknown> = {
+    schema: 2,
     sent_at: new Date().toISOString(),
+    // One-glance triage: how many clients, how many live/connected/failed, and
+    // the spread across phases, end-reasons and statuses.
+    summary: {
+      clients: clients.length,
+      live: clients.filter((c) => !c.ended_at).length,
+      connected: clients.filter((c) => c.connected_at).length,
+      failed: clients.filter((c) => c.failed).length,
+      by_phase: tally(clients.map((c) => c.phase)),
+      by_end_reason: tally(clients.map((c) => c.end_reason)),
+      by_status: tally(clients.map((c) => c.status)),
+      recent_errors: (recentErrors() ?? []).length,
+    },
     page: s.page,
     url: location.href,
+    referrer: document.referrer || null,
+    page_visible: document.visibilityState === "visible",
     app: s.info ?? null,
     browser: {
       user_agent: navigator.userAgent,
@@ -300,6 +339,13 @@ export function buildReportContext(): Record<string, unknown> {
       memory_mb: (performance as unknown as { memory?: { usedJSHeapSize: number } }).memory
         ? Math.round((performance as unknown as { memory: { usedJSHeapSize: number } }).memory.usedJSHeapSize / 1048576)
         : null,
+      device_memory_gb: (navigator as unknown as { deviceMemory?: number }).deviceMemory ?? null,
+      cpu_cores: navigator.hardwareConcurrency ?? null,
+      // Network Information API (Chromium): link quality when the browser exposes it.
+      network: (() => {
+        const c = (navigator as unknown as { connection?: { effectiveType?: string; downlink?: number; rtt?: number; saveData?: boolean } }).connection;
+        return c ? { effective_type: c.effectiveType ?? null, downlink_mbps: c.downlink ?? null, rtt_ms: c.rtt ?? null, save_data: c.saveData ?? null } : null;
+      })(),
     },
     settings: s.settings ?? null,
     clients,
