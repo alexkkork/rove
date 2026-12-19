@@ -25,4 +25,7 @@ quinn-proto = { path = "../vendor/quinn-proto", default-features = false }
 bytes = "=1.11.0"
 
 [build-dependencies]
-cc = "=1.14.0"
+# Range (not an exact pin) so rbx-transport composes with consumers that already
+# lock an older cc in their tree (e.g. the worker via blake3). cc only drives the
+# C compiler for the OpenSSL shim; its version isn't behaviorally significant.
+cc = "1.1"

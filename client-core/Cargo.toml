@@ -13,6 +13,11 @@ default = []
 paged-properties = []
 transport = ["dep:tokio", "dep:quinn", "dep:quinn-proto", "dep:rustls", "dep:sha2", "dep:bytes", "dep:wtransport"]
 transport-test = ["transport", "wtransport/self-signed"]
+# rbx-rtcio: the byte-identical Roblox QUIC/TLS handshake (OpenSSL 3.5 shim).
+# When enabled it becomes the default transport backend; the rustls+wtransport
+# path stays compiled in as the `ROVE_TRANSPORT=webtransport` runtime fallback.
+# Building this feature requires OpenSSL 3.5+ static libs (RBX_OPENSSL_DIR).
+rbx-rtcio = ["transport", "dep:rbx-transport"]
 
 [dependencies]
 hashbrown = { version = "=0.16.1", default-features = false }
@@ -29,6 +34,8 @@ rustls = { version = "=0.23.37", optional = true, default-features = false, feat
 sha2 = { version = "=0.10.9", optional = true }
 bytes = { version = "=1.11.0", optional = true }
 wtransport = { path = "../vendor/wtransport", optional = true, default-features = false, features = ["ring", "quinn"] }
+# Byte-identical rbx-rtcio handshake backend (default features = rbx-rtcio → OpenSSL 3.5 shim).
+rbx-transport = { path = "../rbx-transport", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_Time"] }

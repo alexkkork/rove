@@ -13,7 +13,10 @@ foldhash = { version = "=0.2.0", optional = true }
 mlua = { version = "=0.12.2", optional = true, features = ["luau", "serialize"] }
 mlua-sys = { version = "=0.13.0", optional = true, features = ["luau", "external"] }
 rove-runtime-sys = { path = "../rust-runtime-sys", optional = true }
-rove-client-core = { path = "../client-core", features = ["transport"] }
+# rbx-rtcio makes the byte-identical Roblox QUIC/TLS handshake the default transport
+# (webtransport stays as the ROVE_TRANSPORT=webtransport fallback). Needs OpenSSL 3.5+
+# static libs at build time (RBX_OPENSSL_DIR).
+rove-client-core = { path = "../client-core", features = ["rbx-rtcio"] }
 mimalloc = { version = "=0.1.52", optional = true, default-features = false }
 serde_json = { version = "=1.0.154", features = ["float_roundtrip", "raw_value"] }
 serde = { version = "=1.0.229", features = ["derive", "rc"] }

@@ -677,7 +677,24 @@ async fn build_quinn_endpoint(
         .max_concurrent_uni_streams(quinn::VarInt::from_u32(256))
         .max_idle_timeout(Some(quinn::VarInt::from_u32(15_000).into()))
         .keep_alive_interval(Some(std::time::Duration::from_secs(2)));
-    let mut client_config = quinn::ClientConfig::new(std::sync::Arc::new(quic_crypto));
+    // Transport backend. With the `rbx-rtcio` feature the byte-identical Roblox
+    // QUIC/TLS handshake (OpenSSL 3.5 shim) is the default; set
+    // ROVE_TRANSPORT=webtransport to fall back to the rustls + wtransport stack
+    // (which also pins the server cert via `allocation.certificate_sha256`).
+    let mut client_config = {
+        #[cfg(feature = "rbx-rtcio")]
+        {
+            if std::env::var("ROVE_TRANSPORT").ok().as_deref() == Some("webtransport") {
+                quinn::ClientConfig::new(std::sync::Arc::new(quic_crypto))
+            } else {
+                quinn::ClientConfig::new(std::sync::Arc::new(rbx_transport::RbxClientConfig))
+            }
+        }
+        #[cfg(not(feature = "rbx-rtcio"))]
+        {
+            quinn::ClientConfig::new(std::sync::Arc::new(quic_crypto))
+        }
+    };
     client_config.transport_config(std::sync::Arc::new(transport));
     let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),

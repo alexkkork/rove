@@ -1865,6 +1865,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rbx-transport"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "cc",
+ "quinn-proto",
+]
+
+[[package]]
 name = "rbx_binary"
 version = "3.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2037,6 +2046,7 @@ dependencies = [
  "libc",
  "quinn",
  "quinn-proto",
+ "rbx-transport",
  "rustls 0.23.37",
  "serde",
  "serde_json",
