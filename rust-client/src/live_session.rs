@@ -7714,6 +7714,7 @@ mod runtime_tests {
     }
 }
 
+#[allow(dead_code)]
 fn physics_payload_bytes(application: u8, payload: &[u8]) -> Option<u64> {
     if application != 4 {
         return None;

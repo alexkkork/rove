@@ -235,6 +235,7 @@ thread_local! {
 
 /// Decoded hulls for a PhysicalConfigData value, memoised by content (the
 /// same mesh appears on many parts and is asked for every frame).
+#[allow(dead_code)]
 pub fn hulls(value: &Value) -> Option<Arc<Hulls>> {
     collision_hulls(value, None)
 }

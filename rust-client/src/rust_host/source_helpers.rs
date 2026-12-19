@@ -4211,7 +4211,7 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
         }
         Ok(Some(lua.create_string(bytes)?))
     })?;
-    let cache_write = lua.create_function(|_, (kind, version, text): (String, String, mlua::String)| {
+    let cache_write = lua.create_function(|_, (kind, version, text): (String, String, mlua::LuaString)| {
         let Some(path) = ussi_cache_path(&kind, &version) else {
             return Ok(());
         };

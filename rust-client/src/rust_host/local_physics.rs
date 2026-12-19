@@ -5312,7 +5312,7 @@ impl<'a> SweepContacts<'a> {
     }
 }
 
-fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity: f64, h: f64, readings: &mut loads::Readings) {
+fn accumulate_forces(_ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity: f64, h: f64, readings: &mut loads::Readings) {
     // The walking controller integrates gravity and horizontal speed itself.
     if asm.walk.is_some() {
         return;

@@ -626,6 +626,7 @@ fn euler_angles(r: [f64; 9], yxz: bool) -> mlua::Result<(f64, f64, f64)> {
 }
 
 /// musl's atanf (from FreeBSD e_atanf.c), in float32 arithmetic.
+#[allow(dead_code)]
 fn atanf_musl(x: f32) -> f32 {
     const ATANHI: [f32; 4] = [4.6364760399e-01, 7.8539812565e-01, 9.8279368877e-01, 1.5707962513e+00];
     const ATANLO: [f32; 4] = [5.0121582440e-09, 3.7748947079e-08, 3.4473217170e-08, 7.5497894159e-08];
@@ -675,6 +676,7 @@ fn atanf_musl(x: f32) -> f32 {
 }
 
 /// musl's atan2f (from FreeBSD e_atan2f.c), in float32 arithmetic.
+#[allow(dead_code)]
 fn atan2f_musl(y: f32, x: f32) -> f32 {
     const PI: f32 = 3.1415927410e+00;
     const PI_LO: f32 = -8.7422776573e-08;

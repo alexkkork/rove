@@ -570,6 +570,7 @@ fn step(
     step_traced(frame, size, dt, gravity, &Loads { servo, ..Default::default() }, surfaces, &mut |_, _, _| {})
 }
 
+#[allow(dead_code)]
 pub(crate) fn step_traced(
     frame: &PartFrame,
     size: [f64; 3],

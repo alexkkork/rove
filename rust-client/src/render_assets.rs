@@ -633,7 +633,9 @@ pub(crate) struct DecodedMesh {
     pub indices: Box<[u32]>,
     pub version: Box<str>,
     pub skinned: bool,
+    #[allow(dead_code)]
     pub bones: Box<[MeshBone]>,
+    #[allow(dead_code)]
     pub influences: Box<[MeshInfluence]>,
 }
 

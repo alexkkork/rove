@@ -1510,7 +1510,7 @@ impl UserData for SignalHandle {
                 "Wait" | "wait" => {
                     let method = key.clone();
                     let weak = this.hub.clone();
-                    let key = this.key.clone();
+                    let _key = this.key.clone();
                     let world = this.world.clone();
                     let _ = (&weak, &world);
                     let wname = method.clone();

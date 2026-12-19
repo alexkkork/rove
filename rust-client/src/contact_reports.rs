@@ -68,6 +68,7 @@ fn summarise(start:bool, changes:&[bool]) -> Option<(u8,bool)> {
 
 impl ContactReports {
     /// Contact changes from one physical step, in order (true = began).
+    #[allow(dead_code)]
     pub fn push(&mut self, transitions: &[(Guid, Guid, bool)]) {
         for &(a, b, began) in transitions {
             self.push_run(a,b,began,1);

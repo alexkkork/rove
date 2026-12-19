@@ -318,7 +318,7 @@ fn prepare_where<'a>(
     }
     let fresh_rows = || actions.iter().zip(&rows).filter(|(_, &row)| row).map(|(a, _)| a);
     let has_colors = fresh_rows().any(|action| {
-        (action["fields"].get("Color").is_some()
+        action["fields"].get("Color").is_some()
                 || action["fields"].get("Color3uint8").is_some()
                 || matches!(
                     action
@@ -326,7 +326,7 @@ fn prepare_where<'a>(
                         .or_else(|| action.get("key"))
                         .and_then(Json::as_str),
                     Some("Color" | "Color3uint8")
-                ))
+                )
     });
     let observed = if has_colors {
         super::signals::observed_ids(lua, ctx, &["Changed", "property:BrickColor"])

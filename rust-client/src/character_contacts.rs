@@ -91,6 +91,7 @@ fn isa<'a>(mut class: &'a str, target: &str, parents: &'a HashMap<String, String
 /// The character's touchable parts posed from `root_pose`, root first. Parts
 /// not joined to the root (directly or through other parts) are left out, as
 /// are parts with CanTouch false and parts whose size or shape is unknown.
+#[allow(dead_code)]
 pub(crate) fn character_parts(
     view: &WorldView,
     parents: &HashMap<String, String>,

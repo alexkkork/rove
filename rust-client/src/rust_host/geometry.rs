@@ -1375,7 +1375,7 @@ pub(super) fn wedge_distance(point: [f64; 3], half: [f64; 3], shape: i64) -> ([f
     (scale3(sub3(point, projected), 1. / gap), gap)
 }
 #[derive(Clone, Copy)]
-struct WorldAabb {
+pub(super) struct WorldAabb {
     low: [f64; 3],
     high: [f64; 3],
 }
@@ -1458,7 +1458,7 @@ fn ray_overlaps_center_extents(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PartClass {
+pub(super) enum PartClass {
     NotPart,
     Terrain,
     Primitive(i64),
@@ -1517,7 +1517,7 @@ enum ShapeMode {
 }
 
 #[derive(Clone, Copy)]
-struct PartPose {
+pub(super) struct PartPose {
     pos: [f64; 3],
     rot: [f64; 9],
     is_identity: bool,
@@ -1538,7 +1538,7 @@ impl PartPose {
     }
 }
 
-enum FastCull {
+pub(super) enum FastCull {
     Culled,
     Candidate(PartPose),
     Fallback,

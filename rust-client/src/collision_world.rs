@@ -1258,6 +1258,7 @@ impl CollisionWorld {
     }
 
     /// The deepest contact of a sphere with any collider.
+    #[allow(dead_code)]
     pub(crate) fn sphere_contact(&self, center: Vec3, radius: f64, scratch: &mut Vec<u32>) -> Option<Contact> {
         let lo = [center[0] - radius, center[1] - radius, center[2] - radius];
         let hi = [center[0] + radius, center[1] + radius, center[2] + radius];

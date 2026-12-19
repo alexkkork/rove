@@ -19,6 +19,7 @@ const MAX_POINTS: usize = 1024;
 
 // Match the C++ binding's snprintf("%.17g") instead of Rust's shorter
 // round-trip Display formatting.
+#[allow(dead_code)]
 fn g17(value: f64) -> String {
     if value.is_nan() {
         return "nan".into();

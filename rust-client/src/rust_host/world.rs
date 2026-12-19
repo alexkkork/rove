@@ -8,7 +8,7 @@ use crate::engine_world_projection::ProjectedNode;
 use crate::engine_world_view::SharedProjectedWorldView;
 use hashbrown::{Equivalent, HashMap as RawHashMap};
 use mlua::{
-    AnyUserData, FromLua, IntoLua, Lua, MetaMethod, MultiValue, ObjectLike, Thread, UserData,
+    AnyUserData, IntoLua, Lua, MetaMethod, MultiValue, ObjectLike, Thread, UserData,
     UserDataFields, UserDataMethods, Value,
 };
 use rove_client_core::property_storage::ColdBytes;

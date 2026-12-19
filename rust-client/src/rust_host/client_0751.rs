@@ -1,3 +1,7 @@
+// Diagnostic / self-test harness: several helpers and record fields here are
+// scaffolding that isn't wired into the normal client path.
+#![allow(dead_code)]
+
 use super::{
     pathfinding::{self, AgentParameters, NavigationWaypoint},
     values,

@@ -130,6 +130,11 @@ unsafe extern "C-unwind" {
     fn rove_mark_host_frame(state: *mut ffi::lua_State);
 }
 
+// Rove: the `Ok(None)` arm below raises a plain Luau error string via
+// `ffi::lua_error` (a longjmp that never returns), so mlua's original
+// `wrap_error`/CallbackError/traceback tail is intentionally unreachable.
+// That leaves `wrap_error` unused and `err`'s `mut` unneeded here.
+#[allow(unreachable_code, unused_variables, unused_mut)]
 pub(crate) unsafe fn callback_error_ext<F, R>(
     state: *mut ffi::lua_State,
     mut extra: *mut ExtraData,
