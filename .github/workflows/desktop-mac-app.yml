@@ -54,6 +54,9 @@ jobs:
           key: mac-worker-${{ hashFiles('terminal/Cargo.lock', 'rust-client/Cargo.lock') }}
           restore-keys: mac-worker-
 
+      - name: OpenSSL 3.5 static (rbx-rtcio)
+        uses: ./.github/actions/openssl
+
       - name: Build the session worker
         run: |
           cargo build --locked --release --features embedded-worker --manifest-path terminal/Cargo.toml

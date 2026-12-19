@@ -1,0 +1,81 @@
+name: Provision OpenSSL 3.5 static
+description: >
+  Build (and cache) OpenSSL 3.5+ static libs for the current runner and export
+  RBX_OPENSSL_DIR, so the rbx-transport `rbx-rtcio` shim can link them. Required
+  by every job that builds the session worker / rust-client (rbx-rtcio default).
+
+inputs:
+  version:
+    description: OpenSSL version to build
+    default: "3.5.0"
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve install dir
+      shell: bash
+      run: echo "RBX_OPENSSL_DIR=${RUNNER_TEMP}/openssl-${{ inputs.version }}" >> "$GITHUB_ENV"
+
+    - name: Cache OpenSSL static
+      id: cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ env.RBX_OPENSSL_DIR }}
+        key: openssl-static-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-v1
+
+    - name: Build OpenSSL (Unix)
+      if: steps.cache.outputs.cache-hit != 'true' && runner.os != 'Windows'
+      shell: bash
+      run: |
+        set -euo pipefail
+        VER='${{ inputs.version }}'
+        curl -fsSL "https://github.com/openssl/openssl/releases/download/openssl-${VER}/openssl-${VER}.tar.gz" -o "${RUNNER_TEMP}/openssl.tar.gz"
+        mkdir -p "${RUNNER_TEMP}/osslsrc"
+        tar -xzf "${RUNNER_TEMP}/openssl.tar.gz" -C "${RUNNER_TEMP}/osslsrc" --strip-components=1
+        cd "${RUNNER_TEMP}/osslsrc"
+        case "$(uname -s)-$(uname -m)" in
+          Darwin-arm64) CONF=darwin64-arm64-cc ;;
+          Darwin-x86_64) CONF=darwin64-x86_64-cc ;;
+          Linux-aarch64) CONF=linux-aarch64 ;;
+          *) CONF=linux-x86_64 ;;
+        esac
+        ./Configure "$CONF" no-shared no-tests no-docs --prefix="$RBX_OPENSSL_DIR"
+        make -j"$(getconf _NPROCESSORS_ONLN)"
+        make install_sw
+
+    - name: Build OpenSSL (Windows / MSVC)
+      if: steps.cache.outputs.cache-hit != 'true' && runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $VER = '${{ inputs.version }}'
+        # NASM is required by OpenSSL's asm; Strawberry Perl ships on windows-2022.
+        choco install nasm -y --no-progress
+        Invoke-WebRequest "https://github.com/openssl/openssl/releases/download/openssl-$VER/openssl-$VER.tar.gz" -OutFile "$env:RUNNER_TEMP\openssl.tar.gz"
+        tar -xzf "$env:RUNNER_TEMP\openssl.tar.gz" -C "$env:RUNNER_TEMP"
+        $src = "$env:RUNNER_TEMP\openssl-$VER"
+        # Locate vcvars64.bat via vswhere, then Configure + nmake inside that env.
+        $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+        $vsPath  = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        $vcvars  = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
+        $prefix  = $env:RBX_OPENSSL_DIR
+        $nasmDir = 'C:\Program Files\NASM'
+        $bat = @"
+        call "$vcvars"
+        set PATH=$nasmDir;%PATH%
+        cd /d "$src"
+        perl Configure VC-WIN64A no-shared no-tests no-docs --prefix="$prefix" || exit /b 1
+        nmake || exit /b 1
+        nmake install_sw || exit /b 1
+        "@
+        $batPath = "$env:RUNNER_TEMP\build-openssl.bat"
+        Set-Content -Path $batPath -Value $bat -Encoding ascii
+        cmd /c $batPath
+        if ($LASTEXITCODE -ne 0) { throw "OpenSSL build failed ($LASTEXITCODE)" }
+
+    - name: Verify OpenSSL static libs
+      shell: bash
+      run: |
+        set -e
+        echo "RBX_OPENSSL_DIR=$RBX_OPENSSL_DIR"
+        ls -la "$RBX_OPENSSL_DIR/lib" 2>/dev/null || ls -la "$RBX_OPENSSL_DIR/lib64" 2>/dev/null || true

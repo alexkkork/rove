@@ -40,6 +40,8 @@ jobs:
           rustup default 1.92.0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --version
+      - name: OpenSSL 3.5 static (rbx-rtcio)
+        uses: ./.github/actions/openssl
       - name: Core and Windows access controls
         # the core also builds a DLL; keep its test artifacts out of the client build.
         env:
@@ -72,6 +74,8 @@ jobs:
           rustup default 1.92.0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --version
+      - name: OpenSSL 3.5 static (rbx-rtcio)
+        uses: ./.github/actions/openssl
       - name: Terminal and real worker protocol
         run: cargo test --locked --manifest-path terminal/Cargo.toml --features embedded-worker --all-targets -- --test-threads=1
       - name: Standalone terminal frontend
@@ -97,6 +101,8 @@ jobs:
           rustup default 1.92.0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --version
+      - name: OpenSSL 3.5 static (rbx-rtcio)
+        uses: ./.github/actions/openssl
       - name: Release build and package
         shell: pwsh
         run: ./build-windows.ps1

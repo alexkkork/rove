@@ -51,6 +51,9 @@ jobs:
           key: win-worker-${{ hashFiles('terminal/Cargo.lock', 'rust-client/Cargo.lock') }}
           restore-keys: win-worker-
 
+      - name: OpenSSL 3.5 static (rbx-rtcio)
+        uses: ./.github/actions/openssl
+
       - name: Build the session worker
         shell: pwsh
         run: |
