@@ -21,7 +21,7 @@ runs:
       uses: actions/cache@v4
       with:
         path: ${{ env.RBX_OPENSSL_DIR }}
-        key: openssl-static-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-v2
+        key: openssl-static-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-v3
 
     - name: Build OpenSSL (Unix)
       if: steps.cache.outputs.cache-hit != 'true' && runner.os != 'Windows'
@@ -42,7 +42,7 @@ runs:
         # no-legacy/no-module: we only need TLS 1.3 + QUIC from the default
         # provider; skip the legacy provider and loadable modules (the legacy
         # DSO fails to build on MSVC and we never load it).
-        ./Configure "$CONF" no-shared no-tests no-docs no-legacy no-module --prefix="$RBX_OPENSSL_DIR"
+        ./Configure "$CONF" no-shared no-tests no-docs no-legacy no-module no-apps --prefix="$RBX_OPENSSL_DIR"
         make -j"$(getconf _NPROCESSORS_ONLN)"
         make install_sw
 
@@ -67,7 +67,7 @@ runs:
         call "$vcvars"
         set PATH=$nasmDir;%PATH%
         cd /d "$src"
-        perl Configure VC-WIN64A no-shared no-tests no-docs no-legacy no-module --prefix="$prefix" || exit /b 1
+        perl Configure VC-WIN64A no-shared no-tests no-docs no-legacy no-module no-apps --prefix="$prefix" || exit /b 1
         nmake || exit /b 1
         nmake install_sw || exit /b 1
         "@
