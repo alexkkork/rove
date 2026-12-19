@@ -21,7 +21,7 @@ runs:
       uses: actions/cache@v4
       with:
         path: ${{ env.RBX_OPENSSL_DIR }}
-        key: openssl-static-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-v3
+        key: openssl-static-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-v4
 
     - name: Build OpenSSL (Unix)
       if: steps.cache.outputs.cache-hit != 'true' && runner.os != 'Windows'
@@ -55,8 +55,12 @@ runs:
         # NASM is required by OpenSSL's asm; Strawberry Perl ships on windows-2022.
         choco install nasm -y --no-progress
         Invoke-WebRequest "https://github.com/openssl/openssl/releases/download/openssl-$VER/openssl-$VER.tar.gz" -OutFile "$env:RUNNER_TEMP\openssl.tar.gz"
-        tar -xzf "$env:RUNNER_TEMP\openssl.tar.gz" -C "$env:RUNNER_TEMP"
-        $src = "$env:RUNNER_TEMP\openssl-$VER"
+        # Extract to a SEPARATE source dir from the install prefix. If they are the
+        # same dir, install_sw copies each header onto itself and truncates it to
+        # 0 bytes (headers then exist but are empty -> all OpenSSL types undeclared).
+        New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\osslsrc" | Out-Null
+        tar -xzf "$env:RUNNER_TEMP\openssl.tar.gz" -C "$env:RUNNER_TEMP\osslsrc"
+        $src = "$env:RUNNER_TEMP\osslsrc\openssl-$VER"
         # Locate vcvars64.bat via vswhere, then Configure + nmake inside that env.
         $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
         $vsPath  = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -87,4 +91,4 @@ runs:
         H="$RBX_OPENSSL_DIR/include/openssl"
         echo "--- evp.h: $(wc -c < "$H/evp.h" 2>/dev/null) bytes ---"; head -20 "$H/evp.h" 2>/dev/null || echo "NO evp.h"
         echo "--- types.h: $(wc -c < "$H/types.h" 2>/dev/null) bytes ---"; head -30 "$H/types.h" 2>/dev/null | grep -nE 'EVP_MD|evp_md_st|include' || echo "NO types.h / no EVP_MD"
-        test -f "$H/evp.h" || { echo "FATAL: evp.h missing"; exit 1; }
+        test -s "$H/evp.h" && test -s "$H/types.h" || { echo "FATAL: openssl headers missing or empty (self-copy truncation?)"; exit 1; }
