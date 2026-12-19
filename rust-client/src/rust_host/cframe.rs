@@ -810,6 +810,8 @@ pub(super) fn lerp_frame(a: &CFrameValue, b: &CFrameValue, t: f32) -> CFrameValu
     CFrameValue::new(p, quat_matrix_lerp(q))
 }
 /// CFrame:ToAxisAngle, as RobloxPlayer's Matrix3 toAxisAngle in float32.
+// The `3.1415` threshold matches the native axis-angle extraction; keep it.
+#[allow(clippy::approx_constant)]
 fn to_axis_angle(c: &CFrameValue) -> (Value, f64) {
     let a = c.rotation.map(|v| v as f32);
     let cosine = (((a[0] + a[4]) + a[8]) + -1.0) * 0.5;

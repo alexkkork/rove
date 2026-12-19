@@ -595,6 +595,8 @@ impl Lattice {
     }
 
     /// `sub_104913038`: unit axis with z >= 0 to a lattice index.
+    // Literal pi matches the native encoder (sub_104913374); keep it bit-exact.
+    #[allow(clippy::approx_constant)]
     fn encode(&self, axis: [f64; 3]) -> u64 {
         let ring = ((axis[0] * axis[0] + axis[1] * axis[1]).sqrt().atan2(axis[2]) * self.inv_ring_step).round() as u64;
         if ring == 0 {
@@ -634,6 +636,8 @@ impl RotationCodec {
         }
     }
 
+    // Literal pi matches the native encoder (sub_104913464); keep it bit-exact.
+    #[allow(clippy::approx_constant)]
     fn encode(&self, rotation: [f64; 3]) -> u64 {
         let mut angle = (rotation[0] * rotation[0] + rotation[1] * rotation[1] + rotation[2] * rotation[2]).sqrt();
         if angle > 3.14159265 {
