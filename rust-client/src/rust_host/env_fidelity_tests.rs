@@ -201,6 +201,55 @@ fn native_type_and_instance_tostring_match_roblox() {
 }
 
 #[test]
+fn runtime_error_messages_match_luau() {
+    // The wording of Luau's runtime errors is a common anti-cheat / obfuscator
+    // fingerprint (executors read pcall messages and the traceback). These are
+    // Luau's canonical messages, confirmed produced by this engine (19 Dec probe
+    // via `rove run`); pin them so an engine change can't silently drift the
+    // wording. Substring checks keep the test independent of the chunk-name
+    // position prefix (`chunk:line: `).
+    let (lua, _ctx, _sched) = setup();
+    let report: String = lua
+        .load(
+            r#"
+            local bad = {}
+            local function has(label, f, want)
+                local ok, err = pcall(f)
+                if ok then
+                    table.insert(bad, `{label}: expected an error, got none`)
+                elseif not string.find(tostring(err), want, 1, true) then
+                    table.insert(bad, `{label}: got {tostring(err)}, want substring [{want}]`)
+                end
+            end
+            has("arith on nil", function() return nil + 1 end,
+                "attempt to perform arithmetic (add) on nil and number")
+            has("concatenate nil", function() return "x" .. nil end,
+                "attempt to concatenate string with nil")
+            has("call a table", function() local t = {} return t() end,
+                "attempt to call a table value")
+            has("index nil", function() local x = nil return x.y end,
+                "attempt to index nil with 'y'")
+            has("index number", function() local x = 5 return x.y end,
+                "attempt to index number with 'y'")
+            -- error() with the default level prepends the chunk:line position;
+            -- level 0 suppresses it. Both are observable executor behaviors.
+            has("error position prefix", function() error("boom") end, ": boom")
+            local ok0, e0 = pcall(function() error("bare", 0) end)
+            if ok0 or tostring(e0) ~= "bare" then
+                table.insert(bad, `error(msg,0): got {tostring(e0)}, want exactly [bare]`)
+            end
+            return table.concat(bad, "; ")
+        "#,
+        )
+        .eval()
+        .unwrap();
+    assert_eq!(
+        report, "",
+        "runtime error-message mismatches (anti-cheat fingerprint)"
+    );
+}
+
+#[test]
 fn typeof_of_every_datatype_matches_roblox() {
     let (lua, _ctx, _sched) = setup();
     // typeof is a common anti-cheat/obfuscator check; the strings are stable
