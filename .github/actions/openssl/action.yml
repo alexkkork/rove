@@ -76,9 +76,15 @@ runs:
         cmd /c $batPath
         if ($LASTEXITCODE -ne 0) { throw "OpenSSL build failed ($LASTEXITCODE)" }
 
-    - name: Verify OpenSSL static libs
+    - name: Verify OpenSSL static libs + headers
       shell: bash
       run: |
         set -e
         echo "RBX_OPENSSL_DIR=$RBX_OPENSSL_DIR"
-        ls -la "$RBX_OPENSSL_DIR/lib" 2>/dev/null || ls -la "$RBX_OPENSSL_DIR/lib64" 2>/dev/null || true
+        echo "--- lib ---"; ls -la "$RBX_OPENSSL_DIR/lib" 2>/dev/null || ls -la "$RBX_OPENSSL_DIR/lib64" 2>/dev/null || true
+        echo "--- find static libs ---"; find "$RBX_OPENSSL_DIR" \( -name 'libssl*' -o -name 'libcrypto*' \) 2>/dev/null || true
+        echo "--- include/openssl listing ---"; ls -la "$RBX_OPENSSL_DIR/include/openssl" 2>/dev/null | head -20 || true
+        H="$RBX_OPENSSL_DIR/include/openssl"
+        echo "--- evp.h: $(wc -c < "$H/evp.h" 2>/dev/null) bytes ---"; head -20 "$H/evp.h" 2>/dev/null || echo "NO evp.h"
+        echo "--- types.h: $(wc -c < "$H/types.h" 2>/dev/null) bytes ---"; head -30 "$H/types.h" 2>/dev/null | grep -nE 'EVP_MD|evp_md_st|include' || echo "NO types.h / no EVP_MD"
+        test -f "$H/evp.h" || { echo "FATAL: evp.h missing"; exit 1; }
