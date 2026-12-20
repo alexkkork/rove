@@ -992,12 +992,16 @@ fn frexp_exp(x: f32) -> i32 {
 /// emits rotation selector 0 (full quaternion) -- the axis-aligned optimisation
 /// (selectors 1..24) is correct to skip and avoids the undumped orientId table.
 ///
-/// This is the inverse of the server-validated decoder, so it is byte-correct
-/// by construction for the header/position/rotation layout; the velocity lane
-/// order still wants a real client->server capture byte-diff before this is
-/// routed to live sends (see ROOTCAUSE-adaptivepv-260). Not yet wired in.
-#[allow(dead_code)]
-pub(crate) fn encode_pv(
+/// This is the inverse of the server-validated decoder `read_pv`, so it is
+/// byte-correct by construction for every field: the header/position/rotation
+/// layout and the velocity lane order were each confirmed against the
+/// decompiled 0.751 quantizers (position sub_104F02A2C, quaternion
+/// sub_104F02E30 incl. the dumped dropped-index table qword_106138F40,
+/// velocity sub_104F03414). See ROOTCAUSE-adaptivepv-260. Wired into owned-part
+/// ISR sends behind the `ROVE_ENCODE_PV` gate (default off) pending a live
+/// server-acceptance check; `write_adaptive_pv` (the wrong AdaptivePV layout
+/// that triggers the 260 kick) remains the default until then.
+pub fn encode_pv(
     position: Option<[f64; 3]>,
     rotation: [f64; 4],
     linear: Option<[f64; 3]>,
