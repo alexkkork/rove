@@ -758,6 +758,22 @@ async fn build_quinn_endpoint(
         .max_concurrent_uni_streams(quinn::VarInt::from_u32(1024))
         .max_idle_timeout(Some(quinn::VarInt::from_u32(20_000).into()))
         .keep_alive_interval(Some(std::time::Duration::from_secs(2)));
+    // Packet-size fingerprint: the real 0.751 client holds a FIXED outgoing MTU
+    // and never probes upward. Measured from a 66 s / 7268-packet ground-truth
+    // capture (sober_real_1818_20261219.pcap), its largest outgoing UDP datagram
+    // is 1231 bytes (udp.length 1239) with 0/7268 above it — the very first
+    // Initials are already 1231, i.e. a fixed ceiling, not a value reached by
+    // probing. quinn's default enables DPLPMTUD, which starts at 1200 and emits
+    // padded probe packets climbing toward 1452 — larger than anything the real
+    // client ever sends, a wire-visible size tell. Pin to the real ceiling and
+    // disable upward probing so Rove's outgoing packet sizes match exactly.
+    // 1231 < 1280 (the IPv6 minimum link MTU) so it is universally deliverable;
+    // application payloads above the per-packet max fragment at the channels
+    // layer, exactly as the real client does behind the same ceiling.
+    transport
+        .initial_mtu(1231)
+        .min_mtu(1231)
+        .mtu_discovery_config(None);
     // Transport backend. With the `rbx-rtcio` feature the byte-identical Roblox
     // QUIC/TLS handshake (OpenSSL 3.5 shim) is the default. ROVE_TRANSPORT:
     //   unset / "rbx-rtcio"  -> OpenSSL handshake, ALPN "h3", wtransport on top
