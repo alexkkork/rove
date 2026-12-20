@@ -73,6 +73,7 @@ mod contact_reports;
 mod send_sleep;
 mod isr_sender;
 mod input_sender;
+mod datagram_reassembly;
 mod isr_clock;
 mod received_world_ready;
 pub mod ping_responder;

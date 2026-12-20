@@ -656,11 +656,14 @@ fn owned_part_queue_is_bounded_coalesces_and_respects_negotiation() {
     assert_eq!(sender.pending.len(), LIMIT);
     sender.observe(&[intent()]);
     assert_eq!(sender.coalesced, 1);
+    // `false` = neither PV format sendable yet -> every queued intent is
+    // declined (frames are format-agnostic; the legacy-vs-adaptive encoding is
+    // chosen later per record, so the only decline left is "nothing sendable").
     assert!(sender
         .prepare(&world().view(), &parents(), 9, false)
         .is_empty());
     assert_eq!(
-        sender.report()["rejected"]["negotiated_physics_format_unsupported"],
+        sender.report()["rejected"]["physics_format_not_sendable"],
         LIMIT
     );
     assert!(sender.pending.is_empty());

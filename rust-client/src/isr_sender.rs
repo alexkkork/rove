@@ -39,6 +39,7 @@ pub(crate) fn record_into(
     schema: &Schema,
     view: &WorldView,
     frame: &PartFrame,
+    adaptive: bool,
 ) -> Result<(), &'static str> {
     output.clear();
     let guid = StackGuid::new(frame.id);
@@ -78,11 +79,37 @@ pub(crate) fn record_into(
         }
     }
     let bit = selected.ok_or("isr-pv-schema-unavailable")?;
-    let pos = encode_position(frame.position).map_err(|_| "isr-position-invalid")?;
-    let rot = crate::physics_sender::encode_rotation(frame.rotation)?;
-    let lin = encode_velocity(frame.linear).map_err(|_| "isr-velocity-invalid")?;
-    let ang = encode_velocity(frame.angular).map_err(|_| "isr-velocity-invalid")?;
-    let body_len = 1 + pos.len() + rot.len() + lin.len() + ang.len();
+    // The PV value (everything after the record's LOD byte) is either the
+    // legacy pos/rot/lin/ang encoding or a single AdaptivePV blob. The record
+    // framing around it is identical for both (see `read_adaptive_pv`: the LOD
+    // byte is record framing, not part of the PV value).
+    let pv_body = if adaptive {
+        let matrix = [
+            frame.rotation[0], frame.rotation[1], frame.rotation[2],
+            frame.rotation[3], frame.rotation[4], frame.rotation[5],
+            frame.rotation[6], frame.rotation[7], frame.rotation[8],
+        ];
+        let rot_mode = rove_client_core::instance_state::choose_rot_mode(matrix);
+        rove_client_core::instance_state::write_adaptive_pv(
+            frame.position,
+            frame.linear,
+            frame.angular,
+            matrix,
+            rot_mode,
+        )?
+    } else {
+        let pos = encode_position(frame.position).map_err(|_| "isr-position-invalid")?;
+        let rot = crate::physics_sender::encode_rotation(frame.rotation)?;
+        let lin = encode_velocity(frame.linear).map_err(|_| "isr-velocity-invalid")?;
+        let ang = encode_velocity(frame.angular).map_err(|_| "isr-velocity-invalid")?;
+        let mut body = Vec::with_capacity(pos.len() + rot.len() + lin.len() + ang.len());
+        body.extend_from_slice(&pos);
+        body.extend_from_slice(&rot);
+        body.extend_from_slice(&lin);
+        body.extend_from_slice(&ang);
+        body
+    };
+    let body_len = 1 + pv_body.len();
     let mask_words = class.isr_properties.len().div_ceil(64);
     output.reserve(9 + 6 + mask_words * 8 + body_len);
     if let Err(err) =
@@ -99,16 +126,13 @@ pub(crate) fn record_into(
     }
     output.extend_from_slice(&(body_len as u16).to_le_bytes());
     output.push(0); // LOD 0, explicit position/rotation/both velocities
-    output.extend_from_slice(&pos);
-    output.extend_from_slice(&rot);
-    output.extend_from_slice(&lin);
-    output.extend_from_slice(&ang);
+    output.extend_from_slice(&pv_body);
     Ok(())
 }
 
-pub(crate) fn record(schema: &Schema, view: &WorldView, frame: &PartFrame) -> Result<Vec<u8>, &'static str> {
+pub(crate) fn record(schema: &Schema, view: &WorldView, frame: &PartFrame, adaptive: bool) -> Result<Vec<u8>, &'static str> {
     let mut output = Vec::new();
-    record_into(&mut output, schema, view, frame)?;
+    record_into(&mut output, schema, view, frame, adaptive)?;
     Ok(output)
 }
 

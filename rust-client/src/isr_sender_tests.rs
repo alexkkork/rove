@@ -27,7 +27,7 @@ fn isr_sender_matches_python_wide_masks_and_received_decoder() {
     for case in fixtures().as_array().unwrap() {
         let schema=schema(case["bits"].as_u64().unwrap() as usize,case["pv_bit"].as_u64().unwrap() as usize);
         let frame=frame(case);
-        let record=record(&schema,&view(),&frame).unwrap();
+        let record=record(&schema,&view(),&frame,false).unwrap();
         assert_eq!(hex(&record),case["record_hex"]);
         let payload=packet(case["local_step"].as_u64().unwrap() as u32,&[record]).unwrap();
         assert_eq!(hex(&payload),case["packet_hex"]);
@@ -51,19 +51,19 @@ fn isr_sender_rejects_missing_ambiguous_or_wrong_property_schemas() {
             2 => {schema.properties[0].type_id=28;},
             _=>{}
         }
-        assert!(record(&schema,&view(),&frame).is_err());
+        assert!(record(&schema,&view(),&frame,false).is_err());
     }
     let mut schema=schema(2,0);schema.properties[1].name="ReplicationPV".into();schema.properties[1].type_id=57;
-    assert_eq!(record(&schema,&view(),&frame).unwrap_err(),"isr-pv-schema-ambiguous");
+    assert_eq!(record(&schema,&view(),&frame,false).unwrap_err(),"isr-pv-schema-ambiguous");
     schema.properties[1].name="unused1".into();schema.classes[0].isr_properties[1]=42;
-    assert_eq!(record(&schema,&view(),&frame).unwrap_err(),"isr-property-index-invalid");
+    assert_eq!(record(&schema,&view(),&frame,false).unwrap_err(),"isr-property-index-invalid");
     schema.classes[0].isr_properties=vec![1];
-    assert_eq!(record(&schema,&view(),&frame).unwrap_err(),"isr-pv-schema-unavailable");
+    assert_eq!(record(&schema,&view(),&frame,false).unwrap_err(),"isr-pv-schema-unavailable");
 }
 
 #[test]
 fn isr_sender_batches_are_bounded_and_preserve_all_records() {
-    let schema=schema(2,0);let record=record(&schema,&view(),&frame(&fixtures()[0])).unwrap();
+    let schema=schema(2,0);let record=record(&schema,&view(),&frame(&fixtures()[0]),false).unwrap();
     for n in 1..=8 {
         let payload=packet(0,&vec![record.clone();n]).unwrap();
         assert!(payload.len()<=1100);
@@ -104,8 +104,8 @@ fn isr_sender_reuses_caller_buffers_and_clears_on_error() {
     for step in 0..16u32 {
         f.id = if step % 2 == 0 { 1234u64 << 32 | 42 } else { max_id };
         f.position[0] = step as f64;
-        record_into(&mut rec_buf, &schema, &view, &f).unwrap();
-        assert_eq!(rec_buf, record(&schema, &view, &f).unwrap());
+        record_into(&mut rec_buf, &schema, &view, &f, false).unwrap();
+        assert_eq!(rec_buf, record(&schema, &view, &f, false).unwrap());
         assert_eq!(rec_buf.capacity(), rec_cap);
 
         packet_with_offset_into(&mut pkt_buf, step, &[rec_buf.as_slice()], Some(12)).unwrap();
@@ -119,7 +119,7 @@ fn isr_sender_reuses_caller_buffers_and_clears_on_error() {
     let mut invalid = f.clone();
     invalid.position = [f64::NAN; 3];
     assert_eq!(
-        record_into(&mut rec_buf, &schema, &view, &invalid),
+        record_into(&mut rec_buf, &schema, &view, &invalid, false),
         Err("isr-position-invalid")
     );
     assert!(rec_buf.is_empty());

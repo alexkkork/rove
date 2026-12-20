@@ -92,6 +92,31 @@ fn write_tp_param(out: &mut Vec<u8>, id: u8, value: &[u8]) {
     out.extend_from_slice(value);
 }
 
+/// Build the QUIC transport parameters a genuine Roblox 0.751 client sends, in
+/// the real client's exact parameter order and values. Only our own SCID (0x0f)
+/// is dynamic; everything else is fixed. On the raw RtcIoQuic binding
+/// (`raw_rtcio = true`, the real client's default + Rove's shipping default) the
+/// `initial_max_streams_bidi` (0x08) param is omitted — the raw channel protocol
+/// opens no QUIC bidi streams, so advertising it would be a fingerprint tell;
+/// the HTTP/3 WebTransport binding (`false`) needs it or replication stalls.
+fn build_rbx_transport_params(scid: &[u8], raw_rtcio: bool) -> Vec<u8> {
+    let mut tp = Vec::new();
+    write_tp_param(&mut tp, 0x0f, scid); // initial_source_connection_id (our SCID)
+    write_tp_param(&mut tp, 0x05, &[0x81, 0xe8, 0x48, 0x00]); // max_stream_data_bidi_local = 32000000
+    write_tp_param(&mut tp, 0x06, &[0x81, 0xe8, 0x48, 0x00]); // max_stream_data_bidi_remote
+    write_tp_param(&mut tp, 0x07, &[0x81, 0xe8, 0x48, 0x00]); // max_stream_data_uni
+    write_tp_param(&mut tp, 0x04, &[0x8d, 0x5a, 0x1f, 0x10]); // initial_max_data = 224002320
+    write_tp_param(&mut tp, 0x09, &[0x44, 0x00]); // initial_max_streams_uni = 1024
+    if !raw_rtcio {
+        write_tp_param(&mut tp, 0x08, &[0x44, 0x00]); // initial_max_streams_bidi = 1024 (WT only)
+    }
+    write_tp_param(&mut tp, 0x01, &[0x80, 0x00, 0x4e, 0x20]); // max_idle_timeout = 20000ms
+    write_tp_param(&mut tp, 0x0e, &[0x08]); // active_connection_id_limit = 8
+    write_tp_param(&mut tp, 0x20, &[0x80, 0x00, 0xff, 0xff]); // max_datagram_frame_size = 65535
+    write_tp_param(&mut tp, 0x11, &[0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01]); // Roblox custom
+    tp
+}
+
 /// Read a QUIC varint at `*i`, advancing past it. Returns None on truncation.
 fn read_varint(buf: &[u8], i: &mut usize) -> Option<u64> {
     let first = *buf.get(*i)?;
@@ -610,26 +635,7 @@ impl crypto::ClientConfig for RbxClientConfig {
         let mut quinn_tp = Vec::new();
         params.write(&mut quinn_tp);
         let scid = extract_tp_param(&quinn_tp, 0x0f).unwrap_or_default();
-        let mut tp = Vec::new();
-        write_tp_param(&mut tp, 0x0f, &scid); // initial_source_connection_id (our SCID)
-        write_tp_param(&mut tp, 0x05, &[0x81, 0xe8, 0x48, 0x00]); // max_stream_data_bidi_local = 32000000
-        write_tp_param(&mut tp, 0x06, &[0x81, 0xe8, 0x48, 0x00]); // max_stream_data_bidi_remote
-        write_tp_param(&mut tp, 0x07, &[0x81, 0xe8, 0x48, 0x00]); // max_stream_data_uni
-        write_tp_param(&mut tp, 0x04, &[0x8d, 0x5a, 0x1f, 0x10]); // initial_max_data = 224002320
-        write_tp_param(&mut tp, 0x09, &[0x44, 0x00]); // initial_max_streams_uni = 1024
-        // initial_max_streams_bidi: the raw RtcIo client sends none (its channel
-        // protocol opens no QUIC bidi streams — reliable channels are uni
-        // streams), but the HTTP/3 WebTransport path needs the peer able to open
-        // bidi streams or replication stalls once the session is accepted.
-        // Only advertise it on the WebTransport binding so the raw path stays
-        // byte-identical to the real client.
-        if !self.raw_rtcio {
-            write_tp_param(&mut tp, 0x08, &[0x44, 0x00]); // initial_max_streams_bidi = 1024
-        }
-        write_tp_param(&mut tp, 0x01, &[0x80, 0x00, 0x4e, 0x20]); // max_idle_timeout = 20000ms
-        write_tp_param(&mut tp, 0x0e, &[0x08]); // active_connection_id_limit = 8
-        write_tp_param(&mut tp, 0x20, &[0x80, 0x00, 0xff, 0xff]); // max_datagram_frame_size = 65535
-        write_tp_param(&mut tp, 0x11, &[0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01]); // Roblox custom
+        let tp = build_rbx_transport_params(&scid, self.raw_rtcio);
         #[cfg(debug_assertions)]
         if std::env::var_os("ROVE_RBX_TP_DEBUG").is_some() {
             eprintln!("[rbx-rtcio] sent transport_params ({} bytes): {}", tp.len(),
@@ -820,6 +826,104 @@ mod tests {
         assert_eq!(
             a, b,
             "ClientHello differs outside the per-connection fields and the deliberate h3 ALPN"
+        );
+    }
+
+    // The raw RtcIoQuic variant (ALPN "rbx-rtcio", alpn_raw=1) is the real
+    // client's default binding and Rove's shipping default (tls.rs: the live
+    // caller passes `self.raw_rtcio as c_int`). Unlike the h3 test above, the
+    // captured vector IS the raw variant, so this guards the emitted ClientHello
+    // byte-for-byte with NO ALPN splice — the exact bytes that go on the wire on
+    // the default path must equal a genuine 0.751 client's, outside the three
+    // per-connection fields (TLS random, x25519 key_share, ff02 clock seed).
+    #[test]
+    fn clienthello_raw_variant_matches_real_client() {
+        let sni = std::ffi::CString::new("128.116.63.33").unwrap();
+        let conn = unsafe { rbx_ssl_new_ex(sni.as_ptr(), 1) };
+        assert!(!conn.is_null());
+        let tp = hex("0f1413f52fe4dd463b0d6d0fbb54e920656d5e5b5a8b\
+050481e84800060481e84800070481e8480004048d5a1f1009024400010480004e20\
+0e010820048000ffff11080000000100000001");
+        assert_eq!(unsafe { rbx_set_transport_params(conn, tp.as_ptr(), tp.len()) }, 0);
+        assert!(unsafe { rbx_do_handshake(conn) } >= 0);
+        let mut ch = Vec::new();
+        loop {
+            let mut level = 0u32;
+            let mut buf = [0u8; 4096];
+            let n = unsafe { rbx_take_outgoing(conn, &mut level, buf.as_mut_ptr(), buf.len()) };
+            if n == 0 {
+                break;
+            }
+            assert_eq!(level, LEVEL_INITIAL, "ClientHello must be at Initial level");
+            ch.extend_from_slice(&buf[..n]);
+        }
+        unsafe { rbx_ssl_free(conn) };
+
+        // Same captured genuine-0.751 raw-variant ClientHello as the h3 test,
+        // used here WITHOUT the ALPN splice.
+        let real = hex("0100017303037938390e8e67d300793786a5bb39797144b7abb187b5deb0f8b8759a7edd014f0000041302130301000146ff0000089e18b350c7db2d10ff02003a9e18b350c7db2d10000000000000000001000100000000000000bff31800000000000000000000000000000000000000000000000000000000000039004b0f1413f52fe4dd463b0d6d0fbb54e920656d5e5b5a8b050481e84800060481e84800070481e8480004048d5a1f1009024400010480004e200e010820048000ffff1108000000010000000100000012001000000d3132382e3131362e36332e3333000b000403000102000a00040002001d002300000010000c000a097262782d727463696f0016000000170000001400020102000d002a002809050906090404030503060308070808081a081b081c0809080a080b080408050806040105010601002b0003020304002d00020101003300260024001d0020358a9f8b9c4d06101fbca2791506affaa24939e98829d7e26775e3157794b67e");
+
+        assert!(
+            ch.windows(16)
+                .any(|w| w == [0x00, 0x10, 0x00, 0x0c, 0x00, 0x0a, 0x09, 0x72, 0x62, 0x78, 0x2d, 0x72, 0x74, 0x63, 0x69, 0x6f]),
+            "raw-variant ClientHello must advertise ALPN rbx-rtcio"
+        );
+        assert_eq!(ch.len(), real.len(), "raw ClientHello length differs from capture");
+        let (mut a, mut b) = (ch.clone(), real.clone());
+        // TLS random (bytes 6..38).
+        for i in 6..38 {
+            a[i] = 0;
+            b[i] = 0;
+        }
+        // x25519 key_share: final 32 bytes.
+        let n = a.len();
+        for i in n - 32..n {
+            a[i] = 0;
+            b[i] = 0;
+        }
+        // ff02 (65282) 3-byte clock seed at payload offset 26.
+        if let Some(pos) = b.windows(4).position(|w| w == [0xff, 0x02, 0x00, 0x3a]) {
+            let seed = pos + 4 + 26;
+            for i in seed..seed + 3 {
+                a[i] = 0;
+                b[i] = 0;
+            }
+        }
+        assert_eq!(
+            a, b,
+            "raw-variant (shipping default) ClientHello differs from genuine 0.751 outside per-connection fields"
+        );
+    }
+
+    // The transport parameters `start_session` generates (raw binding) must equal
+    // a genuine 0.751 client's byte-for-byte; only the SCID (0x0f) is dynamic.
+    // This guards the generation logic directly — the ClientHello tests above
+    // inject a fixed TP via rbx_set_transport_params and never exercise it.
+    #[test]
+    fn generated_transport_params_match_real_client() {
+        // SCID from the captured raw-variant ClientHello's 0x0f param (20 bytes).
+        let scid = hex("13f52fe4dd463b0d6d0fbb54e920656d5e5b5a8b");
+        // The full captured raw-variant TP (same vector the ClientHello tests inject).
+        let captured = hex("0f1413f52fe4dd463b0d6d0fbb54e920656d5e5b5a8b\
+050481e84800060481e84800070481e8480004048d5a1f1009024400010480004e20\
+0e010820048000ffff11080000000100000001");
+        let raw = build_rbx_transport_params(&scid, true);
+        assert_eq!(
+            raw, captured,
+            "generated raw-binding transport params differ from genuine 0.751"
+        );
+        // The WebTransport binding is identical plus the 0x08 bidi-streams param,
+        // inserted after 0x09 (initial_max_streams_uni).
+        let wt = build_rbx_transport_params(&scid, false);
+        assert_eq!(wt.len(), raw.len() + 4, "WT binding adds exactly the 0x08 param (4 bytes)");
+        let bidi: [u8; 4] = [0x08, 0x02, 0x44, 0x00];
+        assert!(
+            wt.windows(4).any(|w| w == bidi),
+            "WT binding must advertise initial_max_streams_bidi (0x08)"
+        );
+        assert!(
+            !raw.windows(2).any(|w| w[0] == 0x08 && w == [0x08, 0x02]),
+            "raw binding must NOT advertise 0x08 (fingerprint tell)"
         );
     }
 

@@ -201,7 +201,13 @@ impl PingItem {
         self.kind == PingKind::Response || self.flags.has_reply_words()
     }
     fn supported_request(&self) -> bool {
-        self.kind == PingKind::Request && self.flags == PingFlags::Basic
+        // Roblox 0.751 game servers send keepalive ping requests with the
+        // ExtraWord flag (flags=4), not only Basic (flags=0). A client that
+        // never answers them is dropped ~60 s in with application close
+        // reason 266 (measured 19 Dec 2026). Answer both; a request that
+        // itself carries reply_words is a reply, handled by is_reply().
+        self.kind == PingKind::Request
+            && matches!(self.flags, PingFlags::Basic | PingFlags::ExtraWord)
     }
 }
 
@@ -257,8 +263,13 @@ pub fn encode_ping_reply(
     if !item.supported_request() {
         return Err(PingCodecError::NotARequest);
     }
-    let mut bytes = Vec::with_capacity(49);
-    bytes.extend_from_slice(&[0x83, 6, 1]);
+    // Reply flags mirror the request: a Basic request gets a ReplyWords (1)
+    // response; an ExtraWord request gets a ReplyWordsAndExtraWord (5) response
+    // that echoes the request's extra word in the same trailing position the
+    // read path expects it (after the route byte).
+    let reply_flags: u8 = if item.extra_word.is_some() { 5 } else { 1 };
+    let mut bytes = Vec::with_capacity(53);
+    bytes.extend_from_slice(&[0x83, 6, reply_flags]);
     bytes.extend_from_slice(&item.timestamp.to_le_bytes());
     bytes.extend_from_slice(&item.request_word.to_le_bytes());
     for word in telemetry.reply_words {
@@ -272,6 +283,9 @@ pub fn encode_ping_reply(
     };
     bytes.extend_from_slice(&response_word.to_le_bytes());
     bytes.push(u8::from(item.unreliable));
+    if let Some(extra) = item.extra_word {
+        bytes.extend_from_slice(&extra.to_le_bytes());
+    }
     bytes.push(0); // Item terminator.
     Ok(bytes)
 }
@@ -847,6 +861,29 @@ mod tests {
     }
 
     #[test]
+    fn extraword_request_is_answered_with_an_extraword_reply() {
+        // Roblox 0.751 keepalive pings carry the ExtraWord flag (flags=4); the
+        // reply must come back as ReplyWordsAndExtraWord (flags=5) echoing the
+        // request's extra word, or the server drops the session ~60 s in
+        // (application close reason 266, measured 19 Dec 2026).
+        let item = decode_ping_packet(&request(0x40, false, 4))
+            .unwrap()
+            .remove(0);
+        assert_eq!(item.extra_word, Some(9));
+        let payload = encode_ping_reply(
+            &item,
+            &PingReplyTelemetry {
+                reply_words: [1, 2, 3, 4, 5, 6],
+                integrity_status: 7,
+            },
+        )
+        .unwrap();
+        assert_eq!(payload[2], 5, "reply flags must be ReplyWordsAndExtraWord");
+        let decoded = decode_ping_packet(&payload).unwrap().remove(0);
+        assert_eq!(decoded.extra_word, Some(9), "reply must echo the extra word");
+    }
+
+    #[test]
     fn full_packet_validation_precedes_any_enqueue() {
         let mut malformed = request(1, true, 0);
         malformed.truncate(malformed.len() - 2);
@@ -859,7 +896,11 @@ mod tests {
     }
 
     #[test]
-    fn reply_loops_unsupported_flags_and_overflow_are_counted() {
+    fn reply_loop_counts_responses_and_overflow_with_extraword_supported() {
+        // A Response item (kind 6) counts as a response; a Basic request and an
+        // ExtraWord request are both supported now, so with max_pending=1 the
+        // first enqueues and the two that follow overflow. Nothing is counted
+        // unsupported — the server's keepalive flag variants are all handled.
         let response = request(1, true, 0)
             .into_iter()
             .enumerate()
@@ -887,7 +928,7 @@ mod tests {
                 d.unsupported_requests,
                 d.queue_overflows
             ),
-            (1, 1, 1)
+            (1, 0, 2)
         );
     }
 

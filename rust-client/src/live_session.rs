@@ -78,7 +78,7 @@ struct PhysicsOutput {
     input_lead: u32,
 }
 
-fn live_transport_allocation(
+pub(crate) fn live_transport_allocation(
     issued: &IssuedJoinAllocation,
 ) -> Result<rove_client_core::transport::IssuedAllocation, String> {
     let mut allocation = crate::connection_probe::transport_allocation(issued)?;
@@ -142,6 +142,8 @@ enum Effect {
         step: u32,
         contacts: Vec<Vec<u8>>,
         prepared_at: Instant,
+        /// Records were encoded as AdaptivePV (not legacy PV) this tick.
+        adaptive: bool,
         _budget: OwnedSemaphorePermit,
     },
     /// This tick's InputAction states and camera (server-authority places);
@@ -1097,6 +1099,8 @@ struct ReceivedWorld {
     pending_focus: Option<Vec<u8>>,
     pending_character_request: Option<Vec<u8>>,
     focus_id: u32,
+    own_focus_center: Option<[f32; 3]>,
+    last_focus_center: Option<[f32; 3]>,
     rpc: Option<RpcSession>,
     announced_players: Option<rove_client_core::rpc::AnnouncedPlayers>,
     rpc_class_parents: HashMap<String, String>,
@@ -1241,6 +1245,8 @@ impl ReceivedWorld {
             pending_focus: None,
             pending_character_request: None,
             focus_id: 0,
+            own_focus_center: None,
+            last_focus_center: None,
             rpc: None,
             announced_players: None,
             rpc_class_parents: HashMap::new(),
@@ -2110,11 +2116,16 @@ impl ReceivedWorld {
         )
         .unwrap_or(u64::MAX);
         self.owned_parts.legacy_pv_confirmed = self.core.instance_state_legacy_pv_confirmed();
+        // Build frames whenever either PV format is sendable; the encoding
+        // (legacy vs AdaptivePV) is chosen per record below.
+        let legacy_pv_sendable = self.core.instance_state_legacy_pv_sendable();
+        let pv_sendable =
+            legacy_pv_sendable || self.core.instance_state_adaptive_pv_sendable();
         let simulated = self.owned_parts.advance(
             &view,
             &self.rpc_class_parents,
             local_owner,
-            self.core.instance_state_legacy_pv_sendable(),
+            pv_sendable,
             self.prediction_started.elapsed().as_secs_f64(),
         );
         self.stage_timings
@@ -2146,8 +2157,9 @@ impl ReceivedWorld {
                 }, written.contains(&part.id))
             }).collect()
         };
+        let send_adaptive = !legacy_pv_sendable;
         for part in parts {
-            match crate::isr_sender::record(schema, &view, &part) {
+            match crate::isr_sender::record(schema, &view, &part, send_adaptive) {
                 Ok(record) => {
                     self.ready_owned_parts
                         .push((part.id, record, self.owned_part_clock.step));
@@ -2158,22 +2170,47 @@ impl ReceivedWorld {
                 }
             }
         }
-        let region_received = locate_character(&view, &player)
+        let own_root_pose = locate_character(&view, &player)
             .and_then(|char_id| {
                 self.milestones.mark("character_located");
                 let kids = self.own_character_children.get(&view, &char_id);
                 locate_character_root(&view, &char_id, kids, Some(&self.rpc_class_parents))
             })
-            .and_then(|root| {
-                root_position(&view, &root).map(|position| {
-                    // A received root pose is sufficient evidence to simulate
-                    // locally; region coverage is advisory (servers often stream
-                    // regions that do not contain the spawn cell yet).
-                    let _ = position;
-                    crate::received_world_ready::can_simulate(&view, &root, true, self.initial_tag)
-                })
+            .and_then(|root| root_position(&view, &root).map(|position| (root, position)));
+        let region_received = own_root_pose
+            .as_ref()
+            .map(|(root, _position)| {
+                // A received root pose is sufficient evidence to simulate
+                // locally; region coverage is advisory (servers often stream
+                // regions that do not contain the spawn cell yet).
+                crate::received_world_ready::can_simulate(&view, root, true, self.initial_tag)
             })
             .unwrap_or(false);
+        // Aim the streaming focus at our own character once its root pose is
+        // known. Otherwise the focus only echoes the last streamed region
+        // center (below), which on a StreamingEnabled place may never cover the
+        // spawn cell — the server then streams the character back out and it
+        // never fully materializes (the `no_character` reset loop).
+        if let Some((_, position)) = &own_root_pose {
+            let center = [position[0] as f32, position[1] as f32, position[2] as f32];
+            self.own_focus_center = Some(center);
+            // Proactively focus the streamer on the character as soon as its
+            // root pose is known, and again when it crosses into a new ~64-stud
+            // region. Without this the focus is only sent after the server
+            // streams a region (below), but the server streams nothing until it
+            // has a focus near the character — the spawn deadlock that leaves
+            // the character un-streamed (`no_character` reset loop).
+            let moved = self
+                .last_focus_center
+                .map_or(true, |prev| (0..3).any(|i| (prev[i] - center[i]).abs() >= 64.0));
+            if moved {
+                self.focus_id = self.focus_id.wrapping_add(1);
+                if let Ok(packet) = replication_focus(self.focus_id, center, 512.0, 4000) {
+                    self.pending_focus = Some(packet);
+                    self.last_focus_center = Some(center);
+                }
+            }
+        }
         let stage = Instant::now();
         self.prediction.terrain_voxels_received = self.received_cluster_packets > 0;
         let frame = match self.prediction.advance_with_water(
@@ -2763,18 +2800,21 @@ impl ReceivedWorld {
         // spawn region never materializes. Echo the latest region center
         // back with a generous radius until the character arrives.
         if new_region_count != 0 || (had_regions == 0 && self.regions != 0) {
-            if let Some(center) = self.region_records.last_coordinate() {
-                // Region coordinates are 64-stud cell indices; focus centers
-                // are world studs, so use the cell center in studs.
-                let to_f32 = |index: usize| (center[index] * 64.0 + 32.0) as f32;
+            // Prefer our own character's position so the server keeps its
+            // region streamed in; fall back to the last streamed region center
+            // (64-stud cell indices -> world studs) before the character pose
+            // is known.
+            let center = self.own_focus_center.or_else(|| {
+                self.region_records.last_coordinate().map(|cell| {
+                    let to_f32 = |index: usize| (cell[index] * 64.0 + 32.0) as f32;
+                    [to_f32(0), to_f32(1), to_f32(2)]
+                })
+            });
+            if let Some(center) = center {
                 self.focus_id = self.focus_id.wrapping_add(1);
-                if let Ok(packet) = replication_focus(
-                    self.focus_id,
-                    [to_f32(0), to_f32(1), to_f32(2)],
-                    512.0,
-                    4000,
-                ) {
+                if let Ok(packet) = replication_focus(self.focus_id, center, 512.0, 4000) {
                     self.pending_focus = Some(packet);
+                    self.last_focus_center = Some(center);
                 }
             }
         }
@@ -3985,6 +4025,7 @@ fn worker(
                             remote_step,
                             contacts: std::mem::take(&mut world.ready_physics_contacts),
                             prepared_at: Instant::now(),
+                            adaptive: !world.core.instance_state_legacy_pv_sendable(),
                             _budget: permit,
                         })
                         .map_err(|_| "session-stopped-before-physics-send")
@@ -4020,14 +4061,28 @@ fn worker(
             } else {
                 world.physics_error = Some("physics-output-unavailable");
             }
-            if let Some((actions, camera, clock)) = world.next_input() {
-                let tick = world.input_packets_built;
-                let _ = outgoing.send(Effect::Input {
-                    actions,
-                    camera,
-                    clock,
-                    tick,
-                });
+            // InputAction frames exist only in server-authority places
+            // (Workspace.AuthorityMode = Server): there the server simulates the
+            // character from input and the client sends no physics. In a
+            // client-authority place (e.g. Crossroads) the client owns its
+            // physics (OwnedParts, which is itself gated to !server_authority)
+            // and must send NO input — an unexpected input datagram makes the
+            // server reject the reliable channel and reset it
+            // (DisconnectReceivePacketStreamError, reason 261), dropping the join
+            // within ~0.5 s. This path fires only with both a script VM (builds
+            // input actions) and physics (runs this tick), which is why input
+            // alone or physics alone never tripped it. Also require streaming-ready
+            // so input starts only once the player is in control of the character.
+            if world.streaming_ready_sent && world.prediction.server_authority() {
+                if let Some((actions, camera, clock)) = world.next_input() {
+                    let tick = world.input_packets_built;
+                    let _ = outgoing.send(Effect::Input {
+                        actions,
+                        camera,
+                        clock,
+                        tick,
+                    });
+                }
             }
             let spent = physics_started.elapsed();
             crate::receive_lag::note_worker_physics(spent);
@@ -4848,6 +4903,8 @@ pub fn run_with_options(
         let mut remote_server_calls_sent=0u64;
         let mut script_contacts_sent=0u64;
         let mut login_sent=0; let mut unknown_datagrams=0u64; let mut fragmented_datagrams=0u64;
+        let mut reassembled_datagrams=0u64;
+        let mut datagram_reassembler=crate::datagram_reassembly::DatagramReassembler::new();
         let mut unreliable_packets_received=0u64;
         let mut unreliable_channels_received=BTreeMap::<String,u64>::new();
         let mut last_received=accepted_at; let mut duration_reached=false;
@@ -4885,6 +4942,7 @@ pub fn run_with_options(
         let mut physics_send_attempts=0u64;
         let mut physics_send_returns=0u64;
         let mut owned_part_records_sent=0u64;
+        let mut owned_part_pv_adaptive=false;
         let mut owned_part_announced=false;
         let send_owned_parts=std::env::var_os("ROVE_SEND_OWNED_PARTS").is_some();
         let mut owned_part_packets_sent=0u64;
@@ -5125,7 +5183,25 @@ pub fn run_with_options(
                             if !written {return Err("property-acknowledgement-send-failed");}
                         }
                         Effect::Input { actions, camera, clock, tick } => {
-                            let camera=camera.filter(|_| negotiated & crate::input_sender::CAMERA_CAPABILITY != 0);
+                            // A camera-bearing input packet makes the 0.751 server reset the
+                            // reliable channel (reason 261) and the join dies within ~0.5 s.
+                            // The CFrame encoding itself is NOT the problem: encode_cframe is
+                            // byte-exact vs the client (every function — position quantizer,
+                            // header, rotation lattice, axis-angle, encode wrapper — verified
+                            // against the decompiled 0.751 binary), and a position-only
+                            // (identity-rotation) camera is rejected just the same. The real
+                            // client (InputReplicator::sendInputs) writes the camera block only
+                            // when a per-Replicator runtime flag is set (Replicator+16126 bit0,
+                            // populated from the join handshake), which is NOT equivalent to the
+                            // negotiated capability bit 48; the server therefore isn't expecting
+                            // a camera block from us and parses the `1` marker as frame data.
+                            // Camera-less input is accepted and flows normally (verified: 1777
+                            // packets over 30 s), so default to omitting the camera. Server-
+                            // authority walking needs the camera to resolve MoveAction into a
+                            // world direction; re-enabling it (ROVE_INPUT_CAMERA) needs the
+                            // server-side camera-enable handshake pinned from a decrypted
+                            // real-client capture (blocked on a keylog hook on the real client).
+                            let camera=camera.filter(|_| negotiated & crate::input_sender::CAMERA_CAPABILITY != 0 && std::env::var_os("ROVE_INPUT_CAMERA").is_some());
                             let frames=input_schedule.stamp(actions,clock.estimate(Instant::now()),connection.rtt());
                             if let Some(f)=frames.first() {
                                 input_last_steps=Some((f.client_step,f.server_step,connection.rtt().as_secs_f64()*1000.0));
@@ -5180,7 +5256,8 @@ pub fn run_with_options(
                             record_out(&payload,crate::net_inspector::Category::Replication,None,|| "Streaming resume".into());
                             streaming_ready_sent+=1;
                         }
-                        Effect::OwnedParts {records,step,remote_step,contacts,prepared_at,..} => {
+                        Effect::OwnedParts {records,step,remote_step,contacts,prepared_at,adaptive,..} => {
+                            if !records.is_empty() { owned_part_pv_adaptive=adaptive; }
                             for outcome in delivery.drain() {
                                 match outcome {
                                     rove_client_core::transport::delivery::Delivery::Acknowledged(step)=>isr_clock.acknowledged(step),
@@ -5334,31 +5411,43 @@ pub fn run_with_options(
                     datagram=receive_budgeted_datagram(&connection,&budget,ping_clock), if pending_world.is_none() => {
                         let (datagram,received_clock_word,permit)=datagram?;
                         unreliable_packets_received+=1;
-                        if !datagram.complete {fragmented_datagrams+=1;continue;}
-                        let Some(&(app,channel))=channels.get(&datagram.wire_id) else {unknown_datagrams+=1;continue;};
+                        // A fragmented message is split across several datagrams that share a
+                        // (wire_id, sequence) and carry the whole length in `total`. Buffer the
+                        // fragments and only route the message once every byte has arrived,
+                        // instead of dropping the unreliable stream's fragmented portion.
+                        let (wire_id,payload)=if datagram.complete {
+                            (datagram.wire_id,datagram.payload)
+                        } else {
+                            fragmented_datagrams+=1;
+                            match datagram_reassembler.push(datagram.wire_id,datagram.sequence,datagram.total,datagram.offset,&datagram.payload) {
+                                Some(full)=>{reassembled_datagrams+=1;(datagram.wire_id,full)}
+                                None=>continue,
+                            }
+                        };
+                        let Some(&(app,channel))=channels.get(&wire_id) else {unknown_datagrams+=1;continue;};
                         *unreliable_channels_received.entry(format!("{app}:{channel}")).or_default()+=1;
-                        ping_telemetry.observe_packet(app,&datagram.payload);
-                        physics_traffic.receive(app,&datagram.payload);
-                        if app==4 && datagram.payload.first()==Some(&0x1b) && datagram.payload.len()>=18 {
-                            ping_telemetry.observe_packet(4,&datagram.payload[17..]);
+                        ping_telemetry.observe_packet(app,&payload);
+                        physics_traffic.receive(app,&payload);
+                        if app==4 && payload.first()==Some(&0x1b) && payload.len()>=18 {
+                            ping_telemetry.observe_packet(4,&payload[17..]);
                         }
                         received+=1;last_received=Instant::now();
                         if matches!(app,0|6) {
-                            crate::net_inspector::packet(crate::net_inspector::Dir::In,crate::net_inspector::payload_id(&datagram.payload),
-                                crate::net_inspector::Category::Connection,datagram.payload.len(),None,
+                            crate::net_inspector::packet(crate::net_inspector::Dir::In,crate::net_inspector::payload_id(&payload),
+                                crate::net_inspector::Category::Connection,payload.len(),None,
                                 || (inbound_summary(app,channel,0),Vec::new()));
                         }
                         if app==6 {
                             *time_sync_channel_frames.entry(channel).or_default()+=1;
                             if matches!(channel,1..=3)
-                                && sync.receive(&datagram.payload,&clock,true).map_err(|_| "time-sync-receive-failed")?
+                                && sync.receive(&payload,&clock,true).map_err(|_| "time-sync-receive-failed")?
                             {
                                 if let (Some(runtime),Some(rtt))=(&runtime_rtt,sync.latest_rtt_ms()) { runtime.observe(rtt); }
                             }
                         } else if app==0 {
                             continue;
                         } else {
-                            pending_world=Some(Incoming {application:app,channel,payload:datagram.payload,
+                            pending_world=Some(Incoming {application:app,channel,payload,
                                 received_clock_word,_budget:permit});
                         }
                     }
@@ -5467,7 +5556,9 @@ pub fn run_with_options(
         }
         report["character_physics"]=physics;
         report["owned_part_physics"]["records_sent"]=json!(owned_part_records_sent);
-        report["owned_part_physics"]["wire_format"]=json!("isr_legacy_pv");
+        report["owned_part_physics"]["wire_format"]=json!(
+            if owned_part_pv_adaptive { "isr_adaptive_pv" } else { "isr_legacy_pv" }
+        );
         report["owned_part_physics"]["application"]=json!(crate::isr_sender::APPLICATION);
         report["owned_part_physics"]["channel"]=json!(crate::isr_sender::CHANNEL);
         report["owned_part_physics"]["clock"]=report["owned_part_clock"].clone();
@@ -5507,6 +5598,7 @@ pub fn run_with_options(
         report["unreliable_channels_received"]=json!(unreliable_channels_received);
         report["unreliable_channel_mappings"]=json!(channels);
         report["unknown_datagrams"]=json!(unknown_datagrams);report["fragmented_datagrams"]=json!(fragmented_datagrams);
+        report["reassembled_datagrams"]=json!(reassembled_datagrams);
         report["peak_kernel_resident_bytes"]=json!(peak_process_rss_bytes().ok());report["resident_end_bytes"]=json!(current_process_rss_bytes().ok());
         if let Some(peak)=report["peak_kernel_resident_bytes"].as_u64() { ram_budget.observe(peak); }
         report["ram_budget_bytes"]=json!(ram_budget.limit_bytes());

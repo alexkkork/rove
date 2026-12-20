@@ -298,6 +298,11 @@ typedef struct {
      * SSL_set_quic_tls_transport_params, it keeps the pointer and reads it when
      * the ClientHello is built, so we must own it for the connection lifetime. */
     unsigned char *own_tp;
+    /* per-connection copy of custom extension ff02: bytes [26..28] are a
+     * per-connection random seed, so this must NOT be shared across concurrent
+     * connections (that would send identical seeds from one process). Filled
+     * from ext_ff02_template in rbx_ssl_new_ex and read back by ext_add. */
+    unsigned char ext_ff02[58];
     int alert;
 } RbxConn;
 
@@ -392,16 +397,25 @@ static int cb_alert(SSL *ssl, unsigned char alert_code, void *arg) {
 static const unsigned char ext_ff00[8]  = {0x9e,0x18,0xb3,0x50,0xc7,0xdb,0x2d,0x10};
 /* Bytes [26..28] are a per-connection value that differs on every real
  * handshake (observed bf f3 18 / 3d bf 3c / 39 6b 0e across captures); it is
- * randomized per connection in rbx_ssl_new rather than baked. */
-static unsigned char ext_ff02[58] = {
+ * randomized per connection in rbx_ssl_new rather than baked. This is a
+ * read-only TEMPLATE; the live per-connection copy lives in RbxConn.ext_ff02
+ * so concurrent connections do not share (and race on) one seed buffer. */
+static const unsigned char ext_ff02_template[58] = {
  0x9e,0x18,0xb3,0x50,0xc7,0xdb,0x2d,0x10, 0,0,0,0,0,0,0,0,
  0x01,0x00,0x01,0x00, 0,0,0,0,0,0, 0xbf,0xf3,0x18,0,0,
  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
 static int ext_add(SSL *s, unsigned int ext, unsigned int ctx, const unsigned char **out,
                    size_t *outlen, X509 *x, size_t idx, int *al, void *arg) {
-    (void)s;(void)ctx;(void)x;(void)idx;(void)al;(void)arg;
+    (void)ctx;(void)x;(void)idx;(void)al;(void)arg;
     if (ext == 65280) { *out = ext_ff00; *outlen = sizeof(ext_ff00); return 1; }
-    if (ext == 65282) { *out = ext_ff02; *outlen = sizeof(ext_ff02); return 1; }
+    if (ext == 65282) {
+        RbxConn *c = conn_of(s);
+        /* Serve this connection's own seeded copy; fall back to the template
+         * only defensively (app_data is always set before the handshake). */
+        *out = c ? c->ext_ff02 : ext_ff02_template;
+        *outlen = sizeof(ext_ff02_template);
+        return 1;
+    }
     return 0;
 }
 static void ext_free(SSL *s, unsigned int e, unsigned int c, const unsigned char *o, void *a) {
@@ -442,7 +456,10 @@ void *rbx_ssl_new_ex(const char *sni, int alpn_raw) {
         static const unsigned char sct[] = {2}; /* raw public key */
         SSL_CTX_set1_server_cert_type(c->ctx, sct, sizeof(sct));
     }
-    RAND_bytes(&ext_ff02[26], 3); /* fresh per-connection value in ff02 */
+    /* Seed this connection's own ff02 copy (not the shared template), so
+     * concurrent connections each get an independent per-connection value. */
+    memcpy(c->ext_ff02, ext_ff02_template, sizeof(c->ext_ff02));
+    RAND_bytes(&c->ext_ff02[26], 3);
     /* Send in ClientHello AND accept the server's echo in EncryptedExtensions
      * (and ServerHello, defensively) via the parse callback. */
     unsigned int ext_ctx = SSL_EXT_CLIENT_HELLO

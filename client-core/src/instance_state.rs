@@ -1238,6 +1238,415 @@ pub fn read_adaptive_pv(r: &mut Reader<'_>) -> Result<Value, WireError> {
     }))
 }
 
+// ---------------------------------------------------------------------------
+// AdaptivePV encoder: the exact inverse of `read_adaptive_pv` above. Used for
+// owned-part physics replication when the server negotiates the adaptive PV
+// format (PropertyType 57) instead of legacy PV. Every helper here mirrors a
+// decoder helper so an encode -> decode round-trip reproduces the input within
+// one quantization/lattice cell (see the tests at the bottom of this module).
+//
+// NOTE: component rounding uses round-half-away-from-zero and rot_mode is chosen
+// by `choose_rot_mode` (identity -> 0, else medium). Those two policy choices
+// are round-trip-correct but not yet confirmed byte-identical to the real
+// client for a given input; confirming them needs a client-authority capture.
+// ---------------------------------------------------------------------------
+
+/// Set `width` bits of `value` (two's-complement, LSB-first) at `bit_offset`,
+/// the inverse of the decoder's `extract_signed` bit layout.
+fn set_bits(buf: &mut [u8], bit_offset: usize, width: usize, value: u64) {
+    let mask = if width >= 64 { u64::MAX } else { (1u64 << width) - 1 };
+    let v = value & mask;
+    for i in 0..width {
+        if (v >> i) & 1 == 1 {
+            buf[(bit_offset + i) / 8] |= 1 << ((bit_offset + i) % 8);
+        }
+    }
+}
+
+/// Inverse of `read_adaptive_vec3`: append the encoded vector and return the
+/// top two bits of the exponent bucket (the header's `hi2`). Velocity vectors
+/// (`position == false`) are capped at bucket 15 so `hi2` is always 0, matching
+/// the decoder's `read_adaptive_vec3(r, 0)` for velocities.
+fn write_adaptive_vec3(out: &mut Vec<u8>, values: [f64; 3], position: bool) -> u8 {
+    let maxabs = values.iter().fold(0.0f64, |a, &v| a.max(v.abs()));
+    let mut bucket: i32 = if maxabs > 0.0 {
+        maxabs.log2().floor() as i32 + 1
+    } else {
+        0
+    };
+    let bucket_cap = if position { 63 } else { 15 };
+    bucket = bucket.clamp(0, bucket_cap);
+    let bucket = bucket as u8;
+    let width = adaptive_component_width(bucket);
+    let step = 2.0_f64.powi(i32::from(bucket) + 1 - (width as i32));
+    let qmax = (1i64 << (width - 1)) - 1;
+    let qmin = -(1i64 << (width - 1));
+    let total_bytes = (4 + 3 * width) / 8;
+    let mut buf = vec![0u8; total_bytes];
+    set_bits(&mut buf, 0, 4, u64::from(bucket & 0x0f));
+    for (i, &v) in values.iter().enumerate() {
+        let q = (v / step).round() as i64;
+        let q = q.clamp(qmin, qmax);
+        set_bits(&mut buf, 4 + i * width, width, q as u64);
+    }
+    out.extend_from_slice(&buf);
+    (bucket >> 4) & 0x03
+}
+
+/// Recover (angle, unit-axis) from a rotation matrix (row-major 3x3), the
+/// inverse of `rodrigues_f32_matrix`.
+fn matrix_to_rotvec(m: [f64; 9]) -> (f64, [f64; 3]) {
+    let trace = m[0] + m[4] + m[8];
+    let cosv = ((trace - 1.0) / 2.0).clamp(-1.0, 1.0);
+    let angle = cosv.acos();
+    if angle < 1e-9 {
+        return (0.0, [0.0, 0.0, 1.0]);
+    }
+    let s = angle.sin();
+    if s.abs() > 1e-7 {
+        let ax = (m[7] - m[5]) / (2.0 * s);
+        let ay = (m[2] - m[6]) / (2.0 * s);
+        let az = (m[3] - m[1]) / (2.0 * s);
+        let n = (ax * ax + ay * ay + az * az).sqrt();
+        if n > 0.0 {
+            return (angle, [ax / n, ay / n, az / n]);
+        }
+        return (angle, [0.0, 0.0, 1.0]);
+    }
+    // angle ~= pi: R = 2 a a^T - I, so a_i = sqrt((m_ii + 1)/2) with signs
+    // taken from the symmetric off-diagonal entries (fix a_x >= 0).
+    let ax = ((m[0] + 1.0) / 2.0).max(0.0).sqrt();
+    let mut ay = ((m[4] + 1.0) / 2.0).max(0.0).sqrt();
+    let mut az = ((m[8] + 1.0) / 2.0).max(0.0).sqrt();
+    if (m[1] + m[3]) < 0.0 {
+        ay = -ay;
+    }
+    if (m[2] + m[6]) < 0.0 {
+        az = -az;
+    }
+    let n = (ax * ax + ay * ay + az * az).sqrt();
+    if n > 0.0 {
+        (angle, [ax / n, ay / n, az / n])
+    } else {
+        (angle, [0.0, 0.0, 1.0])
+    }
+}
+
+impl SphericalRotTable {
+    fn angle_step(&self) -> f64 {
+        f64::from_bits(0x4019_21fb_5444_2d18 - (u64::from(self.angle_bits) << 52))
+    }
+
+    /// Inverse of `decode_matrix`: pack a rotation matrix into the raw lattice
+    /// word for this table.
+    fn encode_matrix(&self, m: [f64; 9]) -> u64 {
+        let (mut angle, mut axis) = matrix_to_rotvec(m);
+        if angle.abs() < 1e-9 {
+            return 0;
+        }
+        // Decoded axes live on the upper hemisphere (z >= 0); the angle sign
+        // carries the other half.
+        if axis[2] < 0.0 {
+            axis = [-axis[0], -axis[1], -axis[2]];
+            angle = -angle;
+        }
+        let astep = self.angle_step();
+        let qmax = (1i64 << (self.angle_bits - 1)) - 1;
+        let qmin = -(1i64 << (self.angle_bits - 1));
+        let q_angle = (angle / astep).round() as i64;
+        let q_angle = q_angle.clamp(qmin, qmax);
+        if q_angle == 0 {
+            return 0;
+        }
+        let max_ring = self.offsets.len() - 2;
+        let ring = if self.d_theta > 0.0 {
+            ((axis[2].clamp(-1.0, 1.0).acos()) / self.d_theta).round() as i64
+        } else {
+            0
+        };
+        let ring = ring.clamp(0, max_ring as i64) as usize;
+        let idx = if ring == 0 {
+            0u64
+        } else {
+            let start = self.offsets[ring];
+            let count = (self.offsets[ring + 1] - start).max(1);
+            let phi = axis[1].atan2(axis[0]);
+            let k = (((phi + PI) / (TAU / (count as f64))).round() as i64)
+                .rem_euclid(count as i64) as u64;
+            start + k
+        };
+        let mask = (1u64 << self.angle_bits) - 1;
+        (((q_angle as u64) & mask) << self.sphere_bits) | idx
+    }
+}
+
+/// Pick a rotation mode for a matrix. Identity -> mode 0 (no bytes). Otherwise
+/// the medium-precision (14,26) table. The non-identity choice is round-trip
+/// correct but not yet confirmed to match the real client's per-LOD selection.
+pub fn choose_rot_mode(matrix: [f64; 9]) -> u8 {
+    const IDENTITY: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    let near_identity = matrix
+        .iter()
+        .zip(IDENTITY.iter())
+        .all(|(a, b)| (a - b).abs() < 1e-6);
+    if near_identity {
+        0
+    } else {
+        2
+    }
+}
+
+/// Encode an `AdaptivePV` value (PropertyType 57), the exact inverse of
+/// `read_adaptive_pv`. `rot_mode` selects the rotation table (0 = identity).
+pub fn write_adaptive_pv(
+    position: [f64; 3],
+    linear: [f64; 3],
+    angular: [f64; 3],
+    matrix: [f64; 9],
+    rot_mode: u8,
+) -> Result<Vec<u8>, &'static str> {
+    if rot_mode > 3 {
+        return Err("adaptive_pv_bad_rot_mode");
+    }
+    let pos_zero = position.iter().all(|&v| v == 0.0);
+    let linvel_zero = linear.iter().all(|&v| v == 0.0);
+    let angvel_zero = angular.iter().all(|&v| v == 0.0);
+
+    let mut posbytes = Vec::new();
+    let pos_hi2 = if pos_zero {
+        0
+    } else {
+        write_adaptive_vec3(&mut posbytes, position, true)
+    };
+    let mut linbytes = Vec::new();
+    if !linvel_zero {
+        write_adaptive_vec3(&mut linbytes, linear, false);
+    }
+    let mut angbytes = Vec::new();
+    if !angvel_zero {
+        write_adaptive_vec3(&mut angbytes, angular, false);
+    }
+
+    let hdr = (u8::from(pos_zero))
+        | ((pos_hi2 & 0x03) << 1)
+        | ((rot_mode & 0x03) << 3)
+        | (u8::from(linvel_zero) << 5)
+        | (u8::from(angvel_zero) << 6);
+
+    let mut body = Vec::with_capacity(1 + posbytes.len() + linbytes.len() + angbytes.len() + 6);
+    body.push(hdr);
+    body.extend_from_slice(&posbytes);
+    body.extend_from_slice(&linbytes);
+    body.extend_from_slice(&angbytes);
+    match rot_mode {
+        0 => {}
+        1 => {
+            let raw = adaptive_rot_tables()[0].encode_matrix(matrix);
+            body.extend_from_slice(&(raw as u32).to_le_bytes());
+        }
+        2 => {
+            let raw = adaptive_rot_tables()[1].encode_matrix(matrix);
+            body.extend_from_slice(&(raw as u32).to_le_bytes());
+            body.push((raw >> 32) as u8);
+        }
+        _ => {
+            let raw = adaptive_rot_tables()[2].encode_matrix(matrix);
+            body.extend_from_slice(&((raw & 0xffff_ffff) as u32).to_le_bytes());
+            body.extend_from_slice(&(((raw >> 32) & 0xffff) as u16).to_le_bytes());
+        }
+    }
+    Ok(body)
+}
+
+#[cfg(test)]
+mod adaptive_pv_encode_tests {
+    use super::*;
+
+    fn decode(bytes: &[u8]) -> Value {
+        let mut r = Reader::new(bytes);
+        read_adaptive_pv(&mut r).expect("decode")
+    }
+
+    fn vec3(v: &Value) -> [f64; 3] {
+        let a = v.as_array().unwrap();
+        [
+            a[0].as_f64().unwrap(),
+            a[1].as_f64().unwrap(),
+            a[2].as_f64().unwrap(),
+        ]
+    }
+
+    fn mat9(v: &Value) -> [f64; 9] {
+        let a = v.as_array().unwrap();
+        let mut m = [0.0; 9];
+        for (i, slot) in m.iter_mut().enumerate() {
+            *slot = a[i].as_f64().unwrap();
+        }
+        m
+    }
+
+    #[test]
+    fn vec3_round_trips_within_quantization() {
+        // position-scale and velocity-scale samples
+        for (pos, lin, ang) in [
+            ([10.0, 20.0, 30.0], [0.0; 3], [0.0; 3]),
+            ([-512.3, 1.5, 0.25], [16.0, -16.0, 0.0], [0.0; 3]),
+            ([2048.0, -2048.0, 1024.0], [50.0, 0.0, -9.81], [1.0, -2.0, 3.0]),
+            ([0.0; 3], [0.0; 3], [0.0; 3]),
+        ] {
+            let bytes = write_adaptive_pv(pos, lin, ang, IDENTITY_MATRIX, 0).unwrap();
+            let decoded = decode(&bytes);
+            let gp = vec3(&decoded["position"]);
+            let gv = decoded["decoded_velocities"].as_array().unwrap();
+            let gl = vec3(&gv[0]);
+            let ga = vec3(&gv[1]);
+            for i in 0..3 {
+                // tolerance scales with magnitude (quantization step ~ 2^(bucket-width+1))
+                let tol = (pos[i].abs().max(1.0)) * 2e-3;
+                assert!(
+                    (gp[i] - pos[i]).abs() <= tol,
+                    "pos[{i}] {} vs {} tol {tol}",
+                    gp[i],
+                    pos[i]
+                );
+                assert!((gl[i] - lin[i]).abs() <= (lin[i].abs().max(1.0)) * 2e-3);
+                assert!((ga[i] - ang[i]).abs() <= (ang[i].abs().max(1.0)) * 2e-3);
+            }
+        }
+    }
+
+    const IDENTITY_MATRIX: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+
+    #[test]
+    fn header_flags_match() {
+        // all-zero pos + zero velocities + identity rotation -> header 0x61
+        let bytes = write_adaptive_pv([0.0; 3], [0.0; 3], [0.0; 3], IDENTITY_MATRIX, 0).unwrap();
+        assert_eq!(bytes.len(), 1, "identity/zero PV is a lone header byte");
+        assert_eq!(bytes[0] & 0x01, 0x01, "pos_zero");
+        assert_eq!(bytes[0] & 0x20, 0x20, "linvel_zero");
+        assert_eq!(bytes[0] & 0x40, 0x40, "angvel_zero");
+        assert_eq!(bytes[0] & 0x80, 0x00, "high bit clear");
+    }
+
+    #[test]
+    fn rotation_round_trips_through_lattice() {
+        // Build matrices from the decoder's own rodrigues so encode->decode is
+        // self-consistent, then check decode(encode(decode(raw))) == decode(raw).
+        for mode in [1u8, 2, 3] {
+            let table = &adaptive_rot_tables()[(mode - 1) as usize];
+            for raw in [1u64, 7, 123, 4096, 65535, 1 << 20] {
+                let raw = raw & ((1u64 << (table.angle_bits + table.sphere_bits)) - 1);
+                let m0 = table.decode_matrix(raw);
+                let bytes =
+                    write_adaptive_pv([0.0; 3], [0.0; 3], [0.0; 3], m0, mode).unwrap();
+                let decoded = decode(&bytes);
+                let m1 = mat9(&decoded["rotation"]);
+                for i in 0..9 {
+                    assert!(
+                        (m0[i] - m1[i]).abs() < 1e-4,
+                        "mode {mode} raw {raw}: m[{i}] {} vs {}",
+                        m0[i],
+                        m1[i]
+                    );
+                }
+                assert_eq!(decoded["rotation_mode"].as_u64().unwrap(), u64::from(mode));
+            }
+        }
+    }
+
+    #[test]
+    fn full_pv_round_trips() {
+        let m = rodrigues_f32_matrix([0.3, -0.5, 0.8]);
+        let bytes = write_adaptive_pv(
+            [128.5, -64.0, 2048.0],
+            [16.0, 0.0, -9.81],
+            [0.5, -0.5, 1.0],
+            m,
+            choose_rot_mode(m),
+        )
+        .unwrap();
+        let decoded = decode(&bytes);
+        let gp = vec3(&decoded["position"]);
+        assert!((gp[0] - 128.5).abs() < 0.5);
+        assert!((gp[2] - 2048.0).abs() < 4.0);
+        let gm = mat9(&decoded["rotation"]);
+        // medium table: within a few degrees
+        for i in 0..9 {
+            assert!((gm[i] - m[i]).abs() < 0.05, "m[{i}] {} vs {}", gm[i], m[i]);
+        }
+    }
+
+    #[test]
+    fn velocity_within_cap_round_trips() {
+        // Velocities use the capped bucket range (<= 15); a large but
+        // representable |v| (< 2^15) still round-trips, and the decoder reads
+        // velocities with header hi2 = 0.
+        let bytes =
+            write_adaptive_pv([0.0; 3], [20000.0, -12345.0, 0.0], [7.5, 0.0, -3.0], IDENTITY_MATRIX, 0)
+                .unwrap();
+        let decoded = decode(&bytes);
+        let gv = decoded["decoded_velocities"].as_array().unwrap();
+        let gl = vec3(&gv[0]);
+        let ga = vec3(&gv[1]);
+        assert!((gl[0] - 20000.0).abs() <= 20000.0 * 2e-3, "lin0 {}", gl[0]);
+        assert!((gl[1] + 12345.0).abs() <= 12345.0 * 2e-3, "lin1 {}", gl[1]);
+        assert_eq!(gl[2], 0.0);
+        assert!((ga[0] - 7.5).abs() <= 7.5 * 2e-3, "ang0 {}", ga[0]);
+        assert!((ga[2] + 3.0).abs() <= 3.0 * 2e-3, "ang2 {}", ga[2]);
+    }
+
+    #[test]
+    fn large_position_high_bucket_round_trips() {
+        // ~1e6 studs exercises a high position bucket (header hi2 bits set).
+        let pos = [1_000_000.0, -500_000.0, 250_000.0];
+        let bytes = write_adaptive_pv(pos, [0.0; 3], [0.0; 3], IDENTITY_MATRIX, 0).unwrap();
+        let decoded = decode(&bytes);
+        let gp = vec3(&decoded["position"]);
+        for i in 0..3 {
+            let tol = pos[i].abs() * 2e-3;
+            assert!((gp[i] - pos[i]).abs() <= tol, "pos[{i}] {} vs {}", gp[i], pos[i]);
+        }
+    }
+
+    #[test]
+    fn near_pi_rotation_round_trips() {
+        // A 180-degree rotation drives matrix_to_rotvec's near-pi branch
+        // (sin(angle) ~ 0), where the axis is recovered from the diagonal.
+        let m = rodrigues_f32_matrix([std::f32::consts::PI, 0.0, 0.0]);
+        let bytes = write_adaptive_pv([0.0; 3], [0.0; 3], [0.0; 3], m, 3).unwrap();
+        let decoded = decode(&bytes);
+        let gm = mat9(&decoded["rotation"]);
+        for i in 0..9 {
+            assert!((gm[i] - m[i]).abs() < 0.05, "m[{i}] {} vs {}", gm[i], m[i]);
+        }
+    }
+
+    #[test]
+    fn header_flags_for_mixed_zero_nonzero() {
+        // position nonzero, both velocities zero
+        let b = write_adaptive_pv([5.0, 0.0, 0.0], [0.0; 3], [0.0; 3], IDENTITY_MATRIX, 0).unwrap();
+        assert_eq!(b[0] & 0x01, 0x00, "pos not zero");
+        assert_eq!(b[0] & 0x20, 0x20, "linvel zero");
+        assert_eq!(b[0] & 0x40, 0x40, "angvel zero");
+        // position zero, linear velocity nonzero, angular zero
+        let b = write_adaptive_pv([0.0; 3], [1.0, 0.0, 0.0], [0.0; 3], IDENTITY_MATRIX, 0).unwrap();
+        assert_eq!(b[0] & 0x01, 0x01, "pos zero");
+        assert_eq!(b[0] & 0x20, 0x00, "linvel not zero");
+        assert_eq!(b[0] & 0x40, 0x40, "angvel zero");
+    }
+
+    #[test]
+    fn rot_mode_zero_is_identity_and_bad_mode_errs() {
+        // mode 0 writes no rotation bytes -> decodes to identity regardless of
+        // the matrix argument.
+        let m = rodrigues_f32_matrix([0.4, 0.4, 0.4]);
+        let bytes = write_adaptive_pv([0.0; 3], [0.0; 3], [0.0; 3], m, 0).unwrap();
+        assert_eq!(mat9(&decode(&bytes)["rotation"]), IDENTITY_MATRIX);
+        // rot_mode > 3 is rejected.
+        assert!(write_adaptive_pv([0.0; 3], [0.0; 3], [0.0; 3], IDENTITY_MATRIX, 4).is_err());
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Stamp {
     timestamp: u32,
@@ -1469,6 +1878,18 @@ impl Receiver {
     /// own records show the format.
     pub fn legacy_pv_confirmed(&self) -> bool {
         self.legacy_pv_sendable() && self.pv_evidence.legacy_only > 0
+    }
+    /// Whether this client should send PV in the AdaptivePV encoding: the
+    /// complement of `legacy_pv_sendable`. The two formats are exhaustive, so a
+    /// server that rules legacy out (AdaptivePV-only records, an AdaptiveStrict
+    /// decode, or a config that is not legacy) expects AdaptivePV sends.
+    pub fn adaptive_pv_sendable(&self) -> bool {
+        !self.legacy_pv_sendable()
+    }
+    /// AdaptivePV records have been seen from this server: what a send nothing
+    /// asked for waits for, mirroring `legacy_pv_confirmed`.
+    pub fn adaptive_pv_confirmed(&self) -> bool {
+        self.adaptive_pv_sendable() && self.pv_evidence.adaptive_only > 0
     }
     pub fn report(&self) -> Value {
         json!({"packets_received":self.received,"packets_decoded":self.decoded,"packets_rejected":self.rejected,
