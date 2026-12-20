@@ -352,6 +352,26 @@ fn replication_heartbeat_payload(clock: u64) -> [u8; 7] {
     p
 }
 
+/// Sim steps the published replication clock must advance before the next ch1
+/// heartbeat fires. Median step-delta in the 16,740-heartbeat ground-truth
+/// capture; see the emitter for why the cadence is step-coupled, not timed.
+const HEARTBEAT_STEP_INTERVAL: u64 = 20;
+/// Wall-clock backstop: if the sim has not advanced `HEARTBEAT_STEP_INTERVAL`
+/// steps within this window (a stalled or paused simulation) emit anyway, so a
+/// quiet session never drifts toward the 20s QUIC idle timeout. Normal play
+/// advances 20 steps (~83ms at 240Hz) long before this, so the step path, not
+/// the backstop, drives cadence whenever the sim is running.
+const HEARTBEAT_BACKSTOP: Duration = Duration::from_millis(2000);
+
+/// Whether a ch1 heartbeat is due: the published replication step has advanced
+/// at least `HEARTBEAT_STEP_INTERVAL` since the last send, or the wall-clock
+/// backstop has elapsed. Pure so the cadence decision is unit-testable apart
+/// from the async send loop. Uses wrapping subtraction so a u40 clock wrap is
+/// still treated as forward progress.
+fn heartbeat_due(step: u64, last_sent_step: u64, backstop_elapsed: bool) -> bool {
+    backstop_elapsed || step.wrapping_sub(last_sent_step) >= HEARTBEAT_STEP_INTERVAL
+}
+
 #[derive(Default)]
 struct PingCounts {
     requests: u64,
@@ -4955,8 +4975,22 @@ pub fn run_with_options(
         // replication clock as a u40-le), ~every 20 steps, even when idle. Rove's
         // reliable sends are otherwise event-driven, so it never sends this.
         // OFF unless ROVE_HEARTBEAT is set, so shipped behaviour is unchanged.
+        //
+        // The emission is SIM-STEP-coupled, not a fixed wall-clock timer. A
+        // ground-truth capture of 16,740 real heartbeats (place 11938746175,
+        // 1530s) shows the payload clock advances a median of 20 sim steps
+        // between sends (71 distinct step-deltas), giving a median 82ms gap at
+        // 240Hz but with the real client's natural variance (stdev ~58ms, tail
+        // to ~3s) as the sim rate moves. A fixed 82ms timer would emit a
+        // suspiciously regular ~82ms with none of that variance — itself a
+        // detectable regularity — so we fire when the published replication
+        // step has advanced >= HEARTBEAT_STEP_INTERVAL, which makes the cadence
+        // track the sim and keeps the payload clock self-consistent with it. A
+        // wall-clock backstop still emits if the sim stalls, so a quiet session
+        // never drifts toward the 20s idle timeout.
         let heartbeat_enabled=std::env::var_os("ROVE_HEARTBEAT").is_some();
-        let mut heartbeat_at=Instant::now();
+        let mut heartbeat_at=Instant::now()+HEARTBEAT_BACKSTOP;
+        let mut last_heartbeat_step=replication_step.load(Ordering::Relaxed);
         let mut reliable_heartbeats_sent=0u64;
         let mut ram_budget=crate::memory_budget::GrowingMemoryBudget::default();
         let mut ram_sample_at=Instant::now();
@@ -5100,11 +5134,15 @@ pub fn run_with_options(
                             }).await?;
                             client_pings_sent+=1;
                         }
-                        if heartbeat_enabled && Instant::now()>=heartbeat_at {
-                            heartbeat_at=Instant::now()+Duration::from_millis(82);
-                            let payload=replication_heartbeat_payload(replication_step.load(Ordering::Relaxed));
-                            sender.send(4,1,&payload).await.map_err(|_| "heartbeat-send-failed")?;
-                            reliable_heartbeats_sent+=1;
+                        if heartbeat_enabled {
+                            let step=replication_step.load(Ordering::Relaxed);
+                            if heartbeat_due(step,last_heartbeat_step,Instant::now()>=heartbeat_at) {
+                                last_heartbeat_step=step;
+                                heartbeat_at=Instant::now()+HEARTBEAT_BACKSTOP;
+                                let payload=replication_heartbeat_payload(step);
+                                sender.send(4,1,&payload).await.map_err(|_| "heartbeat-send-failed")?;
+                                reliable_heartbeats_sent+=1;
+                            }
                         }
                         let (physics_frame,character_contacts) = {
                             let mut output=physics_output.lock().map_err(|_| "physics-output-unavailable")?;
@@ -8302,6 +8340,22 @@ mod rejected_packet_reason_tests {
             replication_heartbeat_payload(0xFF_00_00_00_00_00 | 0x99),
             [0xd0, 0x62, 0x99, 0, 0, 0, 0]
         );
+    }
+
+    #[test]
+    fn heartbeat_fires_on_step_advance_not_wall_clock() {
+        // Not due until the sim advances a full interval: this is what makes the
+        // cadence track the sim (median 82ms at 240Hz) instead of a fixed timer.
+        assert!(!heartbeat_due(10, 10, false));
+        assert!(!heartbeat_due(10 + HEARTBEAT_STEP_INTERVAL - 1, 10, false));
+        assert!(heartbeat_due(10 + HEARTBEAT_STEP_INTERVAL, 10, false));
+        assert!(heartbeat_due(10 + HEARTBEAT_STEP_INTERVAL + 5, 10, false));
+        // Backstop forces a send even if the sim has not advanced (stalled sim),
+        // so a quiet session cannot drift into the idle timeout.
+        assert!(heartbeat_due(10, 10, true));
+        // Large advances (sim bursts, matching the capture's step-deltas up to
+        // 136) are always due.
+        assert!(heartbeat_due(10 + 136, 10, false));
     }
 }
 
