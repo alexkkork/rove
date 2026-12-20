@@ -4992,6 +4992,15 @@ pub fn run_with_options(
         let mut heartbeat_at=Instant::now()+HEARTBEAT_BACKSTOP;
         let mut last_heartbeat_step=replication_step.load(Ordering::Relaxed);
         let mut reliable_heartbeats_sent=0u64;
+        // Cadence self-measurement: compare the emitted distribution against the
+        // real client's known shape (median ~82ms, stdev ~58ms, step-delta mode
+        // 20 across many values) without needing a simultaneous capture.
+        let mut last_heartbeat_at: Option<Instant>=None;
+        let mut hb_dt_buckets=[0u64;9];
+        let mut hb_dt_sum=0f64;
+        let mut hb_dt_sumsq=0f64;
+        let mut hb_dt_n=0u64;
+        let mut hb_step_deltas: std::collections::HashMap<u64,u64>=std::collections::HashMap::new();
         let mut ram_budget=crate::memory_budget::GrowingMemoryBudget::default();
         let mut ram_sample_at=Instant::now();
         let mut sync_sequence=0;
@@ -5136,9 +5145,21 @@ pub fn run_with_options(
                         }
                         if heartbeat_enabled {
                             let step=replication_step.load(Ordering::Relaxed);
-                            if heartbeat_due(step,last_heartbeat_step,Instant::now()>=heartbeat_at) {
+                            let now=Instant::now();
+                            if heartbeat_due(step,last_heartbeat_step,now>=heartbeat_at) {
+                                let step_delta=step.wrapping_sub(last_heartbeat_step);
+                                if let Some(prev)=last_heartbeat_at {
+                                    let dt_ms=now.duration_since(prev).as_secs_f64()*1000.0;
+                                    hb_dt_n+=1; hb_dt_sum+=dt_ms; hb_dt_sumsq+=dt_ms*dt_ms;
+                                    let edges=[20.0,40.0,60.0,80.0,100.0,150.0,250.0,500.0];
+                                    let mut bi=edges.len();
+                                    for (i,e) in edges.iter().enumerate() { if dt_ms<=*e { bi=i; break; } }
+                                    hb_dt_buckets[bi]+=1;
+                                    *hb_step_deltas.entry(step_delta).or_insert(0)+=1;
+                                }
+                                last_heartbeat_at=Some(now);
                                 last_heartbeat_step=step;
-                                heartbeat_at=Instant::now()+HEARTBEAT_BACKSTOP;
+                                heartbeat_at=now+HEARTBEAT_BACKSTOP;
                                 let payload=replication_heartbeat_payload(step);
                                 sender.send(4,1,&payload).await.map_err(|_| "heartbeat-send-failed")?;
                                 reliable_heartbeats_sent+=1;
@@ -5619,6 +5640,22 @@ pub fn run_with_options(
         physics["client_send_return_count"]=json!(physics_send_returns);
         report["input_packets_sent"]=json!(input_packets_sent);
         report["reliable_heartbeats_sent"]=json!(reliable_heartbeats_sent);
+        if hb_dt_n>0 {
+            let mean=hb_dt_sum/(hb_dt_n as f64);
+            let stdev=((hb_dt_sumsq/(hb_dt_n as f64))-mean*mean).max(0.0).sqrt();
+            let mut step_hist: Vec<(u64,u64)>=hb_step_deltas.into_iter().collect();
+            step_hist.sort_by_key(|(_,c)| std::cmp::Reverse(*c));
+            report["reliable_heartbeat_cadence"]=json!({
+                "samples": hb_dt_n,
+                "dt_mean_ms": mean,
+                "dt_stdev_ms": stdev,
+                "dt_buckets_le": {"20":hb_dt_buckets[0],"40":hb_dt_buckets[1],"60":hb_dt_buckets[2],
+                    "80":hb_dt_buckets[3],"100":hb_dt_buckets[4],"150":hb_dt_buckets[5],
+                    "250":hb_dt_buckets[6],"500":hb_dt_buckets[7],"inf":hb_dt_buckets[8]},
+                "step_delta_distinct": step_hist.len(),
+                "step_delta_top": step_hist.iter().take(8).map(|(k,v)| json!([k,v])).collect::<Vec<_>>(),
+            });
+        }
         report["client_pings_sent"]=json!(client_pings_sent);
         report["client_ping_enabled"]=json!(client_ping_enabled);
         report["input_lead_steps"]=json!(input_schedule.lead());
