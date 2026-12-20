@@ -39,7 +39,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -339,6 +339,17 @@ impl SimulationStepClock {
             "units_per_second":240,"completed_intervals":self.completed_intervals,
             "native_scheduler_parity_verified":false})
     }
+}
+
+/// The real 0.751 client's ch1 reliable replication heartbeat: `0xd0 0x62`
+/// followed by the current 240Hz replication clock as a 5-byte little-endian
+/// integer (`seq` = low byte, `step` = the next 4 bytes). RE-confirmed from a
+/// real-client capture: `[seq][step]` is one monotonic u40 counter at 240Hz.
+fn replication_heartbeat_payload(clock: u64) -> [u8; 7] {
+    let mut p = [0xd0u8, 0x62, 0, 0, 0, 0, 0];
+    let c = clock & 0xFF_FF_FF_FF_FF;
+    p[2..7].copy_from_slice(&c.to_le_bytes()[..5]);
+    p
 }
 
 #[derive(Default)]
@@ -1094,6 +1105,10 @@ struct ReceivedWorld {
     client_instance_failures: u64,
     last_client_instance_failure: Option<String>,
     simulation_clock: SimulationStepClock,
+    /// Shared 240Hz replication step, published to the send loop so it can emit
+    /// the ch1 reliable replication heartbeat (`0xd0 0x62` + the clock as u40-le)
+    /// with the same clock the rest of the session uses.
+    replication_step: Arc<AtomicU64>,
     streaming_ready_sent: bool,
     ready_streaming_resume: Option<Vec<u8>>,
     pending_focus: Option<Vec<u8>>,
@@ -1196,9 +1211,11 @@ impl ReceivedWorld {
     fn with_property_acks(
         user_id: u64,
         property_acks: PropertyAcknowledgments,
+        replication_step: Arc<AtomicU64>,
     ) -> Result<Self, &'static str> {
         let mut world = Self::new(user_id)?;
         world.property_acks = property_acks;
+        world.replication_step = replication_step;
         world.owned_parts.python_submitted_model =
             std::env::var("ROVE_OWNED_PART_MODEL").ok().as_deref() == Some("python-submitted");
         Ok(world)
@@ -1240,6 +1257,7 @@ impl ReceivedWorld {
             client_instance_failures: 0,
             last_client_instance_failure: None,
             simulation_clock: SimulationStepClock::new(),
+            replication_step: Arc::new(AtomicU64::new(0)),
             streaming_ready_sent: false,
             ready_streaming_resume: None,
             pending_focus: None,
@@ -1895,6 +1913,9 @@ impl ReceivedWorld {
         }
         self.net_note = Some(note);
         self.simulation_clock.advance(local_clock_word)?;
+        // Publish the current 240Hz step for the send loop's reliable heartbeat.
+        self.replication_step
+            .store(u64::from(self.simulation_clock.step), Ordering::Relaxed);
         let schema = self.core.schema().ok_or("world-schema-unavailable")?;
         let view = self.core.world_view().ok_or("world-view-unavailable")?;
         self.property_acks
@@ -3877,6 +3898,7 @@ fn worker(
     property_acks: PropertyAcknowledgments,
     physics_enabled: bool,
     physics_output: Arc<Mutex<PhysicsOutput>>,
+    replication_step: Arc<AtomicU64>,
 ) -> Value {
     // Avoid a cycle where the network waits for the input queue while this
     // worker waits for that same network to drain replies. Permits bound the
@@ -3887,7 +3909,7 @@ fn worker(
     let receive_handle = tokio::runtime::Handle::try_current().ok();
     // The live receiver tolerates partially-decodable ISR packets.
     std::env::set_var("ROVE_LENIENT_ISR", "1");
-    let mut world = match ReceivedWorld::with_property_acks(user_id, property_acks) {
+    let mut world = match ReceivedWorld::with_property_acks(user_id, property_acks, replication_step) {
         Ok(mut world) => {
             world.skip_decode_errors = true;
             world
@@ -4887,7 +4909,10 @@ pub fn run_with_options(
         let worker_property_acks=property_acks.clone();
         let physics_output=Arc::new(Mutex::new(PhysicsOutput::default()));
         let worker_physics_output=physics_output.clone();
-        let owner=tokio::task::spawn_blocking(move || worker(auth,user_id,world_rx,effect_tx,worker_stop,engine,worker_property_acks,physics_enabled,worker_physics_output));
+        // Shared 240Hz replication step for the send loop's reliable heartbeat.
+        let replication_step=Arc::new(AtomicU64::new(0));
+        let worker_replication_step=replication_step.clone();
+        let owner=tokio::task::spawn_blocking(move || worker(auth,user_id,world_rx,effect_tx,worker_stop,engine,worker_property_acks,physics_enabled,worker_physics_output,worker_replication_step));
         let mut clock=SessionWireClock::new();
         let mut sync=TimeSyncProbe::default();
         let mut time_sync_channel_frames=BTreeMap::<u32,u64>::new();
@@ -4925,6 +4950,14 @@ pub fn run_with_options(
         let client_ping_enabled=std::env::var_os("ROVE_CLIENT_PING").is_some();
         let mut client_ping_at=Instant::now();
         let mut client_pings_sent=0u64;
+        // Diagnostic (rbx send parity): a real 0.751 client continuously emits a
+        // 7-byte reliable replication heartbeat on ch1 (`0xd0 0x62` + the 240Hz
+        // replication clock as a u40-le), ~every 20 steps, even when idle. Rove's
+        // reliable sends are otherwise event-driven, so it never sends this.
+        // OFF unless ROVE_HEARTBEAT is set, so shipped behaviour is unchanged.
+        let heartbeat_enabled=std::env::var_os("ROVE_HEARTBEAT").is_some();
+        let mut heartbeat_at=Instant::now();
+        let mut reliable_heartbeats_sent=0u64;
         let mut ram_budget=crate::memory_budget::GrowingMemoryBudget::default();
         let mut ram_sample_at=Instant::now();
         let mut sync_sequence=0;
@@ -5066,6 +5099,12 @@ pub fn run_with_options(
                                 clock_word:ping_clock.word(),
                             }).await?;
                             client_pings_sent+=1;
+                        }
+                        if heartbeat_enabled && Instant::now()>=heartbeat_at {
+                            heartbeat_at=Instant::now()+Duration::from_millis(82);
+                            let payload=replication_heartbeat_payload(replication_step.load(Ordering::Relaxed));
+                            sender.send(4,1,&payload).await.map_err(|_| "heartbeat-send-failed")?;
+                            reliable_heartbeats_sent+=1;
                         }
                         let (physics_frame,character_contacts) = {
                             let mut output=physics_output.lock().map_err(|_| "physics-output-unavailable")?;
@@ -5541,6 +5580,7 @@ pub fn run_with_options(
         physics["network_send_attempt_count"]=json!(physics_send_attempts);
         physics["client_send_return_count"]=json!(physics_send_returns);
         report["input_packets_sent"]=json!(input_packets_sent);
+        report["reliable_heartbeats_sent"]=json!(reliable_heartbeats_sent);
         report["client_pings_sent"]=json!(client_pings_sent);
         report["client_ping_enabled"]=json!(client_ping_enabled);
         report["input_lead_steps"]=json!(input_schedule.lead());
@@ -6180,6 +6220,7 @@ mod tests {
             auth, issued.user_id, rx, effect_tx, Arc::new(AtomicBool::new(false)),
             Some(engine), PropertyAcknowledgments::new(), false,
             Arc::new(Mutex::new(PhysicsOutput::default())),
+            Arc::new(AtomicU64::new(0)),
         ));
         let deadline = Instant::now() + Duration::from_secs(2);
         while !task.is_finished() && Instant::now() < deadline {
@@ -6243,6 +6284,7 @@ mod tests {
             PropertyAcknowledgments::new(),
             false,
             Arc::new(Mutex::new(PhysicsOutput::default())),
+            Arc::new(AtomicU64::new(0)),
         );
         assert_eq!(report["packets_discarded_after_stop"], 3, "{report}");
         assert_eq!(
@@ -6369,6 +6411,7 @@ mod tests {
             PropertyAcknowledgments::new(),
             false,
             Arc::new(Mutex::new(PhysicsOutput::default())),
+            Arc::new(AtomicU64::new(0)),
         );
         assert_eq!(report["ok"], true, "{report}");
         assert_eq!(report["unhandled_game_packets"], json!({}), "{report}");
@@ -6849,6 +6892,7 @@ mod runtime_tests {
                 worker_acks,
                 false,
                 Arc::new(Mutex::new(PhysicsOutput::default())),
+                Arc::new(AtomicU64::new(0)),
             )
         });
 
@@ -8241,6 +8285,23 @@ mod rejected_packet_reason_tests {
         }
         assert_eq!(reasons.len(), 33);
         assert_eq!(reasons.get("other"), Some(&10));
+    }
+
+    #[test]
+    fn replication_heartbeat_packs_clock_as_u40_le() {
+        // seq = clock low byte, step = next 4 bytes little-endian; one u40 counter.
+        assert_eq!(replication_heartbeat_payload(186), [0xd0, 0x62, 0xba, 0, 0, 0, 0]);
+        // clock 0x102: seq wraps to 0x02 and step ticks to 1 (the real 0->1 carry).
+        assert_eq!(replication_heartbeat_payload(0x102), [0xd0, 0x62, 0x02, 0x01, 0, 0, 0]);
+        // full u40 range round-trips low 5 bytes, drops anything above.
+        assert_eq!(
+            replication_heartbeat_payload(0xAB_CD_EF_12_34),
+            [0xd0, 0x62, 0x34, 0x12, 0xEF, 0xCD, 0xAB]
+        );
+        assert_eq!(
+            replication_heartbeat_payload(0xFF_00_00_00_00_00 | 0x99),
+            [0xd0, 0x62, 0x99, 0, 0, 0, 0]
+        );
     }
 }
 
