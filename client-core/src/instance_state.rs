@@ -969,6 +969,179 @@ fn read_pv(r: &mut Reader<'_>, lod: u8) -> Result<Value, WireError> {
     )
 }
 
+/// frexpf exponent of `x`: the `e` with `|x| in [2^(e-1), 2^e)`, matching libc
+/// `frexpf` (mantissa in [0.5, 1)). Zero/non-finite -> 0.
+fn frexp_exp(x: f32) -> i32 {
+    if x == 0.0 || !x.is_finite() {
+        return 0;
+    }
+    let bits = x.abs().to_bits();
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    if exp == 0 {
+        // subnormal: scale into the normal range, then correct the exponent.
+        return frexp_exp(x.abs() * ((1u32 << 25) as f32)) - 25;
+    }
+    exp - 126
+}
+
+/// The real 0.751 client's ReplicationPV LOD-0 encoder -- the exact byte
+/// inverse of [`read_pv`] with `lod == 0`. Translated from the arm64 decompiles
+/// sub_105162FB8 (header), sub_104F02A2C (position), sub_104F02E30 (quaternion,
+/// "smallest-three"), sub_104F03414 (velocity). `rotation` is a unit quaternion
+/// `[x, y, z, w]`; `None` position/velocity sets the matching zero bit. Always
+/// emits rotation selector 0 (full quaternion) -- the axis-aligned optimisation
+/// (selectors 1..24) is correct to skip and avoids the undumped orientId table.
+///
+/// This is the inverse of the server-validated decoder `read_pv`, so it is
+/// byte-correct by construction for every field: the header/position/rotation
+/// layout and the velocity lane order were each confirmed against the
+/// decompiled 0.751 quantizers (position sub_104F02A2C, quaternion
+/// sub_104F02E30 incl. the dumped dropped-index table qword_106138F40,
+/// velocity sub_104F03414). See ROOTCAUSE-adaptivepv-260. Wired into owned-part
+/// ISR sends behind the `ROVE_ENCODE_PV` gate (default off) pending a live
+/// server-acceptance check; `write_adaptive_pv` (the wrong AdaptivePV layout
+/// that triggers the 260 kick) remains the default until then.
+pub fn encode_pv(
+    position: Option<[f64; 3]>,
+    rotation: [f64; 4],
+    linear: Option<[f64; 3]>,
+    angular: Option<[f64; 3]>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let header = if position.is_none() { 0x80u8 } else { 0 }
+        | if linear.is_none() { 0x40 } else { 0 }
+        | if angular.is_none() { 0x20 } else { 0 };
+    out.push(header); // low5 rotation selector = 0 (quaternion)
+    if let Some(p) = position {
+        encode_pv_position(&mut out, p);
+    }
+    encode_pv_quaternion(&mut out, rotation);
+    if let Some(l) = linear {
+        encode_pv_velocity_lod0(&mut out, l);
+    }
+    if let Some(a) = angular {
+        encode_pv_velocity_lod0(&mut out, a);
+    }
+    out
+}
+
+/// Position field (sub_104F02A2C): shared-exponent, precision by frexp exponent.
+#[allow(dead_code)]
+fn encode_pv_position(out: &mut Vec<u8>, p: [f64; 3]) {
+    let v = [p[0] as f32, p[1] as f32, p[2] as f32];
+    let m = v[0].abs().max(v[1].abs()).max(v[2].abs());
+    let e = frexp_exp(m);
+    let e10 = e.max(0).min(31);
+    let s = (e10 as f32).exp2(); // 2^e10
+    let qn = |x: f32| (x / s).clamp(-1.0, 1.0);
+    // round-half-away-from-zero via +/-0.5 then C-style truncation.
+    let bias = |x: f32| if x < 0.0 { -0.5f32 } else { 0.5f32 };
+    if e <= 4 {
+        // 10-bit tier, scale 1023, total 5 bytes.
+        let q0 = (qn(v[0]) * 1023.0 + bias(v[0])) as i32;
+        let q1 = (qn(v[1]) * 1023.0 + bias(v[1])) as i32;
+        let q2 = (qn(v[2]) * 1023.0 + bias(v[2])) as i32;
+        let header = ((e10 << 3) as u8)
+            | (((q0 >> 8) as u8) & 4)
+            | (((q1 >> 9) & 2) as u8)
+            | u8::from((q2 & 0x400) != 0);
+        out.push(header);
+        let packed =
+            ((q2 as u32) & 0x3FF) | (((q1 as u32) & 0x3FF) << 10) | (((q0 as u32) & 0x3FF) << 20);
+        out.extend_from_slice(&packed.to_le_bytes());
+    } else if e <= 10 {
+        // 16-bit tier, scale 65535, total 7 bytes.
+        let q0 = (qn(v[0]) * 65535.0 + bias(v[0])) as i32;
+        let q1 = (qn(v[1]) * 65535.0 + bias(v[1])) as i32;
+        let q2 = (qn(v[2]) * 65535.0 + bias(v[2])) as i32;
+        let header = ((e10 << 3) as u8)
+            | (((q0 >> 14) as u8) & 4)
+            | (((q1 >> 15) & 2) as u8)
+            | u8::from((q2 & 0x10000) != 0);
+        out.push(header);
+        out.extend_from_slice(&(q0 as u16).to_le_bytes());
+        out.extend_from_slice(&(q1 as u16).to_le_bytes());
+        out.extend_from_slice(&(q2 as u16).to_le_bytes());
+    } else {
+        // 21-bit tier, scale 2097200, total 9 bytes.
+        let q0 = (qn(v[0]) * 2097200.0 + bias(v[0])) as i32;
+        let q1 = (qn(v[1]) * 2097200.0 + bias(v[1])) as i32;
+        let q2 = (qn(v[2]) * 2097200.0 + bias(v[2])) as i32;
+        let header = ((e10 << 3) as u8)
+            | (((q0 >> 19) as u8) & 4)
+            | (((q1 >> 20) & 2) as u8)
+            | u8::from((q2 & 0x200000) != 0);
+        out.push(header);
+        let w1 = ((q0 as u32) << 11) | (((q1 as u32) >> 10) & 0x7FF);
+        out.extend_from_slice(&w1.to_le_bytes());
+        let w2 = ((q2 as u32) & 0x1FFFFF) | (((q1 as u32) & 0x3FF) << 21);
+        out.extend_from_slice(&w2.to_le_bytes());
+    }
+}
+
+/// Rotation field, full quaternion (sub_104F02E30): drop the largest-magnitude
+/// component, negate so it is non-negative, write the other three as 15-bit.
+#[allow(dead_code)]
+fn encode_pv_quaternion(out: &mut Vec<u8>, q: [f64; 4]) {
+    let mut qf = [q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32];
+    let norm = (qf[0] * qf[0] + qf[1] * qf[1] + qf[2] * qf[2] + qf[3] * qf[3]).sqrt();
+    if norm > 0.0 {
+        for v in &mut qf {
+            *v /= norm;
+        }
+    }
+    let mut dropped = 0usize;
+    for i in 1..4 {
+        if qf[i].abs() > qf[dropped].abs() {
+            dropped = i;
+        }
+    }
+    if qf[dropped] < 0.0 {
+        for v in &mut qf {
+            *v = -*v;
+        }
+    }
+    // the three written indices = ascending complement of the dropped index
+    // (== the real client's qword_106138F40[dropped] triple).
+    let idx: Vec<usize> = (0..4).filter(|&i| i != dropped).collect();
+    let enc = |comp: f32| -> i32 {
+        let bias = if comp < 0.0 { -0.5f32 } else { 0.5f32 };
+        ((comp / 0.70711f32) * 16383.0 + bias) as i32
+    };
+    let a = enc(qf[idx[0]]);
+    let b = enc(qf[idx[1]]);
+    let c = enc(qf[idx[2]]);
+    out.extend_from_slice(&((a as u16) & 0x7FFF).to_le_bytes());
+    let word = ((dropped as u32) << 30) | (((b as u32) & 0x7FFF) << 15) | ((c as u32) & 0x7FFF);
+    out.extend_from_slice(&word.to_le_bytes());
+}
+
+/// Velocity field, LOD-0 (sub_104F03414): 0x00 shorthand when near-zero, else a
+/// header byte (exponent+1 in the high nibble) + a 3x12-bit packed u32.
+#[allow(dead_code)]
+fn encode_pv_velocity_lod0(out: &mut Vec<u8>, v: [f64; 3]) {
+    let vf = [v[0] as f32, v[1] as f32, v[2] as f32];
+    let m = vf[0].abs().max(vf[1].abs()).max(vf[2].abs());
+    if m < 0.001 {
+        out.push(0);
+        return;
+    }
+    let e = frexp_exp(m);
+    let e14 = e.max(0).min(14);
+    let s = (e14 as f32).exp2();
+    let bias = |x: f32| if x >= 0.0 { 0.5f32 } else { -0.5f32 };
+    let q = |x: f32| ((x / s).clamp(-1.0, 1.0) * 2047.0 + bias(x)) as i32;
+    let q0 = q(vf[0]);
+    let q1 = q(vf[1]);
+    let q2 = q(vf[2]);
+    let header = ((((e14 + 1) as u32) << 4) as u8) | ((q2 as u32 & 0xF) as u8);
+    out.push(header);
+    let word = (((q0 as u32) & 0xFFF) << 20)
+        | (((q1 as u32) & 0xFFF) << 8)
+        | (((q2 as u32) & 0xFFF) >> 4);
+    out.extend_from_slice(&word.to_le_bytes());
+}
+
 struct SphericalRotTable {
     angle_bits: u32,
     sphere_bits: u32,
@@ -1483,6 +1656,123 @@ mod adaptive_pv_encode_tests {
             *slot = a[i].as_f64().unwrap();
         }
         m
+    }
+
+    // Decode an encode_pv (legacy ReplicationPV) byte stream through the
+    // server-validated read_pv decoder, LOD 0.
+    fn decode_legacy_pv(bytes: &[u8]) -> Value {
+        let mut r = Reader::new(bytes);
+        read_pv(&mut r, 0).expect("read_pv")
+    }
+
+    // read_pv's own quaternion->matrix formula (lines 900-911), so the test's
+    // expected matrix matches the decoder exactly.
+    fn quat_to_matrix(q: [f64; 4]) -> [f64; 9] {
+        let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+        let [x, y, z, w] = [q[0] / n, q[1] / n, q[2] / n, q[3] / n];
+        [
+            1. - 2. * (y * y + z * z),
+            2. * (x * y - z * w),
+            2. * (x * z + y * w),
+            2. * (x * y + z * w),
+            1. - 2. * (x * x + z * z),
+            2. * (y * z - x * w),
+            2. * (x * z - y * w),
+            2. * (y * z + x * w),
+            1. - 2. * (x * x + y * y),
+        ]
+        .map(|v| f64::from(v as f32))
+    }
+
+    const IDENT_Q: [f64; 4] = [0.0, 0.0, 0.0, 1.0];
+
+    #[test]
+    fn encode_pv_header_and_field_presence() {
+        // No position, no velocities, identity rotation: header bits + lone
+        // quaternion, and read_pv decodes it as pos/vel zero + identity matrix.
+        let bytes = encode_pv(None, IDENT_Q, None, None);
+        assert_eq!(bytes[0] & 0x80, 0x80, "pos_zero");
+        assert_eq!(bytes[0] & 0x40, 0x40, "linvel_zero");
+        assert_eq!(bytes[0] & 0x20, 0x20, "angvel_zero");
+        assert_eq!(bytes[0] & 0x1F, 0x00, "selector 0 = quaternion");
+        // header (1) + quaternion (6), no position/velocity bytes.
+        assert_eq!(bytes.len(), 7);
+        let d = decode_legacy_pv(&bytes);
+        assert_eq!(vec3(&d["position"]), [0.0, 0.0, 0.0]);
+        let m = mat9(&d["rotation"]);
+        let ident = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        for i in 0..9 {
+            assert!((m[i] - ident[i]).abs() < 1e-3, "identity m[{i}] = {}", m[i]);
+        }
+        let v = d["decoded_velocities"].as_array().unwrap();
+        assert_eq!(vec3(&v[0]), [0.0; 3]);
+        assert_eq!(vec3(&v[1]), [0.0; 3]);
+    }
+
+    #[test]
+    fn encode_pv_position_round_trips() {
+        for pos in [
+            [10.0, 20.0, 30.0],
+            [-512.3, 1.5, 0.25],
+            [2048.0, -2048.0, 1024.0],
+            [0.05, -0.02, 0.0],
+        ] {
+            let bytes = encode_pv(Some(pos), IDENT_Q, None, None);
+            let d = decode_legacy_pv(&bytes);
+            let gp = vec3(&d["position"]);
+            // precision scales with magnitude; 1e-3 relative is comfortable.
+            for i in 0..3 {
+                let tol = 1e-3 * pos[i].abs().max(1.0);
+                assert!(
+                    (gp[i] - pos[i]).abs() <= tol,
+                    "pos[{i}] {} vs {} (tol {tol})",
+                    gp[i],
+                    pos[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn encode_pv_velocity_round_trips() {
+        let lin = [7.5, 0.0, -3.0];
+        let ang = [1.0, -2.0, 0.5];
+        let bytes = encode_pv(None, IDENT_Q, Some(lin), Some(ang));
+        let d = decode_legacy_pv(&bytes);
+        let v = d["decoded_velocities"].as_array().unwrap();
+        let gl = vec3(&v[0]);
+        let ga = vec3(&v[1]);
+        for i in 0..3 {
+            assert!((gl[i] - lin[i]).abs() < 0.05, "lin[{i}] {} vs {}", gl[i], lin[i]);
+            assert!((ga[i] - ang[i]).abs() < 0.05, "ang[{i}] {} vs {}", ga[i], ang[i]);
+        }
+        // near-zero velocity collapses to the 1-byte shorthand.
+        let z = encode_pv(None, IDENT_Q, Some([0.0; 3]), None);
+        // header + quaternion(6) + 1-byte zero velocity.
+        assert_eq!(z.len(), 8);
+    }
+
+    #[test]
+    fn encode_pv_quaternion_round_trips() {
+        for q in [
+            [0.1, 0.2, 0.3, 0.9],
+            [0.5, -0.5, 0.5, -0.5],
+            [0.0, 0.7071, 0.0, 0.7071],
+            [-0.2, 0.1, -0.8, 0.55],
+        ] {
+            let expected = quat_to_matrix(q);
+            let bytes = encode_pv(None, q, None, None);
+            let d = decode_legacy_pv(&bytes);
+            let got = mat9(&d["rotation"]);
+            for i in 0..9 {
+                assert!(
+                    (got[i] - expected[i]).abs() < 3e-3,
+                    "q {q:?} m[{i}] {} vs {}",
+                    got[i],
+                    expected[i]
+                );
+            }
+        }
     }
 
     #[test]

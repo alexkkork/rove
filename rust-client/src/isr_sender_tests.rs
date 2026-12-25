@@ -44,6 +44,54 @@ fn isr_sender_matches_python_wide_masks_and_received_decoder() {
 }
 
 #[test]
+fn encode_pv_path_round_trips_through_received_decoder() {
+    // The ROVE_ENCODE_PV owned-part path (the 260 fix) must survive a full pass
+    // through the REAL received decoder (decode_packet -> read_pv): matrix ->
+    // matrix_quat -> encode_pv -> wire -> read_pv -> matrix. 90 deg about Y,
+    // non-zero position and both velocities, so every field is exercised.
+    let schema = schema(1, 0);
+    let frame = PartFrame {
+        id: (1234u64 << 32) | 42,
+        position: [10.0, 20.0, 30.0],
+        rotation: [0.0, 0.0, 1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 0.0],
+        linear: [1.0, 2.0, 3.0],
+        angular: [0.5, 0.0, -0.5],
+    };
+    let mut rec = Vec::new();
+    record_into_with(&mut rec, &schema, &view(), &frame, true, true).unwrap();
+    let payload = packet(7, &[rec.clone()]).unwrap();
+    let decoded =
+        rove_client_core::instance_state::decode_packet(&payload, &schema, true).unwrap();
+    assert_eq!(decoded.records.len(), 1);
+    let pv = &decoded.records[0].fields["ReplicationPV"];
+    // Real LOD-0 quaternion format (selector 0), not the AdaptivePV layout.
+    assert_eq!(pv["rotation_selector"].as_u64().unwrap(), 0);
+    for i in 0..3 {
+        assert!(
+            (pv["position"][i].as_f64().unwrap() - frame.position[i]).abs() < 0.05,
+            "position[{i}]"
+        );
+    }
+    for i in 0..9 {
+        assert!(
+            (pv["rotation"][i].as_f64().unwrap() - frame.rotation[i]).abs() < 0.01,
+            "rotation[{i}]"
+        );
+    }
+    let lin = &pv["decoded_velocities"][0];
+    let ang = &pv["decoded_velocities"][1];
+    for i in 0..3 {
+        assert!((lin[i].as_f64().unwrap() - frame.linear[i]).abs() < 0.05, "linear[{i}]");
+        assert!((ang[i].as_f64().unwrap() - frame.angular[i]).abs() < 0.05, "angular[{i}]");
+    }
+    // The default path still emits the (wrong-for-260) AdaptivePV bytes, so the
+    // gate genuinely changes the wire output.
+    let mut adaptive_rec = Vec::new();
+    record_into_with(&mut adaptive_rec, &schema, &view(), &frame, true, false).unwrap();
+    assert_ne!(adaptive_rec, rec, "encode_pv path must differ from write_adaptive_pv");
+}
+
+#[test]
 fn isr_sender_rejects_missing_ambiguous_or_wrong_property_schemas() {
     let frame=frame(&fixtures()[0]);
     for mut schema in [schema(0,0),schema(257,0),schema(2,0),schema(2,0),schema(2,0)] {
