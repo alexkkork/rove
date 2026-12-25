@@ -34,12 +34,34 @@ fn trace_enabled() -> bool {
     *TRACE.get_or_init(|| std::env::var_os("ROVE_ISR_SEND_TRACE").is_some())
 }
 
+/// Whether owned-part sends encode the PV with `encode_pv` (the byte-exact
+/// inverse of the real `read_pv`) instead of `write_adaptive_pv`. The adaptive
+/// writer emits an AdaptivePV layout the 0.751 server rejects with
+/// DisconnectReceivePacketError (kick 260); `encode_pv` is the real LOD-0
+/// format. Gated off by default pending a live server-acceptance check — see
+/// ROOTCAUSE-adaptivepv-260 — so shipped behaviour is unchanged.
+fn encode_pv_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("ROVE_ENCODE_PV").is_some())
+}
+
 pub(crate) fn record_into(
     output: &mut Vec<u8>,
     schema: &Schema,
     view: &WorldView,
     frame: &PartFrame,
     adaptive: bool,
+) -> Result<(), &'static str> {
+    record_into_with(output, schema, view, frame, adaptive, encode_pv_enabled())
+}
+
+fn record_into_with(
+    output: &mut Vec<u8>,
+    schema: &Schema,
+    view: &WorldView,
+    frame: &PartFrame,
+    adaptive: bool,
+    use_encode_pv: bool,
 ) -> Result<(), &'static str> {
     output.clear();
     let guid = StackGuid::new(frame.id);
@@ -83,7 +105,26 @@ pub(crate) fn record_into(
     // legacy pos/rot/lin/ang encoding or a single AdaptivePV blob. The record
     // framing around it is identical for both (see `read_adaptive_pv`: the LOD
     // byte is record framing, not part of the PV value).
-    let pv_body = if adaptive {
+    let pv_body = if adaptive && use_encode_pv {
+        // Real LOD-0 PV: header + position + quaternion (smallest-three) + both
+        // velocities, the byte-exact inverse of `read_pv`. The matrix is the
+        // same [x,y,z,w] row-major convention `encode_pv`/`read_pv` use, so
+        // `matrix_quat` feeds straight in. All three fields are present (the
+        // explicit full-state send), matching the LOD-0 "both velocities" form.
+        let matrix = [
+            frame.rotation[0], frame.rotation[1], frame.rotation[2],
+            frame.rotation[3], frame.rotation[4], frame.rotation[5],
+            frame.rotation[6], frame.rotation[7], frame.rotation[8],
+        ];
+        let quat = crate::rust_host::cframe::matrix_quat(matrix)
+            .map_err(|_| "isr-rotation-invalid")?;
+        rove_client_core::instance_state::encode_pv(
+            Some(frame.position),
+            quat,
+            Some(frame.linear),
+            Some(frame.angular),
+        )
+    } else if adaptive {
         let matrix = [
             frame.rotation[0], frame.rotation[1], frame.rotation[2],
             frame.rotation[3], frame.rotation[4], frame.rotation[5],
@@ -109,7 +150,13 @@ pub(crate) fn record_into(
         body.extend_from_slice(&ang);
         body
     };
-    let body_len = 1 + pv_body.len();
+    // The legacy and AdaptivePV bodies carry only the PV fields, so the record
+    // supplies the leading LOD/flags byte (always 0 = LOD-0, selector 0, all
+    // fields present). `encode_pv` already emits that header byte itself, so the
+    // record must not prepend a second one or `read_pv` reads the fields one
+    // byte off.
+    let pv_body_has_header = adaptive && use_encode_pv;
+    let body_len = if pv_body_has_header { pv_body.len() } else { 1 + pv_body.len() };
     let mask_words = class.isr_properties.len().div_ceil(64);
     output.reserve(9 + 6 + mask_words * 8 + body_len);
     if let Err(err) =
@@ -125,7 +172,9 @@ pub(crate) fn record_into(
         output.extend_from_slice(&mask.to_le_bytes());
     }
     output.extend_from_slice(&(body_len as u16).to_le_bytes());
-    output.push(0); // LOD 0, explicit position/rotation/both velocities
+    if !pv_body_has_header {
+        output.push(0); // LOD 0, explicit position/rotation/both velocities
+    }
     output.extend_from_slice(&pv_body);
     Ok(())
 }

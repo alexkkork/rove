@@ -38,6 +38,13 @@ pub(super) fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
         world::ensure_hidden_ui_container(lua, &world)
     })?;
     super::closures::mark_executor_closure(lua, &gethui)?;
+    // Name the closure "gethui" explicitly (like identifyexecutor/gethwid above).
+    // Without this, name_unnamed fills the debug name from the FIRST global it is
+    // bound to — "get_hidden_gui" — so debug.info(gethui,"n") leaked an internal
+    // snake_case name no real executor reports, a fingerprint tell. The
+    // get_hidden_gui global alias stays (Myriad depends on it); only the
+    // closure's reported name is pinned to "gethui".
+    super::closures::set_cname(lua, &gethui, "gethui")?;
     globals.set("get_hidden_gui", gethui.clone())?;
     globals.set("gethui", gethui)?;
     Ok(())
@@ -216,6 +223,25 @@ mod tests {
         let (other, _other_world) = setup();
         assert!(other
             .load("return gethui():FindFirstChild('CompatibilityPanel') == nil")
+            .eval::<bool>()
+            .unwrap());
+    }
+
+    #[test]
+    fn gethui_reports_its_name_as_gethui_not_the_internal_alias() {
+        // An anti-cheat that reads debug.info(gethui,"n") must see "gethui",
+        // the name real executors report — not the internal "get_hidden_gui"
+        // alias. Both globals point at the same closure; only the reported name
+        // matters here.
+        let (lua, _world) = setup();
+        let name: String = lua
+            .load("return debug.info(gethui, 'n')")
+            .eval()
+            .unwrap();
+        assert_eq!(name, "gethui");
+        // The get_hidden_gui alias still resolves to the same closure (Myriad).
+        assert!(lua
+            .load("return get_hidden_gui == gethui")
             .eval::<bool>()
             .unwrap());
     }
