@@ -44,6 +44,96 @@ fn isr_sender_matches_python_wide_masks_and_received_decoder() {
 }
 
 #[test]
+fn owned_root_encodes_as_0xa1_isr_record_for_physics_a1_mode() {
+    // ROVE_PHYSICS_A1 routes the owned character root through isr_sender exactly
+    // like any other owned part: a PartFrame with linear=velocity and angular=0
+    // (the root carries no angular velocity on the wire). The real client's ch5
+    // root record (capture hooks-1797837454401, instance 1:0xcbc70) has 12 ISR
+    // properties with ReplicationPV at bit 11, so mirror that class shape here.
+    let schema = schema(12, 11);
+    let root = PartFrame {
+        id: (1234u64 << 32) | 42, // formats to the view's node guid "1234:42"
+        position: [12.0, 5.5, -30.0],
+        rotation: crate::physics_sender::IDENTITY,
+        linear: [1.5, 0.0, -2.0], // = PredictionFrame.velocity
+        angular: [0.0; 3],
+    };
+    let record = record(&schema, &view(), &root, false).unwrap();
+    let payload = packet(260, &[record]).unwrap();
+    // Emitted as a 0xa1 ISR packet (ch5), never a 0x1b/ch6 physics frame.
+    assert_eq!(payload[0], 0xa1);
+    let decoded =
+        rove_client_core::instance_state::decode_packet(&payload, &schema, true).unwrap();
+    assert_eq!(decoded.timestamp, 260);
+    assert_eq!(decoded.records.len(), 1);
+    assert_eq!(decoded.records[0].id.as_deref(), Some("1234:42")); // guid of (1234<<32)|42
+    let pv = &decoded.records[0].fields["ReplicationPV"];
+    for i in 0..3 {
+        assert!((pv["position"][i].as_f64().unwrap() - root.position[i]).abs() < 0.02);
+    }
+}
+
+#[test]
+fn player_region_record_is_byte_exact_against_real_client() {
+    // Real-client ch5/0xa1 record (capture hooks-1797837454401): the LocalPlayer
+    // instance 1:834672 replicates ChararacterRegionId (Vec3, type 22) at ISR
+    // bit 11, value floor(pos/64) = (-3,0,2). The body is three raw LE f32 with
+    // NO per-item LOD byte and NO adaptive header. bitCount is minimal (bit+1).
+    let schema = Schema {
+        version: 3, flags: 0, enums: vec![],
+        classes: vec![ClassDesc { id: 0, name: "Player".into(), properties: vec![], events: vec![],
+            isr_properties: (0..12u32).collect(), unknown_u16: 0 }],
+        properties: (0..12).map(|i| PropertyDesc { id: i, class: 0,
+            name: match i { 11 => "ChararacterRegionId".into(), 8 => "CameraViewportSize".into(), _ => format!("p{i}") },
+            type_id: match i { 11 => 22, 8 => 21, _ => 1 }, enum_id: None, lr_type: None }).collect(),
+        events: vec![], strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0,
+    };
+    let store = WorldStore::from_snapshot(&json!({"version":1,"nodes":[
+        {"id":"1:834672","class_name":"Player","properties":{}}]})).unwrap();
+    let view = store.view();
+    let record = player_region_record(&schema, &view, "1:834672", [-3.0, 0.0, 2.0]).unwrap();
+    // ref(01 70bc0c00) class(0000) bitCount(0c00) mask-bit-11(0008000000000000)
+    // bodyLen(0c00) region(-3,0,2 as LE f32) — matches the real record body exactly.
+    assert_eq!(hex(&record), "0170bc0c0000000c0000080000000000000c00000040c00000000000000040");
+    // CameraViewportSize (Vec2, bit 8): real-client record body (1000,600).
+    let viewport = player_viewport_record(&schema, &view, "1:834672", [1000.0, 600.0]).unwrap();
+    assert_eq!(hex(&viewport), "0170bc0c00000009000001000000000000080000007a4400001644");
+    // The streaming-off sentinel is FLT_MAX x3.
+    let sentinel = player_region_record(&schema, &view, "1:834672", REGION_UNSET).unwrap();
+    assert!(sentinel.ends_with(&[0xff, 0xff, 0x7f, 0x7f, 0xff, 0xff, 0x7f, 0x7f, 0xff, 0xff, 0x7f, 0x7f]));
+    // A non-Player instance or a missing property is rejected, never encoded.
+    assert!(player_region_record(&schema, &view, "9:9", [0.0; 3]).is_err());
+}
+
+#[test]
+fn humanoid_network_state_record_is_byte_exact_against_real_client() {
+    // Real-client ch5/0xa1 record (capture hooks-1797837454401): the LocalPlayer's
+    // own Humanoid (instance 1:834904) self-reports NetworkHumanoidState (enum,
+    // type 7) at ISR bit 29. Unlike the Player self-reports, the Humanoid record
+    // carries the FULL class bitCount (50), not bit+1, with a single enum byte.
+    // 13/13 captured records had value 0x0f; the value is a caller input here
+    // (the NetworkHumanoidState enum is distinct from HumanoidStateType).
+    let schema = Schema {
+        version: 3, flags: 0, enums: vec![],
+        classes: vec![ClassDesc { id: 0, name: "Humanoid".into(), properties: vec![], events: vec![],
+            isr_properties: (0..50u32).collect(), unknown_u16: 0 }],
+        properties: (0..50).map(|i| PropertyDesc { id: i, class: 0,
+            name: if i == 29 { "NetworkHumanoidState".into() } else { format!("p{i}") },
+            type_id: if i == 29 { 7 } else { 1 }, enum_id: None, lr_type: None }).collect(),
+        events: vec![], strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0,
+    };
+    let store = WorldStore::from_snapshot(&json!({"version":1,"nodes":[
+        {"id":"1:834904","class_name":"Humanoid","properties":{}}]})).unwrap();
+    let view = store.view();
+    let record = humanoid_network_state_record(&schema, &view, "1:834904", 0x0f).unwrap();
+    // ref(01 58bd0c00) class(0000) bitCount(3200=50) mask-bit-29(0000002000000000)
+    // bodyLen(0100=1) state(0f) — byte-exact against the real record's item.
+    assert_eq!(hex(&record), "0158bd0c0000003200000000200000000001000f");
+    // A non-Humanoid instance is rejected, never encoded.
+    assert!(humanoid_network_state_record(&schema, &view, "9:9", 0).is_err());
+}
+
+#[test]
 fn isr_sender_rejects_missing_ambiguous_or_wrong_property_schemas() {
     let frame=frame(&fixtures()[0]);
     for mut schema in [schema(0,0),schema(257,0),schema(2,0),schema(2,0),schema(2,0)] {

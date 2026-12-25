@@ -39,7 +39,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -224,6 +224,46 @@ impl HeldOut {
     }
 }
 
+/// Diagnostic (rbx send parity): a real 0.751 client replicates its owned
+/// character root as a `0xa1` ISR record on ch5 — the same channel/opcode as its
+/// other owned parts — and NEVER sends anything on ch6. Rove instead sends the
+/// root as a `0x1b` frame on ch6 (`physics_sender`), a steady detection tell.
+/// When `ROVE_PHYSICS_A1` is set, Rove routes the owned root through the ISR
+/// (`0xa1`/ch5) path and suppresses the `0x1b`/ch6 send, matching the real
+/// client's physics-channel fingerprint.
+///
+/// OFF by default — and must STAY off as currently implemented. Live validation
+/// (21 Dec, place 1818, two fresh accounts) showed this mode reliably **breaks the
+/// connection**: the server resets the reliable channel ~1.6-2.25s in
+/// (`reliable-frame-read-failed`, application 4 / channel 1, `stream_read_failed`),
+/// while the unflagged `0x1b`/ch6 path runs clean for the full session. The ISR
+/// reroute of the owned root (`a1_root_frames` was still 0 at the reset, so the
+/// first owned-root ISR record the mode produces is already rejected) is malformed
+/// against the server's expectations. Per the project rule, a rejected/malformed
+/// record is a LOUDER tell than the `0x1b`/ch6 channel mismatch it tries to fix, so
+/// the legacy path is kept. Reaching real ch5 `0xa1` parity needs the correct
+/// owned-root ReplicationPV encoding (the root is NOT a plain ISR part), not this
+/// injection — a separate RE task.
+///
+/// Humanoid state is NOT lost by this mode either way: the real client replicates
+/// it as a reliable ch1 `0x82` property-change (`NetworkHumanoidState`), which Rove
+/// already sends via `client-core/src/client_properties.rs` — independent of the
+/// physics PV packet.
+fn physics_a1_mode() -> bool {
+    static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| std::env::var_os("ROVE_PHYSICS_A1").is_some())
+}
+
+/// Replicate the LocalPlayer's `ChararacterRegionId` on ch5 0xa1 exactly as a
+/// real 0.751 client does (a real client sends this every ISR tick on a
+/// StreamingEnabled world; Rove was otherwise silent on ch5 self-reports).
+/// Default-on after live validation (place 1818: 1362 records, all acked, 0
+/// lost, 30s clean; baseline without it sends 0). `ROVE_NO_PLAYER_ISR` disables.
+fn player_isr_mode() -> bool {
+    static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| std::env::var_os("ROVE_NO_PLAYER_ISR").is_none())
+}
+
 async fn send_held(
     item: HeldOut,
     sender: &GameReliableSender,
@@ -338,6 +378,362 @@ impl SimulationStepClock {
         json!({"source":"completed_local_simulation_intervals","step":self.step,
             "units_per_second":240,"completed_intervals":self.completed_intervals,
             "native_scheduler_parity_verified":false})
+    }
+}
+
+/// The real 0.751 client's ch1 reliable replication heartbeat: `0xd0 0x62`
+/// followed by the current 240Hz replication clock as a 5-byte little-endian
+/// integer (`seq` = low byte, `step` = the next 4 bytes). RE-confirmed from a
+/// real-client capture: `[seq][step]` is one monotonic u40 counter at 240Hz.
+fn replication_heartbeat_payload(clock: u64) -> [u8; 7] {
+    let mut p = [0xd0u8, 0x62, 0, 0, 0, 0, 0];
+    let c = clock & 0xFF_FF_FF_FF; // u32 step, then the end-of-items zero
+    p[2..7].copy_from_slice(&c.to_le_bytes()[..5]);
+    p
+}
+
+/// The captured item encoders in this file are written with the shuffled ids of
+/// the real client's captured connection. The server sends Rove raw ids (`0x83`
+/// plus the item kind, observed live 21 Dec), so outgoing items must use them
+/// too. Packet `0xd0` is `0x83`; item `0x62` is kind 35 (server step) and `0x01`
+/// is kind 5 (ping), from the 0.751 client's tables at 0x10614188C/0x10614198C.
+fn raw_item_ids(mut payload: Vec<u8>) -> Vec<u8> {
+    if let [packet @ 0xd0, item, ..] = payload.as_mut_slice() {
+        let kind = match *item {
+            0x62 => 35,
+            0x01 => 5,
+            _ => return payload,
+        };
+        *packet = 0x83;
+        *item = kind;
+    }
+    payload
+}
+
+/// The real 0.751 client's ch10 reliable "f7" keepalive — the rbx-rtcio
+/// fixed-236-byte cover-traffic keepalive a real client sends ~every 6s. RE 21
+/// Dec (capture hooks-1797837454401, place 1818): the framing/XOR/padding are
+/// the rbx-rtcio obfuscation layer (NOT the RakNet DatagramHeaderFormat — that
+/// is the main game channel); reconstruction is byte-exact against the capture.
+/// Layout (236 bytes):
+///   [0xf7][8B token][0xbd][0xff 0xff][2B seq BE][28B region ^ ks][194B rand pad]
+/// where `ks = [token[3],token[0],token[1],token[2]]` (period 4) obfuscates ONLY
+/// the 28-byte region. `token` is a fresh per-packet random nonce (the server
+/// decodes the region with it); `seq` is a 16-bit value the server echoes back
+/// verbatim; the region is self-contained filler (7x 0x80000000 with g0's low
+/// byte a nonce, plus slow high-bit counters in g1/g2/g6); the 194-byte pad is
+/// CSPRNG cover traffic the server ignores. Confirmed: this reproduces the real
+/// send#0..#5 byte-for-byte.
+/// The three ch10 keepalive opcodes the real 0.751 client interleaves into the
+/// keepalive stream (ground truth: f7 ~77%, af ~12%, ad ~10%). All are the same
+/// 236-byte rbx-rtcio cover-traffic keepalive family with the identical
+/// token-derived keystream `[t3,t0,t1,t2]` over the 28-byte region; they differ
+/// only in header layout and the region's fixed filler word (f7=0x80000000,
+/// af=0x40000000, ad=0x20000000). Sending only f7 (the previous behaviour) never
+/// emits the af/ad variants, which a detector could flag. RE-cracked + verified
+/// byte-exact against all 59 captured samples (big capture hooks-1797859645422).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Ch10Op {
+    F7,
+    Af,
+    Ad,
+}
+
+/// Build one 236-byte ch10 keepalive. `token`/`pad` are fresh per-packet nonces;
+/// `seq` (raw 2 bytes, as sent) and `region` (28-byte plaintext) are replayed
+/// byte-exact from the ground-truth capture. Header layout per opcode:
+///   f7: `[f7][token:8][bd][ff ff][seq:2]`
+///   af: `[af 7b][token:8][ff ff][seq:2]`
+///   ad: `[ad f6][ff ff][seq:2][token:8]`
+/// The 28-byte region (XOR the keystream) sits at `[14..42]` and the 194-byte
+/// CSPRNG pad at `[42..236]` for all three. The server decodes the region with
+/// the token and ignores the pad.
+fn ch10_build(op: Ch10Op, token: [u8; 8], seq: [u8; 2], region: &[u8; 28], pad: &[u8; 194]) -> [u8; 236] {
+    let mut p = [0u8; 236];
+    match op {
+        Ch10Op::F7 => {
+            p[0] = 0xf7;
+            p[1..9].copy_from_slice(&token);
+            p[9] = 0xbd;
+            p[10] = 0xff;
+            p[11] = 0xff;
+            p[12..14].copy_from_slice(&seq);
+        }
+        Ch10Op::Af => {
+            p[0] = 0xaf;
+            p[1] = 0x7b;
+            p[2..10].copy_from_slice(&token);
+            p[10] = 0xff;
+            p[11] = 0xff;
+            p[12..14].copy_from_slice(&seq);
+        }
+        Ch10Op::Ad => {
+            p[0] = 0xad;
+            p[1] = 0xf6;
+            p[2] = 0xff;
+            p[3] = 0xff;
+            p[4..6].copy_from_slice(&seq);
+            p[6..14].copy_from_slice(&token);
+        }
+    }
+    let ks = [token[3], token[0], token[1], token[2]];
+    for i in 0..28 {
+        p[14 + i] = region[i] ^ ks[i % 4];
+    }
+    p[42..236].copy_from_slice(pad);
+    p
+}
+
+/// Backwards-compatible f7-only builder (the unit test and the schedule use the
+/// general `ch10_build`). `seq` is the big-endian 16-bit value as sent.
+#[cfg(test)]
+fn ch10_keepalive_payload(token: [u8; 8], seq: u16, region: &[u8; 28], pad: &[u8; 194]) -> [u8; 236] {
+    ch10_build(Ch10Op::F7, token, seq.to_be_bytes(), region, pad)
+}
+
+/// Ground-truth keepalives as `(raw 2-byte seq, plaintext 28-byte region)`,
+/// replayed with a fresh random token + pad per send so Rove emits byte-exact
+/// real-client keepalive content rather than nothing (f7) or only one opcode.
+/// The region is self-contained filler; the server decodes it with the token.
+/// RE-validated byte-exact.
+const CH10_F7: [([u8; 2], [u8; 28]); 6] = [
+    ([0xdf,0xff], [0x5c,0,0,0x80, 0,0,0,0x80, 0,0,0,0x80, 0,0,0,0x80, 0,0,0,0x80, 0,0,0,0x80, 0,0,0,0x80]),
+    ([0xbf,0xff], [0x9e,0,0,0xc0, 0,0,0,0xa0, 0,0,0,0x90, 0,0,0,0x80, 0,0,0,0x80, 0,0,0,0xa0, 0x01,0,0,0x10]),
+    ([0x7f,0xff], [0x48,0,0,0x40, 0,0,0,0xe0, 0,0,0,0xb0, 0,0,0,0x80, 0,0,0,0x80, 0,0,0,0xa0, 0x01,0,0,0x15]),
+    ([0x3f,0xff], [0xcf,0,0,0xc0, 0x01,0,0,0x20, 0,0,0,0xd0, 0,0,0,0x80, 0,0,0,0x80, 0,0,0,0xa0, 0x01,0,0,0x23]),
+    ([0x1f,0xff], [0xaa,0,0,0, 0x01,0,0,0x40, 0,0,0,0xe0, 0,0,0,0x80, 0,0,0,0x80, 0,0,0,0xa0, 0x01,0,0,0x23]),
+    ([0xff,0xfe], [0x1c,0,0,0x40, 0x01,0,0,0x60, 0,0,0,0xf0, 0,0,0,0x80, 0,0,0,0x80, 0,0,0,0xa0, 0x01,0,0,0x23]),
+];
+
+const CH10_AF: [([u8; 2], [u8; 28]); 7] = [
+    ([0xcf,0xff], [0xa9,0x00,0x00,0x00,0x00,0x00,0x00,0x60,0x00,0x00,0x00,0x50,0x00,0x00,0x00,0x40,0x00,0x00,0x00,0x40,0x00,0x00,0x00,0x7a,0x01,0x00,0x00,0xde]),
+    ([0x4f,0xff], [0x37,0x00,0x00,0x00,0x01,0x00,0x00,0xe0,0x00,0x00,0x00,0x10,0x00,0x00,0x00,0x40,0x00,0x00,0x00,0x40,0x00,0x00,0x00,0x75,0x01,0x00,0x00,0xe0]),
+    ([0xcf,0xfe], [0x87,0x00,0x00,0x00,0x02,0x00,0x00,0x60,0x01,0x00,0x00,0xd0,0x00,0x00,0x00,0x40,0x00,0x00,0x00,0x40,0x00,0x00,0x00,0x75,0x01,0x00,0x00,0xe0]),
+    ([0x4f,0xfe], [0x0b,0x00,0x00,0x00,0x03,0x00,0x00,0xe0,0x01,0x00,0x00,0x90,0x00,0x00,0x00,0x40,0x00,0x00,0x00,0x40,0x00,0x00,0x00,0x75,0x01,0x00,0x00,0xe0]),
+    ([0x4f,0xfd], [0xc8,0x00,0x00,0x00,0x05,0x00,0x00,0xe0,0x02,0x00,0x00,0x10,0x01,0x00,0x00,0x40,0x00,0x00,0x00,0x40,0x00,0x00,0x00,0x75,0x01,0x00,0x80,0xe3]),
+    ([0xcf,0xfc], [0x03,0x00,0x00,0x00,0x06,0x00,0x00,0x60,0x03,0x00,0x00,0xd0,0x01,0x00,0x00,0x40,0x00,0x00,0x00,0x40,0x00,0x00,0x00,0x75,0x01,0x00,0x00,0xdf]),
+    ([0x4f,0xfc], [0xa8,0x00,0x00,0x00,0x07,0x00,0x00,0xe0,0x03,0x00,0x00,0x90,0x01,0x00,0x00,0x40,0x00,0x00,0x00,0x40,0x00,0x00,0x00,0x75,0x01,0x00,0x00,0xdf]),
+];
+
+const CH10_AD: [([u8; 2], [u8; 28]); 6] = [
+    ([0xd7,0xff], [0xd6,0x00,0x00,0x60,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x30,0x00,0x00,0x00,0x20,0x00,0x00,0x00,0x20,0x00,0x00,0x00,0xbd,0x00,0x00,0x80,0x6f]),
+    ([0x87,0xff], [0x51,0x00,0x00,0xc0,0x00,0x00,0x00,0x50,0x00,0x00,0x00,0x18,0x00,0x00,0x00,0x20,0x00,0x00,0x00,0x20,0x00,0x00,0x80,0xba,0x00,0x00,0x00,0x70]),
+    ([0x37,0xff], [0x39,0x00,0x00,0xa0,0x01,0x00,0x00,0xe0,0x00,0x00,0x00,0x40,0x00,0x00,0x00,0x20,0x00,0x00,0x00,0x20,0x00,0x00,0x80,0xba,0x00,0x00,0x00,0x70]),
+    ([0xe7,0xfe], [0x25,0x00,0x00,0x00,0x02,0x00,0x00,0x30,0x01,0x00,0x00,0xa8,0x00,0x00,0x00,0x20,0x00,0x00,0x00,0x20,0x00,0x00,0x80,0xba,0x00,0x00,0x40,0x70]),
+    ([0x97,0xfe], [0xd9,0x00,0x00,0xe0,0x02,0x00,0x00,0x40,0x01,0x00,0x00,0x90,0x00,0x00,0x00,0x20,0x00,0x00,0x00,0x20,0x00,0x00,0x80,0xba,0x00,0x00,0xc0,0x71]),
+    ([0x47,0xfe], [0x15,0x00,0x00,0x40,0x03,0x00,0x00,0x90,0x01,0x00,0x00,0xf8,0x00,0x00,0x00,0x20,0x00,0x00,0x00,0x20,0x00,0x00,0x80,0xba,0x00,0x00,0x80,0xef]),
+];
+
+/// Opcode interleave matching the observed ~46:7:6 ratio (≈7:1:1 per cycle):
+/// mostly f7 with an occasional af and ad, as the real client sends them.
+const CH10_SCHEDULE: [Ch10Op; 9] = [
+    Ch10Op::F7, Ch10Op::F7, Ch10Op::Af, Ch10Op::F7, Ch10Op::Ad,
+    Ch10Op::F7, Ch10Op::F7, Ch10Op::F7, Ch10Op::F7,
+];
+
+/// SplitMix64 fill for the ch10 keepalive's per-packet token nonce and cover
+/// padding. Not crypto-grade, but the server uses the token only to decode the
+/// region and ignores the pad, so high-entropy filler is sufficient.
+fn ch10_rand_fill(state: &mut u64, out: &mut [u8]) {
+    for chunk in out.chunks_mut(8) {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let b = z.to_le_bytes();
+        for (i, c) in chunk.iter_mut().enumerate() {
+            *c = b[i];
+        }
+    }
+}
+
+/// The real 0.751 client's ch3 reliable **client-telemetry** record (static RE +
+/// byte-exact ground-truth 21 Dec, capture hooks-1797837454401, place 1818).
+/// Despite sharing the `0xd0` reliable-replication data-packet id, this is NOT a
+/// physics/CFrame record — it is a periodic client-stats block the replicator
+/// attaches to the reliable stream (~every 505ms, ~2/s, always-on). IDA chain:
+/// item fill `sub_104FDF740`, encoder `sub_104FDFA00` (ClientReplicator
+/// telemetry-item serialize, item vtable `off_106D59568` slot 8); the trailing
+/// f32 is `task_vm_info.phys_footprint / 2^20` — the process's physical memory
+/// footprint in MiB (the "converging" value an earlier sweep mistook for a
+/// clock-offset estimator was just memory climbing during asset stream-in and
+/// plateauing once the place finished loading).
+///
+/// Wire layout (45 bytes), byte-exact against the real capture
+/// (`d00116f20700000000 0000f20700001383704235275242257b17420000 0000ffffffff01f5070000 8f93974400`):
+/// ```text
+///  0      0xd0 0x01 0x16    header: reliable-repl data id / subtype 1 / item type 22
+///  3..7   A   (u32 LE ms)   ms clock = floor(monotonic_seconds * 1000)
+///  7..11  00 00 00 00       high dword of the 8-byte item id (always 0)
+/// 11..15  A   (u32 LE ms)   same clock, resampled as the item send time (A == A2)
+/// 15..19  f32 AverageFPS    ~60 for a healthy client (ramps from join, settles ~60)
+/// 19..23  f32 frame stat    ~60
+/// 23..27  f32 frame stat    ~60
+/// 27..31  00 00 00 00       reserved
+/// 31..35  u32 flags         OR of debug/feature DFInt/FFlag globals (0xffffffff observed)
+/// 35      0x01              bool (item+92)
+/// 36..40  B   (u32 LE ms)   a second ms sample taken at flush (B ~= A + 3)
+/// 40..44  f32 memory MiB    phys_footprint / 2^20
+/// 44      0x00              trailing byte
+/// ```
+fn ch3_telemetry_payload(
+    a_ms: u32,
+    b_ms: u32,
+    fps: [f32; 3],
+    flags: u32,
+    flag_bool: u8,
+    mem_mib: f32,
+) -> [u8; 45] {
+    let mut p = [0u8; 45];
+    p[0] = 0xd0;
+    p[1] = 0x01;
+    p[2] = 0x16;
+    p[3..7].copy_from_slice(&a_ms.to_le_bytes());
+    // [7..11] stays zero: the high dword of the u64 item id.
+    p[11..15].copy_from_slice(&a_ms.to_le_bytes());
+    p[15..19].copy_from_slice(&fps[0].to_le_bytes());
+    p[19..23].copy_from_slice(&fps[1].to_le_bytes());
+    p[23..27].copy_from_slice(&fps[2].to_le_bytes());
+    // [27..31] stays zero.
+    p[31..35].copy_from_slice(&flags.to_le_bytes());
+    p[35] = flag_bool;
+    p[36..40].copy_from_slice(&b_ms.to_le_bytes());
+    p[40..44].copy_from_slice(&mem_mib.to_le_bytes());
+    // [44] stays zero.
+    p
+}
+
+/// The second ch3 reliable client-stats record a real 0.751 client emits
+/// (`0xd0 0xe5 0x01`, 49 bytes, ~510ms), a sibling of the `0xd0 0x01 0x16`
+/// telemetry item (same ClientReplicator type-5 family; wire tag `0xe5` is the
+/// drain-assigned framing byte, flag `0x01` sets bit0 so the X-triple is
+/// present). Layout confirmed against the real deserializer `sub_104FDFE18`
+/// and byte-for-byte against the ground-truth capture:
+///   [0..3]  `d0 e5 01`            opcode / item tag / flag (bit0 = X-triple present)
+///   [3..11] u64 item id           monotonic ms in the low dword, high dword 0
+///   [11..15] +48                  a second sample of the same ms clock (==id, ±1)
+///   [15..19]/[19..23]/[23..27]    X1/X2/X3: three near-equal subsystem elapsed-ms
+///                                 clocks (Heartbeat/Physics/Render; real records
+///                                 show them equal as often as a few ms apart)
+///   [27..43] +68/+72/+76/+96      zero
+///   [43..47] +100                 a small per-record u32 (0 in the capture)
+///   [47] count (+104)             0x01 on ch3, 0x00 on the paired ch1 copy
+///   [48]                          trailing zero
+fn ch3_stats_e501_payload(
+    id_ms: u32,
+    x1_ms: u32,
+    x2_ms: u32,
+    x3_ms: u32,
+    field_100: u32,
+    count: u8,
+) -> [u8; 49] {
+    let mut p = [0u8; 49];
+    p[0] = 0xd0;
+    p[1] = 0xe5;
+    p[2] = 0x01;
+    p[3..7].copy_from_slice(&id_ms.to_le_bytes());
+    // [7..11] stays zero: the high dword of the u64 item id.
+    p[11..15].copy_from_slice(&id_ms.to_le_bytes());
+    p[15..19].copy_from_slice(&x1_ms.to_le_bytes());
+    p[19..23].copy_from_slice(&x2_ms.to_le_bytes());
+    p[23..27].copy_from_slice(&x3_ms.to_le_bytes());
+    // [27..43] stays zero (+68/+72/+76/+96).
+    p[43..47].copy_from_slice(&field_100.to_le_bytes());
+    p[47] = count;
+    // [48] stays zero.
+    p
+}
+
+/// Sim steps the published replication clock must advance before the next ch1
+/// heartbeat fires. Median step-delta in the 16,740-heartbeat ground-truth
+/// capture; see the emitter for why the cadence is step-coupled, not timed.
+const HEARTBEAT_STEP_INTERVAL: u64 = 20;
+/// Wall-clock backstop: if the sim has not advanced `HEARTBEAT_STEP_INTERVAL`
+/// steps within this window (a stalled or paused simulation) emit anyway, so a
+/// quiet session never drifts toward the 20s QUIC idle timeout. Normal play
+/// advances 20 steps (~83ms at 240Hz) long before this, so the step path, not
+/// the backstop, drives cadence whenever the sim is running.
+const HEARTBEAT_BACKSTOP: Duration = Duration::from_millis(2000);
+
+/// Whether a ch1 heartbeat is due: the published replication step has advanced
+/// at least `HEARTBEAT_STEP_INTERVAL` since the last send, or the wall-clock
+/// backstop has elapsed. Pure so the cadence decision is unit-testable apart
+/// from the async send loop. Uses wrapping subtraction so a u40 clock wrap is
+/// still treated as forward progress.
+fn heartbeat_due(step: u64, last_sent_step: u64, backstop_elapsed: bool) -> bool {
+    backstop_elapsed || step.wrapping_sub(last_sent_step) >= HEARTBEAT_STEP_INTERVAL
+}
+
+/// Experimental cadence model (ROVE_HEARTBEAT_JITTER): the step-coupled emitter
+/// on a steady headless sim produces near-constant spacing (measured stdev
+/// ~22ms) whereas the real client's inter-heartbeat gaps have mean ~92ms /
+/// stdev ~50ms (CV ~0.54) with a ~9% secondary mode at 150-250ms (skipped
+/// beats) and a sub-20ms burst mode (catch-up beats).
+///
+/// GROUND TRUTH (21 Dec, 13,091-gap real-client capture hooks-1797716587447):
+/// the real gaps are **IID** — lag-1 autocorrelation measured at -0.009 (lags
+/// 2/3/5 also ≈0), and a stall is NOT followed by a catch-up burst more often
+/// than baseline (P(burst|prev stall)=8.3% vs 10.0% baseline). An earlier
+/// version of this model used a regime machine that forced a burst after every
+/// stall (`burst_left`); that injects a negative autocorrelation the real
+/// client does not have — i.e. the "memory" was itself a tell. This model
+/// therefore draws every interval INDEPENDENTLY from the marginal mixture (no
+/// cross-interval state), matching both the real marginal histogram AND its
+/// flat autocorrelation. Deterministic xorshift PRNG, no deps.
+struct HeartbeatCadenceModel {
+    rng: u64,
+}
+
+impl HeartbeatCadenceModel {
+    fn new(seed: u64) -> Self {
+        Self { rng: seed | 1 }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng = x;
+        x
+    }
+
+    /// Uniform in [0,1).
+    fn unit(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// Milliseconds until the next heartbeat, drawn IID from the real marginal
+    /// mixture. The model shape (mean ~90ms, stdev ~43ms) is slightly tighter
+    /// than the real source (mean ~92ms, stdev ~50ms); the async send loop fires
+    /// each heartbeat at the first iteration after the deadline, adding a small
+    /// right-skewed latency on top. No cross-call state ⇒ successive gaps are
+    /// independent (flat autocorrelation), matching the measured real client.
+    fn next_interval_ms(&mut self) -> f64 {
+        let r = self.unit();
+        if r < 0.045 {
+            // Sub-20ms catch-up burst mode (~4.5%), drawn INDEPENDENTLY — the
+            // real gaps are IID (lag-1 acf ~0), so bursts are not coupled to a
+            // preceding stall; they occur at their marginal rate.
+            5.0 + self.unit() * 14.0
+        } else if r < 0.056 {
+            // Long-tail stall (~1.1%, rarely ~1s+).
+            let s = self.unit();
+            if s < 0.9 { 235.0 + s * 140.0 } else { 380.0 + self.unit() * 450.0 }
+        } else if r < 0.146 {
+            // Skipped-beat secondary mode (~9%), 148-238ms.
+            148.0 + self.unit() * 90.0
+        } else if r < 0.201 {
+            // 100-150ms shoulder (~5.5%).
+            100.0 + self.unit() * 48.0
+        } else if r < 0.224 {
+            // minor 20-60ms band (~2.3%).
+            20.0 + self.unit() * 40.0
+        } else {
+            // Dominant mode (~77.6%): triangular around ~79ms, span ~57-101ms.
+            57.0 + (self.unit() + self.unit()) * 0.5 * 44.0
+        }
     }
 }
 
@@ -1094,6 +1490,10 @@ struct ReceivedWorld {
     client_instance_failures: u64,
     last_client_instance_failure: Option<String>,
     simulation_clock: SimulationStepClock,
+    /// Shared 240Hz replication step, published to the send loop so it can emit
+    /// the ch1 reliable replication heartbeat (`0xd0 0x62` + the clock as u40-le)
+    /// with the same clock the rest of the session uses.
+    replication_step: Arc<AtomicU64>,
     streaming_ready_sent: bool,
     ready_streaming_resume: Option<Vec<u8>>,
     pending_focus: Option<Vec<u8>>,
@@ -1111,6 +1511,13 @@ struct ReceivedWorld {
     last_client_callback_error: Option<String>,
     remote_server_errors_received: u64,
     remote_receive_error: Option<String>,
+    /// Whether the LocalPlayer's CameraViewportSize ISR self-report has been
+    /// sent this session (a headless client reports it once, not per tick).
+    player_viewport_sent: bool,
+    /// Whether the own Humanoid's NetworkHumanoidState ISR self-report has been
+    /// sent (constant 0x0f=15 for a ControllerManager-driven char; the real
+    /// client re-sends on state change but the wire value never varies).
+    player_humanoid_state_sent: bool,
     prediction: LocalPrediction,
     own_character_children: crate::character_children::CharacterChildren,
     /// The own character's touch parts between physics ticks (see `CharacterPartsCache`).
@@ -1196,9 +1603,11 @@ impl ReceivedWorld {
     fn with_property_acks(
         user_id: u64,
         property_acks: PropertyAcknowledgments,
+        replication_step: Arc<AtomicU64>,
     ) -> Result<Self, &'static str> {
         let mut world = Self::new(user_id)?;
         world.property_acks = property_acks;
+        world.replication_step = replication_step;
         world.owned_parts.python_submitted_model =
             std::env::var("ROVE_OWNED_PART_MODEL").ok().as_deref() == Some("python-submitted");
         Ok(world)
@@ -1240,6 +1649,7 @@ impl ReceivedWorld {
             client_instance_failures: 0,
             last_client_instance_failure: None,
             simulation_clock: SimulationStepClock::new(),
+            replication_step: Arc::new(AtomicU64::new(0)),
             streaming_ready_sent: false,
             ready_streaming_resume: None,
             pending_focus: None,
@@ -1257,6 +1667,8 @@ impl ReceivedWorld {
             last_client_callback_error: None,
             remote_server_errors_received: 0,
             remote_receive_error: None,
+            player_viewport_sent: false,
+            player_humanoid_state_sent: false,
             prediction: LocalPrediction::default(),
             own_character_children: crate::character_children::CharacterChildren::default(),
             character_parts_cache: Default::default(),
@@ -1895,6 +2307,9 @@ impl ReceivedWorld {
         }
         self.net_note = Some(note);
         self.simulation_clock.advance(local_clock_word)?;
+        // Publish the current 240Hz step for the send loop's reliable heartbeat.
+        self.replication_step
+            .store(u64::from(self.simulation_clock.step), Ordering::Relaxed);
         let schema = self.core.schema().ok_or("world-schema-unavailable")?;
         let view = self.core.world_view().ok_or("world-view-unavailable")?;
         self.property_acks
@@ -2140,14 +2555,24 @@ impl ReceivedWorld {
         // The simulation still steps every tick; only the send waits.
         let now = self.prediction_started.elapsed().as_secs_f64();
         self.owned_parts_written.extend(simulated.written.iter().copied());
-        let parts = if simulated.parts.is_empty() {
+        // Hoist the send-rate poll and the present-set so ROVE_PHYSICS_A1 can
+        // inject the owned root alongside the other parts below. When the flag is
+        // off, the rate is polled exactly as before (only when there are parts),
+        // so shipped cadence is unchanged.
+        let present: std::collections::HashSet<u64> =
+            simulated.parts.iter().map(|p| p.id).collect();
+        let rate_ready = if simulated.parts.is_empty() {
+            physics_a1_mode() && self.owned_parts_send_rate.ready(now)
+        } else {
+            self.owned_parts_send_rate.ready(now)
+        };
+        let mut parts = if simulated.parts.is_empty() {
             self.owned_parts_sleep.clear();
             Vec::new()
-        } else if !self.owned_parts_send_rate.ready(now) {
+        } else if !rate_ready {
             Vec::new()
         } else {
             let written = std::mem::take(&mut self.owned_parts_written);
-            let present: std::collections::HashSet<u64> = simulated.parts.iter().map(|p| p.id).collect();
             self.owned_parts_sleep.retain(|id, _| present.contains(id));
             let sleep = &mut self.owned_parts_sleep;
             simulated.parts.into_iter().filter(|part| {
@@ -2157,6 +2582,24 @@ impl ReceivedWorld {
                 }, written.contains(&part.id))
             }).collect()
         };
+        // ROVE_PHYSICS_A1: replicate the owned character root through the ISR
+        // (0xa1/ch5) path the real client uses, UNLESS it is already a simulated
+        // owned part (then it already rides ch5 and must not be double-sent). The
+        // matching 0x1b/ch6 send is suppressed in the send loop under this flag.
+        if physics_a1_mode() && rate_ready && local_owner != u64::MAX {
+            if let Some(frame) = self.prediction.last_frame().copied() {
+                let rid = frame.binding.root_part_id;
+                if !present.contains(&rid) {
+                    parts.push(crate::owned_part_poses::PartFrame {
+                        id: rid,
+                        position: frame.position,
+                        rotation: frame.rotation,
+                        linear: frame.velocity,
+                        angular: [0.0; 3],
+                    });
+                }
+            }
+        }
         let send_adaptive = !legacy_pv_sendable;
         for part in parts {
             match crate::isr_sender::record(schema, &view, &part, send_adaptive) {
@@ -2177,6 +2620,93 @@ impl ReceivedWorld {
                 locate_character_root(&view, &char_id, kids, Some(&self.rpc_class_parents))
             })
             .and_then(|root| root_position(&view, &root).map(|position| (root, position)));
+        // Replicate the LocalPlayer's ChararacterRegionId on ch5/0xa1 like a
+        // real client: region = floor(characterPosition/64) per axis (real
+        // client sub_10509C76C) on a StreamingEnabled world. A malformed record
+        // is never queued; a lookup failure simply skips this tick.
+        // (ROVE_NO_PLAYER_ISR disables.)
+        if player_isr_mode() {
+            // CameraViewportSize (Vec2): the client window viewport. A real
+            // client sends it on resize; a headless client reports it once, with
+            // the value a real MacPlayer client of this build reported (matching
+            // Rove's advertised MacPlayer user-agent). Not gated by streaming.
+            if !self.player_viewport_sent {
+                if let Ok(record) = crate::isr_sender::player_viewport_record(schema, &view, &player, [1000.0, 600.0]) {
+                    let pid = player
+                        .split_once(':')
+                        .and_then(|(s, i)| Some((s.parse::<u32>().ok()?, i.parse::<u32>().ok()?)))
+                        .map(|(s, i)| ((s as u64) << 32) | i as u64)
+                        .unwrap_or(0);
+                    self.ready_owned_parts.push((pid, record, self.owned_part_clock.step));
+                    self.player_viewport_sent = true;
+                }
+            }
+            if let Some((root, position)) = own_root_pose.as_ref() {
+                let streaming_on = {
+                    let mut id: &str = root;
+                    let mut enabled = false;
+                    for _ in 0..128 {
+                        if view.class_name(id) == Some("Workspace") {
+                            enabled = view.get_property(id, "StreamingEnabled")
+                                == Some(serde_json::Value::Bool(true));
+                            break;
+                        }
+                        match view.parent(id) {
+                            Some(parent) => id = parent,
+                            None => break,
+                        }
+                    }
+                    enabled
+                };
+                // Only the StreamingEnabled path is live-validated: send the
+                // real region there. On a non-streaming world the real client's
+                // wire behaviour (sentinel vs silence) is unconfirmed, so send
+                // nothing rather than risk a new divergence.
+                if streaming_on {
+                    let region = [
+                        (position[0] / 64.0).floor() as f32,
+                        (position[1] / 64.0).floor() as f32,
+                        (position[2] / 64.0).floor() as f32,
+                    ];
+                    if let Ok(record) = crate::isr_sender::player_region_record(schema, &view, &player, region) {
+                        let pid = player
+                            .split_once(':')
+                            .and_then(|(s, i)| Some((s.parse::<u32>().ok()?, i.parse::<u32>().ok()?)))
+                            .map(|(s, i)| ((s as u64) << 32) | i as u64)
+                            .unwrap_or(0);
+                        self.ready_owned_parts.push((pid, record, self.owned_part_clock.step));
+                    }
+                }
+                // NetworkHumanoidState (enum, ch5/0xa1): the own Humanoid's
+                // network state. For a modern ControllerManager-driven character
+                // the real client emits a CONSTANT 0x0f=15 (RE sub_10316C434
+                // default; capture: 13/13 records = 0x0f), NOT the live
+                // HumanoidStateType. Re-sent on state change, but the value never
+                // varies, so a headless client reports it once. Not streaming-gated.
+                if !self.player_humanoid_state_sent {
+                    let character = view.parent(root);
+                    let humanoid = character.and_then(|character| {
+                        view.child_nodes(character)
+                            .into_iter()
+                            .find(|node| node.class_name() == "Humanoid")
+                            .map(|node| node.id().to_owned())
+                    });
+                    if let Some(humanoid) = humanoid {
+                        if let Ok(record) =
+                            crate::isr_sender::humanoid_network_state_record(schema, &view, &humanoid, 0x0f)
+                        {
+                            let hid = humanoid
+                                .split_once(':')
+                                .and_then(|(s, i)| Some((s.parse::<u32>().ok()?, i.parse::<u32>().ok()?)))
+                                .map(|(s, i)| ((s as u64) << 32) | i as u64)
+                                .unwrap_or(0);
+                            self.ready_owned_parts.push((hid, record, self.owned_part_clock.step));
+                            self.player_humanoid_state_sent = true;
+                        }
+                    }
+                }
+            }
+        }
         let region_received = own_root_pose
             .as_ref()
             .map(|(root, _position)| {
@@ -3898,6 +4428,7 @@ fn worker(
     property_acks: PropertyAcknowledgments,
     physics_enabled: bool,
     physics_output: Arc<Mutex<PhysicsOutput>>,
+    replication_step: Arc<AtomicU64>,
 ) -> Value {
     // Avoid a cycle where the network waits for the input queue while this
     // worker waits for that same network to drain replies. Permits bound the
@@ -3908,7 +4439,7 @@ fn worker(
     let receive_handle = tokio::runtime::Handle::try_current().ok();
     // The live receiver tolerates partially-decodable ISR packets.
     std::env::set_var("ROVE_LENIENT_ISR", "1");
-    let mut world = match ReceivedWorld::with_property_acks(user_id, property_acks) {
+    let mut world = match ReceivedWorld::with_property_acks(user_id, property_acks, replication_step) {
         Ok(mut world) => {
             world.skip_decode_errors = true;
             world
@@ -4920,7 +5451,10 @@ pub fn run_with_options(
         let worker_property_acks=property_acks.clone();
         let physics_output=Arc::new(Mutex::new(PhysicsOutput::default()));
         let worker_physics_output=physics_output.clone();
-        let owner=tokio::task::spawn_blocking(move || worker(auth,user_id,world_rx,effect_tx,worker_stop,engine,worker_property_acks,physics_enabled,worker_physics_output));
+        // Shared 240Hz replication step for the send loop's reliable heartbeat.
+        let replication_step=Arc::new(AtomicU64::new(0));
+        let worker_replication_step=replication_step.clone();
+        let owner=tokio::task::spawn_blocking(move || worker(auth,user_id,world_rx,effect_tx,worker_stop,engine,worker_property_acks,physics_enabled,worker_physics_output,worker_replication_step));
         let mut clock=SessionWireClock::new();
         let mut sync=TimeSyncProbe::default();
         let mut time_sync_channel_frames=BTreeMap::<u32,u64>::new();
@@ -4958,6 +5492,95 @@ pub fn run_with_options(
         let client_ping_enabled=std::env::var_os("ROVE_CLIENT_PING").is_some();
         let mut client_ping_at=Instant::now();
         let mut client_pings_sent=0u64;
+        // Diagnostic (rbx send parity): a real 0.751 client continuously emits a
+        // 7-byte reliable replication heartbeat on ch1 (`0xd0 0x62` + the 240Hz
+        // replication clock as a u40-le), ~every 20 steps, even when idle. Rove's
+        // reliable sends are otherwise event-driven, so without this Rove sends
+        // ZERO ch1 heartbeats while a real client sends ~10-30/s — an absent-
+        // heartbeat tell. Default-ON after live validation (21 Dec, place 1818,
+        // pool p1316: 379 heartbeats over 35s, connection clean for the full
+        // session, no reliable-frame-read-failed reset, player spawned, owned-
+        // part physics 2016 acked / 0 lost). `ROVE_NO_HEARTBEAT` disables it.
+        //
+        // The emission is SIM-STEP-coupled, not a fixed wall-clock timer. A
+        // ground-truth capture of 16,740 real heartbeats (place 11938746175,
+        // 1530s) shows the payload clock advances a median of 20 sim steps
+        // between sends (71 distinct step-deltas), giving a median 82ms gap at
+        // 240Hz but with the real client's natural variance (stdev ~58ms, tail
+        // to ~3s) as the sim rate moves. A fixed 82ms timer would emit a
+        // suspiciously regular ~82ms with none of that variance — itself a
+        // detectable regularity — so we fire when the published replication
+        // step has advanced >= HEARTBEAT_STEP_INTERVAL, which makes the cadence
+        // track the sim and keeps the payload clock self-consistent with it. A
+        // wall-clock backstop still emits if the sim stalls, so a quiet session
+        // never drifts toward the 20s idle timeout.
+        // This is replication item 35 (server step), sent with raw ids: see
+        // raw_item_ids. The shuffled `0xd0 0x62` form cited above was never shown
+        // to be parsed. In raw form the server does parse client items (it drops
+        // the session on a malformed one) and accepted 331 of these in 30s.
+        // `ROVE_NO_HEARTBEAT` disables it.
+        let heartbeat_enabled=std::env::var_os("ROVE_NO_HEARTBEAT").is_none();
+        let mut heartbeat_at=Instant::now()+HEARTBEAT_BACKSTOP;
+        let mut last_heartbeat_step=replication_step.load(Ordering::Relaxed);
+        let mut reliable_heartbeats_sent=0u64;
+        // Diagnostic (rbx send parity): a real 0.751 client emits a ch3 reliable
+        // client-telemetry record (`0xd0 0x01 0x16` + A/B ms clocks, three ~60 FPS
+        // stats, flags, and the process memory footprint in MiB) ~every 505ms,
+        // always-on. Rove never sends on ch3, so its absence is a steady tell.
+        // Validated live (21 Dec: 90s join on place 1818, 177 records sent as the
+        // real client's ch1+ch3 pair, server accepted, clean close). ON by default
+        // to close the missing-client-telemetry tell; opt out with
+        // ROVE_NO_CH3_TELEMETRY disables it. This is a ping request: with raw ids
+        // the server answered 115 of 118 (21 Dec); the shuffled form got none.
+        let telemetry_enabled=std::env::var_os("ROVE_NO_CH3_TELEMETRY").is_none();
+        let telemetry_interval=Duration::from_millis(505);
+        let mut telemetry_at=Instant::now()+telemetry_interval;
+        let mut telemetry_sent=0u64;
+        // The second always-on ch3 client-stats record the real client pairs with
+        // the telemetry item (`0xd0 0xe5 0x01`, 49B, ~510ms). Validated live the
+        // same way (21 Dec: 174 sent over 90s, server accepted). ON by default;
+        // OFF by default; opt in with ROVE_CH3_E501. Shuffled ping framing
+        // (`0xd0`), which does not belong on a connection using raw ids.
+        let e501_enabled=std::env::var_os("ROVE_CH3_E501").is_some();
+        let e501_interval=Duration::from_millis(510);
+        let mut e501_at=Instant::now()+e501_interval;
+        let mut e501_sent=0u64;
+        // Experimental ch10 replay, OFF unless ROVE_CH10_KEEPALIVE is set. Do not
+        // enable by default: ch10 is a ping/ack exchange, not free-standing cover
+        // traffic. Every real client packet carries the next value of a counter
+        // (1, 2, 3, ... about every 6s) and the server echoes it back 130-310ms
+        // later (captures hooks-1797837454401 and hooks-1797859645422). This
+        // replay sends captured counters repeated and out of order, which no real
+        // client does. A clean session does not validate it. It needs a live
+        // counter and measured body fields first.
+        let ch10_enabled=std::env::var_os("ROVE_CH10_KEEPALIVE").is_some();
+        let ch10_interval=Duration::from_millis(6000);
+        let mut ch10_at=Instant::now()+ch10_interval;
+        let mut ch10_idx=0usize;
+        let mut ch10_sent=0u64;
+        let mut ch10_rng=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64).unwrap_or(0x9E37_79B9_7F4A_7C15);
+        // Experimental cadence model: when ROVE_HEARTBEAT_JITTER is also set,
+        // emission is driven wall-clock by the model (to match the real variance)
+        // instead of the deterministic step threshold. Seeded from the clock so
+        // runs differ. The payload still carries the live replication step.
+        let mut heartbeat_model=std::env::var_os("ROVE_HEARTBEAT_JITTER").map(|_| {
+            let seed=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64).unwrap_or(0x9E3779B97F4A7C15);
+            HeartbeatCadenceModel::new(seed)
+        });
+        let mut heartbeat_jitter_at=Instant::now()
+            +heartbeat_model.as_mut().map(|m| Duration::from_secs_f64(m.next_interval_ms()/1000.0))
+                .unwrap_or(HEARTBEAT_BACKSTOP);
+        // Cadence self-measurement: compare the emitted distribution against the
+        // real client's known shape (median ~82ms, stdev ~58ms, step-delta mode
+        // 20 across many values) without needing a simultaneous capture.
+        let mut last_heartbeat_at: Option<Instant>=None;
+        let mut hb_dt_buckets=[0u64;9];
+        let mut hb_dt_sum=0f64;
+        let mut hb_dt_sumsq=0f64;
+        let mut hb_dt_n=0u64;
+        let mut hb_step_deltas: std::collections::HashMap<u64,u64>=std::collections::HashMap::new();
         let mut ram_budget=crate::memory_budget::GrowingMemoryBudget::default();
         let mut ram_sample_at=Instant::now();
         let mut sync_sequence=0;
@@ -4974,6 +5597,9 @@ pub fn run_with_options(
         let mut input_last_steps:Option<(u32,u32,f64)>=None;
         let mut physics_send_attempts=0u64;
         let mut physics_send_returns=0u64;
+        // ROVE_PHYSICS_A1: owned-root frames routed to the ISR (0xa1/ch5) path
+        // instead of the legacy 0x1b/ch6 send (see physics_a1_mode()).
+        let mut physics_a1_root_frames=0u64;
         let mut owned_part_records_sent=0u64;
         let mut owned_part_pv_adaptive=false;
         let mut owned_part_announced=false;
@@ -5100,6 +5726,115 @@ pub fn run_with_options(
                             }).await?;
                             client_pings_sent+=1;
                         }
+                        if heartbeat_enabled {
+                            let step=replication_step.load(Ordering::Relaxed);
+                            let now=Instant::now();
+                            let due=if heartbeat_model.is_some() {
+                                now>=heartbeat_jitter_at
+                            } else {
+                                heartbeat_due(step,last_heartbeat_step,now>=heartbeat_at)
+                            };
+                            if due {
+                                if let Some(model)=heartbeat_model.as_mut() {
+                                    heartbeat_jitter_at=now+Duration::from_secs_f64(model.next_interval_ms()/1000.0);
+                                }
+                                let step_delta=step.wrapping_sub(last_heartbeat_step);
+                                if let Some(prev)=last_heartbeat_at {
+                                    let dt_ms=now.duration_since(prev).as_secs_f64()*1000.0;
+                                    hb_dt_n+=1; hb_dt_sum+=dt_ms; hb_dt_sumsq+=dt_ms*dt_ms;
+                                    let edges=[20.0,40.0,60.0,80.0,100.0,150.0,250.0,500.0];
+                                    let mut bi=edges.len();
+                                    for (i,e) in edges.iter().enumerate() { if dt_ms<=*e { bi=i; break; } }
+                                    hb_dt_buckets[bi]+=1;
+                                    *hb_step_deltas.entry(step_delta).or_insert(0)+=1;
+                                }
+                                last_heartbeat_at=Some(now);
+                                last_heartbeat_step=step;
+                                heartbeat_at=now+HEARTBEAT_BACKSTOP;
+                                let payload=raw_item_ids(replication_heartbeat_payload(step).to_vec());
+                                sender.send(4,1,&payload).await.map_err(|_| "heartbeat-send-failed")?;
+                                reliable_heartbeats_sent+=1;
+                            }
+                        }
+                        if ch10_enabled {
+                            let now=Instant::now();
+                            if now>=ch10_at {
+                                ch10_at=now+ch10_interval;
+                                let op=CH10_SCHEDULE[ch10_idx%CH10_SCHEDULE.len()];
+                                let (seq,region)=match op {
+                                    Ch10Op::F7 => &CH10_F7[ch10_idx%CH10_F7.len()],
+                                    Ch10Op::Af => &CH10_AF[ch10_idx%CH10_AF.len()],
+                                    Ch10Op::Ad => &CH10_AD[ch10_idx%CH10_AD.len()],
+                                };
+                                ch10_idx+=1;
+                                let mut token=[0u8;8]; ch10_rand_fill(&mut ch10_rng,&mut token);
+                                let mut pad=[0u8;194]; ch10_rand_fill(&mut ch10_rng,&mut pad);
+                                let payload=ch10_build(op,token,*seq,region,&pad);
+                                sender.send(4,10,&payload).await.map_err(|_| "ch10-keepalive-send-failed")?;
+                                ch10_sent+=1;
+                            }
+                        }
+                        if telemetry_enabled {
+                            let now=Instant::now();
+                            if now>=telemetry_at {
+                                telemetry_at=now+telemetry_interval;
+                                // A/B are a monotonic ms clock (real client:
+                                // floor(monotonic_seconds*1000)); B is a second
+                                // sample taken a few ms later at flush.
+                                let a_ms=accepted_at.elapsed().as_millis() as u32;
+                                // The real f32 is the process physical-memory
+                                // footprint in MiB; report Rove's own RSS.
+                                let mem_mib=current_process_rss_bytes()
+                                    .map(|b| (b as f64/(1024.0*1024.0)) as f32)
+                                    .unwrap_or(0.0);
+                                // A healthy client reports ~60 across all three
+                                // frame-rate stats; flags/bool match the observed
+                                // real record (0xffffffff / 1).
+                                // The real client emits this record as a near-
+                                // simultaneous ch1+ch3 pair. The ch3 copy carries
+                                // the NetworkTracer bool (byte@35=1); the ch1 copy
+                                // lacks that connection capability (byte@35=0).
+                                // Both unbundled, which the real client also does
+                                // (25/102 ch1 copies are the bare 45B item).
+                                let ch3_payload=ch3_telemetry_payload(
+                                    a_ms, a_ms.wrapping_add(3),
+                                    [60.0,60.0,60.0], 0xffff_ffff, 1, mem_mib,
+                                );
+                                let ch1_payload=ch3_telemetry_payload(
+                                    a_ms, a_ms.wrapping_add(3),
+                                    [60.0,60.0,60.0], 0xffff_ffff, 0, mem_mib,
+                                );
+                                // This is a ping request (kind 5). Byte 35 is its route: 0 goes
+                                // reliably on ch1, 1 goes unreliably on ch3.
+                                let ch1_payload=raw_item_ids(ch1_payload.to_vec());
+                                let ch3_payload=raw_item_ids(ch3_payload.to_vec());
+                                sender.send(4,1,&ch1_payload).await.map_err(|_| "telemetry-send-failed")?;
+                                ping_writer.send_unreliable(&sender,&connection,&ch3_payload).await?;
+                                telemetry_sent+=1;
+                            }
+                        }
+                        if e501_enabled {
+                            let now=Instant::now();
+                            if now>=e501_at {
+                                e501_at=now+e501_interval;
+                                // All ms fields ride the same monotonic session
+                                // clock. The real client's id runs on process
+                                // uptime (larger than the session clock) while the
+                                // X-triple is session-elapsed; a headless launch-
+                                // and-join collapses those epochs, so a single
+                                // clock is faithful here. X1==X2==X3 matches the
+                                // frequent equal-valued real records.
+                                let ms=accepted_at.elapsed().as_millis() as u32;
+                                // Same ch1+ch3 pairing as the telemetry record: the
+                                // count byte@47 is the per-connection NetworkTracer
+                                // capability (1 on ch3, 0 on ch1).
+                                let ch3_payload=ch3_stats_e501_payload(ms, ms, ms, ms, 0, 0x01);
+                                let ch1_payload=ch3_stats_e501_payload(ms, ms, ms, ms, 0, 0x00);
+                                sender.send(4,1,&ch1_payload).await.map_err(|_| "ch3-e501-send-failed")?;
+                                sender.send(4,3,&ch3_payload).await.map_err(|_| "ch3-e501-send-failed")?;
+                                e501_sent+=1;
+                            }
+                        }
                         let (physics_frame,character_contacts) = {
                             let mut output=physics_output.lock().map_err(|_| "physics-output-unavailable")?;
                             // The character goes out at the PhysicsSenderS2 rate too: a
@@ -5135,6 +5870,11 @@ pub fn run_with_options(
                                 crate::net_inspector::packet(crate::net_inspector::Dir::Out,133,crate::net_inspector::Category::Movement,0,
                                     Some(crate::net_inspector::Action::Blocked),|| (format!("Character movement update at {} (not sent)",
                                         crate::net_inspector::format_value(&json!({"$vector3":frame.position}),&|_| None,false)),Vec::new()));
+                            } else if physics_a1_mode() {
+                                // ROVE_PHYSICS_A1: the owned root is replicated on
+                                // the ISR (0xa1/ch5) path instead, matching the real
+                                // client; suppress the 0x1b/ch6 send entirely.
+                                physics_a1_root_frames+=1;
                             } else {
                                 physics_sequence=physics_sequence.checked_add(1).ok_or("physics-sequence-overflow")?;
                                 let payload=physics_sender::encode_root_frame_with_state(frame.binding.root_part_id,
@@ -5574,6 +6314,26 @@ pub fn run_with_options(
         physics["network_send_attempt_count"]=json!(physics_send_attempts);
         physics["client_send_return_count"]=json!(physics_send_returns);
         report["input_packets_sent"]=json!(input_packets_sent);
+        report["reliable_heartbeats_sent"]=json!(reliable_heartbeats_sent);
+        report["ch3_telemetry_sent"]=json!(telemetry_sent);
+        report["ch3_e501_sent"]=json!(e501_sent);
+        report["ch10_keepalives_sent"]=json!(ch10_sent);
+        if hb_dt_n>0 {
+            let mean=hb_dt_sum/(hb_dt_n as f64);
+            let stdev=((hb_dt_sumsq/(hb_dt_n as f64))-mean*mean).max(0.0).sqrt();
+            let mut step_hist: Vec<(u64,u64)>=hb_step_deltas.into_iter().collect();
+            step_hist.sort_by_key(|(_,c)| std::cmp::Reverse(*c));
+            report["reliable_heartbeat_cadence"]=json!({
+                "samples": hb_dt_n,
+                "dt_mean_ms": mean,
+                "dt_stdev_ms": stdev,
+                "dt_buckets_le": {"20":hb_dt_buckets[0],"40":hb_dt_buckets[1],"60":hb_dt_buckets[2],
+                    "80":hb_dt_buckets[3],"100":hb_dt_buckets[4],"150":hb_dt_buckets[5],
+                    "250":hb_dt_buckets[6],"500":hb_dt_buckets[7],"inf":hb_dt_buckets[8]},
+                "step_delta_distinct": step_hist.len(),
+                "step_delta_top": step_hist.iter().take(8).map(|(k,v)| json!([k,v])).collect::<Vec<_>>(),
+            });
+        }
         report["client_pings_sent"]=json!(client_pings_sent);
         report["client_ping_enabled"]=json!(client_ping_enabled);
         report["input_lead_steps"]=json!(input_schedule.lead());
@@ -5583,6 +6343,10 @@ pub fn run_with_options(
         physics["application"]=json!(physics_sender::APPLICATION);
         physics["channel"]=json!(physics_sender::CHANNEL);
         physics["rotation_mode"]=json!("identity_selector");
+        // Physics-channel parity mode: the real client sends the owned root as
+        // 0xa1 on ch5 (never ch6); ROVE_PHYSICS_A1 matches that.
+        physics["physics_mode"]=json!(if physics_a1_mode() { "a1_ch5" } else { "legacy_1b_ch6" });
+        physics["a1_root_frames"]=json!(physics_a1_root_frames);
         if let Ok(output)=physics_output.lock() {
             physics["frames_produced"]=json!(output.produced);
             physics["frames_coalesced"]=json!(output.coalesced);
@@ -5967,12 +6731,17 @@ mod tests {
     #[test]
     fn touch_transition_batches_decode_bare_and_timestamp_wrapped_frames() {
         let mut world = owned_world();
-        let bare = contact_batch(&[((1, 7), (1, 8), true), ((1, 9), (2, 3), false)]).unwrap();
-        let compound = rove_client_core::replication_out::contact_step_batch(&[
+        // Server->client touches use id 134|189 (decode_received_touches_packet);
+        // the client->server send id is 233 (contact_batch). These are receive
+        // inputs, so re-stamp the leading id to the received-touch id 134.
+        let mut bare = contact_batch(&[((1, 7), (1, 8), true), ((1, 9), (2, 3), false)]).unwrap();
+        bare[0] = 134;
+        let mut compound = rove_client_core::replication_out::contact_step_batch(&[
             ((1, 7), (1, 8), true),
             ((1, 7), (1, 8), false),
         ])
         .unwrap();
+        compound[0] = 134;
         let mut wrapped = vec![0x1b];
         wrapped.extend_from_slice(&45_678u64.to_le_bytes());
         wrapped.extend_from_slice(&2u64.to_le_bytes());
@@ -6213,6 +6982,7 @@ mod tests {
             auth, issued.user_id, rx, effect_tx, Arc::new(AtomicBool::new(false)),
             Some(engine), PropertyAcknowledgments::new(), false,
             Arc::new(Mutex::new(PhysicsOutput::default())),
+            Arc::new(AtomicU64::new(0)),
         ));
         let deadline = Instant::now() + Duration::from_secs(2);
         while !task.is_finished() && Instant::now() < deadline {
@@ -6276,6 +7046,7 @@ mod tests {
             PropertyAcknowledgments::new(),
             false,
             Arc::new(Mutex::new(PhysicsOutput::default())),
+            Arc::new(AtomicU64::new(0)),
         );
         assert_eq!(report["packets_discarded_after_stop"], 3, "{report}");
         assert_eq!(
@@ -6360,7 +7131,9 @@ mod tests {
         );
         push(4, 2, vec![133, 0]);
         push(4, 2, vec![231, 0]);
-        push(4, 7, contact_batch(&[((1, 2), (1, 3), true)]).unwrap());
+        let mut touch_in = contact_batch(&[((1, 2), (1, 3), true)]).unwrap();
+        touch_in[0] = 134;
+        push(4, 7, touch_in);
         let mut alt_touch = contact_batch(&[((1, 4), (1, 5), false)]).unwrap();
         alt_touch[0] = 189;
         push(4, 7, alt_touch);
@@ -6402,6 +7175,7 @@ mod tests {
             PropertyAcknowledgments::new(),
             false,
             Arc::new(Mutex::new(PhysicsOutput::default())),
+            Arc::new(AtomicU64::new(0)),
         );
         assert_eq!(report["ok"], true, "{report}");
         assert_eq!(report["unhandled_game_packets"], json!({}), "{report}");
@@ -6882,6 +7656,7 @@ mod runtime_tests {
                 worker_acks,
                 false,
                 Arc::new(Mutex::new(PhysicsOutput::default())),
+                Arc::new(AtomicU64::new(0)),
             )
         });
 
@@ -8274,6 +9049,202 @@ mod rejected_packet_reason_tests {
         }
         assert_eq!(reasons.len(), 33);
         assert_eq!(reasons.get("other"), Some(&10));
+    }
+
+    #[test]
+    fn replication_heartbeat_packs_clock_as_u40_le() {
+        // seq = clock low byte, step = next 4 bytes little-endian; one u40 counter.
+        assert_eq!(replication_heartbeat_payload(186), [0xd0, 0x62, 0xba, 0, 0, 0, 0]);
+        // clock 0x102: seq wraps to 0x02 and step ticks to 1 (the real 0->1 carry).
+        assert_eq!(replication_heartbeat_payload(0x102), [0xd0, 0x62, 0x02, 0x01, 0, 0, 0]);
+        // The step is a u32; the last byte is always the end-of-items zero.
+        assert_eq!(
+            replication_heartbeat_payload(0xAB_CD_EF_12_34),
+            [0xd0, 0x62, 0x34, 0x12, 0xEF, 0xCD, 0]
+        );
+        assert_eq!(
+            replication_heartbeat_payload(0xFF_00_00_00_00_00 | 0x99),
+            [0xd0, 0x62, 0x99, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn captured_items_are_sent_with_raw_ids_the_replication_decoder_accepts() {
+        let step = raw_item_ids(replication_heartbeat_payload(0x0102_0304).to_vec());
+        assert_eq!(step, [0x83, 35, 4, 3, 2, 1, 0]);
+        let ping = raw_item_ids(ch3_telemetry_payload(1, 2, [60.0; 3], 0, 0, 1.0).to_vec());
+        assert_eq!(&ping[..3], &[0x83, 5, 0x16]);
+        // Anything already raw, or an item without a known kind, is left alone.
+        assert_eq!(raw_item_ids(vec![0x83, 35, 0]), [0x83, 35, 0]);
+        assert_eq!(raw_item_ids(vec![0xd0, 0xbb, 0]), [0xd0, 0xbb, 0]);
+    }
+
+    #[test]
+    fn ch10_keepalive_payload_is_byte_exact_against_real_client() {
+        // Real send#0 (capture hooks-1797837454401, place 1818): the full
+        // 42-byte header+region is byte-exact from the token, seq, and the
+        // plaintext region; the 194-byte pad is random cover traffic. The
+        // period-4 token keystream obfuscates only the 28-byte region.
+        let token = [0x91u8, 0xb6, 0xb3, 0xb3, 0x23, 0x6d, 0x67, 0x66];
+        let (seq, region) = &CH10_F7[0];
+        let pad = [0u8; 194];
+        let p = ch10_keepalive_payload(token, u16::from_be_bytes(*seq), region, &pad);
+        let expected_head = [
+            0xf7, 0x91, 0xb6, 0xb3, 0xb3, 0x23, 0x6d, 0x67, 0x66, 0xbd, 0xff, 0xff, 0xdf, 0xff,
+            0xef, 0x91, 0xb6, 0x33, 0xb3, 0x91, 0xb6, 0x33, 0xb3, 0x91, 0xb6, 0x33, 0xb3, 0x91,
+            0xb6, 0x33, 0xb3, 0x91, 0xb6, 0x33, 0xb3, 0x91, 0xb6, 0x33, 0xb3, 0x91, 0xb6, 0x33,
+        ];
+        assert_eq!(&p[..42], &expected_head[..], "ch10 f7 keepalive header+region not byte-exact");
+        assert_eq!(p.len(), 236);
+    }
+
+    #[test]
+    fn ch10_af_ad_keepalives_are_byte_exact_against_real_client() {
+        // Real af/ad keepalive sample#0 (big capture hooks-1797859645422, place
+        // 1818): the 42-byte header+region is reproduced byte-exact from the real
+        // token + the replayed seq/region in CH10_AF[0]/CH10_AD[0]. The af and ad
+        // opcodes share the f7 token keystream but differ in header layout and the
+        // region filler word (af=0x40000000, ad=0x20000000).
+        let pad = [0u8; 194];
+
+        // af: tag [af 7b], token at [2..10], ffff, seq, region^ks.
+        let af_token = [0xd1u8, 0xf2, 0x53, 0x30, 0x44, 0xcb, 0x4f, 0xc0];
+        let (af_seq, af_region) = &CH10_AF[0];
+        let af = ch10_build(Ch10Op::Af, af_token, *af_seq, af_region, &pad);
+        let af_head = [
+            0xaf, 0x7b, 0xd1, 0xf2, 0x53, 0x30, 0x44, 0xcb, 0x4f, 0xc0, 0xff, 0xff, 0xcf, 0xff,
+            0x99, 0xd1, 0xf2, 0x53, 0x30, 0xd1, 0xf2, 0x33, 0x30, 0xd1, 0xf2, 0x03, 0x30, 0xd1,
+            0xf2, 0x13, 0x30, 0xd1, 0xf2, 0x13, 0x30, 0xd1, 0xf2, 0x29, 0x31, 0xd1, 0xf2, 0x8d,
+        ];
+        assert_eq!(&af[..42], &af_head[..], "ch10 af keepalive header+region not byte-exact");
+
+        // ad: tag [ad f6], ffff, seq, token at [6..14], region^ks.
+        let ad_token = [0x82u8, 0x33, 0xe7, 0x65, 0x13, 0x9c, 0x39, 0x2e];
+        let (ad_seq, ad_region) = &CH10_AD[0];
+        let ad = ch10_build(Ch10Op::Ad, ad_token, *ad_seq, ad_region, &pad);
+        let ad_head = [
+            0xad, 0xf6, 0xff, 0xff, 0xd7, 0xff, 0x82, 0x33, 0xe7, 0x65, 0x13, 0x9c, 0x39, 0x2e,
+            0xb3, 0x82, 0x33, 0x87, 0x65, 0x82, 0x33, 0xe7, 0x65, 0x82, 0x33, 0xd7, 0x65, 0x82,
+            0x33, 0xc7, 0x65, 0x82, 0x33, 0xc7, 0x65, 0x82, 0x33, 0x5a, 0x65, 0x82, 0xb3, 0x88,
+        ];
+        assert_eq!(&ad[..42], &ad_head[..], "ch10 ad keepalive header+region not byte-exact");
+        assert_eq!(ad.len(), 236);
+    }
+
+    #[test]
+    fn ch3_telemetry_payload_is_byte_exact_against_real_client() {
+        // The first ch3 telemetry record of a real 0.751 join (capture
+        // hooks-1797837454401, place 1818): A=2034ms, B=2037ms, FPS≈60.13/52.54/
+        // 37.87, flags all-set, bool 1, memory 1212.61 MiB. Floats are passed as
+        // their exact wire bit patterns so the assertion is byte-for-byte.
+        let real: [u8; 45] = [
+            0xd0, 0x01, 0x16, 0xf2, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf2, 0x07, 0x00,
+            0x00, 0x13, 0x83, 0x70, 0x42, 0x35, 0x27, 0x52, 0x42, 0x25, 0x7b, 0x17, 0x42, 0x00,
+            0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x01, 0xf5, 0x07, 0x00, 0x00, 0x8f, 0x93,
+            0x97, 0x44, 0x00,
+        ];
+        let p = ch3_telemetry_payload(
+            2034,
+            2037,
+            [
+                f32::from_le_bytes([0x13, 0x83, 0x70, 0x42]),
+                f32::from_le_bytes([0x35, 0x27, 0x52, 0x42]),
+                f32::from_le_bytes([0x25, 0x7b, 0x17, 0x42]),
+            ],
+            0xffff_ffff,
+            1,
+            f32::from_le_bytes([0x8f, 0x93, 0x97, 0x44]),
+        );
+        assert_eq!(p, real);
+        // Structural invariants independent of the specific capture.
+        assert_eq!(&p[0..3], &[0xd0, 0x01, 0x16]);
+        assert_eq!(&p[3..7], &p[11..15]); // A appears twice, identical
+        assert_eq!(&p[7..11], &[0, 0, 0, 0]); // item-id high dword
+        assert_eq!(&p[27..31], &[0, 0, 0, 0]); // reserved
+        assert_eq!(p[44], 0); // trailing byte
+    }
+
+    #[test]
+    fn ch3_stats_e501_payload_is_byte_exact_against_real_client() {
+        // The first 49-byte ch3 `d0 e5 01` record of the same real 0.751 join
+        // (capture hooks-1797837454401, place 1818): id/+48 = 4711175 ms, the
+        // X-triple = 2651/2668/2673, +100 = 0, count byte = 0x01 (ch3 copy).
+        let real: [u8; 49] = [
+            0xd0, 0xe5, 0x01, 0x07, 0xe3, 0x47, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0xe3, 0x47,
+            0x00, 0x5b, 0x0a, 0x00, 0x00, 0x6c, 0x0a, 0x00, 0x00, 0x71, 0x0a, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+        ];
+        let p = ch3_stats_e501_payload(4711175, 2651, 2668, 2673, 0, 0x01);
+        assert_eq!(p, real);
+        // Structural invariants independent of the specific capture.
+        assert_eq!(&p[0..3], &[0xd0, 0xe5, 0x01]);
+        assert_eq!(&p[3..7], &p[11..15]); // id appears twice (id low == +48)
+        assert_eq!(&p[7..11], &[0, 0, 0, 0]); // item-id high dword
+        assert_eq!(&p[27..47], &[0u8; 20]); // +68/+72/+76/+96/+100 all zero here
+        assert_eq!(p[48], 0); // trailing byte
+        // The paired ch1 copy is identical but for the count byte.
+        let ch1 = ch3_stats_e501_payload(4711175, 2651, 2668, 2673, 0, 0x00);
+        assert_eq!(ch1[47], 0x00);
+        assert_eq!(&ch1[0..47], &p[0..47]);
+    }
+
+    #[test]
+    fn heartbeat_fires_on_step_advance_not_wall_clock() {
+        // Not due until the sim advances a full interval: this is what makes the
+        // cadence track the sim (median 82ms at 240Hz) instead of a fixed timer.
+        assert!(!heartbeat_due(10, 10, false));
+        assert!(!heartbeat_due(10 + HEARTBEAT_STEP_INTERVAL - 1, 10, false));
+        assert!(heartbeat_due(10 + HEARTBEAT_STEP_INTERVAL, 10, false));
+        assert!(heartbeat_due(10 + HEARTBEAT_STEP_INTERVAL + 5, 10, false));
+        // Backstop forces a send even if the sim has not advanced (stalled sim),
+        // so a quiet session cannot drift into the idle timeout.
+        assert!(heartbeat_due(10, 10, true));
+        // Large advances (sim bursts, matching the capture's step-deltas up to
+        // 136) are always due.
+        assert!(heartbeat_due(10 + 136, 10, false));
+    }
+
+    #[test]
+    fn jitter_model_reproduces_real_cadence_distribution() {
+        // The jitter cadence model (ROVE_HEARTBEAT_JITTER) must reproduce the
+        // real client's inter-heartbeat distribution — otherwise the emitter's
+        // low variance (measured stdev ~22ms) is itself a passive tell. Ground
+        // truth from the 13,091-gap capture hooks-1797716587447: mean ~92ms,
+        // stdev ~50ms (CV 0.54), median ~82ms, with a sub-20ms burst mode and
+        // ~9% at 150-250ms, and crucially an IID structure (lag-1 acf -0.009).
+        let mut m = HeartbeatCadenceModel::new(0x1234_5678_9abc_def0);
+        let n = 60_000usize;
+        let xs: Vec<f64> = (0..n).map(|_| m.next_interval_ms()).collect();
+        let mean = xs.iter().sum::<f64>() / n as f64;
+        let var = xs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n as f64;
+        let stdev = var.sqrt();
+        let frac = |lo: f64, hi: f64| {
+            xs.iter().filter(|&&x| x > lo && x <= hi).count() as f64 / n as f64 * 100.0
+        };
+        // Bands within a few points of real; stdev far above the regular
+        // step-coupled emitter's ~22ms and near the real ~50ms. The model-only
+        // shape is slightly tighter than real (mean ~90ms, stdev ~43ms); the
+        // send loop adds a small right-skewed latency on top live. These bounds
+        // validate the model in isolation, not the live-convolved result.
+        assert!((mean - 90.0).abs() < 10.0, "mean {mean} off model target 90");
+        assert!(stdev > 36.0 && stdev < 52.0, "stdev {stdev} not near model target 43");
+        assert!(frac(0.0, 20.0) > 2.0 && frac(0.0, 20.0) < 7.0, "burst mode {}", frac(0.0, 20.0));
+        assert!(frac(60.0, 100.0) > 70.0 && frac(60.0, 100.0) < 88.0, "dominant {}", frac(60.0, 100.0));
+        assert!(frac(150.0, 250.0) > 4.0 && frac(150.0, 250.0) < 12.0, "skip mode {}", frac(150.0, 250.0));
+        // GROUND-TRUTH MATCH: the real client's inter-heartbeat gaps are IID
+        // (measured lag-1 autocorrelation -0.009). This model draws every
+        // interval independently, so its autocorrelation must be ~0 — a regime
+        // machine that coupled bursts to preceding stalls would show a negative
+        // lag-1 acf that the real client does not have (itself a tell).
+        let gmean = mean;
+        let denom: f64 = xs.iter().map(|x| (x - gmean).powi(2)).sum();
+        let acf = |k: usize| -> f64 {
+            let num: f64 = (0..n - k).map(|i| (xs[i] - gmean) * (xs[i + k] - gmean)).sum();
+            num / denom
+        };
+        assert!(acf(1).abs() < 0.03, "lag-1 autocorrelation {} should be ~0 (real -0.009)", acf(1));
+        assert!(acf(2).abs() < 0.03, "lag-2 autocorrelation {} should be ~0", acf(2));
     }
 }
 

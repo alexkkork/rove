@@ -389,11 +389,13 @@ static int cb_alert(SSL *ssl, unsigned char alert_code, void *arg) {
 }
 
 /* custom ClientHello extensions 0xff00 / 0xff02 (match 0.751 exactly) */
-/* The 8-byte device id. This is NOT cosmetic: the server validates it as a
- * trust signal (a real registered device id spawns ~100%; unregistered random
- * ids get their world packets rejected ~half the time — measured 19 Dec). So it
- * cannot be randomized per-install without registering each id through Roblox's
- * device-attestation flow. Kept as the captured real-client value. */
+/* The client's replication capability mask, a little-endian u64 (here
+ * 0x102ddbc750b3189e). It is NOT a device id: the value has every bit the real
+ * client's mask builder (sub_102784304) sets unconditionally, and the server
+ * answers with its own mask in the same extension (seen live 21 Dec:
+ * 0x1a2dd9c750f0188c). The two are ANDed, so random values switch protocol
+ * features on and off at random, which is why they broke joins. Rove copies the
+ * real client's mask, so it advertises features it may not implement. */
 static const unsigned char ext_ff00[8]  = {0x9e,0x18,0xb3,0x50,0xc7,0xdb,0x2d,0x10};
 /* Bytes [26..28] are a per-connection value that differs on every real
  * handshake (observed bf f3 18 / 3d bf 3c / 39 6b 0e across captures); it is
@@ -427,7 +429,12 @@ static void ext_free(SSL *s, unsigned int e, unsigned int c, const unsigned char
  * unsolicited extension ("bad extension", alert 47). Accept it here. */
 static int ext_parse(SSL *s, unsigned int ext, unsigned int ctx, const unsigned char *in,
                      size_t inlen, X509 *x, size_t idx, int *al, void *arg) {
-    (void)s;(void)ext;(void)ctx;(void)in;(void)inlen;(void)x;(void)idx;(void)al;(void)arg;
+    (void)s;(void)ctx;(void)x;(void)idx;(void)al;(void)arg;
+    if (ext == 65280 && getenv("ROVE_RAW_DEBUG")) {
+        fprintf(stderr, "[raw] server ff00 (%zu bytes):", inlen);
+        for (size_t i = 0; i < inlen && i < 16; i++) fprintf(stderr, " %02x", in[i]);
+        fprintf(stderr, "\n");
+    }
     return 1; /* accept */
 }
 
