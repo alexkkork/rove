@@ -43,6 +43,14 @@ pub struct Options {
     /// Purchase policy (JSON, see headless_luau::purchases): `--purchases`
     /// or `ROVE_PURCHASES`. Without one, every purchase prompt is declined.
     pub purchases: Option<String>,
+    /// AFK mode (`--join-only`): join and stay connected with no Luau VM and
+    /// almost no world kept (headless_luau::live_session::run_presence).
+    pub join_only: bool,
+    /// The account's proxy (`--proxy-file`): a private handoff file holding
+    /// its URL; every connection then goes through it (headless_luau::egress).
+    pub proxy_file: Option<PathBuf>,
+    /// `--proxy-check`: test the proxy in `proxy_file`, print the result, exit.
+    pub proxy_check: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -60,6 +68,9 @@ impl Default for Options {
             job_id: None,
             save_game: None,
             purchases: std::env::var("ROVE_PURCHASES").ok().filter(|v| !v.trim().is_empty()),
+            join_only: false,
+            proxy_file: None,
+            proxy_check: false,
         }
     }
 }
@@ -131,6 +142,12 @@ impl Backend {
         }
         if let Some(job) = &options.job_id {
             command.args(["--job-id", job]);
+        }
+        if options.join_only {
+            command.arg("--join-only");
+        }
+        if let Some(path) = &options.proxy_file {
+            command.arg("--proxy-file").arg(path);
         }
         let mut child = command
             .stdin(Stdio::piped())
@@ -313,6 +330,28 @@ fn net_reply(request: &Value) -> Value {
 
 #[cfg(feature = "embedded-worker")]
 pub fn worker(target: Target, options: Options) -> Result<(), String> {
+    // --proxy-check: one {"kind":"proxy_check","report":{...}} line, whatever
+    // goes wrong, then exit. Nothing joins.
+    if options.proxy_check {
+        let report = match &options.proxy_file {
+            Some(path) => match headless_luau::egress::configure_from_file(path) {
+                Ok(()) => headless_luau::egress::check(),
+                Err(error) => json!({"ok": false, "error": error}),
+            },
+            None => json!({"ok": false, "error": "--proxy-check needs --proxy-file"}),
+        };
+        let _ = send_stdout(&json!({"kind":"proxy_check","report":report}));
+        return Ok(());
+    }
+    // The account's proxy carries everything or nothing: an unusable one ends
+    // the session here, before any connection, never quietly going direct.
+    if let Some(path) = &options.proxy_file {
+        if let Err(error) = headless_luau::egress::configure_from_file(path) {
+            let report = before_connection("proxy_unusable", error, false);
+            let _ = send_stdout(&json!({"kind":"finished","report":report}));
+            return Ok(());
+        }
+    }
     if options.afk {
         std::env::set_var("ROVE_AFK", "1");
     }
@@ -338,6 +377,19 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
         }),
         headless_luau::engine_services::local_text::default_content_root(),
     ));
+    // Live control from the app (world view, input, chat): answered between
+    // frames on the VM owner thread, replies written straight to stdout.
+    control.attach_live(headless_luau::live_ops::LiveOps::new(Box::new(|line: &[u8]| {
+        let mut stdout = io::stdout().lock();
+        let _ = stdout
+            .write_all(line)
+            .and_then(|_| stdout.write_all(b"\n"))
+            .and_then(|_| stdout.flush());
+    })));
+    if options.join_only {
+        control.set_presence_only(true);
+        control.update(json!({"afk": true}));
+    }
     let cancellation = CancellationToken::new();
     let input_control = control.clone();
     let input_cancel = cancellation.clone();
@@ -353,6 +405,12 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
                 {
                     let op = value["op"].as_str().or(value["kind"].as_str()).unwrap_or("").to_owned();
                     input_control.ui_request(&op, value)
+                }
+                // Live control (world view, input, chat): queued for the VM
+                // owner thread; always answered with a live_reply.
+                Ok(Some(value)) if value["op"].as_str().is_some_and(headless_luau::live_ops::LiveOps::handles) => {
+                    input_control.live_request(value);
+                    Ok(())
                 }
                 // The network inspector, spy and controls: answered here, on
                 // the input thread, from the session's shared state (never
@@ -436,6 +494,10 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
         sample["ram_buffer_bytes"] = json!(ram_budget.buffer_bytes());
         sample["ram_budget_scope"] = json!("client_process");
         sample["ram_budget_is_soft"] = json!(true);
+        sample["live"] = control.live_capabilities();
+        if headless_luau::egress::active() {
+            sample["proxy"] = headless_luau::egress::describe();
+        }
         if send_stdout(&json!({"kind":"telemetry","data":sample})).is_err() {
             control.request_leave();
             cancellation.cancel();
@@ -653,16 +715,24 @@ fn join_session(
             let mut teleports = Vec::new();
             let settings = headless_luau::live_runtime::TeleportSettings::default();
             let report = loop {
-                let assets = Arc::new(headless_luau::animation_assets::AnimationAssetBackend::authenticated(headless_luau::engine_services::local_text::default_content_root(), account.fork().map_err(|e| e.to_string())?.with_asset_place(allocation.place_id)));
-                if let Some(ui) = control.ui() {
-                    ui.set_image_backend(assets.clone());
-                }
-                let config = RuntimeConfig::interactive(options.memory_mib, control.clone())?
-                    .with_teleport_settings(settings.clone()).with_session_assets(user_id, assets);
-                let resolver = join_coordinator::TeleportResolver::spawn(account.fork().map_err(|e| e.to_string())?, user_id, budget.token(cancel));
-                headless_luau::purchases::configure(purchases.clone(), account.fork().map_err(|e| e.to_string())?, user_id, allocation.place_id, None, Some(control.clone()));
-                let report = headless_luau::live_session::run_with_options(&allocation, left, Some(config), options.physics);
-                headless_luau::purchases::clear();
+                let resolver;
+                let report = if options.join_only {
+                    // AFK mode: no VM, no assets, no purchases; only the connection.
+                    resolver = join_coordinator::TeleportResolver::spawn(account.fork().map_err(|e| e.to_string())?, user_id, budget.token(cancel));
+                    headless_luau::live_session::run_presence(&allocation, left)
+                } else {
+                    let assets = Arc::new(headless_luau::animation_assets::AnimationAssetBackend::authenticated(headless_luau::engine_services::local_text::default_content_root(), account.fork().map_err(|e| e.to_string())?.with_asset_place(allocation.place_id)));
+                    if let Some(ui) = control.ui() {
+                        ui.set_image_backend(assets.clone());
+                    }
+                    let config = RuntimeConfig::interactive(options.memory_mib, control.clone())?
+                        .with_teleport_settings(settings.clone()).with_session_assets(user_id, assets);
+                    resolver = join_coordinator::TeleportResolver::spawn(account.fork().map_err(|e| e.to_string())?, user_id, budget.token(cancel));
+                    headless_luau::purchases::configure(purchases.clone(), account.fork().map_err(|e| e.to_string())?, user_id, allocation.place_id, None, Some(control.clone()));
+                    let report = headless_luau::live_session::run_with_options(&allocation, left, Some(config), options.physics);
+                    headless_luau::purchases::clear();
+                    report
+                };
                 let report = report?;
                 drop(resolver);
                 // The game server teleported this client (a lobby sending its

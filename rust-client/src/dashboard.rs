@@ -34,6 +34,8 @@ struct Shared {
     state: Mutex<State>,
     /// The app's UI preview, when the frontend attached one.
     ui: std::sync::OnceLock<Arc<crate::ui_preview::UiPreview>>,
+    /// Live control (world view, input, chat), when the frontend attached it.
+    live: std::sync::OnceLock<Arc<crate::live_ops::LiveOps>>,
     /// Counts user requests that act on the game (console scripts, GUI and
     /// display input); an AFK session returns to full frame rate on a change.
     activity: AtomicU64,
@@ -87,6 +89,40 @@ impl DashboardControl {
             self.note_activity();
         }
         Ok(())
+    }
+    /// Answer live requests (world view, input, chat; `{"op":"live",...}`)
+    /// through `live`'s reply sink.
+    pub fn attach_live(&self, live: Arc<crate::live_ops::LiveOps>) {
+        let _ = self.0.live.set(live);
+    }
+    pub fn live(&self) -> Option<&Arc<crate::live_ops::LiveOps>> {
+        self.0.live.get()
+    }
+    /// Submit one live request; it is always answered through the sink.
+    pub fn live_request(&self, request: Value) {
+        let Some(live) = self.live() else { return };
+        let acts = request["action"]
+            .as_str()
+            .is_some_and(|a| a.starts_with("input.") || a == "chat.send");
+        let generation = self.0.generation.load(Ordering::Acquire);
+        live.submit(request, || {
+            self.ready() && !self.leave_requested() && self.0.generation.load(Ordering::Acquire) == generation
+        });
+        // Input and chat act on the game: an idle AFK-profile session wakes up.
+        if acts {
+            self.note_activity();
+        }
+    }
+    /// AFK mode (`--join-only`): no VM runs, so live requests are answered
+    /// with why at once.
+    pub fn set_presence_only(&self, on: bool) {
+        if let Some(live) = self.live() {
+            live.set_presence_only(on);
+        }
+    }
+    /// What this worker can do live (null without live control attached).
+    pub fn live_capabilities(&self) -> Value {
+        self.live().map_or(Value::Null, |live| live.capabilities())
     }
     /// How many user requests that act on the game have arrived so far.
     pub fn activity(&self) -> u64 {
@@ -247,6 +283,9 @@ impl DashboardPump {
         if let Some(ui) = self.control.0.ui.get() {
             ui.poll(vm, ready);
         }
+        if let Some(live) = self.control.0.live.get() {
+            live.poll(vm, ready);
+        }
         if ready {
             let command = self
                 .control
@@ -303,6 +342,9 @@ impl Drop for DashboardPump {
         }
         if let Some(ui) = self.control.ui() {
             ui.end_session();
+        }
+        if let Some(live) = self.control.live() {
+            live.end_session();
         }
     }
 }
