@@ -376,6 +376,27 @@ impl SceneView {
         self.resolve_selection();
         let subject = self.subject();
         self.camera.update(dt, now, &subject);
+        self.pop_camera();
+    }
+
+    /// Follow and Orbit come in front of a wall between the camera and what it
+    /// looks at, as Roblox's camera does, instead of looking through it.
+    fn pop_camera(&mut self) {
+        if !matches!(self.camera.mode, CameraMode::Follow | CameraMode::Orbit) {
+            return;
+        }
+        let (target, eye) = (self.camera.target, self.camera.eye);
+        let along = eye - target;
+        let dist = along.length();
+        if dist < 1.0 {
+            return;
+        }
+        let ray = picking::Ray { origin: target, dir: along / dist };
+        if let Some(hit) = picking::clearance(&ray, &self.picks) {
+            if hit < dist {
+                self.camera.eye = target + ray.dir * (hit - 0.4).max(0.5);
+            }
+        }
     }
 
     /// The clock the view last drew at (ms).
@@ -444,6 +465,7 @@ impl SceneView {
                 rotation: quat(pose.rotation),
                 half: Vec3::from(p.look.size) * 0.5,
                 ball: geo.key == MeshKey::Ball && p.look.shape == Shape::Ball,
+                solid: opacity >= 0.5 && p.look.flags & part_flags::CHARACTER == 0 && mat.class != materials::class::FORCEFIELD,
             });
             if *selected_part == Some(id) {
                 selection_box(&mut list.lines, Vec3::from(pose.position), quat(pose.rotation), Vec3::from(p.look.size) * 0.5 + Vec3::splat(0.06));
@@ -935,6 +957,28 @@ mod tests {
         assert!(mine.x > 300.0 && mine.x < 980.0 && mine.y > 0.0 && mine.y < 360.0, "{mine:?}");
         v.build(Quality::Medium, true);
         assert!(v.list.opaque.len() >= 5 && !v.list.blended.is_empty());
+    }
+
+    #[test]
+    fn follow_comes_in_front_of_a_wall_behind_the_character() {
+        let wall = Record::PartNew {
+            id: 9,
+            look: Look { shape: Shape::Block, flags: 0, size: [40.0, 40.0, 1.0], color: [9, 9, 9], transparency: 0, reflectance: 0, material: 256 },
+            pose: Pose { position: [0.0, 10.0, 8.0], rotation: [0.0, 0.0, 0.0, 1.0] },
+            group: 0,
+            name: "Wall".into(),
+            instance: "w".into(),
+        };
+        let mut v = view_with(vec![wall]);
+        v.camera.set_mode(CameraMode::Orbit);
+        v.camera.orbit_centre = Some(Vec3::new(0.0, 2.0, 0.0));
+        v.camera.yaw = 0.0;
+        v.camera.pitch = 0.0;
+        v.camera.distance = 20.0;
+        v.build(Quality::Low, true);
+        v.update(32.0);
+        // The wall's near face is at z = 7.5: the camera stops just in front of it.
+        assert!(v.camera.eye.z < 7.5 && v.camera.eye.z > 6.0, "{}", v.camera.eye);
     }
 
     #[test]

@@ -21,6 +21,8 @@ pub struct Target {
     /// Half the part's size.
     pub half: Vec3,
     pub ball: bool,
+    /// Blocks the camera (not a character's part, not see-through).
+    pub solid: bool,
 }
 
 /// Distance along `ray` to an oriented box, if it hits (0 when the ray starts inside).
@@ -71,6 +73,24 @@ pub fn ray_sphere(ray: &Ray, centre: Vec3, radius: f32) -> Option<f32> {
     Some(t0.max(0.0))
 }
 
+/// How far a camera can sit from `ray.origin` along `ray.dir` before a solid
+/// target is in the way (parts the ray starts inside don't count).
+pub fn clearance<'a>(ray: &Ray, targets: impl IntoIterator<Item = &'a Target>) -> Option<f32> {
+    let mut best: Option<f32> = None;
+    for t in targets {
+        if !t.solid {
+            continue;
+        }
+        let hit = if t.ball { ray_sphere(ray, t.centre, t.half.min_element()) } else { ray_box(ray, t.centre, t.rotation, t.half) };
+        if let Some(d) = hit.filter(|d| *d > 1e-3) {
+            if best.is_none_or(|b| d < b) {
+                best = Some(d);
+            }
+        }
+    }
+    best
+}
+
 /// The nearest target the ray hits: its id and distance.
 pub fn nearest<'a>(ray: &Ray, targets: impl IntoIterator<Item = &'a Target>) -> Option<(u32, f32)> {
     let mut best: Option<(u32, f32)> = None;
@@ -117,15 +137,19 @@ mod tests {
     fn the_nearest_part_wins_and_balls_are_round() {
         let r = ray([0.0, 0.0, 10.0], [0.0, 0.0, -1.0]);
         let targets = [
-            Target { id: 1, centre: Vec3::ZERO, rotation: Quat::IDENTITY, half: Vec3::ONE, ball: false },
-            Target { id: 2, centre: Vec3::new(0.0, 0.0, 4.0), rotation: Quat::IDENTITY, half: Vec3::ONE, ball: false },
-            Target { id: 3, centre: Vec3::new(0.0, 0.0, 30.0), rotation: Quat::IDENTITY, half: Vec3::ONE, ball: false },
+            Target { id: 1, centre: Vec3::ZERO, rotation: Quat::IDENTITY, half: Vec3::ONE, ball: false, solid: true },
+            Target { id: 2, centre: Vec3::new(0.0, 0.0, 4.0), rotation: Quat::IDENTITY, half: Vec3::ONE, ball: false, solid: false },
+            Target { id: 3, centre: Vec3::new(0.0, 0.0, 30.0), rotation: Quat::IDENTITY, half: Vec3::ONE, ball: false, solid: true },
         ];
         assert_eq!(nearest(&r, &targets), Some((2, 5.0)));
         // A corner ray misses a ball that its box would catch.
         let corner = ray([0.95, 0.95, 10.0], [0.0, 0.0, -1.0]);
-        let ball = [Target { id: 4, centre: Vec3::ZERO, rotation: Quat::IDENTITY, half: Vec3::ONE, ball: true }];
+        let ball = [Target { id: 4, centre: Vec3::ZERO, rotation: Quat::IDENTITY, half: Vec3::ONE, ball: true, solid: true }];
         assert_eq!(nearest(&corner, &ball), None);
         assert!(nearest(&corner, &targets[..1]).is_some());
+        // The camera's clearance skips see-through parts and the part it starts in.
+        assert_eq!(clearance(&r, &targets), Some(9.0));
+        let inside = ray([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        assert_eq!(clearance(&inside, &targets), Some(29.0));
     }
 }
