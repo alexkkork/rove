@@ -908,3 +908,7 @@ mod tests {
         assert!(meshes::blob(b"").is_err());
     }
 }
+
+#[cfg(all(test, feature = "rust-host"))]
+#[path = "scene_fuzz_tests.rs"]
+mod fuzz_tests;
