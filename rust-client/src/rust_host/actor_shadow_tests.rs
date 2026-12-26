@@ -1519,6 +1519,224 @@ fn actor_partial_tag_journal_reconciles_final_membership_in_order() {
     }
 }
 
+/// A reparent root's journal does not carry still takes the tagged instances
+/// below it out of (and back into) an Actor's CollectionService view, and the
+/// refresh checks only the tagged instances under what changed: any header
+/// change on either side (every new instance in a streaming game) used to make
+/// it read every tagged instance before and after the merge.
+#[test]
+fn actor_tag_view_follows_unjournaled_reparents_without_reading_every_tag() {
+    let (_, root, alua, actor) = setup_worlds();
+    root.borrow_mut().apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":3,"actions":[
+        {"kind":"create","sequence":1,"node":{"id":"box","class_name":"Folder","name":"Box","parent":"workspace"}},
+        {"kind":"create","sequence":2,"node":{"id":"inner","class_name":"Part","name":"Inner","parent":"box",
+            "collection_tags":["T"],"collection_tags_known":true}},
+        {"kind":"create","sequence":3,"node":{"id":"other","class_name":"Part","name":"Other","parent":"workspace",
+            "collection_tags":["T"],"collection_tags_known":true}}
+    ]}), None).unwrap();
+    world::sync_actor_fork_with_lua(&alua, &actor, &root, &[]).unwrap();
+    alua.load(r#"
+        local cs = game:GetService("CollectionService")
+        assert(#cs:GetTagged("T") == 2)
+        events = ""
+        cs:GetInstanceAddedSignal("T"):Connect(function(p) events ..= "+" .. p.Name end)
+        cs:GetInstanceRemovedSignal("T"):Connect(function(p) events ..= "-" .. p.Name end)
+    "#).exec().unwrap();
+    world::sync_actor_fork_with_lua(&alua, &actor, &root, &[]).unwrap();
+    let queue = alua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+    let full = || super::super::collection_events::TAG_SNAPSHOT_FULL.with(std::cell::Cell::get);
+    let scoped = || super::super::collection_events::TAG_SNAPSHOT_SCANS.with(std::cell::Cell::get);
+    let (full_before, scoped_before) = (full(), scoped());
+    for (sequence, parent, expected) in [
+        (4u64, serde_json::Value::Null, "-Inner"),
+        (6, serde_json::json!({"$ref":"workspace"}), "-Inner+Inner"),
+    ] {
+        root.borrow_mut().apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":sequence + 1,"actions":[
+            {"kind":"set_property","sequence":sequence,"id":"box","key":"Parent","value":parent},
+            {"kind":"create","sequence":sequence + 1,"node":{"id":format!("n{sequence}"),"class_name":"Part",
+                "name":"New","parent":"workspace"}}
+        ]}), None).unwrap();
+        world::sync_actor_fork_with_lua(&alua, &actor, &root, &[]).unwrap();
+        let step = scheduler::step(&alua, &queue, Instant::now(), Duration::from_secs(1));
+        assert!(step.errors.is_empty(), "{:?}", step.errors);
+        assert_eq!(alua.globals().get::<String>("events").unwrap(), expected);
+    }
+    assert_eq!(full(), full_before, "a refresh read every tagged instance");
+    assert_eq!(scoped() - scoped_before, 2, "refreshes after a header change");
+}
+
+/// Random reparents (of tagged parts and of the folders above them), removals,
+/// creations and tag writes in root, most of them not journaled: after each
+/// refresh, the set an Actor keeps from CollectionService's added and removed
+/// signals must equal the tagged instances a walk of its DataModel finds.
+#[test]
+fn actor_tag_signals_follow_random_unjournaled_hierarchy_changes() {
+    use std::collections::{HashMap, HashSet};
+    for seed in 1..=2u64 {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let (_, root, alua, actor) = setup_worlds();
+        let mut sequence = 0u64;
+        let mut actions = Vec::new();
+        // What the test sent: each instance's parent (None: nil) and the removed ones.
+        let mut parent_of: HashMap<String, Option<String>> = HashMap::new();
+        let mut dead: HashSet<String> = HashSet::new();
+        let folders: Vec<String> = (0..10).map(|i| format!("f{i}")).collect();
+        for (i, folder) in folders.iter().enumerate() {
+            sequence += 1;
+            // f0..f4 under workspace, f5..f9 under an earlier folder: no cycles.
+            let parent = if i < 5 { "workspace".to_owned() } else { folders[i - 5].clone() };
+            actions.push(json!({"kind":"create","sequence":sequence,"node":{"id":folder,"class_name":"Folder",
+                "name":folder,"parent":parent}}));
+            parent_of.insert(folder.clone(), Some(parent));
+        }
+        let mut parts: Vec<String> = Vec::new();
+        for i in 0..60 {
+            sequence += 1;
+            let id = format!("p{i}");
+            let tags: Vec<&str> = match i % 4 { 0 => vec!["T"], 1 => vec!["U"], 2 => vec!["T", "U"], _ => vec![] };
+            actions.push(json!({"kind":"create","sequence":sequence,"node":{"id":id,"class_name":"Part","name":id,
+                "parent":folders[i % 10],"collection_tags":tags,"collection_tags_known":true}}));
+            parent_of.insert(id.clone(), Some(folders[i % 10].clone()));
+            parts.push(id);
+        }
+        root.borrow_mut()
+            .apply_delta(&json!({"version":1,"delta":true,"sequence":sequence,"actions":actions}), None)
+            .unwrap();
+        world::sync_actor_fork_with_lua(&alua, &actor, &root, &[]).unwrap();
+        alua.load(r#"
+            local cs = game:GetService("CollectionService")
+            view = {T = {}, U = {}}
+            for _, tag in {"T", "U"} do
+                for _, p in cs:GetTagged(tag) do view[tag][p] = true end
+                cs:GetInstanceAddedSignal(tag):Connect(function(p) view[tag][p] = true end)
+                cs:GetInstanceRemovedSignal(tag):Connect(function(p) view[tag][p] = nil end)
+            end
+            function check()
+                local all = game:GetDescendants()
+                for _, tag in {"T", "U"} do
+                    local want = {}
+                    for _, d in all do
+                        if cs:HasTag(d, tag) then want[d] = true end
+                    end
+                    for p in view[tag] do
+                        if not want[p] then return "extra " .. tag .. " " .. p.Name end
+                    end
+                    for p in want do
+                        if not view[tag][p] then return "missing " .. tag .. " " .. p.Name end
+                    end
+                end
+                return "ok"
+            end
+        "#).exec().unwrap();
+        let queue = alua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+        let mut created = 0;
+        let mut log: Vec<String> = Vec::new();
+        for round in 0..120 {
+            let mut rows = Vec::new();
+            for _ in 0..(1 + next() % 6) {
+                let live_folders: Vec<String> = folders.iter().filter(|f| !dead.contains(*f)).cloned().collect();
+                let live_parts: Vec<String> = parts.iter().filter(|p| !dead.contains(*p)).cloned().collect();
+                let r = next() % 100;
+                let pick = |v: &Vec<String>, n: u64| v[(n % v.len() as u64) as usize].clone();
+                sequence += 1;
+                let row = if r < 25 && !live_folders.is_empty() {
+                    // Move a folder: under workspace, under nothing, or back under its folder.
+                    let folder = pick(&live_folders, next());
+                    let index: usize = folder[1..].parse().unwrap();
+                    let parent = match next() % 3 {
+                        0 => None,
+                        2 if index >= 5 && !dead.contains(&folders[index - 5]) => Some(folders[index - 5].clone()),
+                        _ => Some("workspace".to_owned()),
+                    };
+                    parent_of.insert(folder.clone(), parent.clone());
+                    json!({"kind":"set","sequence":sequence,"id":folder,
+                        "fields":{"Parent":parent.map_or(json!(null), |p| json!({"$ref":p}))}})
+                } else if r < 50 && !live_parts.is_empty() {
+                    let part = pick(&live_parts, next());
+                    let parent = if next() % 5 == 0 || live_folders.is_empty() { None } else { Some(pick(&live_folders, next())) };
+                    parent_of.insert(part.clone(), parent.clone());
+                    json!({"kind":"set","sequence":sequence,"id":part,
+                        "fields":{"Parent":parent.map_or(json!(null), |p| json!({"$ref":p}))}})
+                } else if r < 65 && !live_parts.is_empty() {
+                    let part = pick(&live_parts, next());
+                    let tags: Vec<&str> = match next() % 4 { 0 => vec!["T"], 1 => vec!["U"], 2 => vec!["T", "U"], _ => vec![] };
+                    json!({"kind":"set_tags","sequence":sequence,"id":part,"tags":tags})
+                } else if r < 74 && (live_parts.len() > 5 || live_folders.len() > 3) {
+                    // A removal takes the instance and everything below it.
+                    let target = if r < 72 && live_parts.len() > 5 { pick(&live_parts, next()) } else { pick(&live_folders, next()) };
+                    let mut gone = vec![target.clone()];
+                    let mut k = 0;
+                    while k < gone.len() {
+                        let up = gone[k].clone();
+                        for (child, parent) in &parent_of {
+                            if parent.as_deref() == Some(up.as_str()) && !dead.contains(child) && !gone.contains(child) {
+                                gone.push(child.clone());
+                            }
+                        }
+                        k += 1;
+                    }
+                    dead.extend(gone);
+                    json!({"kind":"remove","sequence":sequence,"id":target})
+                } else if !live_folders.is_empty() {
+                    created += 1;
+                    let id = format!("n{created}");
+                    let tags: Vec<&str> = match next() % 3 { 0 => vec!["T"], 1 => vec!["U"], _ => vec![] };
+                    let parent = pick(&live_folders, next());
+                    parent_of.insert(id.clone(), Some(parent.clone()));
+                    parts.push(id.clone());
+                    json!({"kind":"create","sequence":sequence,"node":{"id":id,"class_name":"Part","name":id,
+                        "parent":parent,"collection_tags":tags,"collection_tags_known":true}})
+                } else {
+                    continue;
+                };
+                rows.push(row);
+            }
+            if rows.is_empty() {
+                continue;
+            }
+            log.extend(rows.iter().map(|row| row.to_string()));
+            // Twice a run, a burst of unrelated instances moves root's header log past
+            // the last refresh's mark (the refresh then compares every tagged instance);
+            // the next round removes them again.
+            if round == 30 || round == 75 {
+                sequence += 1;
+                rows.push(json!({"kind":"create","sequence":sequence,"node":{"id":format!("bulk{round}"),
+                    "class_name":"Folder","name":"Bulk","parent":"workspace"}}));
+                for k in 0..9_000 {
+                    sequence += 1;
+                    rows.push(json!({"kind":"create","sequence":sequence,"node":{"id":format!("x{round}_{k}"),
+                        "class_name":"Part","name":"X","parent":format!("bulk{round}")}}));
+                }
+            } else if round == 31 || round == 76 {
+                sequence += 1;
+                rows.push(json!({"kind":"remove","sequence":sequence,"id":format!("bulk{}", round - 1)}));
+            }
+            root.borrow_mut()
+                .apply_delta(&json!({"version":1,"delta":true,"sequence":sequence,"actions":rows.clone()}), None)
+                .unwrap();
+            let journaled = match next() % 3 { 0 => rows.len(), 1 => (next() % rows.len() as u64) as usize, _ => 0 };
+            world::sync_actor_fork_with_lua(&alua, &actor, &root, &rows[..journaled]).unwrap();
+            if next() % 2 == 0 {
+                world::sync_actor_fork_with_lua(&alua, &actor, &root, &[]).unwrap();
+            }
+            let step = scheduler::step(&alua, &queue, Instant::now(), Duration::from_secs(1));
+            assert!(step.errors.is_empty(), "{:?}", step.errors);
+            let verdict: String = alua.load("return check()").eval().unwrap();
+            if verdict != "ok" {
+                let tail = log.len().saturating_sub(40);
+                panic!("seed {seed} round {round} (journaled {journaled} of {}): {verdict}\nlast rows:\n{}",
+                    rows.len(), log[tail..].join("\n"));
+            }
+        }
+    }
+}
+
 #[test]
 fn actor_property_journal_keeps_unrelated_snapshot_changes_and_touch_teardown() {
     let (lua, root, alua, actor) = setup_worlds();

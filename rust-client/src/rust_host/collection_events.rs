@@ -282,6 +282,14 @@ pub(super) struct Snapshot {
     before: HashSet<(String, String)>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tag snapshots that checked the tagged instances below changed ones.
+    pub(super) static TAG_SNAPSHOT_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tag snapshots that read every tagged instance (before and after).
+    pub(super) static TAG_SNAPSHOT_FULL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether `start` is live and its live parents lead to `game`. Each answer is kept for
 /// every instance the walk passed: the tagged instances of a map share most of their
 /// ancestors, and a full scan walked the same folders once per tagged instance.
@@ -336,13 +344,73 @@ fn visible_tags(w: &world::World, candidates: Option<&HashSet<String>>) -> HashS
     result
 }
 
+/// Whether `start` or one of its parents (live or not) is in `changed`, with
+/// the answers kept for every instance the walk passed, as in `reaches_game`.
+fn reaches_changed<'w>(
+    w: &'w world::World,
+    changed: &HashSet<String>,
+    known: &mut HashMap<&'w str, bool, foldhash::fast::RandomState>,
+    path: &mut Vec<&'w str>,
+    start: &'w str,
+) -> bool {
+    path.clear();
+    let mut current = start;
+    let mut answer = false;
+    for _ in 0..w.nodes.len() {
+        if let Some(&seen) = known.get(current) {
+            answer = seen;
+            break;
+        }
+        path.push(current);
+        if changed.contains(current) {
+            answer = true;
+            break;
+        }
+        let Some((_, _, Some(parent))) = w.nodes.ancestry_ref(current) else { break };
+        current = parent;
+    }
+    for &node in path.iter() {
+        known.insert(node, answer);
+    }
+    answer
+}
+
+/// Adds to `ids` the tagged instances of `w` at or below an instance in `changed`:
+/// a reparent, a removal or a parent that arrives changes whether the tags below
+/// it are in the DataModel without writing those instances.
+fn tagged_at_or_below(w: &world::World, changed: &HashSet<String>, ids: &mut HashSet<String>) {
+    if changed.is_empty() {
+        return;
+    }
+    let mut known = HashMap::default();
+    let mut path = Vec::new();
+    w.nodes.visit_live_tagged_ids(|id| {
+        if ids.contains(id) {
+            return;
+        }
+        let below = changed.contains(id)
+            || w.nodes.ancestry_ref(id).and_then(|(_, _, parent)| parent)
+                .is_some_and(|parent| reaches_changed(w, changed, &mut known, &mut path, parent));
+        if below {
+            ids.insert(id.to_owned());
+        }
+    });
+}
+
 impl Snapshot {
+    /// `moved`: the instances whose header changed on either side since `cursors`
+    /// were taken (`World::sync_actor_fork` keeps both header logs' marks).
     pub(super) fn capture(
         actor: &world::World, root: &world::World,
         cursors: Option<(world::SyncCursor, world::SyncCursor)>,
+        moved: HashSet<String>,
     ) -> Option<Self> {
-        // With stable ancestry, only general writes can change a tag. Skip
-        // pose and visual churn, falling back to the tag index on log expiry.
+        // Only general writes can change a tag: skip pose and visual churn. Whether
+        // a tagged instance is in the DataModel changes only with a header at or
+        // above it, so the tagged instances below a moved one are checked too
+        // (in the fork before the merge, and in root, where a parent that arrived
+        // takes back the orphans the fork had detached). Reading every tagged
+        // instance before and after is left for log expiry.
         let candidates = cursors.and_then(|(own, source)| {
             let mut ids = HashSet::new();
             let mut note = |id: &str| {
@@ -351,10 +419,27 @@ impl Snapshot {
                     ids.insert(id.to_owned());
                 }
             };
-            (actor.nodes.general_changes_since(own, &mut note)
-                && root.nodes.general_changes_since(source, &mut note)).then_some(ids)
+            if !(actor.nodes.general_changes_since(own, &mut note)
+                && root.nodes.general_changes_since(source, &mut note))
+            {
+                return None;
+            }
+            if !moved.is_empty() {
+                if world::preferred_game(actor) != world::preferred_game(root) {
+                    return None;
+                }
+                #[cfg(test)]
+                TAG_SNAPSHOT_SCANS.with(|scans| scans.set(scans.get() + 1));
+                tagged_at_or_below(actor, &moved, &mut ids);
+                tagged_at_or_below(root, &moved, &mut ids);
+            }
+            Some(ids)
         });
         if candidates.as_ref().is_some_and(HashSet::is_empty) { return None; }
+        #[cfg(test)]
+        if candidates.is_none() {
+            TAG_SNAPSHOT_FULL.with(|full| full.set(full.get() + 1));
+        }
         let before = visible_tags(actor, candidates.as_ref());
         Some(Self { candidates, before })
     }

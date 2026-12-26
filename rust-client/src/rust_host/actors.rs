@@ -254,6 +254,9 @@ pub struct ActorRuntime {
     /// and listing every instance for Actors after each received batch was a full scan.
     actor_order_scan: Option<(u64, u64, usize, Vec<String>)>,
     runnable_source_cache: Option<RunnableSourceCache>,
+    /// This thread's Actor fork refresh counts when the runtime was installed.
+    sync_counts_base: world::ActorSyncCounts,
+    sync_phase_base: Vec<u64>,
     #[cfg(test)]
     topology_scan_count: usize,
     #[cfg(test)]
@@ -513,6 +516,8 @@ pub fn install(lua: &Lua, root_world: &WorldRef, shared_tables: SharedTableRegis
         queue: queue.clone(),
         comm_channels: comm_channels.clone(),
         shared_tables: Some(shared_tables.clone()),
+        sync_counts_base: world::actor_sync_counts(),
+        sync_phase_base: world::actor_refresh_phase_ns().to_vec(),
         ..ActorRuntime::default()
     }));
     lua.set_app_data(runtime);
@@ -2619,9 +2624,45 @@ pub fn diagnostics(root_lua: &Lua) -> Result<Json> {
     let runtime = runtime_ref(root_lua)?;
     let runtime = runtime.borrow();
     let queue = runtime.queue.borrow();
+    let counts = world::actor_sync_counts();
+    let base = runtime.sync_counts_base;
+    let rebuilds: serde_json::Map<String, Json> = world::ActorRebuildReason::ALL
+        .iter()
+        .enumerate()
+        .map(|(slot, reason)| (reason.name().to_owned(), json!(counts.rebuilds[slot].saturating_sub(base.rebuilds[slot]))))
+        .collect();
+    let rebuild_count: u64 = counts.rebuilds.iter().zip(base.rebuilds).map(|(now, then)| now.saturating_sub(then)).sum();
     Ok(json!({
         "actor_count":runtime.actor_order.len(),
         "stage_timings":runtime.stage_timings,
+        "fork_sync":{
+            "unchanged":counts.unchanged.saturating_sub(base.unchanged),
+            "incremental":counts.incremental.saturating_sub(base.incremental),
+            "incremental_us":counts.incremental_us.saturating_sub(base.incremental_us),
+            "rebuilds":rebuild_count,
+            "rebuild_us":counts.rebuild_us.saturating_sub(base.rebuild_us),
+            "rebuild_reasons":rebuilds,
+            "peer_refreshes":counts.peer_refreshes.saturating_sub(base.peer_refreshes),
+            "peer_us":counts.peer_us.saturating_sub(base.peer_us),
+            "snapshot_reads":counts.snapshot_reads.saturating_sub(base.snapshot_reads),
+            "listened":counts.listened.saturating_sub(base.listened),
+            "journal_rows":counts.journal_rows.saturating_sub(base.journal_rows),
+            "hierarchy_changes":counts.hierarchy_changes.saturating_sub(base.hierarchy_changes),
+            "child_index_in_refreshes":{
+                "overflows":counts.child_index[0].saturating_sub(base.child_index[0]),
+                "full_scans":counts.child_index[1].saturating_sub(base.child_index[1]),
+                "builds":counts.child_index[2].saturating_sub(base.child_index[2]),
+            },
+            "child_index_thread":{
+                "overflows":world::child_index_events()[0],
+                "full_scans":world::child_index_events()[1],
+                "builds":world::child_index_events()[2],
+            },
+            "peer_phase_us":world::ACTOR_REFRESH_PHASES.iter().zip(world::actor_refresh_phase_ns())
+                .zip(runtime.sync_phase_base.iter().copied().chain(std::iter::repeat(0)))
+                .map(|((name, ns), base)| ((*name).to_owned(), json!(ns.saturating_sub(base) / 1000)))
+                .collect::<serde_json::Map<String, Json>>(),
+        },
         "vm_count":runtime.actors.len(),
         "queued_messages":queue.messages.len(),
         "dropped_messages":queue.dropped,

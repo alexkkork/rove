@@ -52,7 +52,7 @@ mod world_nodes;
 pub mod world_snapshot_meta;
 pub use world_snapshot_meta::SnapshotMeta;
 pub use world_nodes::NodeMap;
-pub(crate) use world_nodes::{HeaderMark, SyncCursor};
+pub(crate) use world_nodes::{child_index_events, HeaderMark, SyncCursor};
 #[path = "world_data.rs"]
 mod world_data;
 pub use world_data::NodeData;
@@ -1119,16 +1119,34 @@ impl World {
             .then(|| super::material_history::capture(root, None));
         let unchanged = self.actor_sync_stamp
             == Some((root.nodes.epoch(), root.node_order.len(), self.nodes.epoch(), self.node_order.len()));
-        if !unchanged {
+        if unchanged {
+            note_actor_sync(|counts| counts.unchanged += 1);
+        } else {
             // Usually only the instances either side changed since the last
             // refresh need merging; otherwise rebuild from root in full.
-            let incremental = self
-                .actor_sync
-                .take()
-                .and_then(|state| self.merge_root_changes(root, state));
+            let started = Instant::now();
+            let incremental = match self.actor_sync.take() {
+                Some(state) => self.merge_root_changes(root, state),
+                None => Err(ActorRebuildReason::First),
+            };
             match incremental {
-                Some(ids) => merge_topology_ids = ids,
-                None => topology_merge_changed = self.merge_root_nodes(root),
+                Ok(ids) => {
+                    merge_topology_ids = ids;
+                    let us = started.elapsed().as_micros() as u64;
+                    note_actor_sync(|counts| {
+                        counts.incremental += 1;
+                        counts.incremental_us += us;
+                    });
+                }
+                Err(reason) => {
+                    topology_merge_changed = self.merge_root_nodes(root);
+                    let us = started.elapsed().as_micros() as u64;
+                    note_actor_sync(|counts| {
+                        let slot = ActorRebuildReason::ALL.iter().position(|r| *r == reason).unwrap_or(0);
+                        counts.rebuilds[slot] += 1;
+                        counts.rebuild_us += us;
+                    });
+                }
             }
             self.actor_sync_stamp =
                 Some((root.nodes.epoch(), root.node_order.len(), self.nodes.epoch(), self.node_order.len()));
@@ -1276,15 +1294,25 @@ impl World {
     /// since the last refresh, to the same result as `merge_root_nodes`. None,
     /// before changing anything, when the logs cannot say what changed. Returns the
     /// instances whose joint topology inputs the merge itself changed.
-    fn merge_root_changes(&mut self, root: &World, mut state: Box<ActorSyncState>) -> Option<Vec<Box<str>>> {
-        if state.root_uid != root.uid
-            || state.root_order_epoch != root.order_epoch
-            || root.node_order.len() < state.root_order_len
-            || state.own_order_epoch != self.order_epoch
-            || self.node_order.len() < state.own_order_len
-            || state.entries > ActorSyncState::MAX_ENTRIES.max(self.nodes.len())
-        {
-            return None;
+    fn merge_root_changes(
+        &mut self,
+        root: &World,
+        mut state: Box<ActorSyncState>,
+    ) -> Result<Vec<Box<str>>, ActorRebuildReason> {
+        if state.root_uid != root.uid {
+            return Err(ActorRebuildReason::RootWorld);
+        }
+        if state.root_order_epoch != root.order_epoch {
+            return Err(ActorRebuildReason::RootOrderRenumbered);
+        }
+        if root.node_order.len() < state.root_order_len {
+            return Err(ActorRebuildReason::RootOrderShrank);
+        }
+        if state.own_order_epoch != self.order_epoch || self.node_order.len() < state.own_order_len {
+            return Err(ActorRebuildReason::OwnOrderChanged);
+        }
+        if state.entries > ActorSyncState::MAX_ENTRIES.max(self.nodes.len()) {
+            return Err(ActorRebuildReason::Entries);
         }
         let mut seen: std::collections::HashSet<Box<str>, foldhash::fast::RandomState> =
             Default::default();
@@ -1295,14 +1323,15 @@ impl World {
                 changed.push(id.into());
             }
         };
-        if !root.nodes.changes_since(state.root_cursor, &mut note)
-            || !self.nodes.changes_since(state.own_cursor, &mut note)
-        {
-            return None;
+        if !root.nodes.changes_since(state.root_cursor, &mut note) {
+            return Err(ActorRebuildReason::RootLog);
+        }
+        if !self.nodes.changes_since(state.own_cursor, &mut note) {
+            return Err(ActorRebuildReason::OwnLog);
         }
         // Past this, copying root's map costs less than merging record by record.
         if changed.len() > 4_096usize.max(self.nodes.len() / 4) {
-            return None;
+            return Err(ActorRebuildReason::TooManyChanges);
         }
 
         let actor_prefix = format!("{}:", self.local_namespace);
@@ -1399,7 +1428,7 @@ impl World {
                 .cloned(),
         );
         self.actor_sync = Some(Box::new(state.positioned(root, self)));
-        Some(topology_ids)
+        Ok(topology_ids)
     }
 
     /// Merge one instance as `merge_root_nodes` would: root's record plus the
@@ -3616,6 +3645,136 @@ thread_local! {
     pub(crate) static FULL_ACTOR_MERGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Why an Actor fork refresh rebuilt the fork from root instead of merging
+/// only the instances either side changed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ActorRebuildReason {
+    /// The fork's first refresh (or one after its state was dropped).
+    First,
+    /// The fork was last refreshed from another root world.
+    RootWorld,
+    /// Root's order was renumbered (destroyed instances forgotten, the
+    /// DataModel's children ranked, a rejected receipt rolled back).
+    RootOrderRenumbered,
+    RootOrderShrank,
+    /// The fork's own order was renumbered or shrank.
+    OwnOrderChanged,
+    /// Too many detached or fork-parented instances remembered.
+    Entries,
+    /// Root's change log no longer reaches back to the last refresh.
+    RootLog,
+    /// The fork's own change log no longer reaches back to the last refresh.
+    OwnLog,
+    /// More instances changed than merging one by one is worth.
+    TooManyChanges,
+}
+
+impl ActorRebuildReason {
+    pub(crate) const ALL: [ActorRebuildReason; 9] = [
+        Self::First, Self::RootWorld, Self::RootOrderRenumbered, Self::RootOrderShrank,
+        Self::OwnOrderChanged, Self::Entries, Self::RootLog, Self::OwnLog, Self::TooManyChanges,
+    ];
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::First => "first",
+            Self::RootWorld => "root_world",
+            Self::RootOrderRenumbered => "root_order_renumbered",
+            Self::RootOrderShrank => "root_order_shrank",
+            Self::OwnOrderChanged => "own_order_changed",
+            Self::Entries => "entries",
+            Self::RootLog => "root_log",
+            Self::OwnLog => "own_log",
+            Self::TooManyChanges => "too_many_changes",
+        }
+    }
+}
+
+/// How this thread's Actor fork refreshes went (session diagnostics).
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct ActorSyncCounts {
+    /// Refreshes with nothing changed on either side.
+    pub unchanged: u64,
+    pub incremental: u64,
+    pub incremental_us: u64,
+    /// Full rebuilds by `ActorRebuildReason` (in `ALL` order).
+    pub rebuilds: [u64; 9],
+    pub rebuild_us: u64,
+    /// Whole peer refreshes (`sync_actor_fork_with_lua`: event planning and the merge).
+    pub peer_refreshes: u64,
+    pub peer_us: u64,
+    /// Property values read before a refresh to compare after it.
+    pub snapshot_reads: u64,
+    /// Listened instances, summed over refreshes.
+    pub listened: u64,
+    /// Journal rows, summed over refreshes.
+    pub journal_rows: u64,
+    /// Hierarchy changes published, summed over refreshes.
+    pub hierarchy_changes: u64,
+    /// Child index overflows, full child scans and index builds during refreshes.
+    pub child_index: [u64; 3],
+}
+
+thread_local! {
+    static ACTOR_SYNC_COUNTS: std::cell::Cell<ActorSyncCounts> = const { std::cell::Cell::new(ActorSyncCounts {
+        unchanged: 0, incremental: 0, incremental_us: 0, rebuilds: [0; 9], rebuild_us: 0,
+        peer_refreshes: 0, peer_us: 0, snapshot_reads: 0, listened: 0, journal_rows: 0, hierarchy_changes: 0,
+        child_index: [0; 3],
+    }) };
+}
+
+/// Phases of an Actor peer refresh (`sync_actor_fork_with_lua`), timed on this thread:
+/// planning each kind of event against the fork before the merge, the merge itself,
+/// the snapshot comparisons and publishing.
+pub(crate) const ACTOR_REFRESH_PHASES: [&str; 20] = [
+    "filter", "listened", "wiring_camera", "plan_attributes", "plan_players", "plan_collection",
+    "plan_hierarchy", "snapshots", "plan_properties", "pre_merge", "merge", "supplement_tags",
+    "after_merge", "publish", "derived", "snap_attributes", "snap_properties", "snap_tags",
+    "snap_hierarchy", "supplement_properties",
+];
+
+thread_local! {
+    static ACTOR_REFRESH_CLOCK: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
+    static ACTOR_REFRESH_PHASE_NS: std::cell::RefCell<[u64; 20]> = const { std::cell::RefCell::new([0; 20]) };
+    static IN_ACTOR_REFRESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Time since the previous phase mark goes to `slot`.
+fn actor_refresh_phase(slot: usize) {
+    if !IN_ACTOR_REFRESH.with(std::cell::Cell::get) {
+        return;
+    }
+    let now = Instant::now();
+    let then = ACTOR_REFRESH_CLOCK.with(|clock| clock.replace(now));
+    ACTOR_REFRESH_PHASE_NS.with(|phases| {
+        phases.borrow_mut()[slot] += now.saturating_duration_since(then).as_nanos() as u64;
+    });
+}
+
+/// Nanoseconds this thread spent in each `ACTOR_REFRESH_PHASES` phase.
+pub(crate) fn actor_refresh_phase_ns() -> [u64; 20] {
+    ACTOR_REFRESH_PHASE_NS.with(|phases| *phases.borrow())
+}
+
+/// Hierarchy changes an Actor refresh publishes (root's own are not counted).
+pub(crate) fn note_hierarchy_changes(count: usize) {
+    if IN_ACTOR_REFRESH.with(std::cell::Cell::get) {
+        note_actor_sync(|counts| counts.hierarchy_changes += count as u64);
+    }
+}
+
+/// This thread's Actor fork refresh counts so far.
+pub(crate) fn actor_sync_counts() -> ActorSyncCounts {
+    ACTOR_SYNC_COUNTS.with(std::cell::Cell::get)
+}
+
+fn note_actor_sync(update: impl FnOnce(&mut ActorSyncCounts)) {
+    ACTOR_SYNC_COUNTS.with(|cell| {
+        let mut counts = cell.get();
+        update(&mut counts);
+        cell.set(counts);
+    });
+}
+
 /// What an Actor fork keeps between refreshes from root so the next one merges
 /// only the instances either side changed (`World::merge_root_changes`).
 #[derive(Default)]
@@ -3624,6 +3783,7 @@ struct ActorSyncState {
     root_header_epoch: u64,
     own_header_epoch: u64,
     root_header_mark: Option<world_nodes::HeaderMark>,
+    own_header_mark: Option<world_nodes::HeaderMark>,
     root_cursor: world_nodes::SyncCursor,
     own_cursor: world_nodes::SyncCursor,
     root_order_epoch: u64,
@@ -3662,6 +3822,7 @@ impl ActorSyncState {
         self.root_header_epoch = root.nodes.header_epoch();
         self.own_header_epoch = fork.nodes.header_epoch();
         self.root_header_mark = Some(root.nodes.header_mark());
+        self.own_header_mark = Some(fork.nodes.header_mark());
         self.root_cursor = root.nodes.sync_cursor();
         self.own_cursor = fork.nodes.sync_cursor();
         self.root_order_epoch = root.order_epoch;
@@ -4190,6 +4351,31 @@ pub fn sync_actor_fork_with_lua(
     root_world: &WorldRef,
     journal: &[Json],
 ) -> mlua::Result<()> {
+    let started = Instant::now();
+    ACTOR_REFRESH_CLOCK.with(|clock| clock.set(started));
+    let outer = IN_ACTOR_REFRESH.with(|flag| flag.replace(true));
+    let child_before = child_index_events();
+    let result = refresh_actor_fork_with_lua(lua, actor_world, root_world, journal);
+    actor_refresh_phase(14);
+    IN_ACTOR_REFRESH.with(|flag| flag.set(outer));
+    let child_after = child_index_events();
+    let us = started.elapsed().as_micros() as u64;
+    note_actor_sync(|counts| {
+        counts.peer_refreshes += 1;
+        counts.peer_us += us;
+        for (slot, (after, before)) in child_after.iter().zip(child_before).enumerate() {
+            counts.child_index[slot] += after.saturating_sub(before);
+        }
+    });
+    result
+}
+
+fn refresh_actor_fork_with_lua(
+    lua: &Lua,
+    actor_world: &WorldRef,
+    root_world: &WorldRef,
+    journal: &[Json],
+) -> mlua::Result<()> {
     // Filter once before planning any events so all receipts share row indices.
     // Overlapping network batches normally have a stale prefix. Borrow the
     // suffix unless stale rows are interleaved with fresh or local writes.
@@ -4205,22 +4391,31 @@ pub fn sync_actor_fork_with_lua(
         filtered = journal.iter().filter(|row| accepted(row)).cloned().collect::<Vec<_>>();
         filtered.as_slice()
     };
+    actor_refresh_phase(0);
     // Instances this VM listens to: received changes to any other instance fire
     // nothing here, so the Actor skips planning their property, tag and camera events.
     let listened = super::signals::ids_with_receivers(lua, actor_world);
+    note_actor_sync(|counts| {
+        counts.listened += listened.len() as u64;
+        counts.journal_rows += journal.len() as u64;
+    });
+    actor_refresh_phase(1);
     let wiring = super::audio_wiring::before_actor_sync(lua, actor_world);
     let lifecycle;
     let camera_before = super::camera::observe_actor(actor_world, root_world, &listened);
+    actor_refresh_phase(2);
     // Pure attribute journals have no hierarchy, property, or simulation
     // events. Keep their row order, but avoid scanning them in every planner.
     // Other changes may still arrive through the snapshot in the same sync.
     let attributes_only = !journal.is_empty() && journal.iter().all(|row| row["kind"] == "attribute");
     let row_count = journal.len();
     let mut attribute_events = super::attribute_events::prepare_for_actor(lua, actor_world, journal, &listened);
+    actor_refresh_phase(3);
     let attribute_rows = journal;
     let journal = if attributes_only { &[][..] } else { journal };
     let mut player_events = super::player_lifecycle::prepare(lua, actor_world, journal, None, None,
         &EarlyFields::default(), root_world.borrow().services.get("Players").map(String::as_str));
+    actor_refresh_phase(4);
     let collection_service = actor_world.borrow().services.get("CollectionService").cloned();
     let watches_tags = collection_service.is_some_and(|id| listened.contains(id.as_str()));
     let mut tag_snapshot = None;
@@ -4230,27 +4425,52 @@ pub fn sync_actor_fork_with_lua(
     } else {
         Default::default()
     };
+    actor_refresh_phase(5);
     let mut hierarchy_events = super::hierarchy_events::prepare(lua, actor_world, journal, None)?;
+    actor_refresh_phase(6);
     if !listened.is_empty() {
         let actor = actor_world.borrow();
         let root = root_world.borrow();
         let previous = actor.actor_sync.as_ref().filter(|state| state.root_uid == root.uid);
         let changed = actor.actor_sync_stamp != Some((root.nodes.epoch(), root.node_order.len(),
             actor.nodes.epoch(), actor.node_order.len()));
+        actor_refresh_phase(7);
         if changed {
             super::attribute_events::supplement_snapshot(
                 lua, actor_world, &actor, &root, &listened, &mut attribute_events, attribute_rows,
             );
+            actor_refresh_phase(15);
             property_snapshot = Some(super::property_events::Snapshot::capture(
                 lua, actor_world, &actor, &root, &listened,
             ));
+            actor_refresh_phase(16);
             if watches_tags {
-                let cursors = previous.filter(|state|
-                    state.root_header_epoch == root.nodes.header_epoch()
-                        && state.own_header_epoch == actor.nodes.header_epoch())
-                    .map(|state| (state.own_cursor, state.root_cursor));
-                tag_snapshot = super::collection_events::Snapshot::capture(&actor, &root, cursors);
+                // Instances whose header (parent, name, class, removal) changed on
+                // either side since the last refresh: none while both header epochs
+                // stand, unknown once either header log has moved past its mark.
+                let moved = previous.and_then(|state| {
+                    if state.root_header_epoch == root.nodes.header_epoch()
+                        && state.own_header_epoch == actor.nodes.header_epoch()
+                    {
+                        return Some(std::collections::HashSet::new());
+                    }
+                    let mut moved = std::collections::HashSet::new();
+                    let mut note = |id: &str| {
+                        if !moved.contains(id) {
+                            moved.insert(id.to_owned());
+                        }
+                        false
+                    };
+                    state.root_header_mark.and_then(|mark| root.nodes.header_changes_since(mark, &mut note))?;
+                    state.own_header_mark.and_then(|mark| actor.nodes.header_changes_since(mark, &mut note))?;
+                    Some(moved)
+                });
+                let cursors = previous.filter(|_| moved.is_some()).map(|state| (state.own_cursor, state.root_cursor));
+                tag_snapshot = super::collection_events::Snapshot::capture(
+                    &actor, &root, cursors, moved.unwrap_or_default(),
+                );
             }
+            actor_refresh_phase(17);
         }
         // A round trip can leave the root header epoch unchanged even
         // though the last journaled parent differs from the final one.
@@ -4261,12 +4481,15 @@ pub fn sync_actor_fork_with_lua(
                 &actor.local_namespace, &mut hierarchy_events, journal.len(),
             )?;
         }
+        actor_refresh_phase(18);
     }
+    actor_refresh_phase(7);
     let mut custom = super::custom_events::Replay::prepare(lua, actor_world, journal, actor_world.borrow().sequence);
     let mut health_events = super::humanoid_health::prepare(actor_world, journal, None, &Default::default(), &Default::default());
     let mut state_events = super::humanoid_state::prepare(actor_world, journal, None, &Default::default(), &Default::default(), &mut health_events)?;
     let mut property_events =
         super::property_events::prepare_for_actor(lua, actor_world, journal, &listened);
+    actor_refresh_phase(8);
     let loaded;
     let first_ready;
     let player_changed;
@@ -4338,14 +4561,19 @@ pub fn sync_actor_fork_with_lua(
                 clear_received_property_override(node, key);
             }
         }
+        actor_refresh_phase(9);
         actor.sync_actor_fork(&root);
+        actor_refresh_phase(10);
         if let Some(snapshot) = property_snapshot {
+            note_actor_sync(|counts| counts.snapshot_reads += snapshot.len() as u64);
             snapshot.supplement(&actor, &mut property_events, journal.len());
         }
+        actor_refresh_phase(19);
         if let Some(snapshot) = tag_snapshot {
             snapshot.supplement(&actor, &mut collection_events, journal.len());
         }
     }
+    actor_refresh_phase(11);
     for id in lifecycle.replaced {
         super::signals::detach_replaced(lua, actor_world, &id)?;
     }
@@ -4402,6 +4630,7 @@ pub fn sync_actor_fork_with_lua(
             fire_loaded(lua, actor_world, &id)?;
         }
     }
+    actor_refresh_phase(12);
     for (row_index, row) in journal.iter().enumerate() {
         player_events.publish(lua, actor_world, row_index)?;
         collection_events.publish(lua, actor_world, row_index)?;
@@ -4445,6 +4674,7 @@ pub fn sync_actor_fork_with_lua(
     for (id, old, new) in service_moves {
         super::hierarchy_events::local_parent(lua, actor_world, &id, Some(old), Some(new))?;
     }
+    actor_refresh_phase(13);
     refresh_derived_properties(lua)
 }
 
