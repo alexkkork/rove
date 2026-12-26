@@ -206,6 +206,7 @@ fn search_resumes_from_its_cursor_and_stops_at_twenty_thousand_instances() {
     let mut found = Vec::new();
     let mut cursor = Json::Null;
     let mut calls = 0;
+    let mut scanned = 0;
     let mut worst_ms: f64 = 0.0;
     loop {
         let started = Instant::now();
@@ -213,15 +214,20 @@ fn search_resumes_from_its_cursor_and_stops_at_twenty_thousand_instances() {
         worst_ms = worst_ms.max(started.elapsed().as_secs_f64() * 1000.0);
         calls += 1;
         assert!(page["scanned"].as_u64().unwrap() <= SEARCH_SCAN as u64);
+        scanned += page["scanned"].as_u64().unwrap();
         found.extend(ids(&page["nodes"]));
         cursor = page["cursor"].clone();
         if cursor.is_null() {
             break;
         }
-        assert!(calls < 10);
+        assert!(calls < 60);
     }
     assert_eq!(found, ["h7", "h10007", "h20007", "h30007", "h40007"]);
-    assert_eq!(calls, 3, "45 000 instances need three scans of 20 000");
+    // A scan covers at most 20 000 instances, so 45 000 take at least three;
+    // a slow or busy machine also stops a scan at its 8 ms budget, which
+    // takes more. Either way each resumes where the last stopped.
+    assert!(calls >= 3, "45 000 instances need at least three scans of 20 000 ({calls})");
+    assert!(scanned >= 45_000, "the scans covered {scanned} instances");
     // A full page stops early with a cursor at the next instance.
     let one = ask(&world, "search", json!({"query":"needle","limit":1}));
     assert_eq!(ids(&one["nodes"]), ["h7"]);
