@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
-# Rove's stand-alone command-line download for Linux: rove-linux-x64.tar.gz.
+# Rove's stand-alone command-line download: rove-linux-x64.tar.gz, and the same
+# archive for the other platforms.
 #
-#   scripts/release/linux/cli-archive.sh SOURCE_DIR ROVE WORKER OUT.tar.gz
+#   scripts/release/linux/cli-archive.sh SOURCE_DIR ROVE WORKER OUT.tar.gz [NAME]
 #
 # SOURCE_DIR is the Rove source tree the two programs were built from, ROVE the
 # built `rove` and WORKER the built session worker (`rove-terminal`, built with
-# --features embedded-worker). OUT.tar.gz unpacks to one folder:
+# --features embedded-worker). NAME is the download's name and says what the
+# two programs must be:
+#   rove-linux-x64        (the default) x86-64 Linux ELF programs
+#   rove-linux-arm64      aarch64 Linux ELF programs
+#   rove-macos-universal  macOS programs with both an x86_64 and an arm64 slice
+# OUT.tar.gz unpacks to one folder named NAME, for example:
 #   rove-linux-x64/rove
 #   rove-linux-x64/rove-session-worker
 #   rove-linux-x64/data/vendor/roblox-player-scripts-751/
@@ -19,16 +25,17 @@
 # Before this returns, the archive is unpacked again and checked: it holds
 # nothing outside its one folder, both programs are there and executable, and
 # the data folder is the same, file for file, as SOURCE_DIR's. With
-# SOURCE_DATE_EPOCH set, the same inputs give the same bytes.
+# SOURCE_DATE_EPOCH set, the same inputs give the same bytes. It needs GNU tar,
+# so the macOS archive is made on Linux too, from the programs built on a Mac.
 set -euo pipefail
 
-NAME=rove-linux-x64
 BUNDLE=vendor/roblox-player-scripts-751
 
-if [ $# -ne 4 ]; then
+if [ $# -ne 4 ] && [ $# -ne 5 ]; then
   awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "${BASH_SOURCE[0]}" >&2
   exit 2
 fi
+NAME=${5:-rove-linux-x64}
 
 fail() {
   echo "cli-archive: $*" >&2
@@ -39,6 +46,47 @@ is_elf() {
   [ "$(head -c 4 "$1" 2>/dev/null | od -An -c | tr -d ' \n')" = '177ELF' ]
 }
 
+# e_machine of an ELF file (little-endian on both): 62 x86-64, 183 aarch64.
+elf_machine() {
+  od -An -t u2 -j 18 -N 2 "$1" | tr -d ' '
+}
+
+# The CPU types in a Mach-O file, one per line: x86_64, arm64 or a number.
+# A universal file starts with 0xcafebabe and a big-endian table of slices; a
+# single-architecture 64-bit file with 0xfeedfacf, stored little-endian.
+macho_archs() {
+  local magic count i
+  magic="$(od -An -t x1 -N 4 "$1" 2>/dev/null | tr -d ' \n')"
+  case "$magic" in
+    cafebabe)
+      count=$((16#$(od -An -t x1 -j 4 -N 4 "$1" | tr -d ' \n')))
+      for ((i = 0; i < count; i++)); do
+        echo "$((16#$(od -An -t x1 -j $((8 + 20 * i)) -N 4 "$1" | tr -d ' \n')))"
+      done
+      ;;
+    cffaedfe)
+      od -An -t u4 -j 4 -N 4 "$1" | tr -d ' '
+      ;;
+  esac | sed -e 's/^16777223$/x86_64/' -e 's/^16777228$/arm64/'
+}
+
+# Whether FILE is a program for NAME's platform.
+is_program() {
+  case "$NAME" in
+    rove-linux-x64) is_elf "$1" && [ "$(elf_machine "$1")" = 62 ] ;;
+    rove-linux-arm64) is_elf "$1" && [ "$(elf_machine "$1")" = 183 ] ;;
+    rove-macos-universal)
+      [ "$(macho_archs "$1" | sort | tr '\n' ' ')" = "arm64 x86_64 " ] ;;
+  esac
+}
+
+case "$NAME" in
+  rove-linux-x64) platform="an x86-64 Linux program" ;;
+  rove-linux-arm64) platform="an aarch64 Linux program" ;;
+  rove-macos-universal) platform="a universal macOS program (x86_64 and arm64)" ;;
+  *) fail "unknown NAME $NAME: use rove-linux-x64, rove-linux-arm64 or rove-macos-universal" ;;
+esac
+
 src="$(cd "$1" && pwd)" || fail "$1 is not a folder"
 rove=$2
 worker=$3
@@ -48,8 +96,8 @@ out=$4
 for f in provenance.json bytecode-v6-manifest.json; do
   [ -s "$src/$BUNDLE/$f" ] || fail "$src/$BUNDLE/$f is missing: the PlayerScripts bundle is incomplete"
 done
-is_elf "$rove" || fail "$rove is not a Linux program"
-is_elf "$worker" || fail "$worker is not a Linux program"
+is_program "$rove" || fail "$rove is not $platform"
+is_program "$worker" || fail "$worker is not $platform"
 
 tmp="$(mktemp -d)"
 # Whatever stops this script, no half-made archive is left beside the output.
@@ -86,7 +134,7 @@ mkdir "$tmp/check"
 tar -C "$tmp/check" -xzf "$out.tmp"
 got="$tmp/check/$NAME"
 for f in rove rove-session-worker; do
-  if [ ! -x "$got/$f" ] || ! is_elf "$got/$f"; then
+  if [ ! -x "$got/$f" ] || ! is_program "$got/$f"; then
     rm -f "$out.tmp"
     fail "$NAME/$f is missing from the archive, or is not executable"
   fi
