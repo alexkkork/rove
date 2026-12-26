@@ -29,6 +29,8 @@ const MAX_SOURCE: usize = 100 * 1024 * 1024;
 // Ordinary batches retain at most 2 MiB of accounted JSON. One larger valid
 // record is allowed only in an empty queue; all following records wait.
 const QUEUE_BYTES: usize = 2 * 1024 * 1024;
+/// A record charged more than this is noted on stderr (once per process)
+/// when it is queued; it still reaches the VM (see `Mailbox::push`).
 const MAX_RECORD_BYTES: usize = 32 * 1024 * 1024;
 const QUEUE_RECORDS: usize = 256;
 // Shared frames pin immutable COW index versions in addition to their compact
@@ -314,8 +316,20 @@ impl Mailbox {
         } else {
             QUEUE_RECORDS
         };
+        // A record of any size goes in: one larger than the queue's byte
+        // allowance waits below for an empty queue and is then the only one
+        // queued, so the queue still holds at most one large record. It is
+        // already built, so refusing it saved no memory, and it left the VM's
+        // world without that update for the rest of the session and the
+        // session reported "VM update exceeds bounded queue capacity" (every
+        // Adopt Me session, whose world of over 70,000 instances gets updates
+        // estimated at more than MAX_RECORD_BYTES).
         if charge > MAX_RECORD_BYTES {
-            return Err("VM update exceeds bounded queue capacity".into());
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static NOTED: AtomicBool = AtomicBool::new(false);
+            if !NOTED.swap(true, Ordering::Relaxed) {
+                eprintln!("VM update of {charge} estimated bytes queued alone (larger than {MAX_RECORD_BYTES})");
+            }
         }
         let mut state = self.state.lock().map_err(|_| "VM queue poisoned")?;
         if state.closed || state.failed {
@@ -4865,6 +4879,40 @@ mod tests {
         assert!(queue
             .push(Frame::Delta(json!("x".repeat(MAX_RECORD_BYTES))))
             .is_err());
+    }
+    #[test]
+    fn a_record_over_the_record_limit_still_reaches_the_vm_alone() {
+        // Refusing one ("VM update exceeds bounded queue capacity") left the
+        // VM's world without that update and failed every Adopt Me session.
+        let queue = Arc::new(Mailbox::default());
+        queue.push(delta(1)).unwrap();
+        let sender = queue.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let thread = thread::spawn(move || {
+            done_tx
+                .send(sender.push(Frame::Delta(json!("x".repeat(MAX_RECORD_BYTES)))))
+                .unwrap();
+        });
+        // It waits for the queue to empty...
+        assert!(done_rx.recv_timeout(Duration::from_millis(20)).is_err());
+        assert_eq!(queue.next().unwrap().unwrap().len(), 1);
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        thread.join().unwrap();
+        // ...and is then queued alone: the next record waits for it.
+        let sender = queue.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let thread = thread::spawn(move || {
+            done_tx.send(sender.push(delta(3))).unwrap();
+        });
+        assert!(done_rx.recv_timeout(Duration::from_millis(20)).is_err());
+        let batch = queue.next().unwrap().unwrap();
+        assert_eq!(batch.len(), 1);
+        assert!(matches!(&batch[0], Frame::Delta(Value::String(text)) if text.len() == MAX_RECORD_BYTES));
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        thread.join().unwrap();
+        queue.close();
+        assert_eq!(queue.next().unwrap().unwrap().len(), 1);
+        assert!(queue.next().unwrap().is_none());
     }
     #[test]
     fn one_large_record_keeps_order_without_permitting_a_large_backlog() {
