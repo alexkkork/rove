@@ -440,8 +440,8 @@ fn typed_signal_value(
             let n = exact_integer(value, 0, u32::MAX as i64)? as u64;
             Ok(varuint(n))
         }
-        41 if value.is_null() => Ok(vec![0]),
-        41 if value.is_array() => encode_physical_properties_body(value),
+        // nil and the non-custom value are the byte 2 (`sub_105163C04`).
+        41 if value.is_null() || value.is_array() => encode_physical_properties_body(value),
         44 => {
             let n = exact_integer(value, i64::MIN, i64::MAX)?;
             signed(n)
@@ -1424,6 +1424,22 @@ fn engine_variant(
         .next()
         .ok_or_else(|| RpcError::Invalid("Remote result datatype is not yet supported".into()))?;
     match tag.as_str() {
+        // A Luau number is a double on the wire (type 12) and 0.751 copies its
+        // eight bytes as they are (`sub_104FF89B8`, no canonical NaN), so NaN
+        // and the infinities go out like any number.
+        "$number" | "$nan" => {
+            let bits = match nonfinite_map(obj) {
+                Some(NonFinite::F64(bits)) => bits,
+                Some(NonFinite::F32(bits)) => widen_nonfinite(bits),
+                None => {
+                    return Err(RpcError::Invalid("Invalid remote number".into()));
+                }
+            };
+            let mut b = Vec::with_capacity(9);
+            b.push(12);
+            b.extend(bits.to_le_bytes());
+            Ok(b)
+        }
         "$brickcolor" => {
             let n = exact_integer(data, 0, 65535)? as u16;
             let mut b = vec![18];
@@ -1497,8 +1513,11 @@ fn engine_variant(
                 .as_array()
                 .filter(|a| a.len() == 2)
                 .ok_or_else(|| RpcError::Invalid("Invalid paired remote datatype".into()))?;
-            let p0 = extract_vec3_components(&a[0])?;
-            let p1 = extract_vec3_components(&a[1])?;
+            let mut p0 = extract_vec3_components(&a[0])?;
+            let mut p1 = extract_vec3_components(&a[1])?;
+            if tag == "$region3" {
+                (p0, p1) = region3_wire_corners(p0, p1);
+            }
             let mut b = Vec::with_capacity(25);
             b.push(if tag == "$ray" { 15 } else { 42 });
             for f in [p0[0], p0[1], p0[2], p1[0], p1[1], p1[2]] {
@@ -1691,7 +1710,7 @@ fn engine_variant(
                 .as_object()
                 .ok_or_else(|| RpcError::Invalid("Invalid remote PathWaypoint".into()))?;
             for k in map.keys() {
-                if !matches!(k.as_str(), "position" | "action" | "label") {
+                if !matches!(k.as_str(), "position" | "action" | "label" | "label_hex") {
                     return Err(RpcError::Invalid("Invalid remote PathWaypoint".into()));
                 }
             }
@@ -1705,9 +1724,18 @@ fn engine_variant(
                 0,
                 2,
             )? as u8;
-            let label = match map.get("label") {
-                None | Some(Value::Null) => Vec::new(),
-                Some(v) => text_or_bytes(v, "Invalid remote PathWaypoint label")?,
+            // The VM's PathWaypoint codec writes its label as hex
+            // (`label_hex`); received values carry text (`label`).
+            let label = match (map.get("label"), map.get("label_hex")) {
+                (Some(_), Some(_)) => {
+                    return Err(RpcError::Invalid("Invalid remote PathWaypoint".into()));
+                }
+                (None | Some(Value::Null), None) => Vec::new(),
+                (None, Some(hex)) => hex_decode(
+                    hex.as_str()
+                        .ok_or_else(|| RpcError::Invalid("Invalid remote PathWaypoint label".into()))?,
+                )?,
+                (Some(v), None) => text_or_bytes(v, "Invalid remote PathWaypoint label")?,
             };
             if label.len() > 65_536 {
                 return Err(RpcError::Invalid("Remote string exceeds limit".into()));
@@ -1742,19 +1770,15 @@ fn engine_variant(
             b.extend(cached);
             Ok(b)
         }
+        // A 0.751 client gives a TweenInfo the network type 0x46 |
+        // FFlagUseTweenInfoWithCurveParamsNetworkSerialization (sub_104F86138
+        // case 54), a flag that is off (unset in the live client settings and
+        // false in the binary), so it always writes the 70 body (sub_105164144),
+        // whatever the easing style.
         "$tween_info" => {
-            let obj = data
-                .as_object()
-                .ok_or_else(|| RpcError::Invalid("Invalid remote TweenInfo".into()))?;
-            let needs_v2 = obj.contains_key("params")
-                || obj.contains_key("curve")
-                || obj
-                    .get("easing_style")
-                    .and_then(Value::as_u64)
-                    .is_some_and(|s| s >= 11);
-            let mut b = Vec::with_capacity(24);
-            b.push(if needs_v2 { 71 } else { 70 });
-            b.extend(encode_tween_info_body(data, needs_v2)?);
+            let mut b = Vec::with_capacity(16);
+            b.push(70);
+            b.extend(encode_tween_info_body(data, false)?);
             Ok(b)
         }
         "$cframe" => encode_cframe(data),
@@ -1782,18 +1806,108 @@ fn engine_variant(
     }
 }
 
+/// The f32 a remote datatype component holds. A 0.751 client writes its
+/// float32 components raw (`sub_105162B88`), so NaN and the infinities go
+/// out as they are: `{"$number":"inf"|"-inf"|"nan"}` (Rove's quiet NaN) or a
+/// NaN with its exact bits, `{"$nan":"ffc00000"}` (a float) or 16 digits (a
+/// double, narrowed as the hardware does: sign and top payload bits kept).
 fn extract_f32(v: &Value) -> Result<f32, RpcError> {
+    if let Some(bits) = nonfinite_bits(v) {
+        return Ok(match bits {
+            NonFinite::F32(bits) => f32::from_bits(bits),
+            NonFinite::F64(bits) => f32::from_bits(narrow_nonfinite(bits)),
+        });
+    }
     let n = v
         .as_f64()
         .filter(|f| f.is_finite())
         .ok_or_else(|| RpcError::Invalid("Invalid remote datatype components".into()))?;
-    let f = n as f32;
-    if !f.is_finite() {
-        return Err(RpcError::Invalid(
-            "Remote datatype component outside wire range".into(),
-        ));
+    // A component Rove keeps as a double (a NumberSequence's values, a
+    // Color3's) is a float32 on a real client, where one beyond its range is
+    // an infinity.
+    Ok(n as f32)
+}
+
+/// A non-finite number written as a tag: its bits as a float or a double.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NonFinite {
+    F32(u32),
+    F64(u64),
+}
+
+/// `{"$number":"nan"|"inf"|"-inf"}` (doubles: Rust's NaN 0x7ff8000000000000)
+/// or `{"$nan":"<8 or 16 hex digits>"}`, the exact bits of a float or double
+/// NaN. Anything else (a finite number included) is None.
+fn nonfinite_bits(v: &Value) -> Option<NonFinite> {
+    nonfinite_map(v.as_object()?)
+}
+
+fn nonfinite_map(map: &serde_json::Map<String, Value>) -> Option<NonFinite> {
+    if map.len() != 1 {
+        return None;
     }
-    Ok(f)
+    if let Some(text) = map.get("$number").and_then(Value::as_str) {
+        return match text {
+            "nan" => Some(NonFinite::F64(f64::NAN.to_bits())),
+            "inf" => Some(NonFinite::F64(f64::INFINITY.to_bits())),
+            "-inf" => Some(NonFinite::F64(f64::NEG_INFINITY.to_bits())),
+            _ => None,
+        };
+    }
+    let hex = map.get("$nan").and_then(Value::as_str)?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match hex.len() {
+        8 => u32::from_str_radix(hex, 16)
+            .ok()
+            .filter(|bits| f32::from_bits(*bits).is_nan())
+            .map(NonFinite::F32),
+        16 => u64::from_str_radix(hex, 16)
+            .ok()
+            .filter(|bits| f64::from_bits(*bits).is_nan())
+            .map(NonFinite::F64),
+        _ => None,
+    }
+}
+
+/// A non-finite double's bits as a float, as `fcvt`/`cvtsd2ss` give them: the
+/// sign, the infinity, or a quiet NaN keeping the top 22 payload bits.
+fn narrow_nonfinite(bits: u64) -> u32 {
+    let sign = ((bits >> 63) as u32) << 31;
+    let value = f64::from_bits(bits);
+    if value.is_infinite() {
+        return sign | 0x7f80_0000;
+    }
+    sign | 0x7fc0_0000 | (((bits >> 29) as u32) & 0x003f_ffff)
+}
+
+/// A non-finite float's bits as a double (`fcvt` widening): the sign, the
+/// infinity, or the NaN payload moved up and quieted.
+fn widen_nonfinite(bits: u32) -> u64 {
+    let sign = u64::from(bits >> 31) << 63;
+    if f32::from_bits(bits).is_infinite() {
+        return sign | 0x7ff0_0000_0000_0000;
+    }
+    sign | 0x7ff8_0000_0000_0000 | (u64::from(bits & 0x003f_ffff) << 29)
+}
+
+/// The corners a 0.751 client writes for the Region3 with these corners. It
+/// keeps a Region3 as a centre and a size, made from the corners in float32
+/// as `(min + max) * 0.5` and `max - min` (`sub_1026E4120`), and writes the
+/// corners it derives from them, `centre + size * -0.5` and
+/// `size * 0.5 + centre` (`sub_1026E41E8`, `sub_1026E4218`), which can differ
+/// from the given ones in the last bit.
+fn region3_wire_corners(min: [f32; 3], max: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let mut low = [0.0f32; 3];
+    let mut high = [0.0f32; 3];
+    for i in 0..3 {
+        let centre = (min[i] + max[i]) * 0.5;
+        let size = max[i] - min[i];
+        low[i] = centre + size * -0.5;
+        high[i] = size * 0.5 + centre;
+    }
+    (low, high)
 }
 
 fn extract_udim_components(data: &Value) -> Result<(f32, i32), RpcError> {
@@ -2008,30 +2122,28 @@ fn parse_axes_bits(data: &Value) -> Result<u8, RpcError> {
     Err(RpcError::Invalid("Invalid remote Axes".into()))
 }
 
+/// A PhysicalProperties as 0.751 writes it (`sub_105163C04`): one byte,
+/// the custom flag ORed with 2 (the AcousticAbsorption field is always
+/// present), then for a custom value six float32s in the order Density,
+/// Friction, Elasticity, FrictionWeight, ElasticityWeight,
+/// AcousticAbsorption. The non-custom value (`PhysicalProperties.new` given
+/// something other than a Material; Rove's all-zero value, as no custom value
+/// has a Density below 0.0001) and nil are just the byte 2. Five components
+/// predate AcousticAbsorption, which then has its default, 1.
 fn encode_physical_properties_body(data: &Value) -> Result<Vec<u8>, RpcError> {
+    let invalid = || RpcError::Invalid("Invalid remote PhysicalProperties".into());
+    let mut vals = [0.0f32, 0.0, 0.0, 0.0, 0.0, 1.0];
     if data.is_null() {
-        return Ok(vec![0]);
+        return Ok(vec![2]);
     }
     if let Some(arr) = data.as_array() {
         if arr.len() != 5 && arr.len() != 6 {
-            return Err(RpcError::Invalid(
-                "Invalid remote PhysicalProperties".into(),
-            ));
+            return Err(invalid());
         }
-        let mut vals = Vec::with_capacity(arr.len());
-        for v in arr {
-            vals.push(extract_f32(v)?);
+        for (slot, v) in vals.iter_mut().zip(arr) {
+            *slot = extract_f32(v)?;
         }
-        let with_acoustic = vals.len() == 6 && vals[5] != 0.0;
-        let width = if with_acoustic { 6 } else { 5 };
-        let mut out = Vec::with_capacity(1 + width * 4);
-        out.push(if with_acoustic { 3 } else { 1 });
-        for f in &vals[..width] {
-            out.extend(f.to_le_bytes());
-        }
-        return Ok(out);
-    }
-    if let Some(map) = data.as_object() {
+    } else if let Some(map) = data.as_object() {
         for k in map.keys() {
             if !matches!(
                 k.as_str(),
@@ -2048,48 +2160,35 @@ fn encode_physical_properties_body(data: &Value) -> Result<Vec<u8>, RpcError> {
                     | "acoustic_absorption"
                     | "AcousticAbsorption"
             ) {
-                return Err(RpcError::Invalid(
-                    "Invalid remote PhysicalProperties".into(),
-                ));
+                return Err(invalid());
             }
         }
-        let get_field = |lo: &str, hi: &str| -> Result<f32, RpcError> {
-            let v = map
-                .get(lo)
-                .or_else(|| map.get(hi))
-                .ok_or_else(|| RpcError::Invalid("Invalid remote PhysicalProperties".into()))?;
-            extract_f32(v)
-        };
-        let d = get_field("density", "Density")?;
-        let f = get_field("friction", "Friction")?;
-        let e = get_field("elasticity", "Elasticity")?;
-        let fw = get_field("friction_weight", "FrictionWeight")?;
-        let ew = get_field("elasticity_weight", "ElasticityWeight")?;
-        let aa = match map
-            .get("acoustic_absorption")
-            .or_else(|| map.get("AcousticAbsorption"))
-        {
-            Some(v) => extract_f32(v)?,
-            None => 0.0,
-        };
-        if aa != 0.0 {
-            let mut out = Vec::with_capacity(25);
-            out.push(3);
-            for x in [d, f, e, fw, ew, aa] {
-                out.extend(x.to_le_bytes());
-            }
-            return Ok(out);
+        let field = |lo: &str, hi: &str| map.get(lo).or_else(|| map.get(hi));
+        let names = [
+            ("density", "Density"),
+            ("friction", "Friction"),
+            ("elasticity", "Elasticity"),
+            ("friction_weight", "FrictionWeight"),
+            ("elasticity_weight", "ElasticityWeight"),
+        ];
+        for (slot, (lo, hi)) in vals.iter_mut().zip(names) {
+            *slot = extract_f32(field(lo, hi).ok_or_else(invalid)?)?;
         }
-        let mut out = Vec::with_capacity(21);
-        out.push(1);
-        for x in [d, f, e, fw, ew] {
-            out.extend(x.to_le_bytes());
+        if let Some(v) = field("acoustic_absorption", "AcousticAbsorption") {
+            vals[5] = extract_f32(v)?;
         }
-        return Ok(out);
+    } else {
+        return Err(invalid());
     }
-    Err(RpcError::Invalid(
-        "Invalid remote PhysicalProperties".into(),
-    ))
+    if vals.iter().all(|v| v.to_bits() == 0) {
+        return Ok(vec![2]);
+    }
+    let mut out = Vec::with_capacity(25);
+    out.push(3);
+    for f in vals {
+        out.extend(f.to_le_bytes());
+    }
+    Ok(out)
 }
 
 fn parse_font(data: &Value) -> Result<(u16, u8, Vec<u8>, Vec<u8>), RpcError> {
@@ -2253,10 +2352,38 @@ fn encode_content_signal_body(
     ))
 }
 
+/// A TweenInfo's fields as 0.751 writes them (`sub_105164144`): Time and
+/// DelayTime as float32, RepeatCount as int32, then one byte each for
+/// EasingStyle, EasingDirection and Reverses. The VM sends Rove's array form,
+/// `[time, style, direction, repeat_count, reverses, delay_time]`; received
+/// values and older callers use the named object.
 fn encode_tween_info_body(data: &Value, v2: bool) -> Result<Vec<u8>, RpcError> {
-    let obj = data
-        .as_object()
-        .ok_or_else(|| RpcError::Invalid("Invalid remote TweenInfo".into()))?;
+    let invalid = || RpcError::Invalid("Invalid remote TweenInfo".into());
+    if let Some(fields) = data.as_array() {
+        let [time, style, direction, repeats, reverses, delay] = fields.as_slice() else {
+            return Err(invalid());
+        };
+        let time = extract_f32(time)?;
+        let easing_style = exact_integer(style, 0, 12)? as u8;
+        let easing_direction = exact_integer(direction, 0, 2)? as u8;
+        let repeat_count = exact_integer(repeats, i32::MIN as i64, i32::MAX as i64)? as i32;
+        let reverses = reverses.as_bool().ok_or_else(invalid)?;
+        let delay_time = extract_f32(delay)?;
+        // The 71 body adds Bezier/Spring parameters the array form has no
+        // room for (Rove's TweenInfo.new refuses those styles, as Roblox's does).
+        if v2 && easing_style >= 11 {
+            return Err(invalid());
+        }
+        let mut out = Vec::with_capacity(15);
+        out.extend(time.to_le_bytes());
+        out.extend(delay_time.to_le_bytes());
+        out.extend(repeat_count.to_le_bytes());
+        out.push(easing_style);
+        out.push(easing_direction);
+        out.push(u8::from(reverses));
+        return Ok(out);
+    }
+    let obj = data.as_object().ok_or_else(invalid)?;
     for k in obj.keys() {
         if !matches!(
             k.as_str(),
@@ -2269,40 +2396,19 @@ fn encode_tween_info_body(data: &Value, v2: bool) -> Result<Vec<u8>, RpcError> {
                 | "params"
                 | "curve"
         ) {
-            return Err(RpcError::Invalid("Invalid remote TweenInfo".into()));
+            return Err(invalid());
         }
     }
-    let time = extract_f32(
-        obj.get("time")
-            .ok_or_else(|| RpcError::Invalid("Invalid remote TweenInfo".into()))?,
-    )?;
-    let delay_time = extract_f32(
-        obj.get("delay_time")
-            .ok_or_else(|| RpcError::Invalid("Invalid remote TweenInfo".into()))?,
-    )?;
+    let time = extract_f32(obj.get("time").ok_or_else(invalid)?)?;
+    let delay_time = extract_f32(obj.get("delay_time").ok_or_else(invalid)?)?;
     let repeat_count = exact_integer(
-        obj.get("repeat_count")
-            .ok_or_else(|| RpcError::Invalid("Invalid remote TweenInfo".into()))?,
+        obj.get("repeat_count").ok_or_else(invalid)?,
         i32::MIN as i64,
         i32::MAX as i64,
     )? as i32;
-    let max_style = if v2 { 12 } else { 10 };
-    let easing_style = exact_integer(
-        obj.get("easing_style")
-            .ok_or_else(|| RpcError::Invalid("Invalid remote TweenInfo".into()))?,
-        0,
-        max_style,
-    )? as u8;
-    let easing_direction = exact_integer(
-        obj.get("easing_direction")
-            .ok_or_else(|| RpcError::Invalid("Invalid remote TweenInfo".into()))?,
-        0,
-        2,
-    )? as u8;
-    let reverses = obj
-        .get("reverses")
-        .and_then(Value::as_bool)
-        .ok_or_else(|| RpcError::Invalid("Invalid remote TweenInfo".into()))?;
+    let easing_style = exact_integer(obj.get("easing_style").ok_or_else(invalid)?, 0, 12)? as u8;
+    let easing_direction = exact_integer(obj.get("easing_direction").ok_or_else(invalid)?, 0, 2)? as u8;
+    let reverses = obj.get("reverses").and_then(Value::as_bool).ok_or_else(invalid)?;
 
     let mut out = Vec::with_capacity(24);
     out.extend(time.to_le_bytes());
@@ -3684,9 +3790,11 @@ mod tests {
             variant(&rect_plain, &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap()
         );
 
-        // $physical_properties (type 41): 5-array, 6-array (0 acoustic), object, and null.
+        // $physical_properties (type 41), as 0.751 writes it (sub_105163C04): the
+        // custom flag | 2, then six floats; five components get AcousticAbsorption 1;
+        // nil and the non-custom (all-zero) value are the byte 2.
         let phys_5 = json!({"$physical_properties": [0.75, 0.5, 0.25, 1.0, 2.0]});
-        let phys_6_zero = json!({"$physical_properties": [0.75, 0.5, 0.25, 1.0, 2.0, 0.0]});
+        let phys_6_one = json!({"$physical_properties": [0.75, 0.5, 0.25, 1.0, 2.0, 1.0]});
         let phys_obj = json!({"$physical_properties": {
             "density": 0.75,
             "friction": 0.5,
@@ -3695,23 +3803,29 @@ mod tests {
             "elasticity_weight": 2.0
         }});
         let phys_bytes = variant(&phys_5, &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap();
-        assert_eq!(&phys_bytes[..2], &[41, 1]);
-        assert_eq!(phys_bytes.len(), 22);
+        assert_eq!(&phys_bytes[..2], &[41, 3]);
+        assert_eq!(phys_bytes.len(), 26);
+        assert_eq!(&phys_bytes[22..], &1.0f32.to_le_bytes());
         assert_eq!(
             phys_bytes,
-            variant(&phys_6_zero, &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap()
+            variant(&phys_6_one, &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap()
         );
         assert_eq!(
             phys_bytes,
             variant(&phys_obj, &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap()
         );
-        let phys_6_nonzero =
-            variant(&json!({"$physical_properties": [0.75, 0.5, 0.25, 1.0, 2.0, 0.5]}), &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap();
-        assert_eq!(&phys_6_nonzero[..2], &[41, 3]);
-        assert_eq!(phys_6_nonzero.len(), 26);
+        let phys_6_zero =
+            variant(&json!({"$physical_properties": [0.75, 0.5, 0.25, 1.0, 2.0, 0.0]}), &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap();
+        assert_eq!(&phys_6_zero[..2], &[41, 3]);
+        assert_eq!(phys_6_zero.len(), 26);
+        assert_eq!(&phys_6_zero[22..], &0.0f32.to_le_bytes());
         assert_eq!(
             variant(&json!({"$physical_properties": null}), &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap(),
-            vec![41, 0]
+            vec![41, 2]
+        );
+        assert_eq!(
+            variant(&json!({"$physical_properties": [0, 0, 0, 0, 0, 0]}), &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap(),
+            vec![41, 2]
         );
 
         // $font (type 54), $path_waypoint (type 53), $unique_id (type 52: random + time + index), and $tween_info (70/71).
@@ -3785,7 +3899,7 @@ mod tests {
         assert_eq!(args[3], num_seq);
         assert_eq!(args[4], col_seq);
         assert_eq!(args[5], json!({"$rect": [[1.0, 2.0], [3.0, 4.0]]}));
-        assert_eq!(args[6], json!([0.75, 0.5, 0.25, 1.0, 2.0]));
+        assert_eq!(args[6], json!([0.75, 0.5, 0.25, 1.0, 2.0, 1.0]));
 
         for (candidate, expected) in [
             (ray_tagged.clone(), ray_tagged),
@@ -3814,6 +3928,218 @@ mod tests {
             let rt = assert_packet_round_trip(&decoder, &pkt).expect("must round-trip cleanly");
             assert_eq!(rt.events[0]["arguments"][0][0], expected);
         }
+    }
+
+    /// The tuple a 0.751 client writes for a FireServer (sub_104FF6C60 type byte,
+    /// sub_104FF7100 value) for each value the VM's encoder now sends, byte for
+    /// byte: each element's bytes, then the whole call through Rove's own decoder.
+    #[test]
+    fn remote_values_use_the_0751_writer_bytes() {
+        fn f(x: f32) -> Vec<u8> {
+            x.to_le_bytes().to_vec()
+        }
+        fn cat(parts: &[&[u8]]) -> Vec<u8> {
+            parts.concat()
+        }
+        let schema = test_schema();
+        let view = remote_event_world("RemoteEvent");
+        let decoder = crate::replication::ReplicationDecoder::new(schema.clone());
+        let enc = |v: Value| variant(&v, &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap();
+
+        // Numbers are doubles (type 12) copied as they are: NaN keeps its sign and
+        // payload, Rove's canonical "nan" is 0x7ff8000000000000.
+        assert_eq!(enc(json!({"$nan": "fff8000000000000"})), cat(&[&[12], &0xfff8_0000_0000_0000u64.to_le_bytes()]));
+        assert_eq!(enc(json!({"$nan": "7ff8000000000001"})), cat(&[&[12], &0x7ff8_0000_0000_0001u64.to_le_bytes()]));
+        assert_eq!(enc(json!({"$number": "nan"})), cat(&[&[12], &0x7ff8_0000_0000_0000u64.to_le_bytes()]));
+        assert_eq!(enc(json!({"$number": "inf"})), cat(&[&[12], &f64::INFINITY.to_le_bytes()]));
+        assert_eq!(enc(json!({"$number": "-inf"})), cat(&[&[12], &f64::NEG_INFINITY.to_le_bytes()]));
+        assert!(variant(&json!({"$nan": "7ff0000000000000"}), &view, 0, &mut MAX_VALUE_ITEMS.clone()).is_err());
+        assert!(variant(&json!({"$number": "NaN"}), &view, 0, &mut MAX_VALUE_ITEMS.clone()).is_err());
+
+        // Float32 components are raw too (sub_105162B88), non-finite ones included.
+        assert_eq!(
+            enc(json!({"$vector3": [{"$nan": "ffc00000"}, 1.0, {"$number": "-inf"}]})),
+            cat(&[&[22], &0xffc0_0000u32.to_le_bytes(), &f(1.0), &f(f32::NEG_INFINITY)])
+        );
+        // A double NaN narrowed to a float keeps its sign and top payload bits.
+        assert_eq!(
+            enc(json!({"$vector2": [{"$nan": "fff8000020000000"}, {"$number": "inf"}]})),
+            cat(&[&[21], &0xffc0_0001u32.to_le_bytes(), &f(f32::INFINITY)])
+        );
+
+        // Ray (type 15): origin then direction (sub_105166560).
+        assert_eq!(
+            enc(json!({"$ray": [[1.0, 2.0, 3.0], [0.0, {"$nan": "7fc00000"}, -1.0]]})),
+            cat(&[&[15], &f(1.0), &f(2.0), &f(3.0), &f(0.0), &0x7fc0_0000u32.to_le_bytes(), &f(-1.0)])
+        );
+        // Region3 (type 42): the corners 0.751 derives from the centre and size it
+        // keeps (sub_1026E4120, sub_1026E41E8, sub_1026E4218); 0.1 and -3.7 come back
+        // one bit off, as they do on a real client.
+        assert_eq!(
+            enc(json!({"$region3": [[0.1, -3.7, 2.0], [0.3, 5.1, 2.5]]})),
+            cat(&[
+                &[42],
+                &[0xcc, 0xcc, 0xcc, 0x3d],
+                &[0xce, 0xcc, 0x6c, 0xc0],
+                &[0x00, 0x00, 0x00, 0x40],
+                &[0x9a, 0x99, 0x99, 0x3e],
+                &[0x33, 0x33, 0xa3, 0x40],
+                &[0x00, 0x00, 0x20, 0x40],
+            ])
+        );
+        assert_eq!(
+            enc(json!({"$region3": [[-4.0, 0.0, -2.0], [4.0, 8.0, 2.0]]})),
+            cat(&[&[42], &f(-4.0), &f(0.0), &f(-2.0), &f(4.0), &f(8.0), &f(2.0)])
+        );
+        // Vector2int16 (24), Vector3int16 (25) and Region3int16 (43): int16s.
+        assert_eq!(enc(json!({"$vector2int16": [-2, 300]})), vec![24, 0xfe, 0xff, 0x2c, 0x01]);
+        assert_eq!(enc(json!({"$vector3int16": [1, -1, 32767]})), vec![25, 1, 0, 0xff, 0xff, 0xff, 0x7f]);
+        assert_eq!(
+            enc(json!({"$region3int16": [[-1, 2, -3], [4, -5, 6]]})),
+            vec![43, 0xff, 0xff, 2, 0, 0xfd, 0xff, 4, 0, 0xfb, 0xff, 6, 0]
+        );
+        // Faces (16) and Axes (17): the bit set as an int32 (sub_10468BCC0).
+        assert_eq!(enc(json!({"$faces": 37})), vec![16, 37, 0, 0, 0]);
+        assert_eq!(enc(json!({"$axes": 6})), vec![17, 6, 0, 0, 0]);
+        // NumberSequence (35): uint32 count, then time, value, envelope floats;
+        // ColorSequence (38): count, then time, r, g, b and the envelope 0.
+        assert_eq!(
+            enc(json!({"$number_sequence": [{"$number_keypoint": [0.0, 1.0, 0.0]}, {"$number_keypoint": [1.0, 0.5, 0.25]}]})),
+            cat(&[&[35], &2u32.to_le_bytes(), &f(0.0), &f(1.0), &f(0.0), &f(1.0), &f(0.5), &f(0.25)])
+        );
+        assert_eq!(
+            enc(json!({"$color_sequence": [
+                {"$color_keypoint": [0.0, {"$color3": [1.0, 0.0, 0.5]}]},
+                {"$color_keypoint": [1.0, {"$color3": [0.0, 1.0, 0.25]}]}
+            ]})),
+            cat(&[
+                &[38], &2u32.to_le_bytes(),
+                &f(0.0), &f(1.0), &f(0.0), &f(0.5), &f(0.0),
+                &f(1.0), &f(0.0), &f(1.0), &f(0.25), &f(0.0),
+            ])
+        );
+        assert_eq!(enc(json!({"$number_keypoint": [0.5, 2.0, 0.25]})), cat(&[&[36], &f(0.5), &f(2.0), &f(0.25)]));
+        assert_eq!(
+            enc(json!({"$color_keypoint": [0.5, {"$color3": [1.0, 0.5, 0.25]}]})),
+            cat(&[&[39], &f(0.5), &f(1.0), &f(0.5), &f(0.25), &f(0.0)])
+        );
+        // Font (54): weight u16, style u8, then family and CachedFaceId as uint32
+        // length and bytes (sub_105165CD8); Font.fromEnum's face goes with it.
+        let family = b"rbxasset://fonts/families/SourceSansPro.json";
+        let face = b"rbxasset://fonts/SourceSansPro-Regular.ttf";
+        assert_eq!(
+            enc(json!({"$font": {
+                "family": "rbxasset://fonts/families/SourceSansPro.json",
+                "weight": 400,
+                "style": 0,
+                "cached_face_id": "rbxasset://fonts/SourceSansPro-Regular.ttf"
+            }})),
+            cat(&[
+                &[54], &400u16.to_le_bytes(), &[0],
+                &(family.len() as u32).to_le_bytes(), family,
+                &(face.len() as u32).to_le_bytes(), face,
+            ])
+        );
+        // PhysicalProperties (41): flag 3, then Density, Friction, Elasticity,
+        // FrictionWeight, ElasticityWeight, AcousticAbsorption.
+        assert_eq!(
+            enc(json!({"$physical_properties": [2.0, 0.4, 0.25, 1.0, 3.0, 0.5]})),
+            cat(&[&[41, 3], &f(2.0), &f(0.4), &f(0.25), &f(1.0), &f(3.0), &f(0.5)])
+        );
+        // TweenInfo (70; FFlagUseTweenInfoWithCurveParamsNetworkSerialization is
+        // off): Time, DelayTime, RepeatCount, then EasingStyle, EasingDirection and
+        // Reverses as bytes (sub_105164144). Rove's array form is
+        // [time, style, direction, repeat_count, reverses, delay_time].
+        assert_eq!(
+            enc(json!({"$tween_info": [1.5, 3, 1, -1, true, 0.25]})),
+            cat(&[&[70], &f(1.5), &f(0.25), &(-1i32).to_le_bytes(), &[3, 1, 1]])
+        );
+        assert_eq!(
+            enc(json!({"$tween_info": {"time": 1.5, "delay_time": 0.25, "repeat_count": -1,
+                "easing_style": 3, "easing_direction": 1, "reverses": true}})),
+            enc(json!({"$tween_info": [1.5, 3, 1, -1, true, 0.25]}))
+        );
+        // PathWaypoint (53): position, action byte, label as uint32 length and bytes;
+        // the VM's codec writes the label as hex.
+        assert_eq!(
+            enc(json!({"$path_waypoint": {"position": [1.0, 2.0, 3.0], "action": 1, "label_hex": "6a756d70"}})),
+            cat(&[&[53], &f(1.0), &f(2.0), &f(3.0), &[1], &4u32.to_le_bytes(), b"jump"])
+        );
+
+        // The whole FireServer through Rove's own decoder: every value comes back.
+        let arguments = vec![
+            json!({"$nan": "fff8000000000000"}),
+            json!({"$number": "inf"}),
+            json!({"$ray": [[1.0, 2.0, 3.0], [0.0, 0.0, -1.0]]}),
+            json!({"$vector2int16": [-2, 300]}),
+            json!({"$vector3int16": [1, -1, 32767]}),
+            json!({"$region3int16": [[-1, 2, -3], [4, -5, 6]]}),
+            json!({"$faces": 37}),
+            json!({"$axes": 6}),
+            json!({"$physical_properties": [2.0, 0.5, 0.25, 1.0, 3.0, 0.5]}),
+            json!({"$tween_info": [1.5, 3, 1, 2, false, 0.25]}),
+            json!({"$font": {"family": "rbxasset://fonts/families/Arial.json", "weight": 700, "style": 1}}),
+        ];
+        let (channel, packet) = encode_server_event(
+            &schema,
+            &view,
+            &ServerEvent { node: "1:3".into(), arguments, unreliable: false },
+        )
+        .unwrap();
+        assert_eq!(channel, 1);
+        let decoded = assert_packet_round_trip(&decoder, &packet).expect("must round-trip cleanly");
+        let args = decoded.events[0]["arguments"][0].as_array().unwrap();
+        assert_eq!(args[0], json!({"$number": "nan"}));
+        assert_eq!(args[1], json!({"$number": "inf"}));
+        assert_eq!(args[2], json!({"$ray": [{"$vector3": [1.0, 2.0, 3.0]}, {"$vector3": [0.0, 0.0, -1.0]}]}));
+        assert_eq!(args[3], json!({"$vector2int16": [-2, 300]}));
+        assert_eq!(args[4], json!({"$vector3int16": [1, -1, 32767]}));
+        assert_eq!(args[5], json!({"$region3int16": [{"$vector3int16": [-1, 2, -3]}, {"$vector3int16": [4, -5, 6]}]}));
+        assert_eq!(args[6], json!({"$faces": 37}));
+        assert_eq!(args[7], json!({"$axes": 6}));
+        assert_eq!(args[8], json!([2.0, 0.5, 0.25, 1.0, 3.0, 0.5]));
+        assert_eq!(
+            args[9],
+            json!({"$tween_info": {"time": 1.5, "delay_time": 0.25, "repeat_count": 2,
+                "easing_style": 3, "easing_direction": 1, "reverses": false}})
+        );
+        assert_eq!(
+            args[10],
+            json!({"$font": {"family": "rbxasset://fonts/families/Arial.json", "weight": 700, "style": 1, "cached_face_id": ""}})
+        );
+    }
+
+    /// A 0.751 client's FireServer of a string, as captured on the real client
+    /// (rolog capture hooks-1797989335462, Pizza Place, 23 Dec 2026: item
+    /// `d0 bb 01 8fc70100 9112` then this tuple): the count, then type 2, the
+    /// varuint length and the bytes. Rove's call body after the event id is the
+    /// same tuple.
+    #[test]
+    fn remote_string_tuple_matches_captured_real_client_bytes() {
+        let schema = test_schema();
+        let view = remote_event_world("RemoteEvent");
+        let captured_tuple = hex_decode("010210476574 4f776e6564537469636b657273".replace(' ', "").as_str()).unwrap();
+        let (_, packet) = encode_server_event(
+            &schema,
+            &view,
+            &ServerEvent {
+                node: "1:3".into(),
+                arguments: vec![json!("GetOwnedStickers")],
+                unreliable: false,
+            },
+        )
+        .unwrap();
+        // 0x83 0x07, the receiver, the event id, the tuple, the end-of-items byte.
+        let tuple = &packet[packet.len() - 1 - captured_tuple.len()..packet.len() - 1];
+        assert_eq!(tuple, captured_tuple.as_slice());
+        // An empty FireServer() is the count 0 (captured: `d0 bb 01 a4c70100 9112 00`).
+        let (_, empty) = encode_server_event(
+            &schema,
+            &view,
+            &ServerEvent { node: "1:3".into(), arguments: vec![], unreliable: false },
+        )
+        .unwrap();
+        assert_eq!(&empty[empty.len() - 2..], &[0, 0]);
     }
 
     #[test]
@@ -3914,7 +4240,8 @@ mod tests {
         assert_eq!(args[7], num_seq);
         assert_eq!(args[8], col_seq);
         assert_eq!(args[9], json!({"$rect": [[0.0, 1.0], [2.0, 3.0]]}));
-        assert_eq!(args[10], json!([1.0, 0.30000001192092896, 0.5, 1.0, 1.0]));
+        // Written as 0.751 does: AcousticAbsorption (1 when not given) always goes too.
+        assert_eq!(args[10], json!([1.0, 0.30000001192092896, 0.5, 1.0, 1.0, 1.0]));
         assert_eq!(args[11], json!(i64::MIN + 7));
 
         let ident_cf = json!({"$cframe": {

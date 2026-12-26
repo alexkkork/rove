@@ -1308,6 +1308,9 @@ fn normalize_font_payload(body: &Json) -> mlua::Result<Option<Json>> {
     let mut weight_raw = None;
     let mut style_raw = None;
     let mut has_cached = false;
+    // The CachedFaceId a received Font carries (0.751 sends it with the value
+    // and keeps it, so a script that passes the Font on sends it back).
+    let mut cached_face = None;
     for (k, v) in obj {
         match k.as_str() {
             "family" => family_raw = Some(v),
@@ -1317,12 +1320,20 @@ fn normalize_font_payload(body: &Json) -> mlua::Result<Option<Json>> {
                 has_cached = true;
                 match v {
                     Json::Null => {}
-                    Json::String(s) if s.len() <= 1024 * 1024 => {}
+                    Json::String(s) if s.len() <= 1024 * 1024 => {
+                        if !s.is_empty() && s.len() <= 4096 {
+                            cached_face = Some(s.clone());
+                        }
+                    }
                     other => {
                         if let Some(hex_str) =
                             single_tagged_field(other, "$bytes_hex").and_then(Json::as_str)
                         {
                             validate_hex(hex_str, 1024 * 1024)?;
+                            cached_face = decode_hex(hex_str, 4096)
+                                .ok()
+                                .and_then(|raw| String::from_utf8(raw).ok())
+                                .filter(|face| !face.is_empty());
                         } else {
                             return Err(error("invalid $font cached_face_id"));
                         }
@@ -1426,6 +1437,9 @@ fn normalize_font_payload(body: &Json) -> mlua::Result<Option<Json>> {
     inner.insert("family".to_owned(), Json::String(family_str.into_owned()));
     inner.insert("weight".to_owned(), Json::Number(Number::from(weight_i64)));
     inner.insert("style".to_owned(), Json::Number(Number::from(style_i64)));
+    if let Some(face) = cached_face {
+        inner.insert("cached_face_id".to_owned(), Json::String(face));
+    }
     Ok(Some(single_json_object("$font", Json::Object(inner))))
 }
 

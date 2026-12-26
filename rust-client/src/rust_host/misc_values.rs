@@ -30,6 +30,11 @@ fn f32v(n: f64, what: &str) -> Result<f32> {
 fn push_v3(_lua: &Lua, v: [f32; 3]) -> Value {
     Value::Vector(Vector::new(v[0], v[1], v[2]))
 }
+/// A float32 component as JSON: non-finite values as `$number` tags (serde
+/// would write null), as `values::json_number_tagged` writes them.
+fn component_json(value: f32) -> Json {
+    values::json_number_tagged(f64::from(value))
+}
 fn tag_body<'a>(j: &'a Json, tag: &str) -> Result<&'a Json> {
     if j.as_object().is_some_and(|m| m.len() == 1) {
         j.get(tag).ok_or_else(|| err(format!("expected {tag} tag")))
@@ -145,7 +150,7 @@ fn enc_region(u: &AnyUserData) -> Result<Option<Json>> {
     let Ok(v) = u.borrow::<Region3>() else {
         return Ok(None);
     };
-    Ok(Some(json!({"$region3":[v.min,v.max]})))
+    Ok(Some(json!({"$region3":[v.min.map(component_json),v.max.map(component_json)]})))
 }
 pub fn region_bounds(u: &AnyUserData) -> Option<([f64; 3], [f64; 3])> {
     let v = u.borrow::<Region3>().ok()?;
@@ -276,15 +281,47 @@ fn enc_ray(u: &AnyUserData) -> Result<Option<Json>> {
     let Ok(v) = u.borrow::<Ray>() else {
         return Ok(None);
     };
-    Ok(Some(json!({"$ray":[v.origin,v.direction]})))
+    Ok(Some(json!({"$ray":[v.origin.map(component_json),v.direction.map(component_json)]})))
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Font {
     family: String,
     weight: i32,
     style: i32,
+    /// The font file a 0.751 client keeps with the value (its CachedFaceId,
+    /// sent with it): Font.fromEnum sets "rbxasset://fonts/<file>"
+    /// (`sub_1026DDB10`, the file from `sub_1026DC5C0`), a received value
+    /// keeps the server's, Font.new, fromName and fromId leave it empty.
+    cached_face_id: String,
 }
+// Equality is Family, Weight and Style, as before the cached face was kept.
+impl PartialEq for Font {
+    fn eq(&self, other: &Self) -> bool {
+        self.family == other.family && self.weight == other.weight && self.style == other.style
+    }
+}
+/// Font.fromEnum's face file for each Enum.Font value (0.751 `off_106BBC508`
+/// for 2..=51; Legacy, Arial and any other value read "Arimo-Regular.ttf").
+const LEGACY_FONT_FACES: [&str; 52] = [
+    "Arimo-Regular.ttf", "Arimo-Regular.ttf", "Arimo-Bold.ttf", "SourceSansPro-Regular.ttf",
+    "SourceSansPro-Bold.ttf", "SourceSansPro-Light.ttf", "SourceSansPro-It.ttf",
+    "AccanthisADFStd-Regular.otf", "Guru-Regular.otf", "ComicNeue-Angular-Bold.ttf",
+    "Inconsolata-Regular.ttf", "HWYGOTH.ttf", "zekton_rg.ttf", "PressStart2P-Regular.ttf",
+    "Balthazar-Regular.ttf", "RomanAntique.otf", "SourceSansPro-Semibold.ttf",
+    "Montserrat-Regular.ttf", "Montserrat-Medium.ttf", "Montserrat-Bold.ttf",
+    "Montserrat-Black.ttf", "AmaticSC-Regular.ttf", "Bangers-Regular.ttf",
+    "Creepster-Regular.ttf", "DenkOne-Regular.ttf", "Fondamento-Regular.ttf",
+    "FredokaOne-Regular.ttf", "GrenzeGotisch-Regular.ttf", "IndieFlower-Regular.ttf",
+    "JosefinSans-Regular.ttf", "Jura-Regular.ttf", "Kalam-Regular.ttf",
+    "LuckiestGuy-Regular.ttf", "Merriweather-Regular.ttf", "Michroma-Regular.ttf",
+    "Nunito-Regular.ttf", "Oswald-Regular.ttf", "PatrickHand-Regular.ttf",
+    "PermanentMarker-Regular.ttf", "Roboto-Regular.ttf", "RobotoCondensed-Regular.ttf",
+    "RobotoMono-Regular.ttf", "Sarpanch-Regular.ttf", "SpecialElite-Regular.ttf",
+    "TitilliumWeb-Regular.ttf", "Ubuntu-Regular.ttf", "BuilderSans-Regular.otf",
+    "BuilderSans-Medium.otf", "BuilderSans-Bold.otf", "BuilderSans-ExtraBold.otf",
+    "Arimo-Regular.ttf", "Arimo-Bold.ttf",
+];
 impl UserData for Font {
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "Font");
@@ -432,19 +469,28 @@ fn dec_font(lua: &Lua, j: &Json) -> Result<Value> {
     {
         return Err(err("invalid Font components"));
     }
+    let cached_face_id = match b.get("cached_face_id") {
+        None | Some(Json::Null) => String::new(),
+        Some(Json::String(face)) if face.len() <= 4096 => face.clone(),
+        Some(_) => return Err(err("invalid Font cached_face_id")),
+    };
     Ok(Value::UserData(lua.create_userdata(Font {
         family: family.into(),
         weight,
         style,
+        cached_face_id,
     })?))
 }
 fn enc_font(u: &AnyUserData) -> Result<Option<Json>> {
     let Ok(v) = u.borrow::<Font>() else {
         return Ok(None);
     };
-    Ok(Some(
-        json!({"$font":{"family":v.family,"weight":v.weight,"style":v.style}}),
-    ))
+    if v.cached_face_id.is_empty() {
+        return Ok(Some(json!({"$font":{"family":v.family,"weight":v.weight,"style":v.style}})));
+    }
+    Ok(Some(json!({"$font":{
+        "family":v.family,"weight":v.weight,"style":v.style,"cached_face_id":v.cached_face_id
+    }})))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2022,9 +2068,12 @@ fn install_font(lua: &Lua) -> Result<()> {
         "new",
         lua.create_function(|lua, args: mlua::MultiValue| {
             let args = args.into_vec();
-            let family = String::from_utf8_lossy(c_str(&check_string(lua, &args, 0, "new")?.as_bytes())).into_owned();
+            // 0.751 reads the family up to a NUL and turns every '\\' into '/'
+            // (`sub_100426EA8`).
+            let family = String::from_utf8_lossy(c_str(&check_string(lua, &args, 0, "new")?.as_bytes()))
+                .replace('\\', "/");
             let (weight, style) = font_weight_style(&args, 1)?;
-            lua.create_userdata(Font { family, weight, style })
+            lua.create_userdata(Font { family, weight, style, cached_face_id: String::new() })
         })?,
     )?;
     t.set(
@@ -2043,6 +2092,7 @@ fn install_font(lua: &Lua) -> Result<()> {
                 family: format!("rbxasset://fonts/families/{}.json", String::from_utf8_lossy(&name)),
                 weight,
                 style,
+                cached_face_id: String::new(),
             })
         })?,
     )?;
@@ -2055,7 +2105,12 @@ fn install_font(lua: &Lua) -> Result<()> {
             if id <= 0 {
                 return Err(err("ID passed to Font.fromId must be greater than zero."));
             }
-            lua.create_userdata(Font { family: format!("rbxassetid://{id}"), weight, style })
+            lua.create_userdata(Font {
+                family: format!("rbxassetid://{id}"),
+                weight,
+                style,
+                cached_face_id: String::new(),
+            })
         })?,
     )?;
     t.set(
@@ -2070,6 +2125,10 @@ fn install_font(lua: &Lua) -> Result<()> {
                 family: format!("rbxasset://fonts/families/{name}.json"),
                 weight,
                 style,
+                cached_face_id: format!(
+                    "rbxasset://fonts/{}",
+                    LEGACY_FONT_FACES.get(n as usize).copied().unwrap_or("Arimo-Regular.ttf")
+                ),
             })
         })?,
     )?;
@@ -2437,7 +2496,7 @@ fn enc_physical_fallback(ud: &AnyUserData) -> Result<Option<Json>> {
     let Ok(p) = ud.borrow::<crate::engine_physical_properties::PhysicalPropertiesValue>() else {
         return Ok(None);
     };
-    Ok(Some(json!({"$physical_properties": p.components()})))
+    Ok(Some(json!({"$physical_properties": p.components().map(component_json)})))
 }
 /// PhysicalProperties.new with Roblox's argument rules (checked on a server).
 /// Clamp warnings go to the world's output when one is given.
