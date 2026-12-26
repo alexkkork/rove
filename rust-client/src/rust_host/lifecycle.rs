@@ -1610,7 +1610,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
 
     let weak_world = Rc::downgrade(ctx);
     let require_state = state.clone();
-    let begin_require = lua.create_function(move |lua, (module, yieldable, from): (Value, bool, Value)| {
+    let begin_require = lua.create_function(move |lua, (module, yieldable): (Value, bool)| {
             // Roblox's messages (checked on a Roblox server) for what is no module: nil, a
             // table or another class, and a string path without a valid prefix.
             const INVALID: &str = "Attempted to call require with invalid argument(s).";
@@ -1626,6 +1626,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
                     let ctx = weak_world
                         .upgrade()
                         .ok_or_else(|| err("world has been released"))?;
+                    let from = requiring_script(lua)?;
                     resolve_require_path(lua, &ctx, &path, &from)?
                 }
                 _ => module,
@@ -1911,9 +1912,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
         })?;
     let require_factory: Function = lua.load(
         "return function(begin) return function(module)\n\
-            local from = nil\n\
-            if type(module) == 'string' then local ok, env = pcall(getfenv, 2); if ok and type(env) == 'table' then from = rawget(env, 'script') end end\n\
-            local ready, value, failure = begin(module, coroutine.isyieldable(), from)\n\
+            local ready, value, failure = begin(module, coroutine.isyieldable())\n\
             if ready then if failure ~= nil then error(failure, 2) end; return value end\n\
             local result = table.pack(coroutine.yield())\n\
             if not result[1] then error(result[2] or 'ModuleScript failed', 2) end\n\
@@ -3163,16 +3162,90 @@ mod lifecycle_shared_tests;
 #[path = "lifecycle_legacy_tests.rs"]
 mod lifecycle_legacy_tests;
 
+/// Whether a chunk name is one of Rove's own Luau chunks, which stand in for
+/// native code: the "=[C]" glue (require's own among them), mlua's "=__mlua_"
+/// helpers, "=rove-" chunks and Luau loaded unnamed (named after its Rust
+/// source line). The same rule as the VM's (rove_host_chunk, vendor/luau ldo.cpp).
+fn host_chunk(source: &[u8]) -> bool {
+    source == b"=[C]"
+        || source.starts_with(b"=__mlua_")
+        || source.starts_with(b"=rove-")
+        || (source.starts_with(b"@") && source.windows(4).any(|part| part == b".rs:"))
+}
+
+/// The requiring script of a require by string: the `script` global of the
+/// function that called require. Roblox resolves "./", "../" and "@self" from
+/// the script that contains the require call, so a module's function that
+/// requires its sibling resolves from that module even when another module or
+/// script calls it (Fisch's SimpleFetchQuests.lib requires "../fishing/mutations"
+/// inside functions its callers run). That is the nearest Luau function on the
+/// stack: native frames (pcall, the require closure) and the host's own Luau
+/// glue are passed over, as Luau's require passes over C frames. Its
+/// environment comes from lua_getfenv, which leaves it a safe environment
+/// (getfenv deoptimizes the one it returns), and `script` is read raw from it
+/// or from the tables its __index chain names, never through a metamethod.
+/// Nil when there is no such function or it has no `script`.
+fn requiring_script(lua: &Lua) -> Result<Value> {
+    use mlua::ffi;
+    unsafe {
+        lua.exec_raw::<Value>((), |state| {
+            let base = ffi::lua_gettop(state);
+            let mut found = false;
+            // Level 0 is this protected call, 1 the begin callback, 2 the glue.
+            for level in 0..64 {
+                let mut info: ffi::lua_Debug = std::mem::zeroed();
+                if ffi::lua_getinfo(state, level, c"sf".as_ptr(), &mut info) == 0 {
+                    break;
+                }
+                let native = info.what.is_null() || std::ffi::CStr::from_ptr(info.what).to_bytes() == b"C";
+                let host = !info.source.is_null() && host_chunk(std::ffi::CStr::from_ptr(info.source).to_bytes());
+                if native || host {
+                    ffi::lua_settop(state, base);
+                    continue;
+                }
+                ffi::lua_getfenv(state, -1);
+                ffi::lua_remove(state, -2);
+                // A script that runs under a proxy environment
+                // (setmetatable({}, {__index = getfenv()})) still finds its own.
+                for _ in 0..8 {
+                    if ffi::lua_type(state, -1) != ffi::LUA_TTABLE {
+                        break;
+                    }
+                    if ffi::lua_rawgetfield(state, -1, c"script".as_ptr()) != ffi::LUA_TNIL {
+                        found = true;
+                        break;
+                    }
+                    ffi::lua_settop(state, -2);
+                    if ffi::lua_getmetatable(state, -1) == 0 {
+                        break;
+                    }
+                    ffi::lua_rawgetfield(state, -1, c"__index".as_ptr());
+                    // Keep only the __index value: [table, metatable, __index].
+                    ffi::lua_remove(state, -2);
+                    ffi::lua_remove(state, -2);
+                }
+                break;
+            }
+            if found {
+                ffi::lua_insert(state, base + 1);
+                ffi::lua_settop(state, base + 1);
+            } else {
+                ffi::lua_settop(state, base);
+                ffi::lua_pushnil(state);
+            }
+        })
+    }
+}
+
 /// Roblox's require by string: the path is read from the requiring script (`from`, the
-/// `script` of the calling function, else the running thread's script). "./" starts at
-/// the script's parent, "../" at its grandparent, "@self" at the script itself and
-/// "@game" at the DataModel; each further component is a child name, or ".." for the
-/// parent. Brookhaven's framework and its ripple package require siblings this way.
+/// `script` of the function that called require, else the running thread's script).
+/// "./" starts at the script's parent, "../" at its grandparent, "@self" at the script
+/// itself and "@game" at the DataModel; each further component is a child name, or ".."
+/// for the parent. Brookhaven's framework and its ripple package require siblings this way.
 fn resolve_require_path(lua: &Lua, ctx: &WorldRef, path: &str, from: &Value) -> Result<Value> {
     let fail = |why: String| err(format!("error requiring \"{path}\": {why}"));
-    // `from` is read from the globals (the glue's getfenv(2), read there so the
-    // caller's environment keeps its fast builtins), where executed code's
-    // nil-parented LocalScript lives: it is never a game module's requiring script.
+    // Executed code's nil-parented LocalScript (its `script`) is never a game
+    // module's requiring script.
     let executor_script = lua
         .named_registry_value::<Value>(super::source_helpers::EXECUTOR_SCRIPT_KEY)
         .ok()
