@@ -1267,14 +1267,11 @@ fn encode_v2(u: &AnyUserData) -> Result<Option<Json>> {
     Ok(Some(Json::Object(m)))
 }
 fn decode_color(lua: &Lua, v: &Json) -> Result<Value> {
+    // Float32 channels, NaN and the infinities included: a server's
+    // Color3.new(0/0, 0, 0) or math.huge channel reaches the script as it
+    // was sent, as Color3.new keeps them (color3_ctors.rs).
     let [r, g, b] = array::<3>(v, "$color3")?;
-    let color = Color3 { r, g, b };
-    if !color.valid() {
-        return Err(mlua::Error::RuntimeError(
-            "Color3 components must be finite".into(),
-        ));
-    }
-    Ok(Value::UserData(lua.create_userdata(color.to_f32())?))
+    Ok(Value::UserData(lua.create_userdata(Color3 { r, g, b }.to_f32())?))
 }
 fn encode_color(u: &AnyUserData) -> Result<Option<Json>> {
     let Ok(v) = u.borrow::<Color3>() else {

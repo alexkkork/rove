@@ -35,6 +35,17 @@ fn push_v3(_lua: &Lua, v: [f32; 3]) -> Value {
 fn component_json(value: f32) -> Json {
     values::json_number_tagged(f64::from(value))
 }
+/// A stored float32 component read back: a number within float32's range,
+/// or NaN or an infinity (a `$number` tag), which a received Ray or Region3
+/// carries as a server wrote it.
+fn component(j: &Json) -> Result<f32> {
+    let n = values::json_number(j).map_err(|_| err("number expected"))?;
+    if n.is_finite() {
+        f32v(n, "component")
+    } else {
+        Ok(n as f32)
+    }
+}
 fn tag_body<'a>(j: &'a Json, tag: &str) -> Result<&'a Json> {
     if j.as_object().is_some_and(|m| m.len() == 1) {
         j.get(tag).ok_or_else(|| err(format!("expected {tag} tag")))
@@ -126,20 +137,7 @@ fn dec_region(lua: &Lua, j: &Json) -> Result<Value> {
             .as_array()
             .filter(|x| x.len() == 3)
             .ok_or_else(|| err("invalid Region3 vector"))?;
-        Ok([
-            f32v(
-                a[0].as_f64().ok_or_else(|| err("number expected"))?,
-                "component",
-            )?,
-            f32v(
-                a[1].as_f64().ok_or_else(|| err("number expected"))?,
-                "component",
-            )?,
-            f32v(
-                a[2].as_f64().ok_or_else(|| err("number expected"))?,
-                "component",
-            )?,
-        ])
+        Ok([component(&a[0])?, component(&a[1])?, component(&a[2])?])
     }
     Ok(Value::UserData(lua.create_userdata(Region3 {
         min: part(&a[0])?,
@@ -257,20 +255,7 @@ fn dec_ray(lua: &Lua, j: &Json) -> Result<Value> {
             .as_array()
             .filter(|x| x.len() == 3)
             .ok_or_else(|| err("invalid Ray vector"))?;
-        Ok([
-            f32v(
-                x[0].as_f64().ok_or_else(|| err("number expected"))?,
-                "component",
-            )?,
-            f32v(
-                x[1].as_f64().ok_or_else(|| err("number expected"))?,
-                "component",
-            )?,
-            f32v(
-                x[2].as_f64().ok_or_else(|| err("number expected"))?,
-                "component",
-            )?,
-        ])
+        Ok([component(&x[0])?, component(&x[1])?, component(&x[2])?])
     }
     Ok(Value::UserData(lua.create_userdata(Ray {
         origin: v(&a[0])?,

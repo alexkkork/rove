@@ -1781,7 +1781,7 @@ fn engine_variant(
             b.extend(encode_tween_info_body(data, false)?);
             Ok(b)
         }
-        "$cframe" => encode_cframe(data),
+        "$cframe" => encode_remote_cframe(data),
         "$color3" | "$vector2" | "$vector3" | "$number_range" => {
             let (kind, count) = match tag.as_str() {
                 "$color3" => (19, 3),
@@ -2447,11 +2447,52 @@ fn encode_tween_info_body(data: &Value, v2: bool) -> Result<Vec<u8>, RpcError> {
 }
 
 fn validate_and_select_cframe(value: &Value) -> Result<([f32; 3], u8, [f32; 9]), RpcError> {
+    select_cframe(value, false)
+}
+
+/// A CFrame a FireServer/InvokeServer carries (variant type 27). A 0.751
+/// client writes its position's float32 bits raw, so CFrame.new(0/0, 0, 0)
+/// or a position at math.huge reaches the server as it is; the rotation is
+/// still written from a checked rotation matrix.
+fn encode_remote_cframe(value: &Value) -> Result<Vec<u8>, RpcError> {
+    let (pos, selector, mat) = select_cframe(value, true)?;
+    let mut out = vec![27];
+    for p in pos {
+        out.extend(p.to_le_bytes());
+    }
+    out.push(selector);
+    if selector == 0 {
+        let q = matrix_quaternion(&mat)?;
+        out.extend(pack_quaternion(q)?);
+    }
+    Ok(out)
+}
+
+/// `nonfinite_position`: a remote value's position, whose components may be
+/// NaN or an infinity (`$number`/`$nan` tags); a property or signal CFrame's
+/// must be finite.
+fn select_cframe(
+    value: &Value,
+    nonfinite_position: bool,
+) -> Result<([f32; 3], u8, [f32; 9]), RpcError> {
     let object = value
         .as_object()
         .filter(|o| o.len() == 2 && o.contains_key("position") && o.contains_key("rotation"))
         .ok_or_else(|| RpcError::Invalid("Invalid remote CFrame".into()))?;
-    let position = finite_components(object.get("position").unwrap(), 3)?;
+    let remote_position = if nonfinite_position {
+        let parts = object
+            .get("position")
+            .and_then(Value::as_array)
+            .filter(|a| a.len() == 3)
+            .ok_or_else(|| RpcError::Invalid("Invalid remote datatype components".into()))?;
+        Some([extract_f32(&parts[0])?, extract_f32(&parts[1])?, extract_f32(&parts[2])?])
+    } else {
+        None
+    };
+    let position = match remote_position {
+        Some(p) => p.map(f64::from).to_vec(),
+        None => finite_components(object.get("position").unwrap(), 3)?,
+    };
     let rotation = finite_components(object.get("rotation").unwrap(), 9)?;
     let rows = [&rotation[0..3], &rotation[3..6], &rotation[6..9]];
     for i in 0..3 {
@@ -2482,12 +2523,16 @@ fn validate_and_select_cframe(value: &Value) -> Result<([f32; 3], u8, [f32; 9]),
     let mut pos_f32 = [0.0f32; 3];
     for (slot, p) in pos_f32.iter_mut().zip(&position) {
         let fv = *p as f32;
-        if !fv.is_finite() {
+        if !fv.is_finite() && remote_position.is_none() {
             return Err(RpcError::Invalid(
                 "Remote datatype component outside wire range".into(),
             ));
         }
         *slot = fv;
+    }
+    // The exact bits of a non-finite component (a NaN's sign and payload).
+    if let Some(remote) = remote_position {
+        pos_f32 = remote;
     }
     let mat_f32 = [a, b, c, d, e, f, g, h, i].map(|n| n as f32);
     Ok((pos_f32, selector, mat_f32))
@@ -2541,12 +2586,20 @@ pub(crate) fn normalize_received_cframe(value: &Value) -> Result<Value, RpcError
     let object = value
         .as_object()
         .ok_or_else(|| RpcError::Invalid("Invalid remote CFrame".into()))?;
-    let position = finite_components(
-        object
-            .get("position")
-            .ok_or_else(|| RpcError::Invalid("Invalid remote CFrame position".into()))?,
-        3,
-    )?;
+    // The server writes a position's float32 bits as they are, so NaN and
+    // the infinities (`$number` tags from the decoder) reach the script.
+    let position = object
+        .get("position")
+        .and_then(Value::as_array)
+        .filter(|parts| parts.len() == 3)
+        .ok_or_else(|| RpcError::Invalid("Invalid remote CFrame position".into()))?
+        .iter()
+        .map(|part| match part.as_f64() {
+            Some(n) => Ok(Value::from(n)),
+            None if nonfinite_bits(part).is_some() => Ok(part.clone()),
+            None => Err(RpcError::Invalid("Invalid remote datatype components".into())),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let selector = object
         .get("rotation_id")
         .and_then(Value::as_u64)
@@ -3320,6 +3373,107 @@ mod tests {
         );
         assert_eq!(&tx.0[0].1[..2], &[0x83, 0x07]);
         assert_eq!(rpc.pending_len(), 0);
+    }
+
+    #[test]
+    fn nonfinite_numbers_and_components_are_written_as_their_ieee_bits() {
+        let view = remote_event_world("RemoteEvent");
+        let nan = json!({"$number": "nan"});
+        let inf = json!({"$number": "inf"});
+        let ninf = json!({"$number": "-inf"});
+        let double = |n: f64| [vec![12u8], n.to_le_bytes().to_vec()].concat();
+        let bytes = |value: &Value| variant(value, &view, 0, &mut MAX_VALUE_ITEMS.clone());
+        // FireServer(math.huge), FireServer(-math.huge), FireServer(0/0).
+        assert_eq!(bytes(&inf).unwrap(), double(f64::INFINITY));
+        assert_eq!(bytes(&ninf).unwrap(), double(f64::NEG_INFINITY));
+        assert_eq!(bytes(&nan).unwrap(), double(f64::NAN));
+        // Inside a table.
+        let mut expected = vec![31, 1, 5];
+        expected.extend(b"speed");
+        expected.extend(double(f64::INFINITY));
+        assert_eq!(bytes(&json!({"$remote_map": [["speed", inf]]})).unwrap(), expected);
+        // Float32 components: Vector3.new(0/0, math.huge, 0.5).
+        let mut expected = vec![22];
+        for f in [f32::NAN, f32::INFINITY, 0.5] {
+            expected.extend(f.to_le_bytes());
+        }
+        assert_eq!(bytes(&json!({"$vector3": [nan, inf, 0.5]})).unwrap(), expected);
+        // CFrame.new(0/0, 0, -math.huge): its position's bits, identity rotation id.
+        let cframe = bytes(&json!({"$cframe": {"position": [nan, 0.0, ninf],
+            "rotation": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]}}))
+        .unwrap();
+        assert_eq!(cframe[0], 27);
+        assert!(f32::from_le_bytes(cframe[1..5].try_into().unwrap()).is_nan());
+        assert_eq!(f32::from_le_bytes(cframe[9..13].try_into().unwrap()), f32::NEG_INFINITY);
+        assert_eq!(cframe.len(), 14);
+        // Anything else spelled like a tag, an offset that is not an int32
+        // and a CFrame whose rotation is not a rotation stay refused.
+        for refused in [
+            json!({"$number": "NaN"}),
+            json!({"$number": 1}),
+            json!({"$udim": [0, {"$number": "inf"}]}),
+            json!({"$cframe": {"position": [0, 0, 0], "rotation": [nan, 0, 0, 0, 1, 0, 0, 0, 1]}}),
+        ] {
+            assert!(bytes(&refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn nonfinite_values_round_trip_through_the_wire_decoder() {
+        let schema = test_schema();
+        let view = remote_event_world("RemoteEvent");
+        let decoder = crate::replication::ReplicationDecoder::new(schema.clone());
+        let nan = json!({"$number": "nan"});
+        let inf = json!({"$number": "inf"});
+        let ninf = json!({"$number": "-inf"});
+        let arguments = vec![
+            nan.clone(),
+            inf.clone(),
+            ninf.clone(),
+            json!({"$remote_map": [["speed", inf]]}),
+            json!({"$remote_array": [ninf, 1.5]}),
+            json!({"$vector3": [nan, 0.0, inf]}),
+            json!({"$color3": [nan, 0.0, inf]}),
+            json!({"$vector2": [inf, 0.0]}),
+            json!({"$udim2": [{"$udim": [inf, 3]}, {"$udim": [nan, -4]}]}),
+            json!({"$number_range": [0.0, inf]}),
+            json!({"$rect": [[0.0, nan], [inf, 1.0]]}),
+            json!({"$cframe": {"position": [nan, 2.0, ninf],
+                "rotation": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]}}),
+        ];
+        let (_, packet) = encode_server_event(
+            &schema,
+            &view,
+            &ServerEvent { node: "1:3".into(), arguments, unreliable: false },
+        )
+        .unwrap();
+        let decoded = decoder.packet(&packet).unwrap();
+        let tuple = decoded.events[0]["arguments"][0].as_array().unwrap().clone();
+        assert_eq!(tuple[0], nan);
+        assert_eq!(tuple[1], inf);
+        assert_eq!(tuple[2], ninf);
+        assert_eq!(tuple[3], json!([["speed", inf]]));
+        assert_eq!(tuple[4], json!([ninf, 1.5]));
+        assert_eq!(tuple[5], json!({"$vector3": [nan, 0.0, inf]}));
+        assert_eq!(tuple[6], json!({"$color3": [nan, 0.0, inf]}));
+        assert_eq!(tuple[7], json!({"$vector2": [inf, 0.0]}));
+        assert_eq!(tuple[8], json!({"$udim2": [{"$udim": [inf, 3]}, {"$udim": [nan, -4]}]}));
+        assert_eq!(tuple[9], json!({"$number_range": [0.0, inf]}));
+        assert_eq!(tuple[10], json!({"$rect": [[0.0, nan], [inf, 1.0]]}));
+        // A received CFrame keeps its non-finite position for the script.
+        assert_eq!(tuple[11]["position"], json!([nan, 2.0, ninf]));
+        let cframe = normalize_received_cframe(&tuple[11]).unwrap();
+        assert_eq!(cframe["$cframe"]["position"], json!([nan, 2.0, ninf]));
+        assert_eq!(
+            cframe["$cframe"]["rotation"],
+            json!([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+        );
+        // So does one inside the typed form a server event arrives in.
+        let typed = json!({"$remote_variant": {"type": 27, "value": tuple[11]}});
+        assert_eq!(
+            crate::runtime_delta::normalize_remote_variant(&typed, 0).unwrap(),
+            cframe
+        );
     }
 
     #[test]

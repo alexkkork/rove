@@ -331,6 +331,8 @@ mod bindables_tests;
 #[cfg(test)]
 mod destroyed_api_tests;
 #[cfg(test)]
+mod remotes_wire_values_tests;
+#[cfg(test)]
 mod closures_tests;
 #[cfg(test)]
 mod env_fidelity_tests;

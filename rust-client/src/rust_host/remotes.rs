@@ -816,7 +816,10 @@ fn validate_remote_json_detailed(
                     let (Some(p), Some(r)) = (body.get("position"), body.get("rotation")) else {
                         return Err(remote_json_failure(value, path, "invalid remote CFrame"));
                     };
-                    if validate_finite_numbers(p, 3).is_err() || validate_finite_numbers(r, 9).is_err() {
+                    // The position's float32 components may be NaN or an
+                    // infinity, as a real client writes them (CFrame.new(0/0,
+                    // 0, 0)); the rotation is written from a rotation matrix.
+                    if validate_numbers(p, 3).is_err() || validate_finite_numbers(r, 9).is_err() {
                         Err(remote_json_failure(value, path, "invalid remote CFrame"))
                     } else {
                         Ok(())
