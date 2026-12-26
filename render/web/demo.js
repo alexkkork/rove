@@ -223,10 +223,12 @@ async function runLive(live) {
 
 function startLive() {
   stopLive();
+  // rove-web's client ids are numbers ("Pick a client to view" for a string).
+  const instance = $("live-instance").value.trim();
   const live = {
     base: $("live-url").value.trim().replace(/\/+$/, ""),
     session: $("live-session").value.trim(),
-    instance: $("live-instance").value.trim(),
+    instance: /^\d+$/.test(instance) ? Number(instance) : instance,
     sub: null,
     ack: 0,
     stop: false,
