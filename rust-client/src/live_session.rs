@@ -1996,9 +1996,13 @@ impl ReceivedWorld {
         if crate::net_inspector::spy_on() {
             let resolve = |id: &str| view.contains(id).then(|| crate::net_inspector::instance_path(&view, id));
             for result in &results {
+                let path = crate::net_inspector::instance_path(&view, &result.node);
+                if !crate::net_inspector::spy_wants(&path) {
+                    continue;
+                }
+                let values: Vec<Value> = if result.ok { result.values.iter().flatten().cloned().collect() } else { Vec::new() };
                 let args = if result.ok {
-                    result.values.iter().flatten()
-                        .map(|v| crate::net_inspector::format_value(v, &resolve, true)).collect()
+                    values.iter().map(|v| crate::net_inspector::format_value(v, &resolve, true)).collect()
                 } else {
                     vec![result.error.clone().unwrap_or_else(|| "RemoteFunction failed".into())]
                 };
@@ -2006,12 +2010,13 @@ impl ReceivedWorld {
                     dir: crate::net_inspector::Dir::In,
                     kind: if result.ok { "Return" } else { "Error" },
                     class: "RemoteFunction".into(),
-                    path: crate::net_inspector::instance_path(&view, &result.node),
+                    path,
                     args,
                     script: None,
                     request_id: Some(result.request_id),
                     blocked: false,
-                });
+                    ..Default::default()
+                }.incoming(&values));
             }
         }
         if let Some(engine) = self.engine.as_mut() {
@@ -2365,14 +2370,19 @@ impl ReceivedWorld {
                 }
                 if spy {
                     if let Some(node) = reply["node"].as_str() {
-                        let args = match reply["values"].as_array() {
-                            Some(values) if reply["ok"] == true => args_text(values),
-                            _ => vec![format!("error: {}", reply["error"].as_str().unwrap_or("?"))],
-                        };
-                        net::remote_call(RemoteCall {
-                            dir: Dir::Out, kind: "Reply", class: "RemoteFunction".into(), path: path_of(node), args,
-                            script: None, request_id: reply["request_id"].as_u64(), blocked: false,
-                        });
+                        let path = path_of(node);
+                        if net::spy_wants(&path) {
+                            let values = reply["values"].as_array().filter(|_| reply["ok"] == true);
+                            let args = match values {
+                                Some(values) => args_text(values),
+                                None => vec![format!("error: {}", reply["error"].as_str().unwrap_or("?"))],
+                            };
+                            net::remote_call(RemoteCall {
+                                dir: Dir::Out, kind: "Reply", class: "RemoteFunction".into(), path, args,
+                                script: None, request_id: reply["request_id"].as_u64(), blocked: false,
+                                ..Default::default()
+                            }.incoming(values.map(Vec::as_slice).unwrap_or(&[])));
+                        }
                     }
                 }
             }
@@ -2528,13 +2538,14 @@ impl ReceivedWorld {
                     let category = if is_chat_remote(&path) { Category::Chat } else { Category::Remotes };
                     let blocked = net::blocks(category) || net::remote_blocked(&path);
                     let arguments = event["arguments"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-                    if spy {
+                    if spy && net::spy_wants(&path) {
                         net::remote_call(RemoteCall {
                             dir: Dir::Out, kind: "FireServer",
                             class: view.class_name(node).unwrap_or("RemoteEvent").to_owned(),
                             path: path.clone(), args: args_text(arguments), script: script_of(&event),
                             request_id: None, blocked,
-                        });
+                            ..Default::default()
+                        }.replay(&view, node, arguments));
                     }
                     if blocked {
                         net::note_blocked(1);
@@ -2588,12 +2599,13 @@ impl ReceivedWorld {
                     let path = if needs_path { path_of(node) } else { String::new() };
                     let blocked = net::blocks(Category::Remotes) || net::remote_blocked(&path);
                     let arguments = call["arguments"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-                    if spy {
+                    if spy && net::spy_wants(&path) {
                         net::remote_call(RemoteCall {
                             dir: Dir::Out, kind: "InvokeServer", class: "RemoteFunction".into(),
                             path: path.clone(), args: args_text(arguments), script: script_of(&call),
                             request_id, blocked,
-                        });
+                            ..Default::default()
+                        }.replay(&view, node, arguments));
                     }
                     if blocked {
                         // Finish the call now with an error rather than leave
@@ -4444,9 +4456,10 @@ fn inbound_note(
             "OnClientEvent" => {
                 let path = path_of(key);
                 let shown = args(arguments);
-                if spy {
+                if spy && net::spy_wants(&path) {
                     net::remote_call(RemoteCall { dir: Dir::In, kind: "OnClientEvent", class: class.to_owned(),
-                        path: path.clone(), args: shown.clone(), script: None, request_id: None, blocked: false });
+                        path: path.clone(), args: shown.clone(), script: None, request_id: None, blocked: false,
+                        ..Default::default() }.incoming(arguments));
                 }
                 if log && items.len() < net::MAX_ITEMS {
                     items.push(format!("{class} {path} fired: {{{}}}", shown.join(", ")));
@@ -4457,9 +4470,10 @@ fn inbound_note(
                 let request = arguments.first().and_then(Value::as_u64);
                 let tuple = arguments.get(1).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
                 let shown = args(tuple);
-                if spy {
+                if spy && net::spy_wants(&path) {
                     net::remote_call(RemoteCall { dir: Dir::In, kind: "OnClientInvoke", class: "RemoteFunction".into(),
-                        path: path.clone(), args: shown.clone(), script: None, request_id: request, blocked: false });
+                        path: path.clone(), args: shown.clone(), script: None, request_id: request, blocked: false,
+                        ..Default::default() }.incoming(tuple));
                 }
                 if log && items.len() < net::MAX_ITEMS {
                     items.push(format!("RemoteFunction {path} invoked by the server: {{{}}}", shown.join(", ")));

@@ -90,6 +90,7 @@ fn the_spy_records_only_while_on_and_filters_by_text() {
         script: Some("Players.LocalPlayer.PlayerScripts.Shop".into()),
         request_id: None,
         blocked: false,
+        ..Default::default()
     };
     remote_call(call("ReplicatedStorage.Events.Buy"));
     assert_eq!(handle("spy", &json!({})).unwrap()["calls"], json!([]));
@@ -184,7 +185,7 @@ fn values_format_as_luau_and_compact_text() {
     assert_eq!(format_value(&untagged, &no_refs, false), "CFrame(1, 2, 3)");
     assert_eq!(
         format_value(&json!({"$enum": {"type": "Material", "value": 256}}), &no_refs, true),
-        "Enum.Material[256]"
+        "Enum.Material.Plastic"
     );
     assert_eq!(format_value(&json!("a\"b\n"), &no_refs, true), "\"a\\\"b\\n\"");
     assert_eq!(format_value(&json!(null), &no_refs, true), "nil");
@@ -367,5 +368,183 @@ fn rates_come_from_samples() {
     let rates = stats()["rates"].clone();
     assert!(rates["in_pps"].as_f64().unwrap() > 0.0);
     assert!(rates["in_bps"].as_f64().unwrap() > 1000.0);
+    reset_for_test();
+}
+
+fn received(nodes: serde_json::Value) -> rove_client_core::world::WorldStore {
+    rove_client_core::world::WorldStore::from_snapshot(&json!({"version": 1, "sequence": 1, "nodes": nodes})).unwrap()
+}
+
+fn spy_world() -> rove_client_core::world::WorldStore {
+    received(json!([
+        {"id": "rs", "class_name": "ReplicatedStorage", "name": "ReplicatedStorage", "parent": "dm"},
+        {"id": "ws", "class_name": "Workspace", "name": "Workspace", "parent": "dm"},
+        {"id": "events", "class_name": "Folder", "name": "Events", "parent": "rs"},
+        {"id": "buy", "class_name": "RemoteEvent", "name": "Buy", "parent": "events"},
+        {"id": "buy2", "class_name": "RemoteEvent", "name": "Buy", "parent": "events"},
+        {"id": "changed", "class_name": "RemoteEvent", "name": "Changed", "parent": "events"},
+        {"id": "ask", "class_name": "RemoteFunction", "name": "Ask", "parent": "events"},
+        {"id": "door", "class_name": "Part", "name": "Door", "parent": "ws"},
+        {"id": "loose", "class_name": "Part", "name": "Loose", "parent": null},
+    ]))
+}
+
+#[test]
+fn outgoing_calls_carry_a_replay_and_typed_arguments_and_incoming_ones_say_why_not() {
+    reset_for_test();
+    let store = spy_world();
+    let view = store.view();
+    handle("set", &json!({"spy": true})).unwrap();
+    let arguments = vec![json!("Sword"), json!(3), json!({"$ref": "door"}), json!({"$remote_map": [["count", 2]]})];
+    remote_call(RemoteCall {
+        dir: Dir::Out, kind: "FireServer", class: "RemoteEvent".into(), path: "ReplicatedStorage.Events.Buy".into(),
+        args: vec!["\"Sword\"".into()], ..Default::default()
+    }.replay(&view, "buy", &arguments));
+    remote_call(RemoteCall {
+        dir: Dir::In, kind: "OnClientEvent", class: "RemoteEvent".into(), path: "ReplicatedStorage.Events.Buy".into(),
+        ..Default::default()
+    }.incoming(&[json!("ok")]));
+    remote_call(RemoteCall {
+        dir: Dir::Out, kind: "Reply", class: "RemoteFunction".into(), path: "ReplicatedStorage.Events.Ask".into(),
+        ..Default::default()
+    }.incoming(&[]));
+    remote_call(RemoteCall {
+        dir: Dir::Out, kind: "FireServer", class: "RemoteEvent".into(), path: "ReplicatedStorage.Events.Buy".into(),
+        blocked: true, ..Default::default()
+    }.replay(&view, "buy", &[]));
+    let calls = handle("spy", &json!({})).unwrap()["calls"].clone();
+    assert_eq!(calls[0]["replayable"], true);
+    assert!(calls[0].get("why").is_none());
+    assert_eq!(calls[0]["args_json"], json!(arguments));
+    assert_eq!(calls[1]["replayable"], false);
+    assert_eq!(calls[1]["why"], "The server sent this call; only calls this client makes can be replayed");
+    assert_eq!(calls[1]["args_json"], json!(["ok"]));
+    assert_eq!(calls[2]["why"], "This is the client's answer to the server's own call");
+    assert_eq!((calls[3]["replayable"].clone(), calls[3]["why"].clone()), (json!(false), json!("Rove's network controls blocked this call")));
+    // spy_get gives the row and its Luau; `luau` stays out of the polled rows.
+    assert!(calls[0].get("luau").is_none());
+    let seq = calls[0]["seq"].as_u64().unwrap();
+    let got = handle("spy_get", &json!({"seq": seq})).unwrap();
+    assert_eq!(got["call"]["seq"], seq);
+    assert_eq!(
+        got["luau"],
+        "local r = game:GetService(\"ReplicatedStorage\").Events.Buy\nr:FireServer(\"Sword\", 3, workspace.Door, {count = 2})\n"
+    );
+    assert_eq!(handle("spy_get", &json!({"seq": seq + 1}))
+        .unwrap()["luau"], serde_json::Value::Null);
+    assert!(handle("spy_get", &json!({"seq": 999_999})).unwrap_err().contains("no longer"));
+    assert!(handle("spy_get", &json!({})).is_err());
+    reset_for_test();
+}
+
+#[test]
+fn replay_paths_find_the_very_remote_past_twins_and_member_names() {
+    reset_for_test();
+    let store = spy_world();
+    let view = store.view();
+    let tree = ViewTree(&view);
+    assert_eq!(luau_of(&tree, "buy", false).unwrap(), "game:GetService(\"ReplicatedStorage\").Events.Buy");
+    assert_eq!(
+        luau_of(&tree, "buy2", false).unwrap(),
+        "(function(p, n, k) for _, c in p:GetChildren() do if c.Name == n then k -= 1 if k == 0 then return c end end end end)(game:GetService(\"ReplicatedStorage\").Events, \"Buy\", 2)"
+    );
+    assert_eq!(luau_of(&tree, "changed", false).unwrap(), "game:GetService(\"ReplicatedStorage\").Events:FindFirstChild(\"Changed\")");
+    assert_eq!(luau_of(&tree, "ws", false).unwrap(), "workspace");
+    assert_eq!(luau_of(&tree, "loose", false), Err(PathError::Nil));
+    assert_eq!(luau_of(&tree, "nowhere", false), Err(PathError::Gone));
+    assert!(luau_of(&tree, "loose", true).unwrap().starts_with("(function() for _, i in getnilinstances()"));
+    let invoke = replay_source(&tree, "InvokeServer", "ask", &[json!(true)]).unwrap();
+    assert_eq!(invoke, "local r = game:GetService(\"ReplicatedStorage\").Events.Ask\nprint(r:InvokeServer(true))\n");
+    assert_eq!(replay_source(&tree, "OnClientEvent", "ask", &[]).unwrap_err(), NOT_REPLAYABLE_INCOMING);
+    reset_for_test();
+}
+
+#[test]
+fn enum_items_show_their_names_and_unknown_values_stay_findable() {
+    assert_eq!(format_value(&json!({"$enum": {"type": "KeyCode", "value": 101, "name": "E"}}), &no_refs, false), "Enum.KeyCode.E");
+    assert_eq!(format_value(&json!({"$enum": {"type": "Material", "value": 99_999}}), &no_refs, true), "Enum.Material:FromValue(99999)");
+    assert_eq!(format_value(&json!({"$enum": {"type": "Material", "value": 99_999}}), &no_refs, false), "Enum.Material[99999]");
+}
+
+#[test]
+fn exact_luau_writes_strings_and_numbers_byte_for_byte() {
+    assert_eq!(lua_string(b"plain"), "\"plain\"");
+    assert_eq!(lua_string(b"q\"b\\n\nt\tr\r"), "\"q\\\"b\\\\n\\nt\\tr\\r\"");
+    // Three digits, so a following digit can't join the escape.
+    assert_eq!(lua_string(b"\x01" as &[u8]).as_str(), "\"\\001\"");
+    assert_eq!(lua_string(b"\x012"), "\"\\0012\"");
+    assert_eq!(lua_string(b"\x00\x7f"), "\"\\000\\127\"");
+    assert_eq!(lua_string("é✓".as_bytes()), "\"é✓\"");
+    assert_eq!(lua_string(&[0xff, b'a', 0xc3]), "\"\\255a\\195\"");
+    for n in [0.1, 1.0 / 3.0, 2f64.powi(53), -(2f64.powi(60)), 1e300, 5e-324, 123456.789, -0.5, 1e16, 9.999e15, 1e-5, 9e-6] {
+        let text = lua_number(n);
+        assert_eq!(text.parse::<f64>().unwrap(), n, "{n} -> {text}");
+    }
+    assert_eq!(lua_number(-0.0), "-0");
+    assert_eq!((lua_number(f64::NAN).as_str(), lua_number(f64::INFINITY).as_str()), ("0/0", "math.huge"));
+    // Float32 components keep their short form only when it reads back the same.
+    assert_eq!(lua_float(0.1f32 as f64), "0.1");
+    assert_eq!(lua_float(0.1), "0.1");
+    assert_eq!(lua_float(1.0 / 3.0), lua_number(1.0 / 3.0));
+    assert!(is_lua_name("Buy") && !is_lua_name("end") && !is_lua_name("two words") && !is_lua_name("continue"));
+}
+
+#[test]
+fn the_ignore_list_keeps_chatty_remotes_out_and_counts_them() {
+    reset_for_test();
+    handle("set", &json!({"spy": true})).unwrap();
+    let call = |path: &str| RemoteCall { dir: Dir::Out, kind: "FireServer", path: path.into(), ..Default::default() };
+    let stats = handle("set", &json!({"spy_ignore": ["game:GetService(\"ReplicatedStorage\").Mouse", "workspace.Effects"]})).unwrap();
+    assert_eq!(stats["spy_ignore"], json!(["ReplicatedStorage.Mouse", "Workspace.Effects"]));
+    assert!(!spy_wants("ReplicatedStorage.Mouse"));
+    assert!(!spy_wants("Workspace.Effects.Spark"), "a folder covers what is in it");
+    assert!(spy_wants("ReplicatedStorage.MouseClick"));
+    remote_call(call("ReplicatedStorage.Mouse"));
+    remote_call(call("Workspace.Effects[\"Big Bang\"]"));
+    remote_call(call("ReplicatedStorage.Buy"));
+    let spy = handle("spy", &json!({})).unwrap();
+    assert_eq!(spy["calls"].as_array().unwrap().len(), 1);
+    assert_eq!(stats_now()["spy_ignored"], 2);
+    // The list is the whole current set: sending a shorter one replaces it.
+    handle("set", &json!({"spy_ignore": []})).unwrap();
+    assert!(spy_wants("ReplicatedStorage.Mouse"));
+    let too_many: Vec<String> = (0..=MAX_SPY_IGNORES).map(|i| format!("ReplicatedStorage.R{i}")).collect();
+    assert!(handle("set", &json!({"spy_ignore": too_many})).is_err());
+    assert!(handle("set", &json!({"spy_ignore": ["ReplicatedStorage.A", ""]})).is_err());
+    assert_eq!(stats_now()["spy_ignore"], json!([]), "a bad list changes nothing");
+    assert!(handle("set", &json!({"spy_ignore": "x"})).is_err());
+    reset_for_test();
+}
+
+fn stats_now() -> serde_json::Value {
+    handle("stats", &json!({})).unwrap()
+}
+
+#[test]
+fn replay_sources_and_typed_arguments_count_in_the_ring_and_stay_bounded() {
+    reset_for_test();
+    handle("set", &json!({"spy": true})).unwrap();
+    let store = spy_world();
+    let view = store.view();
+    let big = json!("y".repeat(15_000));
+    for _ in 0..400 {
+        remote_call(RemoteCall { dir: Dir::Out, kind: "FireServer", path: "ReplicatedStorage.Events.Buy".into(), ..Default::default() }
+            .replay(&view, "buy", std::slice::from_ref(&big)));
+    }
+    let s = state();
+    assert!(s.spy.bytes <= SPY_BYTES);
+    // Each call holds ~15 KB of Luau and ~15 KB of typed arguments.
+    assert!(s.spy.items.len() < 80, "{}", s.spy.items.len());
+    let last = &s.spy.items.back().unwrap().1;
+    assert!(last.call.luau.as_ref().unwrap().len() > 15_000);
+    assert!(last.typed_bytes > 15_000 && last.typed_bytes <= MAX_ARGS_JSON);
+    drop(s);
+    // Typed arguments over 16 KiB are left out; the replay still works up to 64 KiB.
+    let bigger = json!("z".repeat(20_000));
+    remote_call(RemoteCall { dir: Dir::Out, kind: "FireServer", path: "ReplicatedStorage.Events.Buy".into(), ..Default::default() }
+        .replay(&view, "buy", std::slice::from_ref(&bigger)));
+    let rows = handle("spy", &json!({"limit": 1})).unwrap()["calls"].clone();
+    assert!(rows[0].get("args_json").is_none());
+    assert_eq!(rows[0]["replayable"], true);
     reset_for_test();
 }
