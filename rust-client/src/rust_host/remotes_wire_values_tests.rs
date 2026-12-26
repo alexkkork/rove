@@ -26,6 +26,10 @@ fn session() -> (Lua, WorldRef, scheduler::SchedulerRef) {
         {"id":"players","class_name":"Players","name":"Players","parent":"game","properties":{},"server_owned":true},
         {"id":"player","class_name":"Player","name":"Tester","parent":"players","properties":{"UserId":1},"server_owned":true},
         {"id":"spart","class_name":"Part","name":"ServerPart","parent":"ws","properties":{},"server_owned":true},
+        {"id":"wpart","class_name":"Part","name":"WirePart","parent":"ws","properties":{
+            "CFrame":{"$cframe":{"position":[4,5,6],"rotation_id":5,"packed_rotation":null}}},"server_owned":true},
+        {"id":"qpart","class_name":"Part","name":"QuatPart","parent":"ws","properties":{
+            "CFrame":{"$cframe":{"position":[7,8,9],"rotation_id":0,"packed_rotation":"0000000000c0"}}},"server_owned":true},
         {"id":"event","class_name":"RemoteEvent","name":"Event","parent":"rs","properties":{},"server_owned":true},
         {"id":"function","class_name":"RemoteFunction","name":"Function","parent":"rs","properties":{},"server_owned":true}
     ]});
@@ -292,5 +296,73 @@ fn dictionary_keys_that_are_not_strings_are_sent_as_tostring_writes_them() {
             .eval()
             .unwrap();
         assert!(!ok, "{bad}");
+    }
+}
+
+#[test]
+fn cframes_go_as_the_matrix_the_script_sees() {
+    // A server part's CFrame keeps the wire form it came in (a rotation id or
+    // a packed quaternion), which FireServer refused ("invalid remote CFrame").
+    // CFrame.lookAt(p, p) has a NaN rotation and a CFrame multiplied many
+    // times drifts from a rotation: a client sends both.
+    let (lua, world, _) = session();
+    lua.load(r#"
+        local e = game.ReplicatedStorage.Event
+        local drift = CFrame.new()
+        for i = 1, 5000 do drift = drift * CFrame.Angles(0.001, 0.002, 0.003) end
+        e:FireServer(workspace.WirePart.CFrame, workspace.QuatPart.CFrame, {at = workspace.WirePart.CFrame},
+            CFrame.lookAt(Vector3.new(1, 2, 3), Vector3.new(1, 2, 3)), drift)
+    "#)
+    .exec()
+    .unwrap();
+    let events = super::remotes::drain_outbound(&world)["remote_server_events"].clone();
+    let arguments = canon(&events[0]["arguments"]);
+    let numbers = |value: &Json| -> Vec<f64> {
+        value.as_array().unwrap().iter().map(|n| n.as_f64().unwrap_or(f64::NAN)).collect()
+    };
+    let wire = &arguments[0]["$cframe"];
+    assert_eq!(numbers(&wire["position"]), vec![4.0, 5.0, 6.0]);
+    assert_eq!(numbers(&wire["rotation"]), vec![1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -1.0]);
+    let quat = &arguments[1]["$cframe"];
+    assert_eq!(numbers(&quat["position"]), vec![7.0, 8.0, 9.0]);
+    let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    assert!(numbers(&quat["rotation"]).iter().zip(identity).all(|(a, b)| (a - b).abs() < 1e-6));
+    assert_eq!(arguments[2]["$remote_map"][0][1], arguments[0]);
+    assert_eq!(arguments[3]["$cframe"]["rotation"], json!(vec![nan(); 9]));
+    for value in arguments.as_array().unwrap() {
+        if value.get("$cframe").is_some() {
+            rove_client_core::rpc::check_remote_datatype(value).unwrap_or_else(|e| panic!("{value}: {e}"));
+        }
+    }
+}
+
+#[test]
+fn a_signal_cframe_is_held_to_what_the_session_writes() {
+    // A replicated engine signal's CFrame argument is written as a
+    // property's is (finite, a rotation matrix): one the session could not
+    // write fails the call instead of ending the session when it is sent.
+    let (lua, world, _) = session();
+    world.borrow_mut().snapshot["persistent"] = json!(true);
+    world.borrow_mut().snapshot["class_event_signatures"] = json!({"RemoteEvent": {"CustomFrame": [27]}});
+    let sent: bool = lua
+        .load(r#"
+            local e = game.ReplicatedStorage.Event
+            replicatesignal(e.CustomFrame, CFrame.new(1, 2, 3) * CFrame.Angles(0, 0.5, 0))
+            replicatesignal(e.CustomFrame, workspace.WirePart.CFrame)
+            local drift = CFrame.new()
+            for i = 1, 5000 do drift = drift * CFrame.Angles(0.001, 0.002, 0.003) end
+            for _, cf in {CFrame.new(0/0, 0, 0), CFrame.lookAt(Vector3.one, Vector3.one), drift} do
+                if pcall(replicatesignal, e.CustomFrame, cf) then return true end
+            end
+            return false
+        "#)
+        .eval()
+        .unwrap();
+    assert!(!sent);
+    let events = super::remotes::drain_outbound(&world)["remote_server_events"].clone();
+    let events = events.as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    for event in events {
+        rove_client_core::rpc::check_signal_cframe(&event["arguments"][0]).unwrap();
     }
 }

@@ -597,7 +597,10 @@ fn encode_remote(
             Ok(json!({"$buffer_hex": values::hex_encode(&bytes)}))
         }
         _ => {
-            let json = values::to_json(lua, value)?;
+            let json = match value {
+                Value::UserData(data) if data.is::<super::cframe::CFrameUd>() => remote_cframe_json(data)?,
+                _ => values::to_json(lua, value)?,
+            };
             let mut supported_items = MAX_ITEMS;
             if budget.send {
                 // Strings and buffers are bounded by the call's wire bytes.
@@ -612,6 +615,19 @@ fn encode_remote(
             Ok(json)
         }
     }
+}
+/// A CFrame as the script sees it: its position and rotation matrix, each
+/// component's float32 bits exact (`float32_json`). One read from a server
+/// part keeps the server's wire form for property writes (a rotation id or a
+/// packed quaternion, no matrix), which a remote call has no form for, so
+/// FireServer(part.CFrame) raised "invalid remote CFrame".
+fn remote_cframe_json(data: &mlua::AnyUserData) -> mlua::Result<Json> {
+    let cframe = data.borrow::<super::cframe::CFrameUd>()?;
+    let component = |n: f64| float32_json(n as f32);
+    Ok(json!({"$cframe": {
+        "position": cframe.position().map(component).to_vec(),
+        "rotation": cframe.rotation().map(component).to_vec(),
+    }}))
 }
 fn encode_table(
     lua: &Lua,
@@ -861,10 +877,10 @@ fn validate_remote_json_detailed(
                     let (Some(p), Some(r)) = (body.get("position"), body.get("rotation")) else {
                         return Err(remote_json_failure(value, path, "invalid remote CFrame"));
                     };
-                    // The position's float32 components may be NaN or an
-                    // infinity, as a real client writes them (CFrame.new(0/0,
-                    // 0, 0)); the rotation is written from a rotation matrix.
-                    if validate_numbers(p, 3).is_err() || validate_finite_numbers(r, 9).is_err() {
+                    // Twelve float32 components, NaN and the infinities
+                    // included, as a real client writes them (CFrame.new(0/0,
+                    // 0, 0), or the NaN rotation of CFrame.lookAt(p, p)).
+                    if validate_numbers(p, 3).is_err() || validate_numbers(r, 9).is_err() {
                         Err(remote_json_failure(value, path, "invalid remote CFrame"))
                     } else {
                         Ok(())
@@ -1049,22 +1065,6 @@ fn validate_received_refs_held(ctx: &WorldRef, value: &Json, held: &HashSet<Stri
 /// client's raw float32 writes carry (`remote_float`).
 fn validate_numbers(value: &Json, count: usize) -> mlua::Result<()> {
     if float_list(value, count) {
-        Ok(())
-    } else {
-        Err(error("invalid remote engine datatype"))
-    }
-}
-/// `count` finite float32 components (CFrame, whose rotation Rove encodes
-/// from a checked rotation matrix).
-fn validate_finite_numbers(value: &Json, count: usize) -> mlua::Result<()> {
-    let values = value
-        .as_array()
-        .filter(|values| values.len() == count)
-        .ok_or_else(|| error("invalid remote engine datatype"))?;
-    if values.iter().all(|v| {
-        v.as_f64()
-            .is_some_and(|number| number.is_finite() && number.abs() <= f32::MAX as f64)
-    }) {
         Ok(())
     } else {
         Err(error("invalid remote engine datatype"))
