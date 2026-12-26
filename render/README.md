@@ -19,12 +19,14 @@ The worker sends what changed since the cursor the viewer acknowledged (`scene.p
 moving, changing and leaving the view, characters, Lighting, Sky, Atmosphere, the client's camera and the culling
 focus. `SceneView` (viewer/src/lib.rs) applies them to a `format::Scene`, keeps a pose history for moving parts
 (`interp.rs`: drawn about one pull interval behind the newest pose and blended, so 10 pulls a second look smooth;
-teleports snap), moves the camera (`camera.rs`: Follow, Orbit, Fly, Game) and builds the frame's draw list on the
+teleports snap), moves the camera (`camera.rs`: Follow, Orbit, Fly, Game; Follow comes in front of a wall between it
+and the character, as Roblox's camera does) and builds the frame's draw list on the
 CPU: opaque parts in instanced batches by mesh, transparent parts sorted far to near.
 
 The GPU side (`draw.rs`) draws the sun's shadow map (`shadows.rs`: one directional map snapped to whole texels,
 PCF), then opaque parts, the sky where nothing was drawn (`sky.rs`, `shaders/sky.wgsl`), transparent parts and
-the selection box. Depth is reversed on a 32-bit float buffer, so a 2048-stud baseplate and a hand-sized part both
+the selection box, and on high quality a Neon glow (Neon and cracked-lava surfaces drawn into a quarter-size
+image where every other part is black, so walls still hide them, blurred and added on top). Depth is reversed on a 32-bit float buffer, so a 2048-stud baseplate and a hand-sized part both
 keep their precision. Materials (`materials.rs`) map each `Enum.Material` to a lighting class (Plastic,
 SmoothPlastic, Neon, Glass, Metal, ForceField, Ice, rough) and a procedural surface pattern (wood grain, planks,
 brick, marble, diamond plate, cobblestone, grass, fabric, stone, concrete, sand, rust, foil, cracked lava): no
@@ -35,9 +37,11 @@ Atmosphere's density and colour. Studs and inlets aren't drawn (Studio's modern 
 
 Shapes (`meshes.rs`): Block, Ball (a sphere of the smallest side), Cylinder (along X, as Roblox draws it), Wedge,
 CornerWedge, Truss (a lattice), Union (its box in version 1), and SpecialMesh / BlockMesh / CylinderMesh. A
-MeshPart's mesh fills its Size; a FileMesh keeps its own size times Scale plus Offset. Roblox's mesh files
-(versions 1.00 to 5.00) are decoded by the session worker into RSM1 blobs; a mesh the worker can't decode, or
-one still on its way, is drawn as the part's box.
+MeshPart's mesh is drawn at the stream's Size / MeshSize, centred on its own box (fitted to the Size when the
+worker didn't know MeshSize); a FileMesh keeps its own size times Scale plus Offset. Roblox's mesh files
+(versions 1.00 to 5.00) are decoded by the session worker into RSM1 blobs; a mesh the worker can't decode
+(newer chunked versions), or one still on its way, is drawn as the part's box, except on characters: a missing
+accessory mesh draws nothing and a missing head mesh draws the classic round head.
 
 Everything stays inside WebGL2's limits: per-instance vertex attributes (no storage buffers), one 400-byte uniform
 buffer, no compute, index buffers used only for indices. `cargo test` checks every shader with naga and
@@ -92,6 +96,6 @@ WebGL2, so the demo retries on a fresh canvas; the app should do the same). wgpu
 it asks for a WebGPU device, and browsers that don't know one refuse the device; the module keeps only the limit
 names the adapter lists, so older browsers still get WebGPU.
 
-Quality: `high` (2048 shadow map with 9 taps, 4x MSAA, clouds, up to 2 device pixels per CSS pixel), `medium`
+Quality: `high` (2048 shadow map with 9 taps, 4x MSAA, clouds, Neon glow, up to 2 device pixels per CSS pixel), `medium`
 (1024, 4 taps, 4x MSAA, 1.5), `low` (no shadows, no MSAA, 1); `auto` starts high and steps down after 2 seconds
 under 20 fps.
