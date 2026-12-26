@@ -1556,9 +1556,18 @@ fn text_service_get_text_size(
     let from_enum: mlua::Function = font_table.get("fromEnum")?;
     let font_value: Value = from_enum.call(args[2].clone())?;
     let font = values::to_json(lua, &font_value)?;
+    let mut descriptor = font
+        .get("$font")
+        .cloned()
+        .ok_or_else(|| mlua::Error::RuntimeError("invalid font descriptor".into()))?;
+    // The text service measures a face by family, weight and style; the
+    // cached face file Font.fromEnum keeps is not part of the request.
+    if let Some(map) = descriptor.as_object_mut() {
+        map.remove("cached_face_id");
+    }
     let mut request = json!({
         "request_id":1,"kind":"bounds","text":text.as_ref(),"size":size,
-        "width":wrap_width,"font":font.get("$font").cloned().ok_or_else(|| mlua::Error::RuntimeError("invalid font descriptor".into()))?
+        "width":wrap_width,"font":descriptor
     });
     // The frame's height keeps the lines that fit in it, at least one: "a b c
     // d e f g h" in SourceSans 20 at width 30 reads 28x20 in a frame 25 tall

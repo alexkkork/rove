@@ -468,6 +468,35 @@ fn send_wire_len(value: &Json) -> usize {
         _ => 64 + 2 * json_encoded_len(value),
     }
 }
+/// A non-finite double as remote JSON: `{"$number":"inf"|"-inf"}`, or for a
+/// NaN its exact bits, `{"$nan":"<16 hex digits>"}`. A 0.751 client writes a
+/// number's eight bytes as they are (no canonical NaN), so the sign and
+/// payload of a NaN a script made reach the server unchanged.
+fn nonfinite_json(bits: u64) -> Json {
+    let value = f64::from_bits(bits);
+    if value == f64::INFINITY {
+        json!({"$number": "inf"})
+    } else if value == f64::NEG_INFINITY {
+        json!({"$number": "-inf"})
+    } else {
+        json!({"$nan": format!("{bits:016x}")})
+    }
+}
+
+/// A float32 component as remote JSON: the number, an infinity tag, or a
+/// NaN's exact bits (`{"$nan":"<8 hex digits>"}`).
+fn float32_json(value: f32) -> Json {
+    if value.is_finite() {
+        Json::from(f64::from(value))
+    } else if value == f32::INFINITY {
+        json!({"$number": "inf"})
+    } else if value == f32::NEG_INFINITY {
+        json!({"$number": "-inf"})
+    } else {
+        json!({"$nan": format!("{:08x}", value.to_bits())})
+    }
+}
+
 // Python's reflection bridge recognizes only Luau's explicit newproxy tag.
 // Unknown engine userdata must not silently turn into nil.
 fn is_newproxy(lua: &Lua, value: &Value) -> mlua::Result<bool> {
@@ -498,8 +527,29 @@ fn encode_remote(
     budget.items_left -= 1;
     match value {
         Value::Table(table) => encode_table(lua, ctx, table, depth, height, budget),
+        // A 0.751 client turns a thread or light userdata into an empty value
+        // and a function into a value with no network type (sub_1013FFC98,
+        // sub_104F86138), and writes either as nil (sub_104FF6C60): the server
+        // gets nil, and FireServer raises nothing.
+        Value::Thread(_) | Value::Function(_) | Value::LightUserData(_) if budget.send => {
+            budget.take_bytes(1)?;
+            Ok(Json::Null)
+        }
         Value::Thread(_) | Value::Function(_) | Value::Error(_) | Value::LightUserData(_) => {
             Err(error("Remote argument datatype is not yet supported"))
+        }
+        // NaN and the infinities go on the wire as the double they are; the
+        // JSON keeps a NaN's exact bits (see `nonfinite_json`).
+        Value::Number(n) if !n.is_finite() => {
+            let json = nonfinite_json(n.to_bits());
+            budget.take_bytes(if budget.send { 9 } else { json_encoded_len(&json) })?;
+            Ok(json)
+        }
+        // A Vector3's float32 components, non-finite ones included, exactly.
+        Value::Vector(v) => {
+            let json = json!({"$vector3": [float32_json(v.x()), float32_json(v.y()), float32_json(v.z())]});
+            budget.take_bytes(if budget.send { 13 } else { json_encoded_len(&json) })?;
+            Ok(json)
         }
         Value::UserData(_) if is_newproxy(lua, value)? => {
             if budget.send {
@@ -766,7 +816,7 @@ fn validate_remote_json_detailed(
                     let (Some(p), Some(r)) = (body.get("position"), body.get("rotation")) else {
                         return Err(remote_json_failure(value, path, "invalid remote CFrame"));
                     };
-                    if validate_numbers(p, 3).is_err() || validate_numbers(r, 9).is_err() {
+                    if validate_finite_numbers(p, 3).is_err() || validate_finite_numbers(r, 9).is_err() {
                         Err(remote_json_failure(value, path, "invalid remote CFrame"))
                     } else {
                         Ok(())
@@ -837,8 +887,12 @@ fn validate_remote_json_detailed(
                     }
                     Ok(())
                 }
-                _ if tag.starts_with('$') => Err(remote_json_failure(value, path, "unsupported remote value")),
-                _ => validate_remote_json_detailed(body, depth + 1, items, child_remote_path(&path, ".value"), received),
+                _ => match engine_datatype_shape(tag, body) {
+                    Some(true) => Ok(()),
+                    Some(false) => Err(remote_json_failure(value, path, "invalid remote engine datatype")),
+                    None if tag.starts_with('$') => Err(remote_json_failure(value, path, "unsupported remote value")),
+                    None => validate_remote_json_detailed(body, depth + 1, items, child_remote_path(&path, ".value"), received),
+                },
             }
         }
         Json::Object(map) => {
@@ -943,7 +997,18 @@ fn validate_received_refs_held(ctx: &WorldRef, value: &Json, held: &HashSet<Stri
     }
     Ok(())
 }
+/// `count` float32 components: numbers, or the non-finite tags a real
+/// client's raw float32 writes carry (`remote_float`).
 fn validate_numbers(value: &Json, count: usize) -> mlua::Result<()> {
+    if float_list(value, count) {
+        Ok(())
+    } else {
+        Err(error("invalid remote engine datatype"))
+    }
+}
+/// `count` finite float32 components (CFrame, whose rotation Rove encodes
+/// from a checked rotation matrix).
+fn validate_finite_numbers(value: &Json, count: usize) -> mlua::Result<()> {
     let values = value
         .as_array()
         .filter(|values| values.len() == count)
@@ -956,6 +1021,158 @@ fn validate_numbers(value: &Json, count: usize) -> mlua::Result<()> {
     } else {
         Err(error("invalid remote engine datatype"))
     }
+}
+/// A NaN's exact bits as `$nan` carries them: 8 hex digits for a float, 16
+/// for a double.
+fn nan_hex(hex: &str) -> bool {
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    match hex.len() {
+        8 => u32::from_str_radix(hex, 16).is_ok_and(|bits| f32::from_bits(bits).is_nan()),
+        16 => u64::from_str_radix(hex, 16).is_ok_and(|bits| f64::from_bits(bits).is_nan()),
+        _ => false,
+    }
+}
+/// `{"$number":"nan"|"inf"|"-inf"}` or `{"$nan":"<hex bits>"}`.
+fn nonfinite_tag(value: &Json) -> bool {
+    let Some(map) = value.as_object().filter(|m| m.len() == 1) else {
+        return false;
+    };
+    match map.iter().next() {
+        Some((tag, Json::String(text))) if tag == "$number" => {
+            matches!(text.as_str(), "nan" | "inf" | "-inf")
+        }
+        Some((tag, Json::String(hex))) if tag == "$nan" => nan_hex(hex),
+        _ => false,
+    }
+}
+/// One float32 component: a number (one beyond float32 range is the
+/// infinity a real client's float would hold) or a non-finite tag.
+fn remote_float(value: &Json) -> bool {
+    match value.as_f64() {
+        Some(number) => number.is_finite(),
+        None => nonfinite_tag(value),
+    }
+}
+fn float_list(value: &Json, count: usize) -> bool {
+    value
+        .as_array()
+        .is_some_and(|values| values.len() == count && values.iter().all(remote_float))
+}
+/// An integer component in `lo..=hi` (JSON may spell it as `-10.0`).
+fn remote_int(value: &Json, lo: i64, hi: i64) -> bool {
+    value
+        .as_f64()
+        .is_some_and(|n| n.fract() == 0.0 && n >= lo as f64 && n <= hi as f64)
+}
+fn int_list(value: &Json, count: usize, lo: i64, hi: i64) -> bool {
+    value
+        .as_array()
+        .is_some_and(|values| values.len() == count && values.iter().all(|v| remote_int(v, lo, hi)))
+}
+/// `value`, or the body of `{tag: body}`: datatypes nest their parts either way.
+fn untag<'a>(value: &'a Json, tag: &str) -> &'a Json {
+    value
+        .as_object()
+        .filter(|m| m.len() == 1)
+        .and_then(|m| m.get(tag))
+        .unwrap_or(value)
+}
+/// A string field: text, or `{"$bytes_hex": ...}` for bytes that are no UTF-8.
+fn remote_text(value: &Json) -> bool {
+    value.is_string()
+        || value
+            .get("$bytes_hex")
+            .and_then(Json::as_str)
+            .is_some_and(|hex| hex.len() % 2 == 0 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+/// The datatypes a 0.751 client serializes that Rove's encoders write as
+/// fixed-shape tags (see client-core rpc.rs `engine_variant`): a body of the
+/// right shape, or None when `tag` is none of them.
+fn engine_datatype_shape(tag: &str, body: &Json) -> Option<bool> {
+    const POINTS: std::ops::RangeInclusive<usize> = 2..=4096;
+    let i16_range = (i16::MIN as i64, i16::MAX as i64);
+    Some(match tag {
+        "$number" => body.as_str().is_some_and(|text| matches!(text, "nan" | "inf" | "-inf")),
+        "$nan" => body.as_str().is_some_and(nan_hex),
+        "$ray" | "$region3" => body.as_array().is_some_and(|parts| {
+            parts.len() == 2 && parts.iter().all(|p| float_list(untag(p, "$vector3"), 3))
+        }),
+        "$vector2int16" => int_list(body, 2, i16_range.0, i16_range.1),
+        "$vector3int16" => int_list(body, 3, i16_range.0, i16_range.1),
+        "$region3int16" => body.as_array().is_some_and(|parts| {
+            parts.len() == 2
+                && parts.iter().all(|p| int_list(untag(p, "$vector3int16"), 3, i16_range.0, i16_range.1))
+        }),
+        "$faces" => remote_int(body, 0, 63),
+        "$axes" => remote_int(body, 0, 7),
+        "$number_keypoint" => float_list(body, 3),
+        "$color_keypoint" => color_keypoint(body),
+        "$number_sequence" => body.as_array().is_some_and(|points| {
+            POINTS.contains(&points.len())
+                && points.iter().all(|p| float_list(untag(p, "$number_keypoint"), 3))
+        }),
+        "$color_sequence" => body.as_array().is_some_and(|points| {
+            POINTS.contains(&points.len()) && points.iter().all(|p| color_keypoint(untag(p, "$color_keypoint")))
+        }),
+        "$font" => body.as_object().is_some_and(|font| {
+            font.keys().all(|k| matches!(k.as_str(), "family" | "weight" | "style" | "cached_face_id"))
+                && font.get("family").is_some_and(remote_text)
+                && font.get("weight").is_some_and(|w| remote_int(w, 0, u16::MAX as i64))
+                && font.get("style").is_some_and(|s| remote_int(s, 0, 1))
+                && font.get("cached_face_id").is_none_or(|c| c.is_null() || remote_text(c))
+        }),
+        "$physical_properties" => {
+            body.is_null()
+                || body
+                    .as_array()
+                    .is_some_and(|parts| matches!(parts.len(), 5 | 6) && parts.iter().all(remote_float))
+        }
+        "$path_waypoint" => body.as_object().is_some_and(|point| {
+            point.keys().all(|k| matches!(k.as_str(), "position" | "action" | "label" | "label_hex"))
+                && point.get("position").is_some_and(|p| float_list(p, 3))
+                && point.get("action").is_some_and(|a| remote_int(a, 0, 2))
+                && point.get("label").is_none_or(remote_text)
+                && point.get("label_hex").is_none_or(|h| {
+                    h.as_str().is_some_and(|h| h.len() % 2 == 0 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                })
+        }),
+        // Rove's TweenInfo, [time, style, direction, repeat_count, reverses,
+        // delay_time], or the named fields the network decoder gives.
+        "$tween_info" => match body {
+            Json::Array(fields) => {
+                fields.len() == 6
+                    && remote_float(&fields[0])
+                    && remote_int(&fields[1], 0, 12)
+                    && remote_int(&fields[2], 0, 2)
+                    && remote_int(&fields[3], i32::MIN as i64, i32::MAX as i64)
+                    && fields[4].is_boolean()
+                    && remote_float(&fields[5])
+            }
+            Json::Object(info) => {
+                info.keys().all(|k| {
+                    matches!(
+                        k.as_str(),
+                        "time" | "delay_time" | "repeat_count" | "easing_style" | "easing_direction"
+                            | "reverses" | "params" | "curve"
+                    )
+                }) && info.get("time").is_some_and(remote_float)
+                    && info.get("delay_time").is_some_and(remote_float)
+                    && info.get("repeat_count").is_some_and(|n| remote_int(n, i32::MIN as i64, i32::MAX as i64))
+                    && info.get("easing_style").is_some_and(|n| remote_int(n, 0, 12))
+                    && info.get("easing_direction").is_some_and(|n| remote_int(n, 0, 2))
+                    && info.get("reverses").is_some_and(Json::is_boolean)
+            }
+            _ => false,
+        },
+        _ => return None,
+    })
+}
+fn color_keypoint(body: &Json) -> bool {
+    body.as_array().is_some_and(|parts| {
+        parts.len() == 2 && remote_float(&parts[0]) && float_list(untag(&parts[1], "$color3"), 3)
+    })
 }
 pub(super) fn encode_args(lua: &Lua, ctx: &WorldRef, args: &MultiValue) -> mlua::Result<Vec<Json>> {
     if args.len() > MAX_ARGUMENTS {
@@ -2234,3 +2451,7 @@ mod tests;
 #[cfg(test)]
 #[path = "remotes_held_tests.rs"]
 mod held_tests;
+
+#[cfg(test)]
+#[path = "remote_values_tests.rs"]
+mod value_tests;

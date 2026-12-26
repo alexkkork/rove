@@ -1050,39 +1050,41 @@ fn decode_color_seq(lua: &Lua, j: &Json) -> Result<Value> {
     Ok(Value::UserData(lua.create_userdata(build_color(p)?)?))
 }
 fn encode_codec(u: &AnyUserData) -> Result<Option<Json>> {
+    // Non-finite components are `$number` tags (serde would write null).
+    let w = wire_number;
     if let Ok(v) = u.borrow::<NumberSequenceKeypoint>() {
         return Ok(Some(
-            json!({"$number_keypoint":[v.time,v.value,v.envelope]}),
+            json!({"$number_keypoint":[w(v.time),w(v.value),w(v.envelope)]}),
         ));
     }
     if let Ok(v) = u.borrow::<NumberSequence>() {
         return Ok(Some(
-            json!({"$number_sequence":v.keypoints.iter().map(|p|json!({"$number_keypoint":[p.time,p.value,p.envelope]})).collect::<Vec<_>>()}),
+            json!({"$number_sequence":v.keypoints.iter().map(|p|json!({"$number_keypoint":[w(p.time),w(p.value),w(p.envelope)]})).collect::<Vec<_>>()}),
         ));
     }
     if let Ok(v) = u.borrow::<ColorSequenceKeypoint>() {
-        let color = json!({"$color3":[v.value.r,v.value.g,v.value.b]});
-        return Ok(Some(json!({"$color_keypoint":[v.time,color]})));
+        let color = json!({"$color3":[w(v.value.r),w(v.value.g),w(v.value.b)]});
+        return Ok(Some(json!({"$color_keypoint":[w(v.time),color]})));
     }
     if let Ok(v) = u.borrow::<ColorSequence>() {
         let points = v
             .keypoints
             .iter()
             .map(
-                |p| json!({"$color_keypoint":[p.time,{"$color3":[p.value.r,p.value.g,p.value.b]}]}),
+                |p| json!({"$color_keypoint":[w(p.time),{"$color3":[w(p.value.r),w(p.value.g),w(p.value.b)]}]}),
             )
             .collect::<Vec<_>>();
         return Ok(Some(json!({"$color_sequence":points})));
     }
     if let Ok(v) = u.borrow::<TweenInfo>() {
         return Ok(Some(
-            json!({"$tween_info":[v.time,v.style,v.direction,v.repeats,v.reverses,v.delay]}),
+            json!({"$tween_info":[w(v.time),v.style,v.direction,v.repeats,v.reverses,w(v.delay)]}),
         ));
     }
     // TweenInfo.new's values (TweenService's type); attributes store them.
     if let Ok(v) = u.borrow::<super::playback::TweenInfo>() {
         return Ok(Some(
-            json!({"$tween_info":[v.time,v.style,v.direction,v.repeats,v.reverses,v.delay]}),
+            json!({"$tween_info":[w(v.time),v.style,v.direction,v.repeats,v.reverses,w(v.delay)]}),
         ));
     }
     if let Ok(v) = u.borrow::<BrickColor>() {

@@ -1592,6 +1592,8 @@ fn write_tagged(
             "inf" => "math.huge".into(),
             _ => "-math.huge".into(),
         },
+        // A NaN with its exact bits (a FireServer's argument).
+        ("$nan", Value::String(_)) => "0/0".into(),
         ("$udim2", Value::Array(v)) => {
             let mut parts = Vec::new();
             for axis in v {
