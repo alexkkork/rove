@@ -292,6 +292,12 @@ fn valid(value: &Json, kind: u64) -> bool {
     if matches!(kind, 0 | 3) {
         return value.is_null();
     }
+    // A remote call sends any CFrame, NaN and drifted rotations included; a
+    // signal's CFrame is written as a property's is, from finite components
+    // and a rotation matrix, or the session could not send it.
+    if kind == 27 {
+        return rove_client_core::rpc::check_signal_cframe(value).is_ok();
+    }
     match kind {
         2 | 8 | 33 => value.is_string() || value.get("$bytes_hex").is_some(),
         7 => value.get("$enum").is_some(),

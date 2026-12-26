@@ -405,12 +405,11 @@ fn received_node(ctx: &WorldRef, id: &str, expected: &[&str]) -> mlua::Result<()
     }
     Ok(())
 }
-fn received_instance(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
+/// Whether the server has the Instance `id` names: one it sent this client
+/// that is still in the client's tree.
+fn server_has_instance(ctx: &WorldRef, id: &str) -> bool {
     let world = ctx.borrow();
-    if !world.nodes.is_live(id) || world.nodes.server_owned(id) != Some(true) {
-        return Err(error("Remote argument Instance was not received"));
-    }
-    Ok(())
+    world.nodes.is_live(id) && world.nodes.server_owned(id) == Some(true)
 }
 
 struct Budget {
@@ -571,7 +570,15 @@ fn encode_remote(
                 .get("$ref")
                 .and_then(Json::as_str)
                 .ok_or_else(|| error("Remote Instance argument was not received"))?;
-            received_instance(ctx, id)?;
+            // Roblox sends an Instance the server does not have as nil and the
+            // call goes on (create.roblox.com/docs/scripting/events/remote,
+            // "Non-replicated instances"): a Part or ScreenGui a LocalScript
+            // made, one it destroyed, or the client's own Camera
+            // (workspace.CurrentCamera). An argument becomes nil, a dictionary
+            // loses that key and an array gets a hole.
+            if !server_has_instance(ctx, id) {
+                return Ok(json!({"$ref": null}));
+            }
             Ok(json)
         }
         // A send's strings and buffers are bounded by the call's wire bytes
@@ -590,7 +597,10 @@ fn encode_remote(
             Ok(json!({"$buffer_hex": values::hex_encode(&bytes)}))
         }
         _ => {
-            let json = values::to_json(lua, value)?;
+            let json = match value {
+                Value::UserData(data) if data.is::<super::cframe::CFrameUd>() => remote_cframe_json(data)?,
+                _ => values::to_json(lua, value)?,
+            };
             let mut supported_items = MAX_ITEMS;
             if budget.send {
                 // Strings and buffers are bounded by the call's wire bytes.
@@ -601,9 +611,23 @@ fn encode_remote(
                 validate_remote_json(&json, depth, &mut supported_items)?;
                 budget.take_bytes(json_encoded_len(&json))?;
             }
+            check_wire_datatype(&json)?;
             Ok(json)
         }
     }
+}
+/// A CFrame as the script sees it: its position and rotation matrix, each
+/// component's float32 bits exact (`float32_json`). One read from a server
+/// part keeps the server's wire form for property writes (a rotation id or a
+/// packed quaternion, no matrix), which a remote call has no form for, so
+/// FireServer(part.CFrame) raised "invalid remote CFrame".
+fn remote_cframe_json(data: &mlua::AnyUserData) -> mlua::Result<Json> {
+    let cframe = data.borrow::<super::cframe::CFrameUd>()?;
+    let component = |n: f64| float32_json(n as f32);
+    Ok(json!({"$cframe": {
+        "position": cframe.position().map(component).to_vec(),
+        "rotation": cframe.rotation().map(component).to_vec(),
+    }}))
 }
 fn encode_table(
     lua: &Lua,
@@ -650,8 +674,9 @@ fn encode_table(
             }
             Ok(json!({"$remote_array":array}))
         } else {
-            let mut entries = Vec::new();
-            let mut seen = HashSet::new();
+            let mut entries: Vec<Json> = Vec::new();
+            // Each converted key and the entry that holds it.
+            let mut seen: HashMap<DictKey, usize> = HashMap::new();
             for pair in table.clone().pairs::<Value, Value>() {
                 let (key, value) = pair?;
                 let (unique, encoded_key) = match key {
@@ -673,29 +698,51 @@ fn encode_table(
                             }
                         }
                     }
-                    Value::Integer(n) => {
-                        let s = n.to_string();
-                        (DictKey::Text(s.clone()), Json::String(s))
+                    // Roblox converts a key that is not a string to one
+                    // (create.roblox.com/docs/scripting/events/remote,
+                    // "Non-string indices"), as tostring writes it: 1.5 is
+                    // "1.5" (Rove cut it to "1"), math.huge "inf", true
+                    // "true" and an Instance its Name.
+                    Value::Integer(_) | Value::Number(_) | Value::Boolean(_) => {
+                        let text = match &key {
+                            Value::Boolean(b) => b.to_string(),
+                            _ => lua
+                                .coerce_string(key.clone())?
+                                .map(|s| s.to_string_lossy())
+                                .ok_or_else(|| error("Remote dictionary key datatype is not yet supported"))?,
+                        };
+                        budget.take_bytes(text.len() + if budget.send { 5 } else { 0 })?;
+                        (DictKey::Text(text.clone()), Json::String(text))
                     }
-                    Value::Number(n)
-                        if n.is_finite() && n >= i64::MIN as f64 && n < i64::MAX as f64 =>
-                    {
-                        let s = (n as i64).to_string();
-                        (DictKey::Text(s.clone()), Json::String(s))
+                    Value::UserData(_) if world::instance_id(&key).is_some() => {
+                        let id = world::instance_id(&key).unwrap_or_default();
+                        let name = ctx
+                            .borrow()
+                            .nodes
+                            .header_name(&id)
+                            .map(|name| name.into_owned())
+                            .ok_or_else(|| error("Remote dictionary key datatype is not yet supported"))?;
+                        budget.take_bytes(name.len() + if budget.send { 5 } else { 0 })?;
+                        (DictKey::Text(name.clone()), Json::String(name))
                     }
                     _ => return Err(error("Remote dictionary key datatype is not yet supported")),
                 };
-                if !seen.insert(unique) {
-                    return Err(error(
-                        "Remote dictionary keys collide after string conversion",
-                    ));
-                }
                 // Roblox has the key and the value on the Lua stack here.
                 if budget.send && height + 2 >= ROBLOX_BRIDGE_STACK {
                     return Err(error(ROBLOX_BRIDGE_STACK_ERROR));
                 }
                 let encoded_value = encode_remote(lua, ctx, &value, depth + 1, height + 2, budget)?;
-                entries.push(json!([encoded_key, encoded_value]));
+                // Keys that meet after the conversion (two Parts both named
+                // "Part", or 1.5 and "1.5") are one key of the dictionary
+                // Roblox builds: the later entry's value replaces the
+                // earlier one's, and the call goes on.
+                match seen.get(&unique) {
+                    Some(&index) => entries[index] = json!([encoded_key, encoded_value]),
+                    None => {
+                        seen.insert(unique, entries.len());
+                        entries.push(json!([encoded_key, encoded_value]));
+                    }
+                }
                 if entries.len() > budget.items_left {
                     return Err(error("Remote dictionary exceeds item limit"));
                 }
@@ -710,6 +757,26 @@ fn encode_table(
     budget.ancestors.remove(&pointer);
     result
 }
+/// An engine datatype goes to the server only in a form the session can
+/// write: the session's own encoder checks it here, in the call, so a value
+/// it could not write fails the call instead of ending the session later
+/// ("remote-reply-encode-failed").
+fn check_wire_datatype(value: &Json) -> mlua::Result<()> {
+    let Some(map) = value.as_object().filter(|map| map.len() == 1) else {
+        return Ok(());
+    };
+    let tag = map.keys().next().map(String::as_str).unwrap_or("");
+    if !tag.starts_with('$')
+        || matches!(
+            tag,
+            "$number" | "$nan" | "$bytes_hex" | "$buffer_hex" | "$ref" | "$enum" | "$remote_array" | "$remote_map"
+        )
+    {
+        return Ok(());
+    }
+    rove_client_core::rpc::check_remote_datatype(value).map_err(|failure| error(failure.to_string()))
+}
+
 fn validate_remote_json(value: &Json, depth: usize, items: &mut usize) -> mlua::Result<()> {
     validate_remote_json_detailed(value, depth, items, "$".to_owned(), false)
         .map_err(|failure| error(failure.reason))
@@ -816,7 +883,10 @@ fn validate_remote_json_detailed(
                     let (Some(p), Some(r)) = (body.get("position"), body.get("rotation")) else {
                         return Err(remote_json_failure(value, path, "invalid remote CFrame"));
                     };
-                    if validate_finite_numbers(p, 3).is_err() || validate_finite_numbers(r, 9).is_err() {
+                    // Twelve float32 components, NaN and the infinities
+                    // included, as a real client writes them (CFrame.new(0/0,
+                    // 0, 0), or the NaN rotation of CFrame.lookAt(p, p)).
+                    if validate_numbers(p, 3).is_err() || validate_numbers(r, 9).is_err() {
                         Err(remote_json_failure(value, path, "invalid remote CFrame"))
                     } else {
                         Ok(())
@@ -1001,22 +1071,6 @@ fn validate_received_refs_held(ctx: &WorldRef, value: &Json, held: &HashSet<Stri
 /// client's raw float32 writes carry (`remote_float`).
 fn validate_numbers(value: &Json, count: usize) -> mlua::Result<()> {
     if float_list(value, count) {
-        Ok(())
-    } else {
-        Err(error("invalid remote engine datatype"))
-    }
-}
-/// `count` finite float32 components (CFrame, whose rotation Rove encodes
-/// from a checked rotation matrix).
-fn validate_finite_numbers(value: &Json, count: usize) -> mlua::Result<()> {
-    let values = value
-        .as_array()
-        .filter(|values| values.len() == count)
-        .ok_or_else(|| error("invalid remote engine datatype"))?;
-    if values.iter().all(|v| {
-        v.as_f64()
-            .is_some_and(|number| number.is_finite() && number.abs() <= f32::MAX as f64)
-    }) {
         Ok(())
     } else {
         Err(error("invalid remote engine datatype"))
