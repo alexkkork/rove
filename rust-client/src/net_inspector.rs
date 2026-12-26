@@ -68,6 +68,10 @@ pub const MAX_SPY_IGNORES: usize = 32;
 pub const MAX_REPLAY: usize = 64 * 1024;
 /// Most bytes of typed arguments (`args_json`) a spy row keeps.
 pub const MAX_ARGS_JSON: usize = 16 * 1024;
+/// Received arguments up to this many times `MAX_ARGS_JSON` (as the wire's
+/// typed JSON, which is bigger than the values it holds) are decoded to see
+/// whether they fit; bigger ones are left out without a copy.
+const INCOMING_DECODE_FACTOR: usize = 8;
 /// Why a call can't be replayed, as the app shows it.
 const NOT_REPLAYABLE_INCOMING: &str = "The server sent this call; only calls this client makes can be replayed";
 const NOT_REPLAYABLE_REPLY: &str = "This is the client's answer to the server's own call";
@@ -340,11 +344,19 @@ impl RemoteCall {
     /// call): never replayable. Its arguments are kept as scripts get them
     /// (the wire's typed values decoded).
     pub fn incoming(mut self, arguments: &[Value]) -> Self {
-        let decoded: Vec<Value> = arguments
-            .iter()
-            .map(|value| rove_client_core::runtime_delta::normalize_remote_variant(value, 0).unwrap_or_else(|_| value.clone()))
-            .collect();
-        self.args_json = typed_args(&decoded);
+        // Typed arguments are kept only when they fit in MAX_ARGS_JSON, so a
+        // call many times that size as received (a map or an inventory a
+        // server sends) is neither copied nor decoded: a big message costs
+        // the spy a size check, not a copy of it.
+        self.args_json = if crate::json_bounds::array_within(arguments, MAX_ARGS_JSON * INCOMING_DECODE_FACTOR) {
+            let decoded: Vec<Value> = arguments
+                .iter()
+                .map(|value| rove_client_core::runtime_delta::normalize_remote_variant(value, 0).unwrap_or_else(|_| value.clone()))
+                .collect();
+            typed_args(&decoded)
+        } else {
+            None
+        };
         self.why = Some(if self.kind == "Reply" { NOT_REPLAYABLE_REPLY } else { NOT_REPLAYABLE_INCOMING }.into());
         self
     }
@@ -1922,7 +1934,14 @@ fn write_exact(out: &mut String, value: &Value, tree: &dyn Tree, depth: usize) -
         Value::Null => out.push_str("nil"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Number(n) => out.push_str(&lua_number(n.as_f64().ok_or_else(|| unwritable("number"))?)),
-        Value::String(s) => out.push_str(&lua_string(s.as_bytes())),
+        Value::String(s) => {
+            // A literal is at least as long as its text: one that can't fit is
+            // refused before it is written (a game may send megabytes).
+            if out.len() + s.len() + 2 > MAX_REPLAY {
+                return Err(NOT_REPLAYABLE_SIZE.into());
+            }
+            out.push_str(&lua_string(s.as_bytes()))
+        }
         Value::Array(items) => write_exact_list(out, items, tree, depth)?,
         Value::Object(map) => {
             if map.len() == 1 {
@@ -1939,7 +1958,7 @@ fn write_exact(out: &mut String, value: &Value, tree: &dyn Tree, depth: usize) -
                 if i > 0 {
                     out.push_str(", ");
                 }
-                write_key(out, key.as_bytes());
+                write_key(out, key.as_bytes())?;
                 write_exact(out, item, tree, depth + 1)?;
             }
             out.push('}');
@@ -1948,7 +1967,10 @@ fn write_exact(out: &mut String, value: &Value, tree: &dyn Tree, depth: usize) -
     Ok(())
 }
 
-fn write_key(out: &mut String, key: &[u8]) {
+fn write_key(out: &mut String, key: &[u8]) -> Result<(), String> {
+    if out.len() + key.len() + 2 > MAX_REPLAY {
+        return Err(NOT_REPLAYABLE_SIZE.into());
+    }
     match std::str::from_utf8(key) {
         Ok(name) if is_lua_name(name) => {
             out.push_str(name);
@@ -1960,6 +1982,7 @@ fn write_key(out: &mut String, key: &[u8]) {
             out.push_str("] = ");
         }
     }
+    Ok(())
 }
 
 fn write_exact_list(out: &mut String, items: &[Value], tree: &dyn Tree, depth: usize) -> Result<(), String> {
@@ -2045,14 +2068,14 @@ fn write_exact_tagged(
                     out.push_str(", ");
                 }
                 match &pair[0] {
-                    Value::String(key) => write_key(out, key.as_bytes()),
+                    Value::String(key) => write_key(out, key.as_bytes())?,
                     key => {
-                        let bytes = key
-                            .get("$bytes_hex")
-                            .and_then(Value::as_str)
-                            .and_then(hex_bytes)
-                            .ok_or_else(|| unwritable("table key"))?;
-                        write_key(out, &bytes);
+                        let hex = key.get("$bytes_hex").and_then(Value::as_str).ok_or_else(|| unwritable("table key"))?;
+                        if out.len() + hex.len() / 2 + 2 > MAX_REPLAY {
+                            return Err(NOT_REPLAYABLE_SIZE.into());
+                        }
+                        let bytes = hex_bytes(hex).ok_or_else(|| unwritable("table key"))?;
+                        write_key(out, &bytes)?;
                     }
                 }
                 write_exact(out, &pair[1], tree, depth + 1)?;
@@ -2064,13 +2087,18 @@ fn write_exact_tagged(
             Some(n) => lua_number(n),
             None => return Err(unwritable("number")),
         },
-        "$bytes_hex" => {
-            let bytes = inner.as_str().and_then(hex_bytes).ok_or_else(|| unwritable("string"))?;
-            lua_string(&bytes)
-        }
-        "$buffer_hex" => {
-            let bytes = inner.as_str().and_then(hex_bytes).ok_or_else(|| unwritable("buffer"))?;
-            format!("buffer.fromstring({})", lua_string(&bytes))
+        "$bytes_hex" | "$buffer_hex" => {
+            // As for text: bytes that can't fit are refused before decoding.
+            let hex = inner.as_str().ok_or_else(|| unwritable(if tag == "$buffer_hex" { "buffer" } else { "string" }))?;
+            if out.len() + hex.len() / 2 + 2 > MAX_REPLAY {
+                return Err(NOT_REPLAYABLE_SIZE.into());
+            }
+            let bytes = hex_bytes(hex).ok_or_else(|| unwritable(if tag == "$buffer_hex" { "buffer" } else { "string" }))?;
+            if tag == "$buffer_hex" {
+                format!("buffer.fromstring({})", lua_string(&bytes))
+            } else {
+                lua_string(&bytes)
+            }
         }
         "$ref" => match inner {
             Value::Null => "nil".into(),
@@ -2301,14 +2329,19 @@ fn typed_args(arguments: &[Value]) -> Option<Vec<Value>> {
 }
 
 /// The received world as the Luau writers see it. Same-named siblings are
-/// told apart by their place among the parent's children; the answer is kept
-/// a few seconds, so a remote fired every frame costs one child listing.
+/// told apart by their place among the parent's children; the places of all
+/// of a parent's children are worked out in one listing and kept a few
+/// seconds, so a remote fired every frame, or a call naming many twins in a
+/// folder of 100 000, costs one child listing of that folder.
 struct ViewTree<'a>(&'a rove_client_core::world::WorldView);
 
-static RANKS: LazyLock<Mutex<std::collections::HashMap<String, (usize, Instant)>>> =
+/// Per parent: when its children were listed, and each child's place among
+/// its same-named siblings (1 for the first, which `.Name` finds).
+static RANKS: LazyLock<Mutex<std::collections::HashMap<String, (Instant, std::sync::Arc<std::collections::HashMap<String, usize>>)>>> =
     LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 const RANK_TTL: Duration = Duration::from_secs(3);
-const RANK_ENTRIES: usize = 4096;
+/// Children whose places are kept at once (over all parents).
+const RANK_ENTRIES: usize = 200_000;
 
 /// Tests build several worlds with the same ids.
 #[cfg(test)]
@@ -2333,32 +2366,38 @@ impl Tree for ViewTree<'_> {
     }
     fn rank(&self, parent: &str, name: &str, id: &str) -> usize {
         let now = Instant::now();
-        if let Some((rank, at)) = RANKS.lock().unwrap_or_else(|p| p.into_inner()).get(id) {
-            if now.duration_since(*at) < RANK_TTL {
-                return *rank;
-            }
-        }
-        let view = self.0;
-        let mut rank = 0;
-        for child in view.child_nodes(parent) {
-            let same = match child.name() {
-                rove_client_core::world::ReadOnlyField::Value(n) => n == name,
-                _ => child.class_name() == name,
-            };
-            if same {
-                rank += 1;
-                if child.id() == id {
-                    break;
+        let table = {
+            let ranks = RANKS.lock().unwrap_or_else(|p| p.into_inner());
+            ranks.get(parent).filter(|(at, _)| now.duration_since(*at) < RANK_TTL).map(|(_, table)| table.clone())
+        };
+        let table = match table {
+            Some(table) if table.contains_key(id) => table,
+            // Not listed yet, too old, or the child arrived since: list the parent once.
+            _ => {
+                let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+                let mut table: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+                for child in self.0.child_nodes(parent) {
+                    let child_name = match child.name() {
+                        rove_client_core::world::ReadOnlyField::Value(n) => n.to_owned(),
+                        _ => child.class_name().to_owned(),
+                    };
+                    let n = counts.entry(child_name).or_insert(0);
+                    *n += 1;
+                    table.insert(child.id().to_owned(), *n);
                 }
+                let table = std::sync::Arc::new(table);
+                let mut ranks = RANKS.lock().unwrap_or_else(|p| p.into_inner());
+                let held: usize = ranks.values().map(|(_, t)| t.len()).sum();
+                if held + table.len() > RANK_ENTRIES {
+                    ranks.clear();
+                }
+                ranks.insert(parent.to_owned(), (now, table.clone()));
+                table
             }
-        }
-        let rank = rank.max(1);
-        let mut ranks = RANKS.lock().unwrap_or_else(|p| p.into_inner());
-        if ranks.len() >= RANK_ENTRIES {
-            ranks.clear();
-        }
-        ranks.insert(id.to_owned(), (rank, now));
-        rank
+        };
+        // A child not under this parent any more: as FindFirstChild would see it, the first.
+        let _ = name;
+        table.get(id).copied().unwrap_or(1).max(1)
     }
     fn service(&self, _id: &str, _class: &str) -> bool {
         // Only services hang under the DataModel the server replicates.

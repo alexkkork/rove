@@ -31,9 +31,35 @@ pub(crate) fn upper_bound(value: &Value, limit: usize) -> Option<usize> {
     bound(value, &mut used, limit).then_some(used)
 }
 
-/// Exact check, with the bound as a fast path.
+/// Exact check, with the bounds as fast paths: a value surely over the
+/// limit (a 4 MiB string against 16 KiB) is refused without encoding any of it.
 pub(crate) fn encoded_within(value: &Value, limit: usize) -> bool {
-    surely_within(value, limit) || exact_within(value, limit)
+    !surely_over(value, limit) && (surely_within(value, limit) || exact_within(value, limit))
+}
+
+/// Whether serde_json's compact encoding of `value` is surely more than
+/// `limit` bytes: a lower bound on its size (text and keys count their bytes
+/// and quotes, escapes only add), counted with an early stop, so the answer
+/// costs at most a look at what fits in the limit.
+pub(crate) fn surely_over(value: &Value, limit: usize) -> bool {
+    let mut used = 0usize;
+    !lower(value, &mut used, limit)
+}
+
+/// Adds a lower bound of `value`'s encoded size to `used`; false once it passes `limit`.
+fn lower(value: &Value, used: &mut usize, limit: usize) -> bool {
+    match value {
+        Value::Null | Value::Bool(_) => add(used, 4, limit),
+        Value::Number(_) => add(used, 1, limit),
+        Value::String(text) => add(used, text.len().saturating_add(2), limit),
+        Value::Array(values) => {
+            add(used, 2 + values.len().saturating_sub(1), limit) && values.iter().all(|v| lower(v, used, limit))
+        }
+        Value::Object(entries) => {
+            add(used, 2 + entries.len().saturating_sub(1), limit)
+                && entries.iter().all(|(k, v)| add(used, k.len() + 3, limit) && lower(v, used, limit))
+        }
+    }
 }
 
 /// The exact length of serde_json's compact encoding, counted without building it.
@@ -71,7 +97,9 @@ pub(crate) fn appended_within(pending: &[Value], rows: &[Value], limit: usize) -
         }
     }
     let mut used = (pending.len() + rows.len()).saturating_sub(1) + 2;
+    let mut least = used;
     used <= limit
+        && pending.iter().chain(rows).all(|v| lower(v, &mut least, limit))
         && (pending.iter().chain(rows).all(|v| bound(v, &mut used, limit))
             || exact_within(&Joined(pending, rows), limit))
 }
@@ -142,6 +170,30 @@ mod tests {
                 assert!(!appended_within(pending, next, exact - 1));
             }
         }
+    }
+
+    #[test]
+    fn the_lower_bound_is_never_above_the_encoding() {
+        for value in [
+            json!(null),
+            json!(true),
+            json!(false),
+            json!(0),
+            json!(-1.2345678901234567e-308),
+            json!(""),
+            json!("\u{1}\u{1f}\"\\x"),
+            json!("é漢"),
+            json!({"a":[1,2.5,{"\u{0}":"y"}],"b":{}}),
+            json!([[], {}, "", [null, true, false]]),
+        ] {
+            let exact = serde_json::to_vec(&value).unwrap().len();
+            assert!(!surely_over(&value, exact), "{value}: {exact}");
+            assert!(encoded_within(&value, exact) && !encoded_within(&value, exact - 1), "{value}");
+        }
+        // A big string is refused by its length alone.
+        let big = json!("x".repeat(1 << 22));
+        assert!(surely_over(&big, 16 * 1024) && !encoded_within(&big, 16 * 1024));
+        assert!(!array_within(std::slice::from_ref(&big), 16 * 1024));
     }
 
     #[test]

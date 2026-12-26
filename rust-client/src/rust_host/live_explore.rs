@@ -847,3 +847,7 @@ pub fn script_code(lua: &Lua, world: &WorldRef, id: &str) -> Result<ScriptCode, 
 #[cfg(test)]
 #[path = "live_explore_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "live_explore_fuzz_tests.rs"]
+mod fuzz_tests;
