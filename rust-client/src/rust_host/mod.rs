@@ -335,6 +335,8 @@ mod asset_crypto_live_tests;
 #[cfg(test)]
 mod bindables_tests;
 #[cfg(test)]
+mod unsent_defaults_tests;
+#[cfg(test)]
 mod destroyed_api_tests;
 #[cfg(test)]
 mod remotes_wire_values_tests;

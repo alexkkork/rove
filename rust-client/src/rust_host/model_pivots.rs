@@ -148,14 +148,47 @@ pub(super) fn pose_property(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result
         use crate::rust_host::geometry;
         let w = ctx.borrow();
         if raw.is_err() || geometry::pose_components(&w, id, true) != (false, false) {
-            return match geometry::current_part_frame(&w, id, true) {
-                Ok(cf) => Ok(encode_frame(&cf)),
-                Err(_) if raw.is_err() => raw,
-                Err(error) => Err(error),
-            };
+            match geometry::current_part_frame(&w, id, true) {
+                Ok(cf) => return Ok(encode_frame(&cf)),
+                Err(_) if raw.is_err() => {}
+                Err(error) => return Err(error),
+            }
         }
     }
-    raw
+    // A part still arriving has no CFrame, Size or PivotOffset here yet. A script reads
+    // its default for each (a real client never fails the read), and so do GetPivot,
+    // GetBoundingBox, GetExtentsSize and WorldPivot instead of failing the whole model.
+    // A move still refuses such a part: it must not write a made-up pose over the one
+    // that is still to arrive (a weld partner's included).
+    match raw {
+        Err(error) if world::unavailable_in_snapshot(&error) && measuring() => {
+            world::effective_property(ctx, id, key)
+        }
+        other => other,
+    }
+}
+
+thread_local! {
+    /// How many pivot or bounds reads (GetPivot, GetBoundingBox, GetExtentsSize,
+    /// WorldPivot) are running on this thread: only they measure a part still arriving
+    /// by what a script reads for it (see `pose_property`).
+    static MEASURING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+fn measuring() -> bool {
+    MEASURING.with(|depth| depth.get() > 0)
+}
+/// Held for the length of a pivot or bounds read, however it returns.
+struct Measuring;
+impl Measuring {
+    fn enter() -> Self {
+        MEASURING.with(|depth| depth.set(depth.get() + 1));
+        Measuring
+    }
+}
+impl Drop for Measuring {
+    fn drop(&mut self) {
+        MEASURING.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
 }
 
 fn frame(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Frame> {
@@ -1194,6 +1227,7 @@ fn non_finite_pivot(ctx: &WorldRef, id: &str) -> Option<CFrameValue> {
 }
 
 fn get_pivot(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    let _measuring = Measuring::enter();
     if !args.is_empty() {
         return Err(err("GetPivot expects no arguments"));
     }
@@ -1213,6 +1247,7 @@ fn get_bounds(
     args: MultiValue,
     size_only: bool,
 ) -> mlua::Result<MultiValue> {
+    let _measuring = Measuring::enter();
     if !model(ctx, id) || !args.is_empty() {
         return Err(err("model bounds expect a Model and no arguments"));
     }
@@ -1459,6 +1494,7 @@ fn get_world_pivot(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<V
     if !model(ctx, id) {
         return Ok(None);
     }
+    let _measuring = Measuring::enter();
     readable(ctx, id)?;
     if let Some(cf) = stored_non_finite(ctx, id, "WorldPivot") {
         return Ok(Some(Value::UserData(crate::rust_host::cframe::new_userdata(lua, cf.to_f32())?)));

@@ -469,6 +469,25 @@ fn animation_content_test_world(animation_id: &str, animation_content: &str) -> 
     (lua, ctx)
 }
 
+/// The two texts a real 0.751 client has for an animation that did not load (from the
+/// binary): the id it asked for, with no spaces around its digits, or the id it could
+/// not read.
+#[test]
+fn animation_load_warnings_use_the_real_clients_texts() {
+    assert_eq!(
+        animation_load_warning("rbxassetid://78189450544322 ", "animation_asset_http_403"),
+        "Failed to load animation with sanitized ID rbxassetid://78189450544322: animation_asset_http_403"
+    );
+    assert_eq!(
+        animation_load_warning("rbxassetid://12a", "invalid_animation_reference"),
+        "Invalid animation id 'rbxassetid://12a': invalid_animation_reference"
+    );
+    assert_eq!(
+        animation_load_warning("hash://rove-1f", "animation asset request limit exceeded"),
+        "Failed to load animation with sanitized ID hash://rove-1f: animation asset request limit exceeded"
+    );
+}
+
 #[test]
 fn animation_failure_and_natural_end_cancel_unfinished_weight_ramps() -> mlua::Result<()> {
     let (lua, ctx) = animation_content_test_world("rbxassetid://12345", "");

@@ -118,7 +118,10 @@ generalized Luau iteration, `new`/`clone`/`cloneAndFreeze`/`clear`/
 `increment`/`size`/`isFrozen`/`update`, plus `SharedTableRegistry` across
 Actor VMs with `Arc`-shared backing buffers). `TweenService:Create`
 interpolates `UDim`, `UDim2`, `Rect`, `NumberRange`, `Vector2`, `Vector3`,
-`Vector2int16`, `Vector3int16`, `Color3`, `CFrame`, booleans and numbers.
+`Vector2int16`, `Vector3int16`, `Color3`, `CFrame`, booleans and numbers, from
+the value a script reads: a property the server left out because it holds its
+default (Lighting's `FogEnd`, `ColorShift_Bottom`, `ExposureCompensation`)
+starts from that default.
 
 [Model pivots and bounds](model-pivots.md) now use Rust as well. GetPivot,
 GetBoundingBox, GetExtentsSize and PivotTo account for primary-part offsets,

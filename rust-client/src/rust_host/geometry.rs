@@ -6412,7 +6412,7 @@ pub(crate) fn script_mass(ctx: &WorldRef, id: &str) -> mlua::Result<f64> {
     if shed_off_root(ctx, id) {
         return Ok(0.);
     }
-    Ok(part_mass_properties::read(ctx, id)? as f32 as f64)
+    Ok(part_mass_properties::script_read(ctx, id)? as f32 as f64)
 }
 
 fn shed_off_root(ctx: &WorldRef, id: &str) -> bool {

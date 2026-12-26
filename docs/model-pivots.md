@@ -49,9 +49,16 @@ component budgets, not a total-process RAM claim. Long
 animations should yield or submit updates over multiple host ticks so mutation
 output is drained within the normal response limit.
 
-Received CFrame, Size, PrimaryPart and pivot metadata must be available when
-needed. Missing fields are errors; a dormant, unreceived WorldPivot is left
-unknown when a known PrimaryPart supplies the effective pivot. These methods
+GetPivot, GetBoundingBox, GetExtentsSize and WorldPivot measure a part whose
+CFrame, Size or PivotOffset Rove holds no value for (the server left a default
+out, or the part is still arriving) by the value a script reads for it, as on a
+real client, which never fails such a read; GetMass weighs a part whose Size or
+Shape has not arrived the same way, though a received part's material must be
+known. Moves still need received CFrame, Size, PrimaryPart and pivot metadata:
+they refuse a part whose pose is unknown, a weld partner's included, rather than
+write a made-up pose over the one still to arrive. A dormant, unreceived
+WorldPivot is left unknown when a known PrimaryPart supplies the effective
+pivot. These methods
 update local world state and author local mutations. They do not establish
 server physics ownership or native Roblox solver parity.
 
