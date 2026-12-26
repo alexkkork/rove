@@ -10,7 +10,8 @@
 //! - pushed while something is subscribed or happening, on stdout:
 //!   `{"kind":"live_event","event":"<name>","data":{...}}`
 //!
-//! Groups: `world.*` (world.rs: snapshots, the map, subscriptions),
+//! Groups (features wave C adds `explore.*` and `scene.*`, see
+//! ~/relcheck/features/wave-c-arch.md): `world.*` (world.rs: snapshots, the map, subscriptions),
 //! `input.*` (input.rs: keys, mouse, movement, walk-to), `chat.*` (chat.rs:
 //! the chat log, sending, the message stream). `live.status` is answered here.
 //!
@@ -19,7 +20,11 @@
 //! preview; every request gets exactly one reply. A session in AFK mode
 //! (`--join-only`) has no VM: its requests are answered at once with why.
 pub mod chat;
+/// `explore.*`: the game explorer (features wave C, C1).
+pub mod explore;
 pub mod input;
+/// `scene.*`: the live 3D view's stream (features wave C, C2).
+pub mod scene;
 pub mod world;
 
 use crate::runtime_owner::Runtime;
@@ -57,6 +62,8 @@ pub struct Groups {
     pub world: world::State,
     pub input: input::State,
     pub chat: chat::State,
+    pub explore: explore::State,
+    pub scene: scene::State,
 }
 
 pub struct LiveOps {
@@ -95,6 +102,8 @@ impl LiveOps {
             "world": world::CAPABLE,
             "input": input::CAPABLE,
             "chat": chat::CAPABLE,
+            "explore": explore::CAPABLE,
+            "scene": scene::CAPABLE,
             "presence_only": self.presence_only.load(Ordering::Acquire),
         })
     }
@@ -125,7 +134,7 @@ impl LiveOps {
             return self.reply(id, Err(PRESENCE_ONLY.into()));
         }
         let group = action.split('.').next().unwrap_or("");
-        if !matches!(group, "world" | "input" | "chat") {
+        if !matches!(group, "world" | "input" | "chat" | "explore" | "scene") {
             return self.reply(id, Err(format!("Unknown live action {action}")));
         }
         let Ok(mut queue) = self.queue.lock() else {
@@ -173,6 +182,8 @@ impl LiveOps {
                     "world" => world::run(&mut groups.world, vm, verb, &request.args, &emit),
                     "input" => input::run(&mut groups.input, vm, verb, &request.args, &emit),
                     "chat" => chat::run(&mut groups.chat, vm, verb, &request.args, &emit),
+                    "explore" => explore::run(&mut groups.explore, vm, verb, &request.args, &emit),
+                    "scene" => scene::run(&mut groups.scene, vm, verb, &request.args, &emit),
                     _ => Err(format!("Unknown live action {}", request.action)),
                 }
             };
@@ -182,6 +193,8 @@ impl LiveOps {
             world::tick(&mut groups.world, vm, &emit);
             input::tick(&mut groups.input, vm, &emit);
             chat::tick(&mut groups.chat, vm, &emit);
+            explore::tick(&mut groups.explore, vm, &emit);
+            scene::tick(&mut groups.scene, vm, &emit);
         }
     }
 
@@ -202,6 +215,8 @@ impl LiveOps {
             world::reset(&mut groups.world);
             input::reset(&mut groups.input);
             chat::reset(&mut groups.chat);
+            explore::reset(&mut groups.explore);
+            scene::reset(&mut groups.scene);
         }
     }
 
@@ -273,17 +288,29 @@ mod tests {
     }
 
     #[test]
+    fn wave_c_groups_are_routed_and_reported() {
+        let (live, lines) = collector();
+        live.submit(json!({"op":"live","id":1,"action":"live.status"}), || true);
+        live.submit(json!({"op":"live","id":2,"action":"explore.roots"}), || true);
+        live.submit(json!({"op":"live","id":3,"action":"scene.subscribe"}), || true);
+        let lines = lines.lock().unwrap();
+        // Status answers at once with every group's flag; the two requests wait for the owner thread.
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0]["data"]["explore"].is_boolean() && lines[0]["data"]["scene"].is_boolean(), "{}", lines[0]);
+    }
+
+    #[test]
     fn queued_requests_run_on_the_owner_thread_and_unbuilt_groups_say_so() {
         let fixture = serde_json::from_str(include_str!("../../../tools/fixtures/rust-rewrite/compact/snapshot.json")).unwrap();
         let mut vm = Runtime::new(fixture, 32).unwrap();
         let (live, lines) = collector();
-        for (id, action) in [(1, "world.snapshot"), (2, "input.events"), (3, "chat.log")] {
+        for (id, action) in [(1, "world.snapshot"), (2, "input.events"), (3, "chat.log"), (4, "explore.roots"), (5, "scene.pull")] {
             live.submit(json!({"op":"live","id":id,"action":action,"args":{}}), || true);
         }
         live.poll(&mut vm, true);
         let lines = lines.lock().unwrap();
         let lines: Vec<&Value> = lines.iter().filter(|l| l["kind"] == "live_reply").collect();
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 5);
         for (n, line) in lines.iter().enumerate() {
             assert_eq!(line["id"], json!(n + 1));
             // A group either answers or says why it can't; it never stays silent.

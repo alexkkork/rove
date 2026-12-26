@@ -201,6 +201,11 @@ impl Runtime {
     pub fn call(&mut self, command: Value) -> Result<Value, String> {
         self.call_inner(command, ReplyMode::Full, None)
     }
+    /// The session's asset backend (the account's own in a live session):
+    /// what the live 3D view downloads meshes through, off the owner thread.
+    pub(crate) fn asset_backend(&self) -> Arc<dyn AnimationBackend> {
+        self.animation_backend.clone()
+    }
     /// Install or remove an in-process CaptureService review queue on the
     /// root client. Does not grant access to the gallery. Reconfiguration
     /// cancels outstanding requests; not exposed as a script command.
