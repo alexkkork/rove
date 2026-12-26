@@ -481,3 +481,62 @@ fn deltas_of_a_busy_scene_stay_cheap() {
     eprintln!("scene stream: snapshot of 6240 parts {snapshot_ms:.1} ms; deltas of 240 moving parts avg {:.2} ms, worst {worst:.2} ms (debug build)", total / 10.0);
     assert!(worst < 250.0, "a delta pull took {worst} ms");
 }
+
+/// On a loaded machine a pull's time budget can be gone before it sends
+/// anything (the refresh and the culling took it). Every pull still sends
+/// some new parts and handles some changes, so the view fills in, and
+/// changes left for later don't ask for a pull at once (a busy scene would
+/// otherwise ask on every pull, each costing the game its budget again).
+#[test]
+fn a_view_fills_in_and_keeps_up_when_the_time_budget_is_gone() {
+    let (lua, world) = setup();
+    run(&lua, r#"
+        _G.movers = {}
+        for i = 1, 3000 do
+            local p = Instance.new("Part"); p.Name = "S" .. i; p.Anchored = true
+            p.Position = Vector3.new((i % 60) * 4, 0, math.floor(i / 60) * 4)
+            p.Parent = workspace
+            if i <= 1500 then table.insert(_G.movers, p) end
+        end
+    "#);
+    let mut viewer = Viewer::new(settings(Focus::Point([120.0, 0.0, 100.0]), 2048.0));
+    let none = Duration::ZERO;
+    let mut pulls = 0;
+    loop {
+        viewer.tracker.refresh(&world, Duration::from_secs(5));
+        let built = viewer.view.pull(&mut viewer.tracker, &world, viewer.ack, 1 << 20, viewer.generation, none);
+        let frame = format::decode(&built.bytes).unwrap();
+        let before = viewer.scene.parts.len();
+        viewer.scene.apply(&frame);
+        viewer.ack = built.cursor;
+        pulls += 1;
+        if !frame.more() {
+            break;
+        }
+        assert!(viewer.scene.parts.len() > before, "pull {pulls} sent no new part with the budget gone");
+        assert!(pulls < 40, "the view never filled in");
+    }
+    assert_eq!(viewer.scene.parts.len(), 3000);
+    assert!(pulls >= 3000 / 256, "{pulls} pulls");
+    // 1500 parts move between pulls: each pull handles at least 256 of them and
+    // doesn't ask for the next pull at once; in a few pulls every pose is current.
+    for step in 1..=4 {
+        run(&lua, &format!("for _, p in ipairs(_G.movers) do p.Position = p.Position + Vector3.new(0, {step}, 0) end"));
+        viewer.tracker.refresh(&world, Duration::from_secs(5));
+        let built = viewer.view.pull(&mut viewer.tracker, &world, viewer.ack, 1 << 20, viewer.generation, none);
+        let frame = format::decode(&built.bytes).unwrap();
+        viewer.scene.apply(&frame);
+        viewer.ack = built.cursor;
+        let poses = frame.records.iter().filter(|r| matches!(r, Record::PartPose { .. })).count();
+        assert!(poses >= 256, "step {step}: {poses} poses");
+        assert!(!frame.more(), "step {step}: left-over changes asked for a pull at once");
+    }
+    for _ in 0..8 {
+        viewer.tracker.refresh(&world, Duration::from_secs(5));
+        let built = viewer.view.pull(&mut viewer.tracker, &world, viewer.ack, 1 << 20, viewer.generation, none);
+        viewer.scene.apply(&format::decode(&built.bytes).unwrap());
+        viewer.ack = built.cursor;
+    }
+    let lifted = viewer.scene.parts.values().filter(|p| (p.pose.position[1] - 10.0).abs() < 0.01).count();
+    assert_eq!(lifted, 1500, "every mover shows its last position");
+}

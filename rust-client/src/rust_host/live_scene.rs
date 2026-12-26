@@ -61,6 +61,12 @@ const CHARACTER_REFRESH: Duration = Duration::from_secs(2);
 const DIRTY_BUDGET: Duration = Duration::from_millis(1);
 /// The players' characters are matched to players again this often.
 const ROSTER_REFRESH: Duration = Duration::from_secs(1);
+/// Changed parts and new parts every pull handles whatever its time budget
+/// says (the byte budget still applies): on a busy or loaded machine the
+/// budget can be gone before the first of them, and the view would then
+/// never fill in (a snapshot stuck at a few hundred parts, `more` forever).
+const MIN_CHANGED: usize = 256;
+const MIN_FRESH: usize = 256;
 
 /// What a subscription culls around.
 #[derive(Clone, Debug, PartialEq)]
@@ -1716,6 +1722,8 @@ impl View {
         gone.sort_unstable();
         for (slot, eid) in gone {
             if !put!(writer, Record::PartDel { id: eid }, full) {
+                // What left the view comes out before what changed in it.
+                more = true;
                 break;
             }
             pending.ops.push(Op::Part(slot, None));
@@ -1769,10 +1777,12 @@ impl View {
             self.char_eids.insert(c, (uid, eid));
             groups.insert(c, eid);
         }
+        // Changes that don't fit this frame (no room or time) are checked again
+        // in the next one, at the view's own pace: they don't ask for a pull
+        // at once (`more`), which a busy scene would otherwise ask for on
+        // every pull, each costing the game its time budget again.
         for (n, &slot) in changed_slots.iter().enumerate() {
-            if full || (n % 64 == 0 && Instant::now() >= deadline) {
-                // No room or time: these are checked again next frame.
-                more = true;
+            if full || (n >= MIN_CHANGED && n % 64 == 0 && Instant::now() >= deadline) {
                 pending.recheck.extend_from_slice(&changed_slots[n..]);
                 break;
             }
@@ -1793,7 +1803,6 @@ impl View {
             if renew {
                 let record = Record::PartNew { id: shown.eid, look: info.look, pose, group, name: info.name.to_string(), instance: tracker.slots[slot as usize].id.to_string() };
                 if !put!(writer, record, full) {
-                    more = true;
                     pending.recheck.extend_from_slice(&changed_slots[n..]);
                     break;
                 }
@@ -1834,7 +1843,6 @@ impl View {
             }
             if full {
                 // Part of this part's change didn't fit.
-                more = true;
                 pending.recheck.push(slot);
             }
         }
@@ -1848,7 +1856,7 @@ impl View {
         fresh.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut sent_parts: HashMap<u32, u32> = HashMap::default();
         for (n, (_, slot)) in fresh.iter().copied().enumerate() {
-            if full || (n % 32 == 0 && Instant::now() >= deadline) {
+            if full || (n >= MIN_FRESH && n % 32 == 0 && Instant::now() >= deadline) {
                 more = true;
                 break;
             }
@@ -1930,9 +1938,6 @@ impl View {
             pending.ops.push(Op::Char(c, Some(shown)));
         }
 
-        if full {
-            more = true;
-        }
         if more {
             writer.set_flags(writer_flags(reset, true));
         }
