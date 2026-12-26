@@ -1398,6 +1398,63 @@ fn require_by_string_inside_a_function_resolves_from_the_module_that_contains_it
 }
 
 #[test]
+fn deprecated_game_and_workspace_globals_follow_the_live_datamodel_and_workspace() {
+    // Roblox's globals hold Game and Workspace beside game and workspace (the
+    // same objects); a game script and the executor both read them.
+    let snapshot = json!({"nodes":[{"id":"root","class_name":"DataModel","name":"game","server_owned":true}]});
+    let (lua, world) = session(&snapshot);
+    let before: (bool, bool, bool, bool) = lua
+        .load("local e = getrenv(); return e.Game ~= nil and e.Game == game, e.Workspace == nil, Game == game, Workspace == nil")
+        .eval()
+        .unwrap();
+    assert_eq!(before, (true, true, true, true));
+    world::apply_delta_with_lua(
+        &lua,
+        &world,
+        &json!({
+            "version":1,"delta":true,"sequence":1,"services":{"Workspace":"workspace"},"actions":[{
+                "kind":"create","sequence":1,"node":{
+                    "id":"workspace","class_name":"Workspace","name":"Workspace",
+                    "parent":"root","server_owned":true,"properties":{}
+                }
+            }]
+        }),
+        None,
+    )
+    .unwrap();
+    let after: (bool, bool, bool) = lua
+        .load("local e = getrenv(); return e.Workspace ~= nil and e.Workspace == workspace, Workspace == workspace, e.Game == e.game")
+        .eval()
+        .unwrap();
+    assert_eq!(after, (true, true, true));
+}
+
+#[test]
+fn a_local_script_reads_the_deprecated_game_and_workspace_globals() {
+    // BedWars' roblox-ts runtime (PlayerScripts.TS.lib.screen-space:2) starts
+    // with `local Workspace2 = Game:GetService("Workspace")`.
+    let snapshot = json!({
+        "initial_replication_complete":true,
+        "services":{"Workspace":"ws"},
+        "nodes":[
+            {"id":"root","class_name":"DataModel","name":"game","server_owned":true},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"root","server_owned":true},
+            {"id":"rf","class_name":"ReplicatedFirst","name":"ReplicatedFirst","parent":"root","server_owned":true},
+            {"id":"ls","class_name":"LocalScript","name":"screen-space","parent":"rf","server_owned":true}
+        ],
+        "script_sources":{"ls":{"source":"local Workspace2 = Game:GetService('Workspace')\nshared.legacy_globals = tostring(Workspace2 == workspace and Workspace == workspace and Game == game)"}}
+    });
+    let (lua, world) = session(&snapshot);
+    assert_eq!(reconcile(&lua, &world).unwrap()["running"], 1);
+    let errors = run_scheduler(&lua);
+    assert_eq!(
+        lua.load("return tostring(shared.legacy_globals)").eval::<String>().unwrap(),
+        "true",
+        "errors={errors:?}"
+    );
+}
+
+#[test]
 fn disabled_script_releases_already_closed_delay_and_preserves_other_timers() {
     use std::time::{Duration, Instant};
     let (lua, world) = session(&json!({

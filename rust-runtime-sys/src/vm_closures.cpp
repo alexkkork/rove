@@ -2169,7 +2169,9 @@ extern "C" void rove_vm_make_userdata_namecall(lua_State* L) {
 namespace {
 // Engine globals __index (upvalue: the VM's globals table). The DataModel and
 // Workspace can arrive after the engine table is built, so `game` and
-// `workspace` are read from the live globals; every other missing name is
+// `workspace` are read from the live globals, and so are their deprecated
+// spellings `Game` and `Workspace`, which are the same objects on Roblox
+// (BedWars' roblox-ts code calls Game:GetService); every other missing name is
 // nil. Every `game` or `workspace` a game script mentions comes through here
 // (as a host callback it cost about forty times a table read).
 int engine_env_index(lua_State* L) {
@@ -2179,6 +2181,14 @@ int engine_env_index(lua_State* L) {
         if ((len == 4 && std::memcmp(name, "game", 4) == 0) || (len == 9 && std::memcmp(name, "workspace", 9) == 0)) {
             lua_pushvalue(L, 2);
             lua_rawget(L, lua_upvalueindex(1));
+            return 1;
+        }
+        if (len == 4 && std::memcmp(name, "Game", 4) == 0) {
+            lua_rawgetfield(L, lua_upvalueindex(1), "game");
+            return 1;
+        }
+        if (len == 9 && std::memcmp(name, "Workspace", 9) == 0) {
+            lua_rawgetfield(L, lua_upvalueindex(1), "workspace");
             return 1;
         }
     }

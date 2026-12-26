@@ -458,20 +458,27 @@ fn script_environment(lua: &Lua, instance: Value) -> Result<Table> {
     env.set("script", instance)?;
     let metatable = lua.create_table()?;
     let engine: Table = lua.globals().get::<Function>("getrenv")?.call(())?;
-    // `game` and `workspace` are plain entries of Roblox's globals table.
-    // They can arrive after the engine table was made (its __index finds them
-    // until then); once there, a script reads them without a metamethod call,
-    // which matters at the C-call limit (Luraph calls game:GetService there).
-    // Only the host's Instances are copied: getgenv() writes through to these
-    // globals, and on Roblox an executor's getgenv().game = x never reaches a
-    // game script (the engine table is shared by every game script).
-    for name in ["game", "workspace"] {
+    // `game` and `workspace`, and their deprecated spellings `Game` and
+    // `Workspace` (the same objects), are plain entries of Roblox's globals
+    // table. They can arrive after the engine table was made (its __index
+    // finds them until then); once there, a script reads them without a
+    // metamethod call, which matters at the C-call limit (Luraph calls
+    // game:GetService there). Only the host's Instances are copied: getgenv()
+    // writes through to these globals, and on Roblox an executor's
+    // getgenv().game = x never reaches a game script (the engine table is
+    // shared by every game script).
+    for (name, aliases) in [("game", ["game", "Game"]), ("workspace", ["workspace", "Workspace"])] {
         let live = lua.globals().raw_get::<Value>(name)?;
-        if world::instance_id(&live).is_some() && engine.raw_get::<Value>(name)?.to_pointer() != live.to_pointer() {
-            let readonly = engine.is_readonly();
-            engine.set_readonly(false);
-            engine.raw_set(name, live)?;
-            engine.set_readonly(readonly);
+        if world::instance_id(&live).is_none() {
+            continue;
+        }
+        for alias in aliases {
+            if engine.raw_get::<Value>(alias)?.to_pointer() != live.to_pointer() {
+                let readonly = engine.is_readonly();
+                engine.set_readonly(false);
+                engine.raw_set(alias, live.clone())?;
+                engine.set_readonly(readonly);
+            }
         }
     }
     metatable.set("__index", engine)?;
@@ -539,7 +546,7 @@ fn engine_environment(lua: &Lua) -> Result<Table> {
         let Some(name) = key.as_string().and_then(|s| s.to_str().ok()) else {
             continue;
         };
-        if !is_engine_global(name.as_ref()) || name == "_G" || matches!(name.as_ref(), "game" | "workspace") {
+        if !is_engine_global(name.as_ref()) || name == "_G" || matches!(name.as_ref(), "game" | "workspace" | "Game" | "Workspace") {
             continue;
         }
         if name == "debug" {

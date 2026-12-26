@@ -124,13 +124,16 @@ pub(super) fn refresh(
         super::lock_instance_metatable(lua, &game_value)?;
         lua.set_app_data(InstanceMetatableLocked);
     }
+    let workspace_value = match workspace {
+        Some(id) => instance(lua, ctx, &id)?,
+        None => Value::Nil,
+    };
+    // Roblox's deprecated spellings Game and Workspace are the same objects,
+    // and follow them when the DataModel or Workspace arrives late (the
+    // engine table reads all four through its __index until scripts start).
+    globals.set("Game", game_value.clone())?;
     globals.set("game", game_value)?;
-    globals.set(
-        "workspace",
-        match workspace {
-            Some(id) => instance(lua, ctx, &id)?,
-            None => Value::Nil,
-        },
-    )?;
+    globals.set("Workspace", workspace_value.clone())?;
+    globals.set("workspace", workspace_value)?;
     Ok(game)
 }
