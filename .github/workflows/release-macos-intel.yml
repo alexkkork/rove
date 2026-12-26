@@ -1,0 +1,108 @@
+name: macOS Intel (CLI + worker)
+
+# Builds Rove's command line and session worker on one of GitHub's Intel Macs
+# (macos-15-intel, free for public repositories) and runs the CLI's offline
+# sandbox scripts there, so the x86_64 build is also checked on real Intel
+# hardware; the release's own Intel check runs it under Rosetta on an Apple
+# Silicon Mac. The release ships both slices in one universal download (the
+# app, and rove-macos-universal.tar.gz for the command line), built and
+# notarized on the release Mac; this workflow is only the check. Start it from
+# the Actions tab ("Run workflow"); the programs and their data folder are the
+# run's artifact "rove-macos-x64".
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-macos-intel-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  intel:
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: never
+      RUST_BACKTRACE: 1
+      # The app's minimumSystemVersion; the universal release build uses it too.
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      # .cargo/config.toml points CMAKE at Apple Silicon Homebrew's cmake.
+      CMAKE: cmake
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Toolchains
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          rustup toolchain install 1.92.0 --profile minimal
+          rustup default 1.92.0
+          brew list cmake > /dev/null 2>&1 || brew install cmake
+          cmake --version | head -n 1
+          rustc --version
+
+      - name: OpenSSL 3.5 static (rbx-rtcio)
+        uses: ./.github/actions/openssl
+
+      - name: Cache the cargo downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: macos-x64-cargo-${{ hashFiles('terminal/Cargo.lock', 'rust-client/Cargo.lock') }}
+          restore-keys: macos-x64-cargo-
+
+      - name: Session worker
+        run: cargo build --release --locked --manifest-path terminal/Cargo.toml --features embedded-worker
+
+      - name: rove CLI
+        run: cargo build --release --locked --manifest-path rust-client/Cargo.toml --bin rove
+
+      - name: Package and check the architecture
+        run: |
+          set -euo pipefail
+          pkg=dist/rove-macos-x64
+          mkdir -p "$pkg/data/vendor"
+          install -m 0755 rust-client/target/release/rove "$pkg/rove"
+          install -m 0755 terminal/target/release/rove-terminal "$pkg/rove-session-worker"
+          cp -R vendor/roblox-player-scripts-751 "$pkg/data/vendor/"
+          for f in "$pkg/rove" "$pkg/rove-session-worker"; do
+            echo "$f: $(lipo -archs "$f"), minimum macOS $(otool -l "$f" | awk '/LC_BUILD_VERSION/ { b = 1 } b && $1 == "minos" { print $2; exit }')"
+            test "$(lipo -archs "$f")" = x86_64
+          done
+
+      - name: Sandbox self-test (only the data folder beside the programs)
+        run: |
+          set -euo pipefail
+          pkg="$PWD/dist/rove-macos-x64"
+          # Hide the checkout's copy of the PlayerScripts, which the programs
+          # would otherwise find through the source path compiled into them.
+          mv vendor/roblox-player-scripts-751 "$RUNNER_TEMP/hidden-player-scripts"
+          trap 'mv "$RUNNER_TEMP/hidden-player-scripts" vendor/roblox-player-scripts-751' EXIT
+          check() {
+            echo "-- rove run $*"
+            (cd "$RUNNER_TEMP" && "$pkg/rove" run "$@" --json > "$RUNNER_TEMP/run.json")
+            echo "ok ($(wc -c < "$RUNNER_TEMP/run.json") bytes of output)"
+          }
+          fx="$PWD/tests/fixtures"
+          ex="$PWD/examples"
+          check --snapshot "$fx/world_snapshot.json" --script "$ex/rust-host-smoke.luau"
+          check --snapshot "$fx/world_snapshot.json" --script "$ex/text-service-smoke.luau" --content-root "$fx"
+          check --snapshot "$fx/world_snapshot.json" --script "$ex/spatial-query-smoke.luau"
+          check --snapshot "$fx/world_snapshot.json" --script "$ex/model-pivots-smoke.luau"
+          check --snapshot "$fx/camera_projection_snapshot.json" --script "$ex/camera-projection-smoke.luau"
+          check --snapshot "$fx/world_snapshot.json" --script "$ex/animation-poses-smoke.luau"
+          "$pkg/rove-session-worker" --help 2>&1 | head -n 3 | tee "$RUNNER_TEMP/worker.txt"
+          grep -q 'rove terminal' "$RUNNER_TEMP/worker.txt"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rove-macos-x64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
