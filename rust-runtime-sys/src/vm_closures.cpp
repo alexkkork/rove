@@ -953,9 +953,15 @@ static unsigned newindex_rules(const char* type, size_t len) {
     return 0;
 }
 
-// self[key] (arguments 1 and 2), for a protected call.
+// self[key] (arguments 1 and 2), for a protected call. The lookup is part of
+// the native __newindex frame it is made for: near either limit it may use the
+// host's slack (rove_mark_host_frame) as that frame's own calls do, so cf.X = 1
+// is refused as read-only wherever the assignment itself runs (without the mark
+// the type's __index call ran out of stack there and the refusal said "X is
+// not a valid member of CFrame").
 static int index_probe(lua_State* L) {
     lua_settop(L, 2);
+    rove_mark_host_frame(L);
     lua_gettable(L, 1);
     return 1;
 }

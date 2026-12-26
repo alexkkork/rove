@@ -703,6 +703,81 @@ fn a_method_a_datatype_does_not_have_says_so_at_the_c_call_limit() {
     "#);
 }
 
+/// Luau: assignments the native `__newindex` refuses after looking the key up
+/// as a member in its own place (a read-only datatype member, a member of a
+/// mutable datatype that has no setter), `write` a plain property write, and
+/// `expected` each refusal's message far from any limit.
+const MEMBER_REFUSALS: &str = r#"
+    local folder = Instance.new("Folder")
+    local function write() folder.Name = "x" end
+    local cf, v2, c3, udim = CFrame.new(1, 2, 3), Vector2.new(3, 4), Color3.new(1, 0, 0), UDim2.new()
+    local point = Path2DControlPoint.new()
+    local cases = {
+        ["cf.X"] = function() cf.X = 1 end,
+        ["cf.Inverse"] = function() cf.Inverse = 1 end,
+        ["v2.X"] = function() v2.X = 1 end,
+        ["c3.R"] = function() c3.R = 1 end,
+        ["udim.X"] = function() udim.X = 1 end,
+        ["point.Position"] = function() point.Position = udim end,
+    }
+    local expected = {}
+    for name, case in cases do
+        local ok, message = pcall(case)
+        assert(not ok and not string.find(message, "not a valid member", 1, true), `{name}: {message}`)
+        expected[name] = message
+    end
+"#;
+
+// Roblox refuses these in its one native __newindex frame, so wherever a
+// script can still assign a property it gets the refusal it gets anywhere
+// else, never "X is not a valid member of CFrame" because the member lookup
+// made in that frame's place ran out of stack.
+#[test]
+fn a_member_that_cannot_be_assigned_says_so_at_the_call_stack_limit() {
+    let (lua, _ctx) = setup();
+    lua.set_memory_limit(1 << 30).unwrap();
+    lua.load(format!("{CALL_DEPTH}{MEMBER_REFUSALS}{}", r#"
+        assert(limit > 10000, limit)
+        local checked = 0
+        for below = 12, 0, -1 do
+            if pcall(deep, limit - below, write) then
+                for name, case in cases do
+                    local ok, message = pcall(deep, limit - below, case)
+                    assert(not ok and message == expected[name], `{name}, {below} calls below the limit: {message}`)
+                end
+                checked += 1
+            end
+        end
+        assert(checked >= 8, checked)
+    "#))
+    .exec()
+    .unwrap();
+}
+
+#[test]
+fn a_member_that_cannot_be_assigned_says_so_at_the_c_call_limit() {
+    let (lua, _ctx, sched) = setup_scheduled();
+    lua.set_memory_limit(1 << 30).unwrap();
+    run_scheduled(&lua, &sched, &format!("{MEMBER_REFUSALS}{}", r#"
+        local function at(n, f)
+            for _ = 1, n do f = coroutine.wrap(f) end
+            return pcall(f)
+        end
+        local checked = 0
+        for n = 150, 199 do
+            if at(n, write) then
+                for name, case in cases do
+                    local ok, message = at(n, case)
+                    assert(not ok and string.find(tostring(message), expected[name], 1, true),
+                        `{name} under {n} coroutines: {message}`)
+                end
+                checked += 1
+            end
+        end
+        assert(checked >= 40, checked)
+    "#));
+}
+
 #[test]
 fn a_property_called_as_a_method_names_the_instance_whatever_hooks_getfullname() {
     let (lua, _ctx) = setup();
