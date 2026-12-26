@@ -982,6 +982,54 @@ mod tests {
     }
 
     #[test]
+    fn damaged_frames_and_meshes_never_panic() {
+        // Bytes flipped in real frames and meshes, and plain noise: each is refused
+        // with an error or drawn as whatever it decodes to, never a panic.
+        let rec = synth::showcase();
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut v = SceneView::new();
+        let mut t = 0.0;
+        for round in 0..3 {
+            for e in &rec.events {
+                let (bytes, is_mesh) = match e {
+                    recording::Event::Frame { bytes, .. } => (bytes.clone(), false),
+                    recording::Event::Mesh { bytes, .. } => (bytes.clone(), true),
+                    _ => continue,
+                };
+                let mut damaged = bytes.clone();
+                for _ in 0..(1 + next() % 6) {
+                    let i = (next() % damaged.len() as u64) as usize;
+                    damaged[i] = next() as u8;
+                }
+                if next() % 5 == 0 {
+                    damaged.truncate((next() % damaged.len() as u64) as usize);
+                }
+                t += 37.0;
+                if is_mesh {
+                    recording::Sink::mesh(&mut v, next() % 8, &damaged);
+                } else {
+                    let _ = v.apply_frame_at(&damaged, t);
+                    let _ = v.apply_frame_at(&bytes, t);
+                }
+                let noise: Vec<u8> = (0..(next() % 300)).map(|_| next() as u8).collect();
+                let _ = v.apply_frame_at(&noise, t);
+                if round == 0 || next() % 4 == 0 {
+                    v.update(t + 16.0);
+                    v.build(Quality::High, true);
+                    let _ = v.labels();
+                    let _ = v.pick(640.0, 360.0);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_new_generation_drops_motion_and_selection() {
         let mut v = view_with(vec![part(1, 0.0, 0, 256)]);
         v.select(Some("i1"));

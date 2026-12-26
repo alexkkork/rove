@@ -243,6 +243,11 @@ function startLive() {
   }
   state.rec = null;
   state.live = live;
+  const opt = $("file-option");
+  opt.textContent = `Live: client ${live.instance}`;
+  opt.hidden = false;
+  $("fixture").value = "";
+  $("time").textContent = "live";
   $("live-start").disabled = true;
   $("live-stop").disabled = false;
   liveStatus("Subscribing...");
