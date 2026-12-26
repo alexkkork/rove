@@ -288,9 +288,29 @@ fn dictionary_keys_that_are_not_strings_are_sent_as_tostring_writes_them() {
             {"$remote_map":[["0.1", "tenth"]]}
         ])
     );
-    // Keys that meet after the conversion still fail the call, and a table or
-    // function key still has no conversion here.
-    for bad in ["{[1.5] = 1, ['1.5'] = 2}", "{[{}] = 1}", "{[print] = 1}"] {
+    // Keys that meet after the conversion are one key: one entry goes, with
+    // one of the values, and the call goes on (two Parts named "Part").
+    lua.load(r#"
+        local e = game.ReplicatedStorage.Event
+        local a, b = Instance.new("Part"), Instance.new("Part")
+        e:FireServer({[1.5] = 1, ["1.5"] = 2}, {[a] = "a", [b] = "b"}, {[workspace] = 1, Workspace = 1})
+    "#)
+    .exec()
+    .unwrap();
+    let events = super::remotes::drain_outbound(&world)["remote_server_events"].clone();
+    let arguments = events[0]["arguments"].as_array().unwrap();
+    for (argument, key, values) in [
+        (&arguments[0], "1.5", [json!(1.0), json!(2.0)]),
+        (&arguments[1], "Part", [json!("a"), json!("b")]),
+        (&arguments[2], "Workspace", [json!(1.0), json!(1.0)]),
+    ] {
+        let entries = argument["$remote_map"].as_array().unwrap();
+        assert_eq!(entries.len(), 1, "{argument}");
+        assert_eq!(entries[0][0], json!(key));
+        assert!(values.contains(&entries[0][1]), "{argument}");
+    }
+    // A table or function key still has no conversion here.
+    for bad in ["{[{}] = 1}", "{[print] = 1}"] {
         let ok: bool = lua
             .load(format!("return (pcall(function() game.ReplicatedStorage.Event:FireServer({bad}) end))"))
             .eval()

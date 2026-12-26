@@ -674,8 +674,9 @@ fn encode_table(
             }
             Ok(json!({"$remote_array":array}))
         } else {
-            let mut entries = Vec::new();
-            let mut seen = HashSet::new();
+            let mut entries: Vec<Json> = Vec::new();
+            // Each converted key and the entry that holds it.
+            let mut seen: HashMap<DictKey, usize> = HashMap::new();
             for pair in table.clone().pairs::<Value, Value>() {
                 let (key, value) = pair?;
                 let (unique, encoded_key) = match key {
@@ -726,17 +727,22 @@ fn encode_table(
                     }
                     _ => return Err(error("Remote dictionary key datatype is not yet supported")),
                 };
-                if !seen.insert(unique) {
-                    return Err(error(
-                        "Remote dictionary keys collide after string conversion",
-                    ));
-                }
                 // Roblox has the key and the value on the Lua stack here.
                 if budget.send && height + 2 >= ROBLOX_BRIDGE_STACK {
                     return Err(error(ROBLOX_BRIDGE_STACK_ERROR));
                 }
                 let encoded_value = encode_remote(lua, ctx, &value, depth + 1, height + 2, budget)?;
-                entries.push(json!([encoded_key, encoded_value]));
+                // Keys that meet after the conversion (two Parts both named
+                // "Part", or 1.5 and "1.5") are one key of the dictionary
+                // Roblox builds: the later entry's value replaces the
+                // earlier one's, and the call goes on.
+                match seen.get(&unique) {
+                    Some(&index) => entries[index] = json!([encoded_key, encoded_value]),
+                    None => {
+                        seen.insert(unique, entries.len());
+                        entries.push(json!([encoded_key, encoded_value]));
+                    }
+                }
                 if entries.len() > budget.items_left {
                     return Err(error("Remote dictionary exceeds item limit"));
                 }
