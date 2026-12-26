@@ -817,18 +817,23 @@ mod tests {
         let lines = Arc::new(Mutex::new(Vec::<Value>::new()));
         let out = lines.clone();
         let live = LiveOps::new(Box::new(move |line| out.lock().unwrap().push(serde_json::from_slice(line).unwrap())));
+        // Only the replies: other groups push their own events between them
+        // (the world group's roster on the first frame).
+        let replies = |lines: &Mutex<Vec<Value>>| -> Vec<Value> {
+            lines.lock().unwrap().iter().filter(|l| l["kind"] == "live_reply").cloned().collect()
+        };
         live.submit(json!({"op":"live","id":1,"action":"live.status"}), || true);
         live.submit(json!({"op":"live","id":2,"action":"scene.subscribe","args":{"radius":2048,"focus":{"position":[0,0,0]}}}), || true);
         live.poll(&mut vm, true);
         let sub = {
-            let lines = lines.lock().unwrap();
+            let lines = replies(&lines);
             assert_eq!(lines[0]["data"]["scene"], true);
             assert_eq!(lines[1]["ok"], true, "{}", lines[1]);
             lines[1]["data"]["sub"].as_u64().unwrap()
         };
         live.submit(json!({"op":"live","id":3,"action":"scene.pull","args":{"sub":sub,"ack":0}}), || true);
         live.poll(&mut vm, true);
-        let lines = lines.lock().unwrap();
+        let lines = replies(&lines);
         assert_eq!((lines[2]["id"].clone(), lines[2]["ok"].clone()), (json!(3), json!(true)), "{}", lines[2]);
         assert!(frame_of(&lines[2]["data"]).reset());
     }

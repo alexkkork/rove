@@ -285,12 +285,17 @@ fn the_live_group_answers_on_the_owner_thread_with_its_generation() {
     let fixture = serde_json::from_str(include_str!("../../../tools/fixtures/rust-rewrite/compact/snapshot.json")).unwrap();
     let mut vm = crate::runtime_owner::Runtime::new(fixture, 32).unwrap();
     let (live, lines) = collector();
+    // Only the replies: other groups push their own events between them
+    // (the world group's roster on the first frame).
+    let replies = |lines: &Mutex<Vec<Json>>| -> Vec<Json> {
+        lines.lock().unwrap().iter().filter(|l| l["kind"] == "live_reply").cloned().collect()
+    };
     live.submit(json!({"op":"live","id":1,"action":"live.status"}), || true);
     live.submit(json!({"op":"live","id":2,"action":"explore.roots","args":{}}), || true);
     live.poll(&mut vm, true);
     let generation = live_ops::explore::generation();
     {
-        let lines = lines.lock().unwrap();
+        let lines = replies(&lines);
         assert_eq!(lines[0]["data"]["explore"], json!(live_ops::explore::CAPABLE));
         assert_eq!(lines[1]["ok"], true, "{}", lines[1]);
         assert_eq!(lines[1]["data"]["gen"], generation);
@@ -307,7 +312,7 @@ fn the_live_group_answers_on_the_owner_thread_with_its_generation() {
     assert!(reply["data"]["nodes"].is_array());
     live.set_presence_only(true);
     live.submit(json!({"op":"live","id":4,"action":"explore.roots","args":{}}), || true);
-    let lines = lines.lock().unwrap();
+    let lines = replies(&lines);
     assert_eq!(lines[2]["error"], "The client moved to another server; reload the explorer");
     assert!(lines[3]["error"].as_str().unwrap().contains("AFK mode"), "{}", lines[3]);
 }
