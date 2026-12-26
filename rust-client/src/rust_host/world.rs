@@ -3727,11 +3727,33 @@ fn apply_actor_overlay(node: &mut Node, actor_node: &Node) {
     compact_node_data(node);
 }
 
-/// Lua name assignment ends at NUL. Use that otherwise unavailable character
-/// to escape invalid bytes without reserving any valid Unicode name.
+/// Lua name assignment ends at NUL: a 0.751 client sets a string property
+/// from the C string of the Lua value (`sub_1014543F8`: `lua_tolstring`, then
+/// `std::string(const char*)`), so an instance's name never holds a NUL. Use
+/// that otherwise unavailable character to escape invalid bytes without
+/// reserving any valid Unicode name.
 pub(crate) fn name_text_from_bytes(bytes: &[u8]) -> String {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    let bytes = &bytes[..end];
+    escape_name_bytes(&bytes[..end])
+}
+
+/// A name a lookup is given, NUL bytes included: a 0.751 client passes a
+/// method's string argument with its length (`sub_1014025D0`), so
+/// `FindFirstChild("a\0b")` looks for that whole name, which no instance can
+/// have, rather than for "a". A NUL is kept as two NUL characters, which no
+/// stored name contains (see `name_bytes`).
+pub(crate) fn name_text_keeping_nul(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len() + 2);
+    for (index, part) in bytes.split(|&b| b == 0).enumerate() {
+        if index > 0 {
+            text.push_str("\0\0");
+        }
+        text.push_str(&escape_name_bytes(part));
+    }
+    text
+}
+
+fn escape_name_bytes(bytes: &[u8]) -> String {
     let mut text = String::with_capacity(bytes.len());
     for chunk in bytes.utf8_chunks() {
         text.push_str(chunk.valid());
@@ -3743,7 +3765,9 @@ pub(crate) fn name_text_from_bytes(bytes: &[u8]) -> String {
     text
 }
 
-/// The bytes a name text stands for (see `name_text_from_bytes`).
+/// The bytes a name text stands for (see `name_text_from_bytes` and
+/// `name_text_keeping_nul`): a NUL followed by a character in U+0080..=U+00FF
+/// is that byte, two NULs are one NUL byte, any other NUL is itself.
 pub(crate) fn name_bytes(text: &str) -> std::borrow::Cow<'_, [u8]> {
     if !text.as_bytes().contains(&0) {
         return std::borrow::Cow::Borrowed(text.as_bytes());
@@ -3754,6 +3778,10 @@ pub(crate) fn name_bytes(text: &str) -> std::borrow::Cow<'_, [u8]> {
         if c == '\0' {
             if let Some(byte) = chars.next_if(|ch| ('\u{80}'..='\u{ff}').contains(ch)) {
                 bytes.push(byte as u8);
+                continue;
+            }
+            if chars.next_if_eq(&'\0').is_some() {
+                bytes.push(0);
                 continue;
             }
         }
@@ -5543,7 +5571,8 @@ fn child_wait_function(lua: &Lua) -> mlua::Result<mlua::Function> {
                 Value::Number(n) => Some(n),
                 _ => None,
             };
-            let name = name_text_from_bytes(&name.as_bytes());
+            // The whole name, as for FindFirstChild (`name_text_keeping_nul`).
+            let name = name_text_keeping_nul(&name.as_bytes());
             begin_instance_wait(lua, &handle.world, &handle.id, Some(name), timeout)
         },
     )?;
@@ -11576,8 +11605,9 @@ impl InstanceHandle {
                     name.as_bytes().len()
                 )))
             }
-            // Roblox (checked on a server) keeps the bytes up to the first NUL, and
-            // takes bytes that are no UTF-8 (`string.char(200, 255)`) and reads
+            // Roblox (checked on a server; 0.751 `sub_1014543F8` sets string
+            // properties from the C string) keeps the bytes up to the first NUL,
+            // and takes bytes that are no UTF-8 (`string.char(200, 255)`) and reads
             // them back unchanged (checked: Name == the assigned bytes). Rove's
             // names are text: such bytes are kept as `name_text_from_bytes` marks.
             Value::String(name) => {
@@ -14997,7 +15027,32 @@ fn assign_declared_type(
                 super::write_rules::Outcome::Fail(message) => Err(mlua::Error::RuntimeError(message)),
             }
         }
-        ("Primitive", "string") | ("DataType", "ContentId" | "ProtectedString") => match &value {
+        // A 0.751 client sets a string or ContentId property from the Lua
+        // value's C string (`sub_1014543F8`): `sub_101441634` refuses a string
+        // of 200000 bytes or more, then `std::string(const char*)` ends the
+        // text at its first NUL, as Name does.
+        ("Primitive", "string") | ("DataType", "ContentId") => match &value {
+            Value::String(text) => {
+                let bytes = text.as_bytes();
+                if bytes.len() >= 200_000 {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "Unable to assign property {raw_key}. Provided string length ({}) is greater than or equal to max length (200000)",
+                        bytes.len()
+                    )));
+                }
+                match bytes.iter().position(|&b| b == 0) {
+                    Some(end) => Ok(Some(Value::String(lua.create_string(&bytes[..end])?))),
+                    None => Ok(Some(value)),
+                }
+            }
+            Value::Integer(_) | Value::Number(_) => Ok(Some(
+                lua.coerce_string(value.clone())?
+                    .map(Value::String)
+                    .unwrap_or(value),
+            )),
+            _ => Err(mismatch(expected, &value)),
+        },
+        ("DataType", "ProtectedString") => match &value {
             Value::String(_) => Ok(Some(value)),
             Value::Integer(_) | Value::Number(_) => Ok(Some(
                 lua.coerce_string(value.clone())?

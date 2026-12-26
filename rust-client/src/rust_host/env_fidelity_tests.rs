@@ -2137,3 +2137,53 @@ fn collision_group_definitions_refuse_a_client_like_roblox() {
         "RemoveCollisionGroup is deprecated, please use UnregisterCollisionGroup instead. More info: https://devforum.roblox.com/t/updates-to-collision-groups/1990215",
     ]);
 }
+
+#[test]
+fn name_lookups_keep_nul_bytes_and_string_writes_end_at_the_first() {
+    // 0.751: a method's string argument keeps its length (sub_1014025D0
+    // builds std::string from lua_tolstring's pointer and length), so
+    // FindFirstChild("a\0b") looks for that whole name, which no instance has;
+    // a string property is set from the value's C string (sub_1014543F8:
+    // std::string(const char*)), so names and other strings end at a NUL.
+    let (lua, _ctx, sched) = setup();
+    run(
+        &lua,
+        &sched,
+        r#"
+        local folder = Instance.new("Folder")
+        local a = Instance.new("Folder")
+        a.Name = "a"
+        a.Parent = folder
+        assert(folder:FindFirstChild("a") == a)
+        assert(folder:FindFirstChild("a\0b") == nil)
+        assert(folder:FindFirstChild("a\0") == nil)
+        assert(folder:FindFirstChild("a\0b", true) == nil)
+        assert(a:FindFirstAncestor("\0") == nil)
+        assert(a:FindFirstAncestor(folder.Name .. "\0x") == nil)
+        local named = Instance.new("Folder")
+        named.Name = "x\0y"
+        assert(named.Name == "x" and #named.Name == 1)
+        local value = Instance.new("StringValue")
+        value.Value = "ab\0cd"
+        assert(value.Value == "ab")
+        local ok, message = pcall(function() value.Value = string.rep("x", 200000) end)
+        assert(not ok and message:find("Unable to assign property Value. Provided string length (200000) is greater than or equal to max length (200000)", 1, true), message)
+        -- Bytes that are no UTF-8 still round-trip and are found.
+        local raw = Instance.new("Folder")
+        raw.Name = "\200\255"
+        assert(raw.Name == "\200\255")
+        raw.Parent = folder
+        assert(folder:FindFirstChild("\200\255") == raw)
+        assert(folder:FindFirstChild("\200\0\255") == nil)
+        -- Member access still reads a key up to its NUL (InvalidStringAtom).
+        assert(folder["a\0junk"] == a)
+        -- A NUL name never matches, so WaitForChild times out.
+        shared.waited = folder:WaitForChild("a\0b", 0.05)
+        shared.finished = true
+    "#,
+    );
+    let finished: bool = lua.load("return shared.finished").eval().unwrap();
+    assert!(finished);
+    let waited: mlua::Value = lua.load("return shared.waited").eval().unwrap();
+    assert!(waited.is_nil());
+}
