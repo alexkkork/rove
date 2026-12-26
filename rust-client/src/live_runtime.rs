@@ -4915,6 +4915,68 @@ mod tests {
         assert!(queue.next().unwrap().is_none());
     }
     #[test]
+    fn a_world_update_over_the_record_limit_reaches_the_live_vms_scripts() {
+        // An update of Adopt Me's world (over 70,000 instances) was estimated
+        // at more than MAX_RECORD_BYTES and refused: the VM's world went
+        // without it for the rest of the session, and the session ended with
+        // "VM update exceeds bounded queue capacity". It is applied now.
+        let control = crate::dashboard::DashboardControl::new();
+        let config = RuntimeConfig::interactive(128, control.clone()).unwrap();
+        let engine = LiveRuntime::new(config, "large-update-fixture".into()).unwrap();
+        let mut snapshot: Value = serde_json::from_str(include_str!(
+            "../../tools/fixtures/rust-rewrite/compact/snapshot.json"
+        ))
+        .unwrap();
+        snapshot["initial_replication_complete"] = json!(true);
+        let first = snapshot["sequence"].as_u64().unwrap() + 1;
+        engine.mailbox.push(Frame::Init(snapshot)).unwrap();
+        let count = 20_000u64;
+        let actions: Vec<Value> = (0..count)
+            .map(|i| json!({"sequence":first + i,"kind":"create","node":{"id":format!("bulk-{i}"),
+                "class_name":"Folder","name":"Bulk","parent":"scope:workspace","properties":{}}}))
+            .collect();
+        let delta = json!({"version":1,"delta":true,"sequence":first + count - 1,"actions":actions});
+        assert!(Frame::Delta(delta.clone()).charge() > MAX_RECORD_BYTES);
+        engine.mailbox.push(Frame::Delta(delta)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !control.ready() {
+            assert!(Instant::now() < deadline, "the live VM never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        control
+            .execute(r#"
+                local function bulk()
+                    local n = 0
+                    for _, child in workspace:GetChildren() do
+                        if child.Name == "Bulk" then n += 1 end
+                    end
+                    return n
+                end
+                local frames = 0
+                while bulk() == 0 and frames < 6000 do frames += 1 task.wait() end
+                return bulk()
+            "#.into())
+            .unwrap();
+        let mut answer = None;
+        while answer.is_none() && Instant::now() < deadline {
+            for event in control.drain_events() {
+                assert_ne!(event["reply"]["ok"], false, "fixture error: {}", event["reply"]["error"]);
+                for job in event["reply"]["completed_jobs"].as_array().into_iter().flatten() {
+                    if job["ok"] == true && job["values"].as_array().is_some_and(|v| !v.is_empty()) {
+                        answer = Some(job["values"].clone());
+                    }
+                }
+                if event["reply"]["values"].as_array().is_some_and(|v| !v.is_empty()) {
+                    answer = Some(event["reply"]["values"].clone());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let report = engine.finish();
+        assert_eq!(answer, Some(json!([count as f64])), "{report}");
+        assert_eq!(report["ok"], true, "{report}");
+    }
+    #[test]
     fn one_large_record_keeps_order_without_permitting_a_large_backlog() {
         let queue = Arc::new(Mailbox::default());
         queue
