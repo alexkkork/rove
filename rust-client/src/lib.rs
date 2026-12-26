@@ -26,6 +26,9 @@ pub mod dashboard;
 pub mod egress;
 /// Live control of a running session: world view, player input and chat (features wave A).
 pub mod live_ops;
+/// The live 3D view's stream format (render/format, features wave C), shared with the renderer.
+#[path = "../../render/format/src/lib.rs"]
+pub mod scene_format;
 mod codecs;
 mod json_bounds;
 #[cfg(test)]
