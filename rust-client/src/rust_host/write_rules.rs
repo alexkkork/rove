@@ -567,10 +567,13 @@ static MEASURED: &[(&str, &str, Rule)] = &[
     ("WrapLayer", "TargetShaping", f(0.0, 1.0, Out::Clamp, Out::Clamp, Inf::Bounds, Nan::Keep)),
 ];
 
-fn rules() -> &'static HashMap<(&'static str, &'static str), Rule> {
-    static RULES: OnceLock<HashMap<(&'static str, &'static str), Rule>> = OnceLock::new();
+// Looked up for each class of a lineage on every property write: foldhash, not SipHash.
+type Fast<K, V> = HashMap<K, V, foldhash::fast::FixedState>;
+
+fn rules() -> &'static Fast<(&'static str, &'static str), Rule> {
+    static RULES: OnceLock<Fast<(&'static str, &'static str), Rule>> = OnceLock::new();
     RULES.get_or_init(|| {
-        let mut map = HashMap::with_capacity(MEASURED.len() + SPECIAL.len());
+        let mut map = Fast::with_capacity_and_hasher(MEASURED.len() + SPECIAL.len(), Default::default());
         for &(class, key, rule) in MEASURED.iter().chain(SPECIAL) {
             map.insert((class, key), rule);
         }
@@ -578,8 +581,21 @@ fn rules() -> &'static HashMap<(&'static str, &'static str), Rule> {
     })
 }
 
+/// The property names `rows` mention, so a write of any other name (most of them)
+/// costs one lookup instead of one per class of its lineage.
+fn names_of<'a, T>(rows: impl Iterator<Item = &'a (&'static str, &'static str, T)>) -> std::collections::HashSet<&'static str, foldhash::fast::FixedState>
+where
+    T: 'a,
+{
+    rows.map(|&(_, key, _)| key).collect()
+}
+
 /// The rule `class.key` follows: its own row or its nearest superclass's.
 pub(crate) fn rule(class: &str, key: &str) -> Option<Rule> {
+    static NAMES: OnceLock<std::collections::HashSet<&'static str, foldhash::fast::FixedState>> = OnceLock::new();
+    if !NAMES.get_or_init(|| names_of(MEASURED.iter().chain(SPECIAL))).contains(key) {
+        return None;
+    }
     let rules = rules();
     super::world::class_chain(class)
         .iter()
@@ -807,7 +823,12 @@ static IGNORED: &[(&str, &str)] = &[
 
 /// Whether the real client ignores script writes to `class.key`.
 pub(crate) fn ignored(class: &str, key: &str) -> bool {
-    static SET: OnceLock<std::collections::HashSet<(&'static str, &'static str)>> = OnceLock::new();
+    static SET: OnceLock<std::collections::HashSet<(&'static str, &'static str), foldhash::fast::FixedState>> =
+        OnceLock::new();
+    static NAMES: OnceLock<std::collections::HashSet<&'static str, foldhash::fast::FixedState>> = OnceLock::new();
+    if !NAMES.get_or_init(|| IGNORED.iter().map(|&(_, key)| key).collect()).contains(key) {
+        return false;
+    }
     let set = SET.get_or_init(|| IGNORED.iter().copied().collect());
     super::world::class_chain(class)
         .iter()
@@ -899,7 +920,11 @@ static SHAPES: &[(&str, &str, Shape)] = &[
 ];
 
 fn shape(class: &str, key: &str) -> Option<Shape> {
-    static MAP: OnceLock<HashMap<(&'static str, &'static str), Shape>> = OnceLock::new();
+    static MAP: OnceLock<Fast<(&'static str, &'static str), Shape>> = OnceLock::new();
+    static NAMES: OnceLock<std::collections::HashSet<&'static str, foldhash::fast::FixedState>> = OnceLock::new();
+    if !NAMES.get_or_init(|| names_of(SHAPES.iter())).contains(key) {
+        return None;
+    }
     let map = MAP.get_or_init(|| SHAPES.iter().map(|&(c, k, s)| ((c, k), s)).collect());
     super::world::class_chain(class)
         .iter()

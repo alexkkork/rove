@@ -703,6 +703,81 @@ fn a_method_a_datatype_does_not_have_says_so_at_the_c_call_limit() {
     "#);
 }
 
+/// Luau: assignments the native `__newindex` refuses after looking the key up
+/// as a member in its own place (a read-only datatype member, a member of a
+/// mutable datatype that has no setter), `write` a plain property write, and
+/// `expected` each refusal's message far from any limit.
+const MEMBER_REFUSALS: &str = r#"
+    local folder = Instance.new("Folder")
+    local function write() folder.Name = "x" end
+    local cf, v2, c3, udim = CFrame.new(1, 2, 3), Vector2.new(3, 4), Color3.new(1, 0, 0), UDim2.new()
+    local point = Path2DControlPoint.new()
+    local cases = {
+        ["cf.X"] = function() cf.X = 1 end,
+        ["cf.Inverse"] = function() cf.Inverse = 1 end,
+        ["v2.X"] = function() v2.X = 1 end,
+        ["c3.R"] = function() c3.R = 1 end,
+        ["udim.X"] = function() udim.X = 1 end,
+        ["point.Position"] = function() point.Position = udim end,
+    }
+    local expected = {}
+    for name, case in cases do
+        local ok, message = pcall(case)
+        assert(not ok and not string.find(message, "not a valid member", 1, true), `{name}: {message}`)
+        expected[name] = message
+    end
+"#;
+
+// Roblox refuses these in its one native __newindex frame, so wherever a
+// script can still assign a property it gets the refusal it gets anywhere
+// else, never "X is not a valid member of CFrame" because the member lookup
+// made in that frame's place ran out of stack.
+#[test]
+fn a_member_that_cannot_be_assigned_says_so_at_the_call_stack_limit() {
+    let (lua, _ctx) = setup();
+    lua.set_memory_limit(1 << 30).unwrap();
+    lua.load(format!("{CALL_DEPTH}{MEMBER_REFUSALS}{}", r#"
+        assert(limit > 10000, limit)
+        local checked = 0
+        for below = 12, 0, -1 do
+            if pcall(deep, limit - below, write) then
+                for name, case in cases do
+                    local ok, message = pcall(deep, limit - below, case)
+                    assert(not ok and message == expected[name], `{name}, {below} calls below the limit: {message}`)
+                end
+                checked += 1
+            end
+        end
+        assert(checked >= 8, checked)
+    "#))
+    .exec()
+    .unwrap();
+}
+
+#[test]
+fn a_member_that_cannot_be_assigned_says_so_at_the_c_call_limit() {
+    let (lua, _ctx, sched) = setup_scheduled();
+    lua.set_memory_limit(1 << 30).unwrap();
+    run_scheduled(&lua, &sched, &format!("{MEMBER_REFUSALS}{}", r#"
+        local function at(n, f)
+            for _ = 1, n do f = coroutine.wrap(f) end
+            return pcall(f)
+        end
+        local checked = 0
+        for n = 150, 199 do
+            if at(n, write) then
+                for name, case in cases do
+                    local ok, message = at(n, case)
+                    assert(not ok and string.find(tostring(message), expected[name], 1, true),
+                        `{name} under {n} coroutines: {message}`)
+                end
+                checked += 1
+            end
+        end
+        assert(checked >= 40, checked)
+    "#));
+}
+
 #[test]
 fn a_property_called_as_a_method_names_the_instance_whatever_hooks_getfullname() {
     let (lua, _ctx) = setup();
@@ -787,5 +862,570 @@ fn filtergc_finds_the_tables_a_loaded_script_names() {
         engine._G.import_cache_marker_g = nil
     "#)
     .call::<()>(read)
+    .unwrap();
+}
+
+/// mlua's generated `__newindex` helper as it was (the `=__mlua_newindex`
+/// chunk, with `error` raising its message as it is): the reference the
+/// native `__newindex` of every type is checked against.
+const GENERATED_NEWINDEX: &str = r#"
+    local error, isfunction = ...
+    local OWN = { Instance = true, Font = true, Path2DControlPoint = true }
+    local IMMUTABLE = { BrickColor = true, Color3 = true, CFrame = true, UDim = true, UDim2 = true,
+        Vector2 = true, Rect = true, NumberRange = true, TweenInfo = true, Region3 = true, Ray = true,
+        DateTime = true, EnumItem = true, Enum = true, Enums = true, Random = true,
+        RBXScriptSignal = true, Vector3int16 = true, Vector2int16 = true,
+        Region3int16 = true, NumberSequence = true, ColorSequence = true, NumberSequenceKeypoint = true,
+        ColorSequenceKeypoint = true, Axes = true, Faces = true, PhysicalProperties = true }
+    local NEVER_MEMBER = { EnumItem = true, Enum = true, Enums = true, Random = true,
+        RBXScriptSignal = true, RBXScriptConnection = true }
+    local function refuse(self, key)
+        local t = typeof(self)
+        if type(key) ~= "string" then
+            if type(key) == "number" then
+                error(tostring(key) .. " is not a valid member of " .. t)
+            end
+            error("invalid argument #2 (string expected, got " .. typeof(key) .. ")")
+        end
+        if not NEVER_MEMBER[t] and pcall(function() return self[key] end) then
+            error(key .. " member of " .. t .. " is read-only and cannot be assigned to")
+        end
+        error(key .. " is not a valid member of " .. t)
+    end
+    return function (__newindex, field_setters)
+        return function (self, key, value)
+            local t = typeof(self)
+            if t == "Instance" and type(key) ~= "string" then
+                error("invalid argument #2 (string expected, got " .. typeof(key) .. ")")
+            end
+            if field_setters ~= nil then
+                local field_setter = field_setters[key]
+                if field_setter ~= nil then
+                    field_setter(self, value)
+                    return
+                end
+            end
+            if IMMUTABLE[t] then
+                refuse(self, key)
+            end
+            if OWN[t] and t ~= "Instance" and (type(key) ~= "string" or not pcall(function() return self[key] end)) then
+                refuse(self, key)
+            end
+            if isfunction(__newindex) then
+                __newindex(self, key, value)
+            elseif __newindex == nil then
+                if (OWN[t] and type(key) == "string") or t == "RaycastParams" or t == "OverlapParams" then
+                    error(tostring(key) .. " is not a valid member of " .. t)
+                end
+                error("attempt to set an unknown field '" .. tostring(key) .. "'")
+            else
+                __newindex[key] = value
+            end
+        end
+    end
+"#;
+
+/// Values of the host's types with a `__newindex`, by name (Luau).
+const NEWINDEX_SAMPLES: &str = r#"
+    local part = Instance.new("Part")
+    part.Name = "P"
+    part.Parent = workspace
+    local samples = {
+        { "Part", part }, { "Workspace", workspace }, { "DataModel", game },
+        { "Folder", Instance.new("Folder") }, { "TextLabel", Instance.new("TextLabel") },
+        { "CFrame", CFrame.new(1, 2, 3) }, { "Vector2", Vector2.new(1, 2) }, { "Color3", Color3.new(1, 0, 0) },
+        { "UDim", UDim.new(1, 2) }, { "UDim2", UDim2.new(1, 2, 3, 4) }, { "BrickColor", BrickColor.new("Bright red") },
+        { "TweenInfo", TweenInfo.new(1) }, { "Random", Random.new(1) }, { "EnumItem", Enum.Material.Plastic },
+        { "Enum", Enum.Material }, { "Enums", Enum }, { "RBXScriptSignal", workspace.ChildAdded },
+        { "RBXScriptConnection", workspace.ChildAdded:Connect(function() end) },
+        { "NumberRange", NumberRange.new(1, 2) }, { "Rect", Rect.new(1, 2, 3, 4) },
+        { "Region3", Region3.new(Vector3.new(), Vector3.new(1, 1, 1)) }, { "Ray", Ray.new(Vector3.new(), Vector3.new(1, 0, 0)) },
+        { "DateTime", DateTime.now() }, { "Vector3int16", Vector3int16.new(1, 2, 3) }, { "Vector2int16", Vector2int16.new(1, 2) },
+        { "NumberSequence", NumberSequence.new(1) }, { "ColorSequence", ColorSequence.new(Color3.new()) },
+        { "NumberSequenceKeypoint", NumberSequenceKeypoint.new(0, 1) },
+        { "ColorSequenceKeypoint", ColorSequenceKeypoint.new(0, Color3.new()) },
+        { "Axes", Axes.new(Enum.Axis.X) }, { "Faces", Faces.new(Enum.NormalId.Top) },
+        { "PhysicalProperties", PhysicalProperties.new(1, 0.3, 0.5) },
+        { "RaycastParams", RaycastParams.new() }, { "OverlapParams", OverlapParams.new() },
+        { "Font", Font.new("rbxasset://fonts/families/SourceSansPro.json") },
+    }
+    if Path2DControlPoint then samples[#samples + 1] = { "Path2DControlPoint", Path2DControlPoint.new() } end
+"#;
+
+#[test]
+fn every_types_newindex_is_one_native_function_answering_what_the_generated_helper_answered() {
+    let (lua, _ctx) = setup();
+    let generator: Function = lua
+        .load(GENERATED_NEWINDEX)
+        .set_name("=__mlua_newindex")
+        .call((
+            lua.load("return function(message) error(message, 0) end").eval::<Function>().unwrap(),
+            lua.load("return function(value) return type(value) == 'function' end").eval::<Function>().unwrap(),
+        ))
+        .unwrap();
+    // The native __newindex of every sample's type, with the reference helper
+    // made from the same two values the native one holds.
+    let pairs: Table = lua
+        .load(format!("{NEWINDEX_SAMPLES}\nlocal out = {{}}\nfor _, s in samples do out[#out + 1] = {{ s[1], s[2], getrawmetatable(s[2]).__newindex }} end\nreturn out"))
+        .eval()
+        .unwrap();
+    let mut checked = 0;
+    for pair in pairs.sequence_values::<Table>() {
+        let pair = pair.unwrap();
+        let name: String = pair.get(1).unwrap();
+        let native: Function = pair.get(3).unwrap();
+        assert_eq!(native.info().what, "C", "{name}: __newindex is a C function");
+        let own = upvalue(&lua, &native, 1).expect("upvalue 1 is the type's own __newindex");
+        let setters = upvalue(&lua, &native, 2).expect("upvalue 2 is the type's field setters");
+        assert!(upvalue(&lua, &native, 3).is_none(), "{name}: two upvalues");
+        assert!(matches!(own, Value::Nil | Value::Table(_) | Value::Function(_)), "{name}: {own:?}");
+        assert!(matches!(setters, Value::Nil | Value::Table(_)), "{name}: {setters:?}");
+        let reference: Function = generator.call((own, setters)).unwrap();
+        pair.set(4, reference).unwrap();
+        checked += 1;
+    }
+    assert!(checked >= 34, "{checked}");
+    lua.load(format!(r#"{COMPARE}
+        local pairs = ...
+        local keys = {{ "Name", "X", "Magnitude", "R", "Nope", "Value", "Transparency", "Anchored", "Archivable",
+            "FilterType", "FilterDescendantsInstances", "CollisionGroup", "Weight", "Style", "Family",
+            "Time", "Min", "Scale", "Offset", "Connected", "Width", "", "name", 1, 1.5, -0, true, {{}}, Vector3.new(1, 2, 3) }}
+        local values = {{ 1, "x", true, false, Vector3.new(), Enum.FontWeight.Bold, {{}} }}
+        local compared = 0
+        local foreign = {{ {{}}, 5, "s", newproxy(true) }}
+        for _, pair in pairs do
+            local name, sample, native, reference = pair[1], pair[2], pair[3], pair[4]
+            for _, key in keys do
+                for _, value in values do
+                    same(name .. "[" .. tostring(key) .. "] = " .. tostring(value), native, reference, sample, key, value)
+                    compared += 1
+                end
+            end
+            -- Called directly with a value of another type (or none), as
+            -- getrawmetatable(x).__newindex(y, k, v) does.
+            for _, other in foreign do
+                same(name .. " on " .. typeof(other), native, reference, other, "X", 1)
+                same(name .. " on " .. typeof(other) .. " [1]", native, reference, other, 1, 1)
+            end
+            same(name .. " with no key", native, reference, sample)
+            same(name .. " on nothing", native, reference)
+        end
+        assert(compared >= 34 * 29 * 7, compared)
+    "#))
+    .call::<()>(pairs)
+    .unwrap();
+}
+
+#[test]
+fn assignments_raise_the_engine_messages_at_the_line_that_assigned() {
+    let (lua, _ctx) = setup();
+    lua.load(r#"
+        local function fails(f, expected, positioned)
+            local ok, message = pcall(f)
+            assert(not ok, expected)
+            local line = debug.info(f, "l")
+            local want = positioned and ("Workspace.LocalScript:" .. line .. ": " .. expected) or expected
+            assert(message == want, tostring(message) .. " ~= " .. want)
+        end
+        local part = Instance.new("Part")
+        fails(function() part[{}] = 1 end, "invalid argument #2 (string expected, got table)", true)
+        fails(function() part[Vector3.new()] = 1 end, "invalid argument #2 (string expected, got Vector3)", true)
+        fails(function() part[1] = 1 end, "invalid argument #2 (string expected, got number)", true)
+        fails(function() part.NotAProp = 1 end, 'NotAProp is not a valid member of Part "Part"', false)
+        local cf = CFrame.new()
+        fails(function() cf.X = 1 end, "X member of CFrame is read-only and cannot be assigned to", false)
+        fails(function() cf.Nope = 1 end, "Nope is not a valid member of CFrame", false)
+        fails(function() cf[1] = 1 end, "1 is not a valid member of CFrame", false)
+        fails(function() cf[1.5] = 1 end, "1.5 is not a valid member of CFrame", false)
+        fails(function() cf[{}] = 1 end, "invalid argument #2 (string expected, got table)", true)
+        local v2 = Vector2.new()
+        fails(function() v2.X = 1 end, "X member of Vector2 is read-only and cannot be assigned to", false)
+        fails(function() Color3.new().R = 1 end, "R member of Color3 is read-only and cannot be assigned to", false)
+        fails(function() Enum.Material.Plastic.Name = "x" end, "Name is not a valid member of EnumItem", false)
+        fails(function() Enum.Material.Plastic.Nope = "x" end, "Nope is not a valid member of EnumItem", false)
+        fails(function() workspace.ChildAdded.X = 1 end, "X is not a valid member of RBXScriptSignal", false)
+        fails(function() Random.new(1).Seed = 1 end, "Seed is not a valid member of Random", false)
+        fails(function() RaycastParams.new().Nope = 1 end, "Nope is not a valid member of RaycastParams", false)
+        fails(function() OverlapParams.new().Nope = 1 end, "Nope is not a valid member of OverlapParams", false)
+        local font = Font.new("rbxasset://fonts/families/SourceSansPro.json")
+        fails(function() font.Nope = 1 end, "Nope is not a valid member of Font", false)
+        fails(function() font[1] = 1 end, "1 is not a valid member of Font", false)
+        -- Writes that are allowed still go through.
+        part.Name = "Q"
+        part.Transparency = 0.5
+        part.Anchored = true
+        part.CFrame = CFrame.new(1, 2, 3)
+        assert(part.Name == "Q" and part.Transparency == 0.5 and part.Anchored and part.Position == Vector3.new(1, 2, 3))
+        font.Weight = Enum.FontWeight.Bold
+        assert(font.Weight == Enum.FontWeight.Bold)
+        local params = RaycastParams.new()
+        params.FilterDescendantsInstances = { part }
+        assert(params.FilterDescendantsInstances[1] == part)
+    "#)
+    .set_name("=Workspace.LocalScript")
+    .exec()
+    .unwrap();
+}
+
+#[test]
+fn a_failed_assignment_shows_one_native_frame_and_no_helper_to_the_script() {
+    let (lua, _ctx) = setup();
+    lua.load(r#"
+        -- What a game script's error handler sees between itself and the
+        -- line that assigned: on Roblox the one C function that refused it.
+        local function frames(f)
+            local out = {}
+            xpcall(f, function()
+                for level = 2, 3 do
+                    local s, l, n = debug.info(level, "sln")
+                    out[#out + 1] = tostring(s) .. ":" .. tostring(l) .. ":" .. tostring(n)
+                end
+            end)
+            return out
+        end
+        local part = Instance.new("Part")
+        local cf = CFrame.new()
+        for _, case in {
+            { function() cf.X = 1 end, "cf.X" },
+            { function() cf[{}] = 1 end, "cf[{}]" },
+            { function() part.NotAProp = 1 end, "part.NotAProp" },
+            { function() part[{}] = 1 end, "part[{}]" },
+            { function() Enum.Material.Plastic.Name = "x" end, "EnumItem.Name" },
+            { function() RaycastParams.new().Nope = 1 end, "RaycastParams.Nope" },
+        } do
+            local f, what = case[1], case[2]
+            local seen = frames(f)
+            assert(seen[1] == "[C]:-1:", what .. ": " .. tostring(seen[1]))
+            assert(seen[2] == "Workspace.LocalScript:" .. debug.info(f, "l") .. ":", what .. ": " .. tostring(seen[2]))
+            local _, trace = xpcall(f, debug.traceback)
+            assert(not string.find(trace, "__mlua", 1, true) and not string.find(trace, "refuse", 1, true), trace)
+        end
+    "#)
+    .set_name("=Workspace.LocalScript")
+    .exec()
+    .unwrap();
+}
+
+#[test]
+fn newindex_metamethods_are_c_functions_to_the_debug_library() {
+    let (lua, _ctx) = setup();
+    lua.load(r#"
+        for _, value in { game, Instance.new("Part"), CFrame.new(), Vector2.new(), Color3.new(), UDim2.new(),
+            BrickColor.new("Bright red"), TweenInfo.new(1), Random.new(1), Enum.Material.Plastic, Enum.Material,
+            workspace.ChildAdded } do
+            local f = getrawmetatable(value).__newindex
+            local what = typeof(value) .. ".__newindex"
+            assert(iscclosure(f) and not islclosure(f), what)
+            assert(debug.info(f, "s") == "[C]" and debug.info(f, "l") == -1, what)
+            -- A C function has no constants, upvalues or prototypes to read
+            -- or replace: no script can change what every write does.
+            assert(not pcall(debug.getconstants, f), what)
+            assert(not pcall(debug.getupvalues, f), what)
+            assert(not pcall(debug.getprotos, f), what)
+            assert(not pcall(debug.setupvalue, f, 1, print), what)
+            assert(not pcall(debug.setconstant, f, 1, "x"), what)
+        end
+        local part = Instance.new("Part")
+        part.Name = "still"
+        assert(part.Name == "still")
+    "#)
+    .exec()
+    .unwrap();
+}
+
+/// mlua's generated `__index` helper as it was (the `=__mlua_index` chunk),
+/// the reference the native `__index` of every datatype is checked against.
+const GENERATED_INDEX: &str = r#"
+    local error, isfunction, istable, isnamecall, selftype, memberfor = ...
+    local FRESH = { Vector2 = true, Color3 = true, UDim2 = true, Random = true, DateTime = true, CFrame = true,
+        RBXScriptSignal = true, RBXScriptConnection = true }
+    local QUOTED = { BrickColor = true, Path2DControlPoint = true, NumberRange = true, Rect = true,
+        TweenInfo = true, UDim = true, Font = true, PhysicalProperties = true, Faces = true, Axes = true,
+        Vector3int16 = true, NumberSequence = true, ColorSequence = true, NumberSequenceKeypoint = true,
+        PathWaypoint = true, CatalogSearchParams = true }
+    local COERCE = { Instance = true, Enums = true, Enum = true, EnumItem = true,
+        RBXScriptSignal = true, RBXScriptConnection = true }
+    local STRICT = { Color3 = true, CFrame = true, UDim2 = true, Vector2 = true, DateTime = true,
+        Random = true, Ray = true, Region3 = true, Vector3int16 = true, Vector2int16 = true,
+        Region3int16 = true, NumberSequence = true, ColorSequence = true, NumberSequenceKeypoint = true,
+        ColorSequenceKeypoint = true, Axes = true, Faces = true, PhysicalProperties = true }
+    local function ruled(t)
+        return QUOTED[t] or COERCE[t] or STRICT[t]
+    end
+    local function badkey(self, key)
+        local t = typeof(self)
+        if not ruled(t) then
+            return key
+        end
+        local kt = type(key)
+        if kt == "number" then
+            if QUOTED[t] then
+                error("'" .. tostring(key) .. "' is not a valid member of " .. t)
+            elseif COERCE[t] then
+                return tostring(key)
+            end
+        end
+        error("invalid argument #2 (string expected, got " .. typeof(key) .. ")")
+    end
+    local function unknown(self, key)
+        local t = typeof(self)
+        if type(key) ~= "string" then
+            return nil
+        end
+        if QUOTED[t] then
+            error("'" .. key .. "' is not a valid member of " .. t)
+        end
+        error(key .. " is not a valid member of " .. t)
+    end
+    return function (__index, field_getters, methods, typename, metatable)
+        local fresh = FRESH[typename] == true
+        local function refuse(key, got)
+            if type(key) == "string" then
+                error("invalid argument #1 to '" .. key .. "' (" .. typename .. " expected, got " .. got .. ")")
+            end
+            error("invalid argument #1 (" .. typename .. " expected, got " .. got .. ")")
+        end
+        local function checkself(self, key)
+            local got = selftype(self, metatable)
+            if got ~= nil then
+                refuse(key, got)
+            end
+        end
+        if field_getters ~= nil and methods == nil and istable(__index) then
+            return function (self, key)
+                if type(key) ~= "string" then
+                    checkself(self, key)
+                    key = badkey(self, key)
+                end
+                local field_getter = field_getters[key]
+                if field_getter ~= nil then
+                    return field_getter(self)
+                end
+                local value, got = memberfor(__index[key], self, metatable, fresh)
+                if got ~= nil then
+                    refuse(key, got)
+                end
+                if value == nil then
+                    unknown(self, key)
+                end
+                return value
+            end
+        end
+        local instance = typename == "Instance"
+        return function (self, key)
+            if type(key) ~= "string" then
+                checkself(self, key)
+                key = badkey(self, key)
+            end
+            if field_getters ~= nil then
+                local field_getter = field_getters[key]
+                if field_getter ~= nil then
+                    local value = field_getter(self)
+                    if instance and not isfunction(value) and isnamecall(key) then
+                        error("unreachable for datatypes")
+                    end
+                    return value
+                end
+            end
+            if methods ~= nil then
+                local method = methods[key]
+                if method ~= nil then
+                    local value, got = memberfor(method, self, metatable, fresh)
+                    if got ~= nil then
+                        refuse(key, got)
+                    end
+                    return value
+                end
+            end
+            if isfunction(__index) then
+                return __index(self, key)
+            elseif __index == nil then
+                checkself(self, key)
+                unknown(self, key)
+                error(tostring(key) .. " is not a valid member of " .. typeof(self))
+            else
+                local value, got = memberfor(__index[key], self, metatable, fresh)
+                if got ~= nil then
+                    refuse(key, got)
+                end
+                if value == nil and ruled(typeof(self)) then
+                    unknown(self, key)
+                end
+                return value
+            end
+        end
+    end
+"#;
+
+unsafe extern "C-unwind" {
+    fn rove_vm_member_for(state: *mut ffi::lua_State) -> c_int;
+    fn rove_userdata_type_metatable(state: *mut ffi::lua_State, index: c_int) -> *const std::ffi::c_void;
+    fn rove_value_typename(state: *mut ffi::lua_State, index: c_int, len: *mut usize) -> *const std::os::raw::c_char;
+}
+
+/// The generated helper's `selftype`: nil for a value made with the metatable
+/// at 2, else what the value is.
+unsafe extern "C-unwind" fn reference_selftype(state: *mut ffi::lua_State) -> c_int {
+    let made_with = rove_userdata_type_metatable(state, 1);
+    if !made_with.is_null() && made_with == ffi::lua_topointer(state, 2) {
+        ffi::lua_pushnil(state);
+    } else {
+        let mut len = 0usize;
+        let name = rove_value_typename(state, 1, &mut len);
+        ffi::lua_pushlstring(state, name, len);
+    }
+    1
+}
+
+#[test]
+fn every_datatypes_index_is_one_native_function_answering_what_the_generated_helper_answered() {
+    let (lua, _ctx) = setup();
+    let (selftype, memberfor): (Function, Function) = unsafe {
+        lua.exec_raw((), |state| {
+            ffi::lua_pushcfunction(state, reference_selftype);
+            ffi::lua_pushcfunction(state, rove_vm_member_for);
+        })
+    }
+    .unwrap();
+    let generator: Function = lua
+        .load(GENERATED_INDEX)
+        .set_name("=__mlua_index")
+        .call((
+            lua.load("return function(message) error(message, 0) end").eval::<Function>().unwrap(),
+            lua.load("return function(value) return type(value) == 'function' end").eval::<Function>().unwrap(),
+            lua.load("return function(value) return type(value) == 'table' end").eval::<Function>().unwrap(),
+            lua.load("return function() return false end").eval::<Function>().unwrap(),
+            selftype,
+            memberfor,
+        ))
+        .unwrap();
+    let pairs: Table = lua
+        .load(format!("{NEWINDEX_SAMPLES}\nlocal out = {{}}\nfor _, s in samples do if typeof(s[2]) ~= 'Instance' then out[#out + 1] = {{ s[1], s[2], getrawmetatable(s[2]).__index }} end end\nreturn out"))
+        .eval()
+        .unwrap();
+    let mut checked = 0;
+    for pair in pairs.sequence_values::<Table>() {
+        let pair = pair.unwrap();
+        let name: String = pair.get(1).unwrap();
+        let Value::Function(mut native) = pair.get::<Value>(3).unwrap() else {
+            continue;
+        };
+        assert_eq!(native.info().what, "C", "{name}: __index is a C function");
+        // A datatype front end (CFrame, ...) holds the native __index it
+        // stands in front of.
+        if upvalue(&lua, &native, 6).is_none() {
+            match upvalue(&lua, &native, 1) {
+                Some(Value::Function(inner)) if upvalue(&lua, &inner, 6).is_some() => native = inner,
+                _ => continue,
+            }
+        }
+        assert_eq!(native.info().what, "C", "{name}: the native __index");
+        let ups: Vec<Value> = (1..=5).map(|i| upvalue(&lua, &native, i).unwrap()).collect();
+        assert!(upvalue(&lua, &native, 7).is_none(), "{name}: six upvalues");
+        let reference: Function = generator.call(MultiValue::from_vec(ups)).unwrap();
+        pair.set(3, native).unwrap();
+        pair.set(4, reference).unwrap();
+        checked += 1;
+    }
+    assert!(checked >= 25, "{checked}");
+    lua.load(format!(r#"{COMPARE}
+        local pairs = ...
+        local keys = {{ "X", "Y", "Magnitude", "Unit", "R", "G", "Position", "LookVector", "Name", "Value", "EnumType",
+            "Lerp", "Dot", "Inverse", "ToHSV", "NextNumber", "Connect", "Wait", "Once", "Disconnect", "Connected",
+            "Min", "Max", "Scale", "Offset", "Time", "Envelope", "Keypoints", "Width", "Height", "Weight", "Family",
+            "FilterType", "Nope", "nope", "", "x", "magnitude", "GetEnumItems", "Plastic", "Material",
+            1, 1.5, -0, 0, true, {{}}, Vector3.new(1, 2, 3) }}
+        local compared = 0
+        local foreign = {{ {{}}, 5, "s", newproxy(true), Instance.new("Part") }}
+        -- A getter may build a fresh table (NumberSequence.Keypoints): compared by size.
+        local function shape(...)
+            local t = table.pack(...)
+            for i = 1, t.n do
+                if type(t[i]) == "table" then t[i] = "table#" .. #t[i] end
+            end
+            return table.unpack(t, 1, t.n)
+        end
+        local function alike(what, fast, slow, ...)
+            local a = bits(shape(pcall(fast, ...)))
+            local b = bits(shape(pcall(slow, ...)))
+            if a ~= b then error(what .. ": " .. a .. " ~= " .. b, 0) end
+        end
+        for _, pair in pairs do
+            local name, sample, native, reference = pair[1], pair[2], pair[3], pair[4]
+            for _, key in keys do
+                alike(name .. "[" .. tostring(key) .. "]", native, reference, sample, key)
+                compared += 1
+            end
+            for _, other in foreign do
+                same(name .. " on " .. typeof(other), native, reference, other, "X")
+                same(name .. " on " .. typeof(other) .. " Nope", native, reference, other, "Nope")
+                same(name .. " on " .. typeof(other) .. " [1]", native, reference, other, 1)
+                same(name .. " on " .. typeof(other) .. " [{{}}]", native, reference, other, {{}})
+            end
+            same(name .. " with no key", native, reference, sample)
+            same(name .. " on nothing", native, reference)
+        end
+        assert(compared >= 25 * 48, compared)
+        -- Methods handed out fresh stay fresh; the others are the same function.
+        local v = Vector2.new(1, 2)
+        assert(v.Dot ~= v.Dot and v:Dot(Vector2.new(1, 0)) == 1)
+        assert(workspace.ChildAdded.Connect ~= workspace.ChildAdded.Connect)
+        local seq = NumberSequence.new(1)
+        assert(seq.Keypoints[1].Value == 1)
+    "#))
+    .call::<()>(pairs)
+    .unwrap();
+}
+
+#[test]
+fn a_failed_datatype_lookup_shows_one_native_frame_and_no_helper_to_the_script() {
+    let (lua, _ctx) = setup();
+    lua.load(r#"
+        local function frames(f)
+            local out = {}
+            xpcall(f, function()
+                for level = 2, 3 do
+                    local s, l, n = debug.info(level, "sln")
+                    out[#out + 1] = tostring(s) .. ":" .. tostring(l) .. ":" .. tostring(n)
+                end
+            end)
+            return out
+        end
+        local v2, c3, rng = Vector2.new(), Color3.new(), Random.new(1)
+        for _, case in {
+            { function() return v2.Nope end, "Vector2.Nope", "Nope is not a valid member of Vector2" },
+            { function() return c3.Nope end, "Color3.Nope", "Nope is not a valid member of Color3" },
+            { function() return rng.Nope end, "Random.Nope", "Nope is not a valid member of Random" },
+            { function() return UDim2.new().Nope end, "UDim2.Nope", "Nope is not a valid member of UDim2" },
+            { function() return BrickColor.new("Bright red").Nope end, "BrickColor.Nope", "'Nope' is not a valid member of BrickColor" },
+            { function() return TweenInfo.new(1)[1] end, "TweenInfo[1]", "'1' is not a valid member of TweenInfo" },
+            { function() return workspace.ChildAdded.Nope end, "RBXScriptSignal.Nope", "Nope is not a valid member of RBXScriptSignal" },
+        } do
+            local f, what, message = case[1], case[2], case[3]
+            local ok, got = pcall(f)
+            assert(not ok and got == message, what .. ": " .. tostring(got))
+            local seen = frames(f)
+            assert(seen[1] == "[C]:-1:", what .. ": " .. tostring(seen[1]))
+            assert(seen[2] == "Workspace.LocalScript:" .. debug.info(f, "l") .. ":", what .. ": " .. tostring(seen[2]))
+            local _, trace = xpcall(f, debug.traceback)
+            assert(not string.find(trace, "__mlua", 1, true) and not string.find(trace, "unknown", 1, true), trace)
+        end
+        -- A non-string key is refused at the line that indexed.
+        local ok, message = pcall(function() return v2[{}] end)
+        assert(not ok and string.match(message, "^Workspace%.LocalScript:%d+: invalid argument #2 %(string expected, got table%)$"), message)
+        -- A self that is no value of the type, at the line that indexed.
+        ok, message = pcall(function() return getrawmetatable(v2).__index({}, "X") end)
+        assert(not ok and string.match(message, "^Workspace%.LocalScript:%d+: invalid argument #1 to 'X' %(Vector2 expected, got table%)$"), message)
+        for _, value in { Vector2.new(), Color3.new(), UDim2.new(), BrickColor.new("Bright red"), TweenInfo.new(1), Random.new(1),
+            Enum.Material.Plastic, Enum.Material, workspace.ChildAdded } do
+            local f = getrawmetatable(value).__index
+            local what = typeof(value) .. ".__index"
+            assert(iscclosure(f) and not islclosure(f), what)
+            assert(not pcall(debug.getconstants, f) and not pcall(debug.getupvalues, f), what)
+            assert(not pcall(debug.setupvalue, f, 1, print), what)
+        end
+    "#)
+    .set_name("=Workspace.LocalScript")
+    .exec()
     .unwrap();
 }

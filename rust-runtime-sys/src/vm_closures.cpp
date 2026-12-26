@@ -891,6 +891,498 @@ int instance_index(lua_State* L) {
     return 1;
 }
 
+// Roblox's assignment rules for the host's types, by typeof(self): an
+// Instance takes string keys only; Instances and the mutable datatypes keep
+// their own handlers, every other datatype is read-only, with the engine's
+// two messages.
+enum NewindexRules : unsigned {
+    kAssignInstance = 1u << 0,
+    kAssignOwn = 1u << 1,         // Instance, Font, Path2DControlPoint
+    kAssignReadOnly = 1u << 2,    // the immutable datatypes
+    kAssignNeverMember = 1u << 3, // no assignable members at all
+    kAssignParams = 1u << 4,      // RaycastParams, OverlapParams
+};
+
+struct NewindexType {
+    const char* name;
+    size_t len;
+    unsigned rules;
+};
+
+#define ROVE_NEWINDEX_TYPE(name, rules) {name, sizeof(name) - 1, rules}
+constexpr NewindexType kNewindexTypes[] = {
+    ROVE_NEWINDEX_TYPE("Instance", kAssignInstance | kAssignOwn),
+    ROVE_NEWINDEX_TYPE("Font", kAssignOwn),
+    ROVE_NEWINDEX_TYPE("Path2DControlPoint", kAssignOwn),
+    ROVE_NEWINDEX_TYPE("BrickColor", kAssignReadOnly),
+    ROVE_NEWINDEX_TYPE("Color3", kAssignReadOnly),
+    ROVE_NEWINDEX_TYPE("CFrame", kAssignReadOnly),
+    ROVE_NEWINDEX_TYPE("UDim", kAssignReadOnly),
+    ROVE_NEWINDEX_TYPE("UDim2", kAssignReadOnly),
+    ROVE_NEWINDEX_TYPE("Vector2", kAssignReadOnly),
+    ROVE_NEWINDEX_TYPE("Rect", kAssignReadOnly),
+    ROVE_NEWINDEX_TYPE("NumberRange", kAssignReadOnly),
+    ROVE_NEWINDEX_TYPE("TweenInfo", kAssignReadOnly),
+    ROVE_NEWINDEX_TYPE("Region3", kAssignReadOnly),
+    ROVE_NEWINDEX_TYPE("Ray", kAssignReadOnly),
+    ROVE_NEWINDEX_TYPE("DateTime", kAssignReadOnly),
+    ROVE_NEWINDEX_TYPE("EnumItem", kAssignReadOnly | kAssignNeverMember),
+    ROVE_NEWINDEX_TYPE("Enum", kAssignReadOnly | kAssignNeverMember),
+    ROVE_NEWINDEX_TYPE("Enums", kAssignReadOnly | kAssignNeverMember),
+    ROVE_NEWINDEX_TYPE("Random", kAssignReadOnly | kAssignNeverMember),
+    ROVE_NEWINDEX_TYPE("RBXScriptSignal", kAssignReadOnly | kAssignNeverMember),
+    ROVE_NEWINDEX_TYPE("RBXScriptConnection", kAssignNeverMember),
+    ROVE_NEWINDEX_TYPE("Vector3int16", kAssignReadOnly),
+    ROVE_NEWINDEX_TYPE("Vector2int16", kAssignReadOnly),
+    ROVE_NEWINDEX_TYPE("Region3int16", kAssignReadOnly),
+    ROVE_NEWINDEX_TYPE("NumberSequence", kAssignReadOnly),
+    ROVE_NEWINDEX_TYPE("ColorSequence", kAssignReadOnly),
+    ROVE_NEWINDEX_TYPE("NumberSequenceKeypoint", kAssignReadOnly),
+    ROVE_NEWINDEX_TYPE("ColorSequenceKeypoint", kAssignReadOnly),
+    ROVE_NEWINDEX_TYPE("Axes", kAssignReadOnly),
+    ROVE_NEWINDEX_TYPE("Faces", kAssignReadOnly),
+    ROVE_NEWINDEX_TYPE("PhysicalProperties", kAssignReadOnly),
+    ROVE_NEWINDEX_TYPE("RaycastParams", kAssignParams),
+    ROVE_NEWINDEX_TYPE("OverlapParams", kAssignParams),
+};
+#undef ROVE_NEWINDEX_TYPE
+
+static unsigned newindex_rules(const char* type, size_t len) {
+    for (const NewindexType& entry : kNewindexTypes)
+        if (entry.len == len && std::memcmp(entry.name, type, len) == 0) return entry.rules;
+    return 0;
+}
+
+// self[key] (arguments 1 and 2), for a protected call. The lookup is part of
+// the native __newindex frame it is made for: near either limit it may use the
+// host's slack (rove_mark_host_frame) as that frame's own calls do, so cf.X = 1
+// is refused as read-only wherever the assignment itself runs (without the mark
+// the type's __index call ran out of stack there and the refusal said "X is
+// not a valid member of CFrame").
+static int index_probe(lua_State* L) {
+    lua_settop(L, 2);
+    rove_mark_host_frame(L);
+    lua_gettable(L, 1);
+    return 1;
+}
+
+// Whether self[key] (arguments 1 and 2) finds a member: the lookup runs
+// protected, its value or error dropped. Like the native lookups it is made in
+// this frame's place: it costs the script no C-call level and cannot yield.
+static bool has_member(lua_State* L) {
+    lua_pushcfunction(L, index_probe, nullptr);
+    lua_pushvalue(L, 1);
+    lua_pushvalue(L, 2);
+    rove_mark_host_frame(L);
+    const bool neutral = L->nCcalls > 0 && L->nCcalls != LUAI_MAXCCALLS;
+    int status;
+    if (neutral && called_where_yieldable(L)) {
+        status = call_uncounted(L, L->nCcalls - 1, 2, 0, true);
+    } else {
+        if (neutral) L->nCcalls--;
+        status = lua_pcall(L, 2, 0, 0);
+        if (neutral) L->nCcalls++;
+    }
+    if (status != LUA_OK) lua_pop(L, 1);
+    return status == LUA_OK;
+}
+
+// Raises tostring(key) .. tail .. type with no position (the engine's member
+// errors carry none). The type name is copied before the key's __tostring
+// can run.
+[[noreturn]] static void key_error(lua_State* L, const char* tail, const char* type, size_t type_len) {
+    lua_pushlstring(L, type, type_len);
+    const int type_slot = lua_gettop(L);
+    luaL_tolstring(L, 2, nullptr);
+    lua_pushstring(L, tail);
+    lua_pushvalue(L, type_slot);
+    lua_concat(L, 3);
+    lua_error(L);
+}
+
+// "invalid argument #2 (string expected, got X)" for the key, at the position
+// of the script line that assigned (as Roblox's own __newindex raises it).
+[[noreturn]] static void key_type_error(lua_State* L) {
+    size_t len = 0;
+    const char* name = rove_value_typename(L, 2, &len);
+    luaL_error(L, "invalid argument #2 (string expected, got %s)", name);
+}
+
+// A read-only datatype's (or a mutable one's unknown member's) refusal: a
+// key it has is read-only, any other is no member.
+[[noreturn]] static void refuse_assignment(lua_State* L, const char* type, size_t type_len, unsigned rules) {
+    const int key_type = lua_type(L, 2);
+    if (key_type != LUA_TSTRING) {
+        if (key_type == LUA_TNUMBER) key_error(L, " is not a valid member of ", type, type_len);
+        key_type_error(L);
+    }
+    // The type name is the metatable's __type, which the lookup below cannot
+    // replace (the metatable is locked); it is copied first all the same.
+    lua_pushlstring(L, type, type_len);
+    const int type_slot = lua_gettop(L);
+    const bool member = !(rules & kAssignNeverMember) && has_member(L);
+    lua_pushvalue(L, 2);
+    lua_pushstring(L, member ? " member of " : " is not a valid member of ");
+    lua_pushvalue(L, type_slot);
+    if (member) {
+        lua_pushliteral(L, " is read-only and cannot be assigned to");
+        lua_concat(L, 4);
+    } else {
+        lua_concat(L, 3);
+    }
+    lua_error(L);
+}
+
+// Runs the C function `fn` on the arguments in this frame, as this frame:
+// it takes the frame's function slot (its upvalues, continuation and debug
+// name are read from there), as userdata_namecall does. Roblox's __newindex
+// is one native frame, so the host function behind it costs the script no
+// frame and no C-call level, and its errors carry the position of the script
+// line that assigned (the level above).
+static int become(lua_State* L, const TValue* fn) {
+    Closure* target = clvalue(fn);
+    setobj2s(L, L->ci->func, fn);
+    luaC_threadbarrier(L);
+    return target->c.f(L);
+}
+
+// The generated __newindex of every host type, one native function as on
+// Roblox (it was a Luau helper, mlua's =__mlua_newindex, which scripts could
+// read and change with the debug library and which was the costliest part of
+// a property write). Upvalues: 1 the type's own __newindex (a function, a
+// table or nil), 2 its field setters (a table or nil). The steps, their order
+// and every message are the helper's: an Instance takes string keys only; a
+// field setter assigns; a read-only datatype refuses; a mutable datatype
+// refuses a key it has no member for; then the type's own __newindex.
+int userdata_newindex(lua_State* L) {
+    lua_settop(L, 3);
+    size_t type_len = 0;
+    const char* type = rove_value_typename(L, 1, &type_len);
+    const unsigned rules = newindex_rules(type, type_len);
+    const int key_type = ttype(L->base + 1);
+    if ((rules & kAssignInstance) && key_type != LUA_TSTRING) key_type_error(L);
+    const Closure* self_fn = clvalue(L->ci->func);
+    if (self_fn->nupvalues >= 2 && ttistable(&self_fn->c.upvals[1])) {
+        const TValue* setter = luaH_get(hvalue(&self_fn->c.upvals[1]), L->base + 1);
+        if (!ttisnil(setter)) {
+            // setter(self, value)
+            lua_remove(L, 2);
+            if (ttisfunction(setter) && clvalue(setter)->isC) return become(L, setter);
+            luaA_pushvalue(L, setter);
+            lua_insert(L, 1);
+            host_call(L, 2, 0);
+            return 0;
+        }
+    }
+    if (rules & kAssignReadOnly) refuse_assignment(L, type, type_len, rules);
+    if ((rules & kAssignOwn) && !(rules & kAssignInstance)) {
+        if (key_type != LUA_TSTRING) refuse_assignment(L, type, type_len, rules);
+        // The type name is read from a copy on the stack from here on: the
+        // lookup runs code.
+        lua_pushlstring(L, type, type_len);
+        type = lua_tolstring(L, 4, &type_len);
+        if (!has_member(L)) refuse_assignment(L, type, type_len, rules);
+    }
+    const TValue* own = self_fn->nupvalues >= 1 ? &self_fn->c.upvals[0] : luaO_nilobject;
+    if (ttisfunction(own)) {
+        lua_settop(L, 3);
+        if (clvalue(own)->isC) return become(L, own);
+        luaA_pushvalue(L, own);
+        lua_insert(L, 1);
+        host_call(L, 3, 0);
+        return 0;
+    }
+    if (ttisnil(own)) {
+        if (((rules & kAssignOwn) && key_type == LUA_TSTRING) || (rules & kAssignParams))
+            key_error(L, " is not a valid member of ", type, type_len);
+        lua_pushliteral(L, "attempt to set an unknown field '");
+        luaL_tolstring(L, 2, nullptr);
+        lua_pushliteral(L, "'");
+        lua_concat(L, 3);
+        lua_error(L);
+    }
+    // A table: the value goes there.
+    lua_settop(L, 3);
+    luaA_pushvalue(L, own);
+    lua_insert(L, 1);
+    lua_settable(L, 1);
+    return 0;
+}
+
+// Roblox's member lookup rules for the host's datatypes, by typeof(self): most
+// reject a non-string key; the quoted ones quote it ('1' is not a valid member
+// of X) and the Instance and Enum family look a number up as its text. Only
+// Roblox's own datatypes follow them; Rove's other userdata (Drawing,
+// SharedTable, ...) keep their behaviour.
+enum IndexRules : unsigned {
+    kLookupQuoted = 1u << 0,
+    kLookupCoerce = 1u << 1,
+    kLookupStrict = 1u << 2,
+    kLookupFresh = 1u << 3,  // a fresh function each time a method is indexed
+};
+
+#define ROVE_INDEX_TYPE(name, rules) {name, sizeof(name) - 1, rules}
+constexpr NewindexType kIndexTypes[] = {
+    ROVE_INDEX_TYPE("BrickColor", kLookupQuoted),
+    ROVE_INDEX_TYPE("Path2DControlPoint", kLookupQuoted),
+    ROVE_INDEX_TYPE("NumberRange", kLookupQuoted),
+    ROVE_INDEX_TYPE("Rect", kLookupQuoted),
+    ROVE_INDEX_TYPE("TweenInfo", kLookupQuoted),
+    ROVE_INDEX_TYPE("UDim", kLookupQuoted),
+    ROVE_INDEX_TYPE("Font", kLookupQuoted),
+    ROVE_INDEX_TYPE("PhysicalProperties", kLookupQuoted | kLookupStrict),
+    ROVE_INDEX_TYPE("Faces", kLookupQuoted | kLookupStrict),
+    ROVE_INDEX_TYPE("Axes", kLookupQuoted | kLookupStrict),
+    ROVE_INDEX_TYPE("Vector3int16", kLookupQuoted | kLookupStrict),
+    ROVE_INDEX_TYPE("NumberSequence", kLookupQuoted | kLookupStrict),
+    ROVE_INDEX_TYPE("ColorSequence", kLookupQuoted | kLookupStrict),
+    ROVE_INDEX_TYPE("NumberSequenceKeypoint", kLookupQuoted | kLookupStrict),
+    ROVE_INDEX_TYPE("PathWaypoint", kLookupQuoted),
+    ROVE_INDEX_TYPE("CatalogSearchParams", kLookupQuoted),
+    ROVE_INDEX_TYPE("Instance", kLookupCoerce),
+    ROVE_INDEX_TYPE("Enums", kLookupCoerce),
+    ROVE_INDEX_TYPE("Enum", kLookupCoerce),
+    ROVE_INDEX_TYPE("EnumItem", kLookupCoerce),
+    ROVE_INDEX_TYPE("RBXScriptSignal", kLookupCoerce | kLookupFresh),
+    ROVE_INDEX_TYPE("RBXScriptConnection", kLookupCoerce | kLookupFresh),
+    ROVE_INDEX_TYPE("Color3", kLookupStrict | kLookupFresh),
+    ROVE_INDEX_TYPE("CFrame", kLookupStrict | kLookupFresh),
+    ROVE_INDEX_TYPE("UDim2", kLookupStrict | kLookupFresh),
+    ROVE_INDEX_TYPE("Vector2", kLookupStrict | kLookupFresh),
+    ROVE_INDEX_TYPE("DateTime", kLookupStrict | kLookupFresh),
+    ROVE_INDEX_TYPE("Random", kLookupStrict | kLookupFresh),
+    ROVE_INDEX_TYPE("Ray", kLookupStrict),
+    ROVE_INDEX_TYPE("Region3", kLookupStrict),
+    ROVE_INDEX_TYPE("Vector2int16", kLookupStrict),
+    ROVE_INDEX_TYPE("Region3int16", kLookupStrict),
+    ROVE_INDEX_TYPE("ColorSequenceKeypoint", kLookupStrict),
+};
+#undef ROVE_INDEX_TYPE
+
+static unsigned index_rules(const char* type, size_t len) {
+    for (const NewindexType& entry : kIndexTypes)
+        if (entry.len == len && std::memcmp(entry.name, type, len) == 0) return entry.rules;
+    return 0;
+}
+
+static unsigned index_rules_of(lua_State* L, int index) {
+    size_t len = 0;
+    const char* type = rove_value_typename(L, index, &len);
+    return index_rules(type, len);
+}
+
+// A self that is no value of the type (a table or another value a script gave
+// the type's metatable, or a value of another type): "invalid argument #1 to
+// 'key' (T expected, got X)", at the position of the script line, as Roblox's
+// own __index refuses it. `got` is at the top of the stack.
+[[noreturn]] static void refuse_self(lua_State* L) {
+    const int got = lua_gettop(L);
+    const Closure* self_fn = clvalue(L->ci->func);
+    luaL_where(L, 1);
+    if (lua_type(L, 2) == LUA_TSTRING) {
+        lua_pushliteral(L, "invalid argument #1 to '");
+        lua_pushvalue(L, 2);
+        lua_pushliteral(L, "' (");
+    } else {
+        lua_pushliteral(L, "invalid argument #1 (");
+    }
+    luaA_pushvalue(L, &self_fn->c.upvals[3]);
+    lua_pushliteral(L, " expected, got ");
+    lua_pushvalue(L, got);
+    lua_pushliteral(L, ")");
+    lua_concat(L, lua_gettop(L) - got);
+    lua_error(L);
+}
+
+// Whether self (argument 1) is a value made with the type's metatable
+// (upvalue 5).
+static bool self_is_own(lua_State* L) {
+    const TValue* type = &clvalue(L->ci->func)->c.upvals[4];
+    return ttistable(type) && rove_userdata::type_of(L->base) == hvalue(type);
+}
+
+static void check_self(lua_State* L) {
+    if (self_is_own(L)) return;
+    size_t len = 0;
+    const char* got = rove_value_typename(L, 1, &len);
+    lua_pushlstring(L, got, len);
+    refuse_self(L);
+}
+
+// A key that is not a string, for a type with Roblox's rules: a number is
+// quoted or looked up as its text, anything else is refused.
+static void bad_key(lua_State* L) {
+    const unsigned rules = index_rules_of(L, 1);
+    if (!(rules & (kLookupQuoted | kLookupCoerce | kLookupStrict))) return;
+    if (lua_type(L, 2) == LUA_TNUMBER) {
+        if (rules & kLookupQuoted) {
+            size_t len = 0;
+            const char* type = rove_value_typename(L, 1, &len);
+            lua_pushlstring(L, type, len);
+            const int type_slot = lua_gettop(L);
+            lua_pushliteral(L, "'");
+            luaL_tolstring(L, 2, nullptr);
+            lua_pushliteral(L, "' is not a valid member of ");
+            lua_pushvalue(L, type_slot);
+            lua_concat(L, 4);
+            lua_error(L);
+        }
+        if (rules & kLookupCoerce) {
+            luaL_tolstring(L, 2, nullptr);
+            lua_replace(L, 2);
+            return;
+        }
+    }
+    key_type_error(L);
+}
+
+// No member: "k is not a valid member of T" ('k' quoted for the quoted types),
+// for a string key; nothing for any other.
+static void unknown_member(lua_State* L) {
+    if (lua_type(L, 2) != LUA_TSTRING) return;
+    size_t len = 0;
+    const char* type = rove_value_typename(L, 1, &len);
+    const bool quoted = index_rules(type, len) & kLookupQuoted;
+    lua_pushlstring(L, type, len);
+    const int type_slot = lua_gettop(L);
+    if (quoted) lua_pushliteral(L, "'");
+    lua_pushvalue(L, 2);
+    lua_pushstring(L, quoted ? "' is not a valid member of " : " is not a valid member of ");
+    lua_pushvalue(L, type_slot);
+    lua_concat(L, quoted ? 4 : 3);
+    lua_error(L);
+}
+
+extern "C" int rove_vm_clone_cfunction(lua_State* L);
+
+// The member on top of the stack, for self: itself, or a fresh copy for the
+// types that hand those out; a self that is no value of the type is refused.
+static int member_for_self(lua_State* L) {
+    if (!self_is_own(L)) {
+        size_t len = 0;
+        const char* got = rove_value_typename(L, 1, &len);
+        lua_pushlstring(L, got, len);
+        refuse_self(L);
+    }
+    const Closure* self_fn = clvalue(L->ci->func);
+    if (!l_isfalse(&self_fn->c.upvals[5]) && lua_iscfunction(L, -1)) {
+        lua_replace(L, 1);
+        lua_settop(L, 1);
+        return rove_vm_clone_cfunction(L);
+    }
+    return 1;
+}
+
+// The generated __index of every host datatype but Instance (whose own is
+// instance_index), one native function as on Roblox (it was a Luau helper,
+// mlua's =__mlua_index, which scripts could read and change with the debug
+// library). Upvalues: 1 the type's own __index (a function, a table or nil),
+// 2 its field getters, 3 its methods (tables or nil), 4 its type name, 5 the
+// metatable its values are made with, 6 whether its methods are handed out
+// fresh. The steps, their order and every message are the helper's.
+int userdata_index(lua_State* L) {
+    lua_settop(L, 2);
+    if (!ttisstring(L->base + 1)) {
+        check_self(L);
+        bad_key(L);
+    }
+    const Closure* self_fn = clvalue(L->ci->func);
+    const TValue* own = &self_fn->c.upvals[0];
+    const TValue* getters = &self_fn->c.upvals[1];
+    const TValue* methods = &self_fn->c.upvals[2];
+    if (ttistable(getters)) {
+        const TValue* getter = luaH_get(hvalue(getters), L->base + 1);
+        if (!ttisnil(getter)) {
+            // field_getter(self)
+            lua_settop(L, 1);
+            if (ttisfunction(getter) && clvalue(getter)->isC) return become(L, getter);
+            luaA_pushvalue(L, getter);
+            lua_insert(L, 1);
+            host_call(L, 1, 1);
+            return 1;
+        }
+        if (ttisnil(methods) && ttistable(own)) {
+            // The common case: field getters, and the methods in the
+            // __index table.
+            luaA_pushvalue(L, own);
+            lua_pushvalue(L, 2);
+            lua_gettable(L, -2);
+            lua_remove(L, -2);
+            member_for_self(L);
+            if (lua_isnil(L, -1)) unknown_member(L);
+            return 1;
+        }
+    }
+    if (ttistable(methods)) {
+        const TValue* method = luaH_get(hvalue(methods), L->base + 1);
+        if (!ttisnil(method)) {
+            luaA_pushvalue(L, method);
+            return member_for_self(L);
+        }
+    }
+    if (ttisfunction(own)) {
+        // The type's own __index checks its self.
+        if (clvalue(own)->isC) return become(L, own);
+        luaA_pushvalue(L, own);
+        lua_insert(L, 1);
+        host_call(L, 2, 1);
+        return 1;
+    }
+    if (ttisnil(own)) {
+        check_self(L);
+        unknown_member(L);
+        size_t len = 0;
+        const char* type = rove_value_typename(L, 1, &len);
+        lua_pushlstring(L, type, len);
+        const int type_slot = lua_gettop(L);
+        luaL_tolstring(L, 2, nullptr);
+        lua_pushliteral(L, " is not a valid member of ");
+        lua_pushvalue(L, type_slot);
+        lua_concat(L, 3);
+        lua_error(L);
+    }
+    luaA_pushvalue(L, own);
+    lua_pushvalue(L, 2);
+    lua_gettable(L, -2);
+    lua_remove(L, -2);
+    member_for_self(L);
+    if (lua_isnil(L, -1) && (index_rules_of(L, 1) & (kLookupQuoted | kLookupCoerce | kLookupStrict)))
+        unknown_member(L);
+    return 1;
+}
+
+// A per-object cache in front of an immutable type's __index (the enums'):
+// a member read once comes from the cache after that; a failed read still
+// goes through the type's __index and raises its error. Upvalues: 1 that
+// __index, 2 the cache (weak keys: object -> its members read so far).
+int cached_index(lua_State* L) {
+    lua_settop(L, 2);
+    lua_pushvalue(L, 1);
+    lua_rawget(L, lua_upvalueindex(2));
+    if (lua_istable(L, 3)) {
+        lua_pushvalue(L, 2);
+        lua_rawget(L, 3);
+        if (!lua_isnil(L, -1)) return 1;
+        lua_pop(L, 1);
+    } else {
+        lua_pop(L, 1);
+        lua_newtable(L);
+        lua_pushvalue(L, 1);
+        lua_pushvalue(L, 3);
+        lua_rawset(L, lua_upvalueindex(2));
+    }
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_pushvalue(L, 1);
+    lua_pushvalue(L, 2);
+    host_call(L, 2, 1);
+    if (!lua_isnil(L, -1)) {
+        lua_pushvalue(L, 2);
+        lua_pushvalue(L, -2);
+        lua_rawset(L, 3);
+    }
+    return 1;
+}
+
 // Whether hookfunction (or hookmetamethod on a Lua metamethod) replaced this
 // function's body: the function object is the same, but calling it runs the
 // hook.
@@ -2157,6 +2649,35 @@ extern "C" bool rove_is_builtin_index(lua_CFunction fn) {
 // instance_index over them.
 extern "C" void rove_vm_wrap_instance_index(lua_State* L) {
     lua_pushcclosurek(L, instance_index, nullptr, 5, nullptr);
+}
+
+// Pops a type's own __newindex (a function, a table or nil) and its field
+// setters (a table or nil); pushes the type's __newindex (userdata_newindex).
+extern "C" void rove_vm_make_userdata_newindex(lua_State* L) {
+    lua_pushcclosurek(L, userdata_newindex, nullptr, 2, nullptr);
+}
+
+// lua_CFunction: wrap(index) gives cached_index in front of the __index
+// function `index`, with a cache of its own.
+extern "C" int rove_vm_cached_index_wrapper(lua_State* L) {
+    lua_settop(L, 1);
+    lua_newtable(L);
+    lua_createtable(L, 0, 1);
+    lua_pushliteral(L, "k");
+    lua_setfield(L, -2, "__mode");
+    lua_setmetatable(L, -2);
+    lua_pushcclosurek(L, cached_index, nullptr, 2, nullptr);
+    return 1;
+}
+
+// Pops a datatype's own __index (a function, a table or nil), its field
+// getters and methods (tables or nil), its type name and the metatable its
+// values are made with; pushes the type's __index (userdata_index).
+extern "C" void rove_vm_make_userdata_index(lua_State* L) {
+    size_t len = 0;
+    const char* type = lua_type(L, -2) == LUA_TSTRING ? lua_tolstring(L, -2, &len) : "";
+    lua_pushboolean(L, (index_rules(type, len) & kLookupFresh) != 0);
+    lua_pushcclosurek(L, userdata_index, nullptr, 6, nullptr);
 }
 
 

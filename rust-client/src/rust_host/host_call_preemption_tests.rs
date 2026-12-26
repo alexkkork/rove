@@ -128,6 +128,33 @@ const CASES: &str = r#"
     case("game.__index(game, 'GetService')", imt.__index, game, "GetService")
     case("game.__index(cf, 'Name')", imt.__index, cf, "Name")
     case("game.__index(game, {})", imt.__index, game, {})
+    -- The native __newindex of every type and the datatypes' native __index:
+    -- a setter or the host's own function run in their place, a read-only
+    -- member is looked up in their place, the enums' cache calls the lookup.
+    local folder, v2 = Instance.new("Folder"), Vector2.new(3, 4)
+    local font = Font.new("rbxasset://fonts/families/SourceSansPro.json")
+    local params, point = RaycastParams.new(), Path2DControlPoint.new()
+    local v2mt, fontmt, paramsmt = getrawmetatable(v2), getrawmetatable(font), getrawmetatable(params)
+    case("game.__newindex(folder, 'Name', 'x')", imt.__newindex, folder, "Name", "x")
+    case("game.__newindex(folder, 'Nope', 1)", imt.__newindex, folder, "Nope", 1)
+    case("game.__newindex(folder, 1, 1)", imt.__newindex, folder, 1, 1)
+    case("game.__newindex(cf, 'Name', 'x')", imt.__newindex, cf, "Name", "x")
+    case("cf.__newindex(cf, 'X', 1)", cfmt.__newindex, cf, "X", 1)
+    case("cf.__newindex(cf, 'Nope', 1)", cfmt.__newindex, cf, "Nope", 1)
+    case("cf.__newindex(cf, {}, 1)", cfmt.__newindex, cf, {}, 1)
+    case("font.__newindex(font, 'Weight', Bold)", fontmt.__newindex, font, "Weight", Enum.FontWeight.Bold)
+    case("font.__newindex(font, 'Nope', 1)", fontmt.__newindex, font, "Nope", 1)
+    case("point.__newindex(point, 'Position', udim2)", getrawmetatable(point).__newindex, point, "Position", UDim2.new())
+    case("params.__newindex(params, 'FilterType', 5)", paramsmt.__newindex, params, "FilterType", 5)
+    case("params.__newindex(params, 'Nope', 1)", paramsmt.__newindex, params, "Nope", 1)
+    case("v2.__index(v2, 'X')", v2mt.__index, v2, "X")
+    case("v2.__index(v2, 'Dot')", v2mt.__index, v2, "Dot")
+    case("v2.__index(v2, 'Nope')", v2mt.__index, v2, "Nope")
+    case("v2.__index(cf, 'X')", v2mt.__index, cf, "X")
+    case("Enum.__index(Enum.KeyCode, 'A')", getrawmetatable(Enum.KeyCode).__index, Enum.KeyCode, "A")
+    case("Enum.__index(Enum.KeyCode, 'Nope')", getrawmetatable(Enum.KeyCode).__index, Enum.KeyCode, "Nope")
+    case("cf.X = 1", function() cf.X = 1 end)
+    case("folder.Name = 'y'", function() folder.Name = "y" end)
     -- Constructors whose front ends hand other arguments to the host (as a
     -- game script calls them).
     case("Vector3.new('x')", Vector3.new, "x")
@@ -212,6 +239,13 @@ fn native_calls_into_the_host_give_the_same_results_when_preempted_at_every_poin
         "cf.__index(cf, 'Lerp') => 2|true|function",
         "game.__index(game, 'Nope') => 2|false|Nope is not a valid member of DataModel \"game\"",
         "game.__index(workspace, 'Name') => 2|true|Workspace",
+        "game.__newindex(folder, 'Name', 'x') => 1|true",
+        "cf.__newindex(cf, 'X', 1) => 2|false|X member of CFrame is read-only and cannot be assigned to",
+        "font.__newindex(font, 'Nope', 1) => 2|false|Nope is not a valid member of Font",
+        "font.__newindex(font, 'Weight', Bold) => 1|true",
+        "v2.__index(v2, 'X') => 2|true|3",
+        "v2.__index(v2, 'Dot') => 2|true|function",
+        "Enum.__index(Enum.KeyCode, 'A') => 2|true|EnumItem",
         "coroutine.wrap generator => 5|true|1|2|3|end",
         "coroutine.resume => 4|true|2|true|20",
         "task.wait in pcall => 2|true|waited",

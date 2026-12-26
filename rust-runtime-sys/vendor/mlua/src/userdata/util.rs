@@ -228,8 +228,39 @@ pub(crate) unsafe fn init_userdata_metatable(
         t == ffi::LUA_TFUNCTION || t == ffi::LUA_TTABLE
     };
     if field_getters.is_some() || methods.is_some() || has_custom_index {
-        // Push `__index` generator function
-        init_userdata_metatable_index(state)?;
+        // Rove: Instance's __index is one native function, like Roblox's
+        // (scripts locate it on an error's stack), around the generated Luau
+        // helper; every other type's is one native function by itself
+        // (rust-runtime-sys vm_closures.cpp userdata_index).
+        check_stack(state, 2)?;
+        rawget_field(state, metatable, "__type")?;
+        let (instance, own_dispatch) = {
+            let mut len = 0usize;
+            let name = ffi::lua_tolstring(state, -1, &mut len);
+            let type_name: &[u8] = if name.is_null() { b"" } else { std::slice::from_raw_parts(name as *const u8, len) };
+            let instance = type_name == b"Instance";
+            // Types whose obj:Method(...) is not dispatched by the native
+            // __namecall below (see there).
+            let own_dispatch = instance
+                || matches!(type_name, b"RBXScriptSignal" | b"RBXScriptConnection" | b"EnumItem" | b"Enum" | b"Enums");
+            (instance, own_dispatch)
+        };
+        ffi::lua_pop(state, 1);
+
+        // Instance's native lookup keeps the generated Luau helper behind it
+        // for what it does not do itself (a property called as a method is
+        // told apart from the caller's frames there). A type with field
+        // getters, no methods and an `__index` table (the helper's common
+        // case, without that rule: Tweens, tracks and the other Instance
+        // types of their own) gets the native one behind it instead.
+        let index_type = rawget_field(state, metatable, "__index")?;
+        ffi::lua_pop(state, 1);
+        let luau_helper =
+            instance && !(field_getters.is_some() && methods.is_none() && index_type == ffi::LUA_TTABLE);
+        if luau_helper {
+            // Push `__index` generator function
+            init_userdata_metatable_index(state)?;
+        }
 
         let index_type = rawget_field(state, metatable, "__index")?;
         match index_type {
@@ -248,22 +279,16 @@ pub(crate) unsafe fn init_userdata_metatable(
                 rawget_field(state, metatable, "__type")?;
                 ffi::lua_pushvalue(state, metatable);
 
-                // Generate `__index`
-                protect_lua!(state, 6, 1, fn(state) ffi::lua_call(state, 5, 1))?;
+                if luau_helper {
+                    // Generate `__index`
+                    protect_lua!(state, 6, 1, fn(state) ffi::lua_call(state, 5, 1))?;
+                } else {
+                    unsafe extern "C-unwind" {
+                        fn rove_vm_make_userdata_index(state: *mut ffi::lua_State);
+                    }
+                    protect_lua!(state, 5, 1, fn(state) rove_vm_make_userdata_index(state))?;
+                }
 
-                // Rove: Instance's __index is one native function, like
-                // Roblox's (scripts locate it on an error's stack).
-                check_stack(state, 2)?;
-                rawget_field(state, metatable, "__type")?;
-                let mut len = 0usize;
-                let name = ffi::lua_tolstring(state, -1, &mut len);
-                let type_name: &[u8] = if name.is_null() { b"" } else { std::slice::from_raw_parts(name as *const u8, len) };
-                let instance = type_name == b"Instance";
-                // Types whose obj:Method(...) is not dispatched by the native
-                // __namecall below (see there).
-                let own_dispatch = instance
-                    || matches!(type_name, b"RBXScriptSignal" | b"RBXScriptConnection" | b"EnumItem" | b"Enum" | b"Enums");
-                ffi::lua_pop(state, 1);
                 if instance {
                     unsafe extern "C-unwind" {
                         fn rove_vm_wrap_instance_index(state: *mut ffi::lua_State);
@@ -326,18 +351,22 @@ pub(crate) unsafe fn init_userdata_metatable(
     }
 
     {
-        // Push `__newindex` generator function
-        init_userdata_metatable_newindex(state)?;
-
+        // Rove: every type's `__newindex` is one native function, like
+        // Roblox's (rust-runtime-sys vm_closures.cpp userdata_newindex): the
+        // field setters first, then Roblox's assignment rules, then the
+        // type's own `__newindex` (captured here).
+        unsafe extern "C-unwind" {
+            fn rove_vm_make_userdata_newindex(state: *mut ffi::lua_State);
+        }
         let newindex_type = rawget_field(state, metatable, "__newindex")?;
         match newindex_type {
             ffi::LUA_TNIL | ffi::LUA_TTABLE | ffi::LUA_TFUNCTION => {
+                check_stack(state, 2)?;
                 match field_setters {
                     Some(field_setters) => ffi::lua_pushvalue(state, field_setters),
                     None => ffi::lua_pushnil(state),
                 }
-                // Generate `__newindex`
-                protect_lua!(state, 3, 1, fn(state) ffi::lua_call(state, 2, 1))?;
+                protect_lua!(state, 2, 1, fn(state) rove_vm_make_userdata_newindex(state))?;
             }
             _ => mlua_panic!("improper `__newindex` type: {}", newindex_type),
         }
@@ -601,95 +630,6 @@ unsafe fn init_userdata_metatable_index(state: *mut ffi::lua_State) -> Result<()
     })
 }
 
-unsafe fn init_userdata_metatable_newindex(state: *mut ffi::lua_State) -> Result<()> {
-    let newindex_key = &USERDATA_METATABLE_NEWINDEX as *const u8 as *const _;
-    if ffi::lua_rawgetp(state, ffi::LUA_REGISTRYINDEX, newindex_key) == ffi::LUA_TFUNCTION {
-        return Ok(());
-    }
-    ffi::lua_pop(state, 1);
-
-    // Create and cache `__newindex` generator
-    let code = cr#"
-        local error, isfunction = ...
-        -- Rove: Roblox's assignment rules. Instances and the mutable
-        -- datatypes keep their own handlers; every other datatype is
-        -- read-only, with the engine's two messages.
-        local OWN = { Instance = true, Font = true, Path2DControlPoint = true }
-        local IMMUTABLE = { BrickColor = true, Color3 = true, CFrame = true, UDim = true, UDim2 = true,
-            Vector2 = true, Rect = true, NumberRange = true, TweenInfo = true, Region3 = true, Ray = true,
-            DateTime = true, EnumItem = true, Enum = true, Enums = true, Random = true,
-            RBXScriptSignal = true, Vector3int16 = true, Vector2int16 = true,
-            Region3int16 = true, NumberSequence = true, ColorSequence = true, NumberSequenceKeypoint = true,
-            ColorSequenceKeypoint = true, Axes = true, Faces = true, PhysicalProperties = true }
-        local NEVER_MEMBER = { EnumItem = true, Enum = true, Enums = true, Random = true,
-            RBXScriptSignal = true, RBXScriptConnection = true }
-        local function refuse(self, key)
-            local t = typeof(self)
-            if type(key) ~= "string" then
-                if type(key) == "number" then
-                    error(tostring(key) .. " is not a valid member of " .. t)
-                end
-                error("invalid argument #2 (string expected, got " .. typeof(key) .. ")")
-            end
-            if not NEVER_MEMBER[t] and pcall(function() return self[key] end) then
-                error(key .. " member of " .. t .. " is read-only and cannot be assigned to")
-            end
-            error(key .. " is not a valid member of " .. t)
-        end
-        return function (__newindex, field_setters)
-            return function (self, key, value)
-                local t = typeof(self)
-                if t == "Instance" and type(key) ~= "string" then
-                    error("invalid argument #2 (string expected, got " .. typeof(key) .. ")")
-                end
-                if field_setters ~= nil then
-                    local field_setter = field_setters[key]
-                    if field_setter ~= nil then
-                        field_setter(self, value)
-                        return
-                    end
-                end
-
-                if IMMUTABLE[t] then
-                    refuse(self, key)
-                end
-                if OWN[t] and t ~= "Instance" and (type(key) ~= "string" or not pcall(function() return self[key] end)) then
-                    refuse(self, key)
-                end
-                if isfunction(__newindex) then
-                    __newindex(self, key, value)
-                elseif __newindex == nil then
-                    if (OWN[t] and type(key) == "string") or t == "RaycastParams" or t == "OverlapParams" then
-                        error(tostring(key) .. " is not a valid member of " .. t)
-                    end
-                    error("attempt to set an unknown field '" .. tostring(key) .. "'")
-                else
-                    __newindex[key] = value
-                end
-            end
-        end
-    "#;
-    protect_lua!(state, 0, 1, |state| {
-        let code_len = code.count_bytes();
-        let ret = ffi::luaL_loadbuffer(state, code.as_ptr(), code_len, cstr!("=__mlua_newindex"));
-        if ret != ffi::LUA_OK {
-            ffi::lua_error(state);
-        }
-        ffi::lua_pushcfunction(state, lua_error_impl);
-        ffi::lua_pushcfunction(state, lua_isfunction_impl);
-        ffi::lua_call(state, 2, 1);
-
-        #[cfg(feature = "luau-jit")]
-        if ffi::luau_codegen_supported() != 0 {
-            ffi::luau_codegen_compile(state, -1);
-        }
-
-        // Store in the registry
-        ffi::lua_pushvalue(state, -1);
-        ffi::lua_rawsetp(state, ffi::LUA_REGISTRYINDEX, newindex_key);
-    })
-}
-
 #[cfg(feature = "luau")]
 unsafe fn push_userdata_metatable_namecall(
     state: *mut ffi::lua_State,
@@ -776,4 +716,3 @@ pub(super) unsafe extern "C-unwind" fn destroy_userdata_storage<T>(state: *mut f
 }
 
 static USERDATA_METATABLE_INDEX: u8 = 0;
-static USERDATA_METATABLE_NEWINDEX: u8 = 0;
