@@ -422,6 +422,9 @@ struct ChildIndex {
     /// compare these before the ids (every property write asks, and up to 256 ids of
     /// similar length made each ask a run of memcmps).
     dirty_hashes: Vec<u64>,
+    /// How many leading `dirty` records `compact_child_index_dirty` already found
+    /// moved: it checks only the records after them.
+    settled: usize,
 }
 
 impl ChildIndex {
@@ -448,6 +451,12 @@ pub(crate) enum ChildIndexEvent {
 
 thread_local! {
     static CHILD_INDEX_EVENTS: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Journal records `compact_child_index_dirty` checked.
+    static COMPACTION_CHECKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 fn note_child_index(event: ChildIndexEvent) {
@@ -996,6 +1005,7 @@ impl NodeMap {
             return true;
         }
         index.dirty_hashes = Vec::new();
+        index.settled = 0;
         for (id, before) in std::mem::take(&mut index.dirty) {
             let now = self.index_parent(&id);
             if now.as_deref() == before.as_deref() {
@@ -1041,20 +1051,40 @@ impl NodeMap {
     /// every Actor refresh in a busy game (hundreds of merged records, some of
     /// them removed or reparented) drop its fork's index, and the child queries
     /// after it scanned the whole world before building it again.
+    ///
+    /// Records an earlier compaction found moved are kept without checking them
+    /// again (one that has moved back since is skipped harmlessly when placed).
+    /// Checking every record each time made a journal held just under full by
+    /// moved records (a refresh that removes a few hundred coins, then merges
+    /// thousands of writes) check all of them again for every later write.
     fn compact_child_index_dirty(&self) -> bool {
         let mut slot = self.child_index.borrow_mut();
         let Some(index) = slot.as_mut() else {
             return true;
         };
-        let dirty = std::mem::take(&mut index.dirty);
-        let hashes = std::mem::take(&mut index.dirty_hashes);
-        for (entry, hash) in dirty.into_iter().zip(hashes) {
-            if self.index_parent(&entry.0).as_deref() != entry.1.as_deref() {
-                index.dirty.push(entry);
-                index.dirty_hashes.push(hash);
+        let mut kept = index.settled.min(index.dirty.len());
+        for at in kept..index.dirty.len() {
+            #[cfg(test)]
+            COMPACTION_CHECKS.with(|checks| checks.set(checks.get() + 1));
+            if !self.index_parent_is(&index.dirty[at].0, index.dirty[at].1.as_deref()) {
+                index.dirty.swap(kept, at);
+                index.dirty_hashes.swap(kept, at);
+                kept += 1;
             }
         }
-        index.dirty.len() < CHILD_INDEX_MAX_DIRTY
+        index.dirty.truncate(kept);
+        index.dirty_hashes.truncate(kept);
+        index.settled = kept;
+        kept < CHILD_INDEX_MAX_DIRTY
+    }
+    /// Whether `index_parent(id)` is `parent`, without copying the parent id.
+    fn index_parent_is(&self, id: &str, parent: Option<&str>) -> bool {
+        let now = self
+            .records
+            .find(self.hashes.hash_one(id), |entry| entry.id() == id)
+            .filter(|entry| !entry.destroyed())
+            .and_then(|entry| entry.parent_str());
+        now.as_deref() == parent
     }
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
@@ -2641,6 +2671,7 @@ impl NodeMap {
             parents: compact_parents,
             dirty: Vec::new(),
             dirty_hashes: Vec::new(),
+            settled: 0,
         });
         true
     }
@@ -3720,6 +3751,46 @@ mod tests {
         let after = child_index_events();
         assert_eq!((after[1] - before[1], after[2] - before[2]), (0, 1), "scans, builds");
         expect(&nodes, &order, "b");
+    }
+
+    /// A journal held just under full by moved records (an Actor refresh that
+    /// removes a couple of hundred coins, then merges thousands of writes) checks
+    /// each later write once instead of every journaled record for every write,
+    /// and keeps the index and its answers.
+    #[test]
+    fn a_journal_held_full_by_moved_records_checks_each_write_once() {
+        let mut nodes = NodeMap::default();
+        let mut order = vec!["root".to_owned(), "a".to_owned(), "b".to_owned()];
+        nodes.insert("root".into(), node("root", "game"));
+        nodes.insert("a".into(), node("a", "root"));
+        nodes.insert("b".into(), node("b", "root"));
+        let ids: Vec<String> = (0..20_000).map(|i| format!("p{i}")).collect();
+        for id in &ids {
+            nodes.insert(id.clone(), node(id, "a"));
+            order.push(id.clone());
+        }
+        for _ in 0..(CHILD_INDEX_AFTER_SCANS + 1) {
+            let _ = nodes.children("a", &order);
+        }
+        assert!(nodes.child_index.borrow().is_some());
+        for id in &ids[..CHILD_INDEX_MAX_DIRTY - 1] {
+            nodes.get_mut(id).unwrap().parent = Some("b".into());
+        }
+        let before = COMPACTION_CHECKS.with(std::cell::Cell::get);
+        let writes = &ids[10_000..];
+        for id in writes {
+            nodes.get_mut(id).unwrap().name = "renamed".into();
+        }
+        let checks = COMPACTION_CHECKS.with(std::cell::Cell::get) - before;
+        assert!(checks <= 2 * writes.len() as u64, "{checks} journal checks for {} writes", writes.len());
+        assert!(nodes.child_index.borrow().is_some(), "the index was dropped");
+        let scanned: Vec<String> = order
+            .iter()
+            .filter(|id| nodes.get(id).is_some_and(|n| n.parent.as_deref() == Some("b")))
+            .cloned()
+            .collect();
+        assert_eq!(nodes.children("b", &order), scanned);
+        assert_eq!(nodes.children("b", &order).len(), CHILD_INDEX_MAX_DIRTY - 1);
     }
 
     #[test]
