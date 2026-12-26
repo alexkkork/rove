@@ -476,7 +476,7 @@ fn level_capability(level: u8) -> Option<&'static str> {
     }
 }
 
-type ByName<T> = std::collections::HashMap<&'static str, Vec<(&'static str, T)>>;
+type ByName<T> = std::collections::HashMap<&'static str, Vec<(&'static str, T)>, foldhash::fast::FixedState>;
 
 /// Properties scripts may not simply use, by name, with their declaring classes: those
 /// the API marks not scriptable and those that need a capability to read or write. Keyed
@@ -485,7 +485,7 @@ type ByName<T> = std::collections::HashMap<&'static str, Vec<(&'static str, T)>>
 fn guarded_properties() -> &'static ByName<&'static str> {
     static GUARDED: OnceLock<ByName<&'static str>> = OnceLock::new();
     GUARDED.get_or_init(|| {
-        let mut map = ByName::new();
+        let mut map = ByName::default();
         for class in classes() {
             for (field, property) in class.property_fields() {
                 if !property.scriptable()
@@ -592,7 +592,7 @@ pub(super) fn not_scriptable(class_name: &str, key: &str) -> bool {
 pub(super) fn brick_color_twin(class_name: &str, key: &str) -> Option<&'static str> {
     static TWINS: OnceLock<ByName<&'static str>> = OnceLock::new();
     let twins = TWINS.get_or_init(|| {
-        let mut map = ByName::new();
+        let mut map = ByName::default();
         for class in classes() {
             for own in class.properties().filter(|p| p.type_name == "BrickColor") {
                 let twin = format!("{}3", own.name);

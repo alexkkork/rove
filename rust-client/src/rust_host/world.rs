@@ -15,7 +15,9 @@ use rove_client_core::property_storage::ColdBytes;
 use rove_client_core::world::ReadOnlyField;
 use super::arg_cast::{RBool, RObject, RString};
 use serde_json::{json, Map as JsonMap, Value as Json};
-use std::collections::hash_map::RandomState;
+// The member and hook tables are read on every property access and write:
+// foldhash, not SipHash.
+use foldhash::fast::RandomState;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use std::{
@@ -1062,13 +1064,13 @@ impl World {
             focused_editor_revision: self.focused_editor_revision,
             focused_cursor: self.focused_cursor,
             focused_anchor: self.focused_anchor,
-            methods: RawHashMap::with_hasher(RandomState::new()),
-            method_names: hashbrown::HashSet::with_hasher(RandomState::new()),
-            getters: RawHashMap::with_hasher(RandomState::new()),
-            keyed_getters: RawHashMap::with_hasher(RandomState::new()),
+            methods: RawHashMap::with_hasher(RandomState::default()),
+            method_names: hashbrown::HashSet::with_hasher(RandomState::default()),
+            getters: RawHashMap::with_hasher(RandomState::default()),
+            keyed_getters: RawHashMap::with_hasher(RandomState::default()),
             member_generation: 0,
-            setters: RawHashMap::with_hasher(RandomState::new()),
-            keyed_setters: RawHashMap::with_hasher(RandomState::new()),
+            setters: RawHashMap::with_hasher(RandomState::default()),
+            keyed_setters: RawHashMap::with_hasher(RandomState::default()),
             local_namespace: self.local_namespace.clone(),
             next_local_id: self.next_local_id,
             node_order: self.node_order.clone(),
@@ -1575,13 +1577,13 @@ impl World {
             focused_editor_revision: 0,
             focused_cursor: 0,
             focused_anchor: 0,
-            methods: RawHashMap::with_hasher(RandomState::new()),
-            method_names: hashbrown::HashSet::with_hasher(RandomState::new()),
-            getters: RawHashMap::with_hasher(RandomState::new()),
-            keyed_getters: RawHashMap::with_hasher(RandomState::new()),
+            methods: RawHashMap::with_hasher(RandomState::default()),
+            method_names: hashbrown::HashSet::with_hasher(RandomState::default()),
+            getters: RawHashMap::with_hasher(RandomState::default()),
+            keyed_getters: RawHashMap::with_hasher(RandomState::default()),
             member_generation: 0,
-            setters: RawHashMap::with_hasher(RandomState::new()),
-            keyed_setters: RawHashMap::with_hasher(RandomState::new()),
+            setters: RawHashMap::with_hasher(RandomState::default()),
+            keyed_setters: RawHashMap::with_hasher(RandomState::default()),
             local_namespace: "local".into(),
             next_local_id: 1,
             node_order: Vec::with_capacity(node_count),
@@ -7811,9 +7813,31 @@ pub(crate) fn emit_property_changed_value(
             args.push_back(value_from_json(lua, ctx, value)?);
             super::signals::fire(lua, ctx, id, "Changed", args)?;
         }
-        return super::signals::fire(lua, ctx, id, &format!("property:{key}"), MultiValue::new());
+        return with_property_signal(key, |signal| super::signals::fire(lua, ctx, id, signal, MultiValue::new()));
     }
-    emit_named_change(lua, ctx, id, key, &format!("property:{key}"))
+    // Most writes go to instances nothing listens to: no signal to name.
+    if super::signals::none_keyed(lua, ctx, std::iter::once(id)) {
+        return Ok(());
+    }
+    with_property_signal(key, |signal| emit_named_change(lua, ctx, id, key, signal))
+}
+
+/// `f` with the name of `key`'s property signal ("property:Transparency"),
+/// built on the stack: every property write that something may observe names
+/// it, and a heap string each time was a measurable part of the write.
+pub(crate) fn with_property_signal<R>(key: &str, f: impl FnOnce(&str) -> R) -> R {
+    const PREFIX: &str = "property:";
+    let mut buf = [0u8; 128];
+    let len = PREFIX.len() + key.len();
+    if len > buf.len() {
+        return f(&format!("{PREFIX}{key}"));
+    }
+    buf[..PREFIX.len()].copy_from_slice(PREFIX.as_bytes());
+    buf[PREFIX.len()..len].copy_from_slice(key.as_bytes());
+    match std::str::from_utf8(&buf[..len]) {
+        Ok(signal) => f(signal),
+        Err(_) => f(&format!("{PREFIX}{key}")),
+    }
 }
 
 pub(crate) fn emit_named_change(
@@ -8203,7 +8227,7 @@ fn set_property_value_watched(
     let derived = match derived {
         Some((name, first))
             if super::signals::has_receivers(lua, ctx, id, "Changed")?
-                || super::signals::has_receivers(lua, ctx, id, &format!("property:{name}"))? =>
+                || with_property_signal(&name, |signal| super::signals::has_receivers(lua, ctx, id, signal))? =>
         {
             let before = get_property(ctx, id, &name).ok();
             Some((name, first, before))
