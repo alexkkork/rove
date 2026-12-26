@@ -7012,6 +7012,24 @@ fn default_for_unavailable(ctx: &WorldRef, id: &str, key: &str, error: &mlua::Er
         .or_else(|| super::compat_members::client_default(class, key))
 }
 
+/// The value a script reading `instance[key]` gets, in the world's JSON form: what the
+/// world holds, else the default a real client holds for a property the server left out
+/// because it still has its default (or has not sent yet). Engine code that acts on a
+/// property's current value for a script (a tween's start value, a model's pivot and
+/// bounds, a part's mass) reads it here, so a property Rove holds no value for gives what
+/// the script would read instead of failing: a real client never fails such a read, and
+/// Lighting.FogEnd, which servers leave out while it holds its default, made every
+/// TweenService:Create on it fail. Spatial queries keep skipping a part whose place is
+/// not known yet rather than putting it at the default pose.
+pub(crate) fn effective_property(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
+    match get_property(ctx, id, key) {
+        Err(error) if unavailable_in_snapshot(&error) => default_for_unavailable(ctx, id, key, &error)
+            .or_else(|| super::reflection::unheld_property_value(ctx, id, key))
+            .ok_or(error),
+        other => other,
+    }
+}
+
 /// Whether what this instance does not hold has its default: it was made here, or it was
 /// received with all of its properties (or the session treats every instance that way).
 pub(crate) fn holds_all_it_received(ctx: &WorldRef, id: &str) -> bool {

@@ -634,7 +634,9 @@ impl UserData for TweenHandle {
             if s.state != 3 {
                 let mut starts = Vec::with_capacity(s.goals.len());
                 for (key, goal) in &s.goals {
-                    let start = full_cframe(world::get_property(&s.world, target, key)?);
+                    // A property the server left out holds its default, which is
+                    // where the tween starts (as a script's read of it says).
+                    let start = full_cframe(world::effective_property(&s.world, target, key)?);
                     if !compatible(&start, goal) {
                         return Err(err("Tween target property changed type"));
                     }
@@ -890,7 +892,10 @@ fn tween_create(
         // Received CFrames (properties and attributes) can carry a compact
         // rotation id or packed quaternion; tween between full matrices.
         let goal = full_cframe(values::to_json(lua, &value)?);
-        let start = full_cframe(world::get_property(ctx, &target, &key)?);
+        // The value a script reads, so a property the server never sent because it
+        // holds its default (Lighting.FogEnd, ColorShift_Bottom, ExposureCompensation)
+        // starts from that default instead of failing the Create.
+        let start = full_cframe(world::effective_property(ctx, &target, &key)?);
         let goal = scalar_goal(&start, goal);
         if matches!((&start, &goal), (Json::Bool(_), Json::Number(_)) | (Json::Number(_), Json::Bool(_))) {
             cancel_on_play = true;
@@ -4746,7 +4751,7 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
             let audio = matches!(ctx.borrow().nodes.class_name(target), Some("Sound" | "AudioPlayer"));
             for ((key, goal), start) in s.goals.iter().zip(&s.starts) {
                 let v = tween_value(lua, start, goal, alpha)?;
-                if world::get_property(ctx, target, key).is_ok_and(|old| old == v) {
+                if world::effective_property(ctx, target, key).is_ok_and(|old| old == v) {
                     continue;
                 }
                 let value = values::from_json(lua, &v)?;

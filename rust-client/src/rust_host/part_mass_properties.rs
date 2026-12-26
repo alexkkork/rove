@@ -16,6 +16,10 @@ const KEYS: [&str; 9] = [
 ];
 /// Every input but the received Mass itself.
 const SHAPE_INPUTS: u16 = (1 << KEYS.len()) - 2;
+/// The shape inputs (Size, Shape) `capture_for_script` takes a script's default for.
+/// A received part's material inputs stay required: a missing one is unknown, never
+/// the observed nil that lets a MaterialService override apply.
+const SCRIPT_DEFAULT_INPUTS: u16 = 0b110;
 pub(crate) fn is_input(key: &str) -> bool {
     matches!(key, "shape" | "MaterialVariantSerialized" | "PhysicalConfigData" | "CollisionFidelity") || KEYS.contains(&key)
 }
@@ -49,6 +53,16 @@ impl Observation {
         value.clone()
     }
     pub(crate) fn capture(ctx: &WorldRef, id: &str) -> mlua::Result<Self> {
+        Self::capture_with(ctx, id, false)
+    }
+    /// The part as a script sees it: a Size or Shape Rove holds no value for yet (a part
+    /// still arriving) is the default a script's read of it gives, so GetMass weighs the
+    /// part a script reads instead of failing with "Size is unavailable". Received
+    /// reports (Mass, CurrentPhysicalProperties) and material inputs are never made up.
+    pub(crate) fn capture_for_script(ctx: &WorldRef, id: &str) -> mlua::Result<Self> {
+        Self::capture_with(ctx, id, true)
+    }
+    fn capture_with(ctx: &WorldRef, id: &str, script_view: bool) -> mlua::Result<Self> {
         // Roblox (real 0.751): a destroyed part keeps its mass.
         if !world::is_a(ctx, id, "BasePart") {
             return Err(err("Mass requires a BasePart"));
@@ -80,7 +94,15 @@ impl Observation {
             world: Rc::downgrade(ctx),
             received,
             local,
-            values: std::array::from_fn(|i| world::get_property(ctx, id, KEYS[i]).ok()),
+            values: std::array::from_fn(|i| match world::get_property(ctx, id, KEYS[i]) {
+                Ok(value) => Some(value),
+                Err(error) if script_view && SCRIPT_DEFAULT_INPUTS & (1 << i) != 0
+                    && world::unavailable_in_snapshot(&error) =>
+                {
+                    world::effective_property(ctx, id, KEYS[i]).ok()
+                }
+                Err(_) => None,
+            }),
             revisions: std::array::from_fn(|i| {
                 world::get_property_revision(ctx, id, KEYS[i]).unwrap_or(0)
             }),
@@ -378,6 +400,11 @@ pub(in crate::rust_host) fn volume(ctx: &WorldRef, id: &str, size: [f64; 3]) -> 
 
 pub(crate) fn read(ctx: &WorldRef, id: &str) -> mlua::Result<f64> {
     Observation::capture(ctx, id)?.read()
+}
+/// The mass a script reads (GetMass, BasePart.Mass): `read` with the defaults a script
+/// reads for inputs Rove holds no value for yet (see `Observation::capture_for_script`).
+pub(crate) fn script_read(ctx: &WorldRef, id: &str) -> mlua::Result<f64> {
+    Observation::capture_for_script(ctx, id)?.read()
 }
 fn read_size(value: &Json) -> mlua::Result<[f64; 3]> {
     point(value)
