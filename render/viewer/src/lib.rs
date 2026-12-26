@@ -379,10 +379,11 @@ impl SceneView {
         self.pop_camera();
     }
 
-    /// Follow and Orbit come in front of a wall between the camera and what it
-    /// looks at, as Roblox's camera does, instead of looking through it.
+    /// Follow comes in front of a wall between the camera and the character, as
+    /// Roblox's camera does, instead of looking through it. (Orbit is Studio's
+    /// camera: it goes where it is put.)
     fn pop_camera(&mut self) {
-        if !matches!(self.camera.mode, CameraMode::Follow | CameraMode::Orbit) {
+        if self.camera.mode != CameraMode::Follow {
             return;
         }
         let (target, eye) = (self.camera.target, self.camera.eye);
@@ -426,7 +427,17 @@ impl SceneView {
                 continue;
             }
             let pose = interp.pose(id, t).unwrap_or(p.pose);
-            let geo = meshes::geometry(&p.look, p.mesh.as_ref(), |mid| mesh_info.get(&mid).copied());
+            let mut geo = meshes::geometry(&p.look, p.mesh.as_ref(), |mid| mesh_info.get(&mid).copied());
+            if geo.waiting_for.is_some() && p.look.flags & part_flags::CHARACTER != 0 {
+                // A character's mesh that isn't here (still coming, or one the worker
+                // can't decode): an accessory shows nothing rather than a box over the
+                // head, and a head shows the classic round head.
+                match p.name.as_str() {
+                    "Handle" => continue,
+                    "Head" => geo = meshes::head_geometry(Vec3::from(p.look.size)),
+                    _ => {}
+                }
+            }
             let tint = |c: u8, k: f32| (c as f32 * k).round().clamp(0.0, 255.0) as u8;
             let truss = p.look.shape == Shape::Truss && geo.key == MeshKey::Block;
             let mut fl = 0u8;
@@ -977,8 +988,32 @@ mod tests {
         v.camera.distance = 20.0;
         v.build(Quality::Low, true);
         v.update(32.0);
-        // The wall's near face is at z = 7.5: the camera stops just in front of it.
+        assert!(v.camera.eye.z > 19.0, "orbit goes where it is put: {}", v.camera.eye);
+        v.camera.set_mode(CameraMode::Follow);
+        v.update(48.0);
+        // Following, it stops just in front of the wall's near face (z = 7.5).
         assert!(v.camera.eye.z < 7.5 && v.camera.eye.z > 6.0, "{}", v.camera.eye);
+    }
+
+    #[test]
+    fn character_meshes_that_are_missing_hide_hats_and_round_heads() {
+        let mesh = |id| format::MeshRef { kind: format::MeshKind::MeshPart, mesh_type: 0, mesh: id, texture: 0, scale: [1.0; 3], offset: [0.0; 3], vertex_color: [1.0; 3] };
+        let char_part = |id: u32, name: &str| Record::PartNew {
+            id,
+            look: Look { shape: Shape::Mesh, flags: part_flags::CHARACTER, size: [1.2, 1.2, 1.2], color: [200; 3], transparency: 0, reflectance: 0, material: 256 },
+            pose: Pose::IDENTITY,
+            group: 1,
+            name: name.into(),
+            instance: format!("c{id}"),
+        };
+        let mut v = view_with(vec![char_part(1, "Handle"), Record::PartMesh { id: 1, mesh: mesh(50) }, char_part(2, "Head"), Record::PartMesh { id: 2, mesh: mesh(51) }, part(3, 5.0, 0, 256), Record::PartMesh { id: 3, mesh: mesh(52) }]);
+        v.mesh_failed(50);
+        v.mesh_failed(51);
+        v.mesh_failed(52);
+        v.build(Quality::Low, true);
+        let keys: Vec<(MeshKey, u32)> = v.list.opaque.iter().map(|b| (b.key, b.count)).collect();
+        // The hat is gone, the head is round, a world part keeps its box.
+        assert_eq!(keys, vec![(MeshKey::Block, 1), (MeshKey::Head, 1)]);
     }
 
     #[test]

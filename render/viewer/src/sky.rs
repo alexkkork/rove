@@ -23,7 +23,8 @@ pub fn colors(day: f32) -> Colors {
     Colors {
         zenith: Vec3::new(0.06, 0.22, 0.68).lerp(Vec3::new(0.004, 0.007, 0.022), night),
         horizon: Vec3::new(0.42, 0.6, 0.82).lerp(Vec3::new(0.016, 0.024, 0.05), night),
-        ground: Vec3::new(0.2, 0.2, 0.22).lerp(Vec3::new(0.01, 0.01, 0.014), night),
+        // Below the horizon Roblox's default sky fades to a pale blue-grey, not a floor colour.
+        ground: Vec3::new(0.3, 0.36, 0.44).lerp(Vec3::new(0.012, 0.014, 0.02), night),
     }
 }
 

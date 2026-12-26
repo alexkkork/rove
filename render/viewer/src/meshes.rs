@@ -393,11 +393,15 @@ pub fn geometry(look: &Look, mesh: Option<&MeshRef>, loaded: impl Fn(u64) -> Opt
                 if mesh.mesh != 0 {
                     return match loaded(mesh.mesh) {
                         Some(info) => {
-                            // The mesh's box fills the part's Size (MeshPart scale = Size / MeshSize).
+                            // Roblox scales a MeshPart's mesh by Size / MeshSize (the stream's
+                            // `scale`), centred on the mesh's own box. An axis of 0 means the
+                            // worker didn't know MeshSize: fit the mesh's box to the Size then.
                             let extent = info.max - info.min;
                             let fit = Vec3::new(fit_axis(size.x, extent.x), fit_axis(size.y, extent.y), fit_axis(size.z, extent.z));
+                            let given = Vec3::from(mesh.scale);
+                            let scale = if given.is_finite() && given.min_element() > 0.0 { given } else { fit };
                             let centre = (info.min + info.max) * 0.5;
-                            Geometry { key: MeshKey::Asset(mesh.mesh), scale: fit, offset: -centre * fit, tint: Vec3::ONE, two_sided: true, waiting_for: None }
+                            Geometry { key: MeshKey::Asset(mesh.mesh), scale, offset: -centre * scale, tint: Vec3::ONE, two_sided: true, waiting_for: None }
                         }
                         None => Geometry { waiting_for: Some(mesh.mesh), ..boxed },
                     };
@@ -416,6 +420,13 @@ pub fn geometry(look: &Look, mesh: Option<&MeshRef>, loaded: impl Fn(u64) -> Opt
         Shape::Wedge => Geometry::primitive(MeshKey::Wedge, size),
         Shape::CornerWedge => Geometry::primitive(MeshKey::CornerWedge, size),
     }
+}
+
+/// The classic rounded head filling a part of `size` (a character's Head whose
+/// own mesh isn't here: better than its box).
+pub fn head_geometry(size: Vec3) -> Geometry {
+    let w = size.x.min(size.z).max(0.0);
+    Geometry::primitive(MeshKey::Head, Vec3::new(w, size.y.max(0.0), w))
 }
 
 fn fit_axis(size: f32, extent: f32) -> f32 {
@@ -500,18 +511,22 @@ mod tests {
         let g = geometry(&look(Shape::Truss, [2.0, 2.0, 10.0]), None, none);
         assert_eq!(g.key, MeshKey::Block);
 
-        // A MeshPart waits for its mesh as a box, then fills its Size with it.
+        // A MeshPart waits for its mesh as a box, then draws it at Size / MeshSize.
         let part = look(Shape::Mesh, [4.0, 2.0, 2.0]);
-        let mp = mesh_ref(MeshKind::MeshPart, 0, 77, [1.0; 3]);
+        let mp = mesh_ref(MeshKind::MeshPart, 0, 77, [2.0, 1.0, 0.5]);
         let g = geometry(&part, Some(&mp), none);
         assert_eq!((g.key, g.waiting_for), (MeshKey::Block, Some(77)));
         let info = MeshInfo { min: Vec3::new(-1.0, 0.0, -1.0), max: Vec3::new(1.0, 2.0, 1.0), vertices: 3, triangles: 1 };
         let g = geometry(&part, Some(&mp), |id| (id == 77).then_some(info));
         assert_eq!(g.key, MeshKey::Asset(77));
-        assert_eq!(g.scale, Vec3::new(2.0, 1.0, 1.0));
+        assert_eq!(g.scale, Vec3::new(2.0, 1.0, 0.5));
         // The mesh's centre (0, 1, 0) lands on the part's centre.
         assert_eq!(Vec3::new(0.0, 1.0, 0.0) * g.scale + g.offset, Vec3::ZERO);
         assert!(g.two_sided);
+        // MeshSize unknown (an axis of 0): the mesh's box fills the Size.
+        let unknown = mesh_ref(MeshKind::MeshPart, 0, 77, [0.0; 3]);
+        let g = geometry(&part, Some(&unknown), |_| Some(info));
+        assert_eq!(g.scale, Vec3::new(2.0, 1.0, 1.0));
 
         // A FileMesh keeps its own size times Scale, plus Offset.
         let fm = mesh_ref(MeshKind::SpecialMesh, 5, 9, [2.0, 2.0, 2.0]);

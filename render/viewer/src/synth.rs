@@ -205,6 +205,28 @@ impl Synth {
         }
     }
 
+    /// A MeshPart's `scale` is Size / MeshSize, as the worker sends it (0 when the
+    /// mesh isn't known, like a mesh the worker couldn't decode).
+    fn mesh_part_scales(&mut self) {
+        for p in &mut self.parts {
+            let Some(m) = p.mesh.as_mut() else { continue };
+            if m.kind != MeshKind::MeshPart {
+                continue;
+            }
+            m.scale = match self.meshes.iter().find(|(id, _, _)| *id == m.mesh).and_then(|(_, _, mesh)| mesh.as_ref()) {
+                Some(mesh) => {
+                    let (lo, hi) = mesh.bounds();
+                    let mut s = [0.0f32; 3];
+                    for k in 0..3 {
+                        s[k] = if hi[k] - lo[k] > 1e-5 { p.look.size[k] / (hi[k] - lo[k]) } else { 0.0 };
+                    }
+                    s
+                }
+                None => [0.0; 3],
+            };
+        }
+    }
+
     fn character(&mut self, name: &str, display: &str, local: bool, team: [u8; 3], path: Path, colors: [[u8; 3]; 3]) -> usize {
         let index = self.chars.len();
         let id = index as u32 + 1;
@@ -266,6 +288,7 @@ impl Synth {
 
     /// Records `seconds` of the scene at `hz` pulls a second.
     fn record(mut self, seconds: f32, hz: f32, budget: usize) -> Recording {
+        self.mesh_part_scales();
         let generation = 1;
         let mut cursor = 1u64;
         let mut events = Vec::new();
