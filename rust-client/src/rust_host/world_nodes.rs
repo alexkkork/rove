@@ -436,6 +436,33 @@ impl ChildIndex {
 /// Mutated IDs a `ChildIndex` tolerates before it is rebuilt.
 const CHILD_INDEX_MAX_DIRTY: usize = 256;
 
+#[derive(Clone, Copy)]
+pub(crate) enum ChildIndexEvent {
+    /// Records that moved filled the journal: the index was dropped.
+    Overflow,
+    /// A child query scanned every record (no index yet).
+    Scan,
+    /// The index was built from every record.
+    Build,
+}
+
+thread_local! {
+    static CHILD_INDEX_EVENTS: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+fn note_child_index(event: ChildIndexEvent) {
+    CHILD_INDEX_EVENTS.with(|cell| {
+        let mut events = cell.get();
+        events[event as usize] += 1;
+        cell.set(events);
+    });
+}
+
+/// This thread's child index overflows, full child scans and index builds so far.
+pub(crate) fn child_index_events() -> [u64; 3] {
+    CHILD_INDEX_EVENTS.with(std::cell::Cell::get)
+}
+
 const MAX_CHILDREN_CACHE_ENTRIES: usize = 6;
 /// Class lookups cached at once, least recently used dropped first. About thirty
 /// callers ask for different classes; with eight entries dropped oldest-first, a
@@ -934,8 +961,13 @@ impl NodeMap {
         }
         let before = self.index_parent(id);
         let full = self.child_index.get_mut().as_ref().is_some_and(|index| index.dirty.len() >= CHILD_INDEX_MAX_DIRTY);
-        if full && !self.reconcile_child_index() {
-            self.invalidate_child_index();
+        if full && !self.compact_child_index_dirty() {
+            // The records that really moved fill the journal by themselves. The index
+            // was in use, so build it again at the next child query instead of first
+            // scanning every record for that query and the two after it.
+            note_child_index(ChildIndexEvent::Overflow);
+            *self.child_index.get_mut() = None;
+            self.scans_since_mutation.set(CHILD_INDEX_AFTER_SCANS - 1);
             return;
         }
         if let Some(index) = self.child_index.get_mut() {
@@ -1002,23 +1034,27 @@ impl NodeMap {
         true
     }
     /// Forget journaled records whose parent is what it was when they were
-    /// marked (most mutations change a property, not the hierarchy). False when
-    /// one really moved: the index must then be rebuilt.
-    fn reconcile_child_index(&self) -> bool {
+    /// marked (most mutations change a property, not the hierarchy). The ones
+    /// that really moved stay journaled: the next child query places them again
+    /// with the order (`reconcile_child_index_in`). False when those alone fill
+    /// the journal. Giving up on the whole index as soon as one had moved made
+    /// every Actor refresh in a busy game (hundreds of merged records, some of
+    /// them removed or reparented) drop its fork's index, and the child queries
+    /// after it scanned the whole world before building it again.
+    fn compact_child_index_dirty(&self) -> bool {
         let mut slot = self.child_index.borrow_mut();
         let Some(index) = slot.as_mut() else {
             return true;
         };
-        if index
-            .dirty
-            .iter()
-            .any(|(id, before)| self.index_parent(id).as_deref() != before.as_deref())
-        {
-            return false;
+        let dirty = std::mem::take(&mut index.dirty);
+        let hashes = std::mem::take(&mut index.dirty_hashes);
+        for (entry, hash) in dirty.into_iter().zip(hashes) {
+            if self.index_parent(&entry.0).as_deref() != entry.1.as_deref() {
+                index.dirty.push(entry);
+                index.dirty_hashes.push(hash);
+            }
         }
-        index.dirty = Vec::new();
-        index.dirty_hashes = Vec::new();
-        true
+        index.dirty.len() < CHILD_INDEX_MAX_DIRTY
     }
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
@@ -2334,6 +2370,19 @@ impl NodeMap {
         let entry = self.entry(id)?;
         Some(entry.collection_tags_known() && entry.has_tag(tag))
     }
+    /// Every id `visit_live_tags` visits, and maybe a few more (the tag index's
+    /// superset), without reading tags: a projected record's tags are decoded
+    /// into new strings on every read.
+    pub(crate) fn visit_live_tagged_ids(&self, mut visit: impl FnMut(&str)) {
+        let mut slot = self.tag_index.borrow_mut();
+        let index = self.refreshed_tag_index(&mut slot);
+        let find = |id: &str| self.records.find(self.hashes.hash_one(id), |entry| entry.id() == id);
+        for entry in index.tagged.iter().filter_map(|id| find(id)) {
+            if !entry.destroyed() && entry.collection_tags_known() {
+                visit(entry.id());
+            }
+        }
+    }
     pub fn visit_live_tags(&self, mut visit: impl FnMut(&str, &[String])) {
         let mut slot = self.tag_index.borrow_mut();
         let index = self.refreshed_tag_index(&mut slot);
@@ -2547,12 +2596,14 @@ impl NodeMap {
             let scans = self.scans_since_mutation.get().saturating_add(1);
             self.scans_since_mutation.set(scans);
             if scans < CHILD_INDEX_AFTER_SCANS {
+                note_child_index(ChildIndexEvent::Scan);
                 return false;
             }
         }
         if order.len() > u32::MAX as usize {
             return false;
         }
+        note_child_index(ChildIndexEvent::Build);
         let mut parents: std::collections::HashMap<Box<str>, Vec<u32>, foldhash::fast::RandomState> = Default::default();
         for (position, id) in order.iter().enumerate() {
             let id = id.as_ref();
@@ -3609,6 +3660,66 @@ mod tests {
         check(&nodes, &order);
         // Clones (Actor forks) start without an index.
         assert!(nodes.clone().child_index.borrow().is_none());
+    }
+
+    /// A burst of writes that fills the dirty journal (an Actor refresh merging
+    /// hundreds of records) keeps the child index when only a few of the records
+    /// moved: those are placed again at the next query, and no query scans.
+    #[test]
+    fn many_writes_with_a_few_moves_keep_the_child_index() {
+        let mut nodes = NodeMap::default();
+        let mut order = vec!["root".to_owned(), "a".to_owned(), "b".to_owned()];
+        nodes.insert("root".into(), node("root", "game"));
+        nodes.insert("a".into(), node("a", "root"));
+        nodes.insert("b".into(), node("b", "root"));
+        for i in 0..600 {
+            let id = format!("p{i}");
+            nodes.insert(id.clone(), node(&id, "a"));
+            order.push(id);
+        }
+        let expect = |nodes: &NodeMap, order: &[String], parent: &str| {
+            let scanned: Vec<String> = order
+                .iter()
+                .filter(|id| nodes.get(id).is_some_and(|n| !n.destroyed && n.parent.as_deref() == Some(parent)))
+                .cloned()
+                .collect();
+            assert_eq!(nodes.children(parent, order), scanned, "children of {parent}");
+        };
+        for _ in 0..(CHILD_INDEX_AFTER_SCANS + 1) {
+            let _ = nodes.children("a", &order);
+        }
+        assert!(nodes.child_index.borrow().is_some());
+        // Moves and a removal first, then enough plain writes to fill the journal
+        // several times over.
+        for i in (0..600).step_by(50) {
+            nodes.get_mut(&format!("p{i}")).unwrap().parent = Some("b".into());
+        }
+        nodes.remove("p7");
+        nodes.get_mut("p333").unwrap().destroyed = true;
+        for i in 0..600 {
+            if let Some(node) = nodes.get_mut(&format!("p{i}")) {
+                node.name = format!("renamed{i}");
+            }
+        }
+        assert!(nodes.child_index.borrow().is_some(), "the index was dropped");
+        let before = child_index_events();
+        expect(&nodes, &order, "a");
+        expect(&nodes, &order, "b");
+        expect(&nodes, &order, "p1");
+        assert_eq!(child_index_events(), before, "a child query scanned or rebuilt the index");
+        // Moved records alone filling the journal still drop it, and the next
+        // query builds it again at once instead of scanning first.
+        for i in 0..600 {
+            if let Some(node) = nodes.get_mut(&format!("p{i}")) {
+                node.parent = Some(if i % 2 == 0 { "a" } else { "b" }.into());
+            }
+        }
+        assert!(nodes.child_index.borrow().is_none());
+        let before = child_index_events();
+        expect(&nodes, &order, "a");
+        let after = child_index_events();
+        assert_eq!((after[1] - before[1], after[2] - before[2]), (0, 1), "scans, builds");
+        expect(&nodes, &order, "b");
     }
 
     #[test]

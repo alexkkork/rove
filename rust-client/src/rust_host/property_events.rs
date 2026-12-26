@@ -512,6 +512,9 @@ pub(super) fn prepare_received<'a>(
 pub(super) struct Snapshot(Vec<(std::sync::Arc<str>, String, Option<Json>)>);
 
 impl Snapshot {
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
     pub(super) fn capture(
         lua: &Lua, ctx: &WorldRef, actor: &world::World, root: &world::World,
         listened: &HashSet<std::sync::Arc<str>>,

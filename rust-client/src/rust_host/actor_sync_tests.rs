@@ -367,6 +367,47 @@ fn random_actor_change(forks: &mut [&mut World], rng: &mut Rng, ids: &[String], 
     }
 }
 
+/// A refresh that merges hundreds of changed records, some of them removed,
+/// keeps the fork's child index: child queries after it (every hierarchy event
+/// an Actor publishes asks for children) read the index. Each refresh in a busy
+/// game used to drop it, and the queries after it scanned the whole world.
+#[test]
+fn refresh_merging_many_changes_keeps_the_fork_child_index() {
+    let parts = 3_000;
+    let mut root = big_root(parts, 0);
+    let mut fork = root.fork_for_actor("worker");
+    fork.sync_actor_fork(&root);
+    for _ in 0..6 {
+        let _ = fork.children_of("ws");
+    }
+    let mut sequence = root.sequence;
+    let mut actions = Vec::new();
+    for k in 0..20 {
+        sequence += 1;
+        actions.push(json!({"kind":"remove","sequence":sequence,"id":format!("p{}", k * 10 + 1)}));
+    }
+    for k in 0..600 {
+        sequence += 1;
+        actions.push(json!({"kind":"set","sequence":sequence,"id":format!("p{}", k * 3 + 2),
+            "property":"Transparency","value":0.5}));
+    }
+    root.apply_delta(&json!({"version":1,"delta":true,"sequence":sequence,"actions":actions}), None)
+        .unwrap();
+    let full_before = FULL_ACTOR_MERGES.with(|count| count.get());
+    fork.sync_actor_fork(&root);
+    assert_eq!(FULL_ACTOR_MERGES.with(|count| count.get()), full_before, "the refresh was a full rebuild");
+    let before = child_index_events();
+    for parent in ["ws", "p0", "p10", "p20", "p190"] {
+        let scanned: Vec<String> = fork
+            .header_order()
+            .filter(|id| fork.nodes.live_parent(id).as_deref() == Some(parent))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(fork.children_of(parent), scanned, "children of {parent}");
+    }
+    assert_eq!(child_index_events(), before, "a child query scanned or rebuilt the index");
+}
+
 /// An incremental refresh must leave a fork exactly as a full rebuild from root.
 #[test]
 fn incremental_actor_sync_matches_full_rebuild() {

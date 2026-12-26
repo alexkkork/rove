@@ -1519,6 +1519,52 @@ fn actor_partial_tag_journal_reconciles_final_membership_in_order() {
     }
 }
 
+/// A reparent root's journal does not carry still takes the tagged instances
+/// below it out of (and back into) an Actor's CollectionService view, and the
+/// refresh checks only the tagged instances under what changed: any header
+/// change on either side (every new instance in a streaming game) used to make
+/// it read every tagged instance before and after the merge.
+#[test]
+fn actor_tag_view_follows_unjournaled_reparents_without_reading_every_tag() {
+    let (_, root, alua, actor) = setup_worlds();
+    root.borrow_mut().apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":3,"actions":[
+        {"kind":"create","sequence":1,"node":{"id":"box","class_name":"Folder","name":"Box","parent":"workspace"}},
+        {"kind":"create","sequence":2,"node":{"id":"inner","class_name":"Part","name":"Inner","parent":"box",
+            "collection_tags":["T"],"collection_tags_known":true}},
+        {"kind":"create","sequence":3,"node":{"id":"other","class_name":"Part","name":"Other","parent":"workspace",
+            "collection_tags":["T"],"collection_tags_known":true}}
+    ]}), None).unwrap();
+    world::sync_actor_fork_with_lua(&alua, &actor, &root, &[]).unwrap();
+    alua.load(r#"
+        local cs = game:GetService("CollectionService")
+        assert(#cs:GetTagged("T") == 2)
+        events = ""
+        cs:GetInstanceAddedSignal("T"):Connect(function(p) events ..= "+" .. p.Name end)
+        cs:GetInstanceRemovedSignal("T"):Connect(function(p) events ..= "-" .. p.Name end)
+    "#).exec().unwrap();
+    world::sync_actor_fork_with_lua(&alua, &actor, &root, &[]).unwrap();
+    let queue = alua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+    let full = || super::super::collection_events::TAG_SNAPSHOT_FULL.with(std::cell::Cell::get);
+    let scoped = || super::super::collection_events::TAG_SNAPSHOT_SCANS.with(std::cell::Cell::get);
+    let (full_before, scoped_before) = (full(), scoped());
+    for (sequence, parent, expected) in [
+        (4u64, serde_json::Value::Null, "-Inner"),
+        (6, serde_json::json!({"$ref":"workspace"}), "-Inner+Inner"),
+    ] {
+        root.borrow_mut().apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":sequence + 1,"actions":[
+            {"kind":"set_property","sequence":sequence,"id":"box","key":"Parent","value":parent},
+            {"kind":"create","sequence":sequence + 1,"node":{"id":format!("n{sequence}"),"class_name":"Part",
+                "name":"New","parent":"workspace"}}
+        ]}), None).unwrap();
+        world::sync_actor_fork_with_lua(&alua, &actor, &root, &[]).unwrap();
+        let step = scheduler::step(&alua, &queue, Instant::now(), Duration::from_secs(1));
+        assert!(step.errors.is_empty(), "{:?}", step.errors);
+        assert_eq!(alua.globals().get::<String>("events").unwrap(), expected);
+    }
+    assert_eq!(full(), full_before, "a refresh read every tagged instance");
+    assert_eq!(scoped() - scoped_before, 2, "refreshes after a header change");
+}
+
 #[test]
 fn actor_property_journal_keeps_unrelated_snapshot_changes_and_touch_teardown() {
     let (lua, root, alua, actor) = setup_worlds();

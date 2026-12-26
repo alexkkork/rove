@@ -58,7 +58,9 @@ impl Receipt {
         index: usize,
     ) -> mlua::Result<Vec<String>> {
         let mut destroyed = Vec::new();
-        for change in self.0.remove(&index).unwrap_or_default() {
+        let changes = self.0.remove(&index).unwrap_or_default();
+        world::note_hierarchy_changes(changes.len());
+        for change in changes {
             change.publish(lua, ctx)?;
             if change.destroy {
                 destroyed.push(change.id);
