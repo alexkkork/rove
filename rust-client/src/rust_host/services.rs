@@ -2866,7 +2866,9 @@ fn http_method(
             }
             let mut out = String::new();
             let mut seen = Vec::new();
-            roblox_json_encode(lua, &values[0], &mut out, &mut seen)?;
+            // Roblox removes `self` and encodes argument 1 with every
+            // argument still on the stack (see JSON_ENCODE_STACK_LIMIT).
+            roblox_json_encode(lua, &values[0], &mut out, &mut seen, values.len())?;
             result.push_back(Value::String(lua.create_string(out)?));
         }
         "JSONDecode" => {
@@ -3052,10 +3054,29 @@ fn test_service(
     Ok(MultiValue::new())
 }
 
+/// How many values HttpService:JSONEncode lets the Lua stack hold while it
+/// walks a table (FIntWebParserLuauStackLimit, 300 in the 0.751 client): its
+/// WebParser encoder pushes each array item (one slot) or dictionary entry
+/// (key and value, two slots) before encoding it, after JSONEncode removed
+/// `self`, and fails with "Max lua stack size reached" once the stack holds
+/// more. So a table nested 299 deep encodes and one nested 300 deep (150 as
+/// dictionaries) is a catchable error; walking deeper used to overflow the
+/// thread's native stack and abort the client.
+const JSON_ENCODE_STACK_LIMIT: usize = 300;
+const JSON_ENCODE_STACK_ERROR: &str = "Max lua stack size reached";
+
 /// HttpService:JSONEncode as Roblox writes it: JavaScript number text (no
 /// "+" in exponents), NaN/inf and buffers as tagged objects, other userdata
 /// as null, arrays when [1] is present, integer-truncated number keys.
-fn roblox_json_encode(lua: &Lua, value: &Value, out: &mut String, seen: &mut Vec<*const std::ffi::c_void>) -> mlua::Result<()> {
+/// `height` is how many values Roblox's encoder would have on the Lua stack
+/// while it encodes `value` (see JSON_ENCODE_STACK_LIMIT).
+fn roblox_json_encode(
+    lua: &Lua,
+    value: &Value,
+    out: &mut String,
+    seen: &mut Vec<*const std::ffi::c_void>,
+    height: usize,
+) -> mlua::Result<()> {
     use std::fmt::Write as _;
     match value {
         Value::Nil => out.push_str("null"),
@@ -3089,7 +3110,10 @@ fn roblox_json_encode(lua: &Lua, value: &Value, out: &mut String, seen: &mut Vec
                     if i > 1 {
                         out.push(',');
                     }
-                    roblox_json_encode(lua, &t.raw_get::<Value>(i)?, out, seen)?;
+                    if height + 1 > JSON_ENCODE_STACK_LIMIT {
+                        return Err(mlua::Error::RuntimeError(JSON_ENCODE_STACK_ERROR.into()));
+                    }
+                    roblox_json_encode(lua, &t.raw_get::<Value>(i)?, out, seen, height + 1)?;
                 }
                 out.push(']');
             } else {
@@ -3136,7 +3160,10 @@ fn roblox_json_encode(lua: &Lua, value: &Value, out: &mut String, seen: &mut Vec
                         }
                         out.push_str(&serde_json::to_string(k).map_err(mlua::Error::external)?);
                         out.push(':');
-                        roblox_json_encode(lua, v, out, seen)?;
+                        if height + 2 > JSON_ENCODE_STACK_LIMIT {
+                            return Err(mlua::Error::RuntimeError(JSON_ENCODE_STACK_ERROR.into()));
+                        }
+                        roblox_json_encode(lua, v, out, seen, height + 2)?;
                     }
                     out.push('}');
                 }

@@ -125,6 +125,11 @@ pub(crate) fn spec(class: &str, name: &str) -> Option<Spec> {
             | ("AudioEmitter" | "AudioListener", "SetDistanceAttenuation")
             // A Luau string check (checked: "invalid argument #2 (string expected, got nil)").
             | ("LogService", "GetLogger")
+            // Its own Lua function in the 0.751 client: it needs one argument
+            // after `self` (an explicit nil encodes as "null") and keeps every
+            // argument on the stack while it encodes (services.rs
+            // JSON_ENCODE_STACK_LIMIT), so none is dropped first.
+            | ("HttpService", "JSONEncode")
     ) {
         return None;
     }
