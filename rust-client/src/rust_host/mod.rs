@@ -75,6 +75,8 @@ pub mod live_explore;
 pub mod live_input;
 /// Native `live_scene_<verb>` requests: the 3D view's scene stream (features wave C).
 pub mod live_scene;
+#[cfg(test)]
+mod live_scene_tests;
 pub mod live_world;
 mod material_history;
 mod material_service;

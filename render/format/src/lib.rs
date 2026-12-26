@@ -152,7 +152,10 @@ pub struct Look {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum MeshKind {
-    /// `MeshPart.MeshId` (or `MeshContent`); `scale` is Size / MeshSize.
+    /// `MeshPart.MeshId` (or `MeshContent`); `scale` is Size / MeshSize per
+    /// axis (the mesh's own units to the part's size, centred on the mesh's
+    /// bounds). An axis of 0 means the stream doesn't know MeshSize: fit the
+    /// mesh's bounds (RSM1 `bounds_min`/`bounds_max`) to the part's Size.
     MeshPart = 0,
     /// A `SpecialMesh` child: `mesh_type` is its `Enum.MeshType`; `scale`,
     /// `offset` and `vertex_color` are its own properties.
@@ -176,7 +179,10 @@ impl MeshKind {
 }
 
 /// A part's mesh. Asset ids are Roblox asset ids (`rbxassetid://N`); 0 = none.
-/// Local `rbxasset://` meshes are not streamed in version 1 (id 0).
+/// Local `rbxasset://` meshes are not streamed in version 1 (id 0), and a
+/// client in lightweight mode has no mesh ids at all (every mesh is 0): draw
+/// the part's primitive or box. A part that loses its mesh is sent again as
+/// a `PartNew` (which carries no mesh).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MeshRef {
     pub kind: MeshKind,
