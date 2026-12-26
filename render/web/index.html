@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rove 3D view</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="bar">
+  <span class="brand">Rove 3D view</span>
+  <div class="group">
+    <select id="fixture" aria-label="Recording">
+      <option value="fixtures/showcase.jsonl">Showcase (synthetic)</option>
+      <option value="fixtures/sunset.jsonl">Sunset street (synthetic)</option>
+      <option value="synthetic:city">City, 6000 parts (generated)</option>
+      <option value="synthetic:city20000">City, 20000 parts (generated)</option>
+      <option value="" disabled hidden id="file-option">Local file</option>
+    </select>
+    <label class="button file">Open recording<input type="file" id="file" accept=".jsonl,.ndjson,.json"></label>
+  </div>
+  <div class="group">
+    <button id="play" class="button">Pause</button>
+    <input type="range" id="seek" min="0" max="1000" value="0" step="1" aria-label="Time">
+    <span id="time" class="mono">0.0 / 0.0 s</span>
+    <select id="speed" aria-label="Speed">
+      <option value="0.5">0.5x</option>
+      <option value="1" selected>1x</option>
+      <option value="2">2x</option>
+      <option value="4">4x</option>
+    </select>
+  </div>
+  <div class="group" id="cameras" role="radiogroup" aria-label="Camera">
+    <button class="button" data-camera="follow">Follow</button>
+    <button class="button" data-camera="orbit">Orbit</button>
+    <button class="button" data-camera="fly">Fly</button>
+    <button class="button" data-camera="game">Game camera</button>
+  </div>
+  <div class="group">
+    <select id="quality" aria-label="Quality">
+      <option value="auto">Quality: auto</option>
+      <option value="low">Quality: low</option>
+      <option value="medium">Quality: medium</option>
+      <option value="high">Quality: high</option>
+    </select>
+    <button id="live-toggle" class="button">Live</button>
+  </div>
+</header>
+<main>
+  <div id="stage">
+    <canvas id="view" tabindex="0" aria-label="3D view"></canvas>
+    <div id="labels" aria-hidden="true"></div>
+    <div id="help">Drag to turn, wheel to zoom. Fly: WASD, Q/E down/up, Shift faster. Click a part to pick it.</div>
+    <div id="message" hidden></div>
+  </div>
+  <aside id="live" hidden>
+    <h2>Live from a Rove client</h2>
+    <p>Pulls a running client's scene stream from a rove-web you run (its <code>ROVE_ORIGINS</code> must include this page's origin).</p>
+    <label>rove-web URL <input id="live-url" value="http://127.0.0.1:19270" spellcheck="false"></label>
+    <label>Session id (<code>x-rove-session</code>) <input id="live-session" spellcheck="false" autocomplete="off"></label>
+    <label>Client id <input id="live-instance" spellcheck="false"></label>
+    <label>Radius (studs) <input id="live-radius" type="number" value="384" min="64" max="2048"></label>
+    <div class="row">
+      <button id="live-start" class="button primary">Start</button>
+      <button id="live-stop" class="button" disabled>Stop</button>
+    </div>
+    <p id="live-status" class="mono"></p>
+  </aside>
+</main>
+<footer class="status">
+  <span id="stats" class="mono"></span>
+  <span id="picked" class="mono"></span>
+</footer>
+<script type="module" src="demo.js"></script>
+</body>
+</html>
