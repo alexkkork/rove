@@ -26,6 +26,12 @@ fn references_normalize_only_roblox_asset_ids() {
         "https://roblox.com/asset?id=123",
         "http://www.roblox.com/Asset?ID=123",
         "http://www.roblox.com/ASSET/?Id=123",
+        // Spaces around the digits, as a real 0.751 client takes them (Grow a Garden's
+        // Goblin pet animations end in one).
+        "rbxassetid://123 ",
+        "rbxassetid:// 00123",
+        "rbxassetid://  123  ",
+        "https://roblox.com/asset?id=123%20",
     ] {
         assert_eq!(
             Reference::parse(reference).unwrap().canonical(),
@@ -43,6 +49,9 @@ fn references_normalize_only_roblox_asset_ids() {
         "file:///clip",
         "123",
         "active://other-vm",
+        "rbxassetid:// ",
+        "rbxassetid://1 2",
+        "rbxassetid://12a",
     ] {
         assert!(Reference::parse(reference).is_err(), "{reference}");
     }

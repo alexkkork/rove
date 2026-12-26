@@ -111,8 +111,11 @@ impl Reference {
             }
             return Ok(Self::Local(path.into()));
         }
+        // The digits may have spaces around them, as a Sound's (sound_loading::source,
+        // checked on a real 0.751 client): Grow a Garden's Goblin pet animations are
+        // "rbxassetid://78189450544322 " and play on Roblox.
         let id = if let Some(id) = raw.strip_prefix("rbxassetid://") {
-            id.to_owned()
+            id.trim().to_owned()
         } else {
             let url = url::Url::parse(raw).map_err(|_| AssetError::InvalidReference)?;
             if !matches!(url.scheme(), "http" | "https")
@@ -131,7 +134,7 @@ impl Reference {
             if query.len() != 1 || !query[0].0.eq_ignore_ascii_case("id") {
                 return Err(AssetError::InvalidReference);
             }
-            query[0].1.to_string()
+            query[0].1.trim().to_owned()
         };
         if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
             return Err(AssetError::InvalidReference);

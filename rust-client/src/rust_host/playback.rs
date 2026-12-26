@@ -1136,6 +1136,19 @@ fn same_shape(a: &Json, b: &Json) -> bool {
     }
 }
 
+/// What a real 0.751 client warns when a track's animation did not load, in its two
+/// texts (from the binary): "Invalid animation id '%s': %s" for an id it cannot read,
+/// else "Failed to load animation with sanitized ID %s: %s" with the id as it asked
+/// for it (`rbxassetid://N`, with no spaces around the digits).
+pub(super) fn animation_load_warning(reference: &str, failure: &str) -> String {
+    use crate::animation_assets::{AssetError, Reference};
+    if failure == AssetError::InvalidReference.code() || failure == AssetError::InvalidPath.code() {
+        return format!("Invalid animation id '{reference}': {failure}");
+    }
+    let id = Reference::parse(reference).map_or_else(|_| reference.to_owned(), |parsed| parsed.canonical());
+    format!("Failed to load animation with sanitized ID {id}: {failure}")
+}
+
 pub(super) fn compatible(a: &Json, b: &Json) -> bool {
     // Roblox does no finite check on goals: a NaN CFrame (Arsenal computes
     // one) tweens like any other and the property ends NaN.
@@ -3631,7 +3644,7 @@ impl UserData for TrackHandle {
                     super::source_helpers::engine_warning(
                         lua,
                         &world,
-                        &format!("Failed to load animation with sanitized ID {reference}: {failure}"),
+                        &animation_load_warning(&reference, &failure),
                     )?;
                     return Ok(());
                 }
