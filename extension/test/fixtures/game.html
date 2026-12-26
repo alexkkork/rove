@@ -1,0 +1,249 @@
+<!doctype html>
+<!--
+  Test fixture: the parts of a roblox.com game page the extension touches,
+  copied from the real page (www.roblox.com/games/1818, 26 Dec 2026) and, for
+  the Servers tab a signed-in visitor sees, from the markup Roblox's
+  ServerList bundle renders (logged out, Roblox shows no server list).
+  The test serves it at www.roblox.com addresses through request
+  interception, so the extension's content scripts run on it and nothing
+  reaches Roblox. ?fixture= picks a case (see the script at the end);
+  ?theme=dark switches to Roblox's dark theme.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fixture | Play on Roblox</title>
+<style>
+  body { margin: 0; font: 16px "Builder Sans", Arial, sans-serif; background: #fff; color: #393b3d; }
+  body.dark-theme { background: #232527; color: #bdbebe; }
+  #game-detail-page { width: 970px; margin: 24px auto; }
+  .game-main-content { display: flex; gap: 18px; }
+  .carousel { width: 640px; height: 360px; border-radius: 8px; background: linear-gradient(135deg, #9fd4ff, #e6f3ff); }
+  .game-calls-to-action { width: 300px; display: flex; flex-direction: column; }
+  .game-title-container { flex: 1; }
+  h1.game-name { font-size: 32px; margin: 0 0 8px; }
+  .game-buttons-container { margin-top: 12px; }
+  .game-play-button-lg { width: 100%; height: 60px; border: 0; border-radius: 8px; background: #335fff; color: #fff; font-size: 28px; }
+  .favorite-follow-vote-share { list-style: none; padding: 0; margin: 10px 0 0; display: flex; justify-content: space-between; font-size: 12px; }
+  #horizontal-tabs { list-style: none; padding: 0; margin: 24px 0 0; display: flex; background: #f2f4f5; }
+  body.dark-theme #horizontal-tabs { background: #191b1d; }
+  #horizontal-tabs li { flex: 1; text-align: center; padding: 10px; }
+  #horizontal-tabs li.active { border-bottom: 4px solid #393b3d; }
+  .server-list-section { margin-top: 18px; }
+  .server-list-header { font-size: 20px; margin: 0 0 10px; display: inline-block; }
+  .card-list { list-style: none; padding: 0; margin: 0; display: flex; flex-wrap: wrap; }
+  .card-list > li { width: 225px; margin: 0 16px 16px 0; }
+  .card-item { border: 1px solid #ddd; border-radius: 8px; padding: 10px; }
+  body.dark-theme .card-item { border-color: #393b3d; background: #191b1d; }
+  .player-thumbnails-container { display: flex; gap: 4px; margin-bottom: 8px; }
+  .player-avatar { width: 32px; height: 32px; border-radius: 50%; background: #c3c7cb; }
+  .server-player-count-gauge { height: 4px; background: #e3e5e7; margin: 6px 0; }
+  .gauge-inner-bar { height: 4px; background: #00b06f; }
+  .game-server-join-btn { width: 100%; height: 28px; border: 1px solid #b8b8b8; border-radius: 6px; background: #fff; }
+  .server-id-text { margin-top: 4px; font-size: 12px; }
+  .hidden { display: none; }
+</style>
+</head>
+<body id="rbx-body" dir="ltr" class="rbx-body theme-default builder-font color-mode-light light-theme" data-internal-page-name="GameDetail">
+<div id="game-detail-page" class="row page-content inline-social" data-place-id="1818">
+  <div id="game-detail-meta-data" data-universe-id="13058" data-place-id="1818" data-place-name="Fixture" data-page-id="4f1c2b9e-7a3d-4e8f-9b6a-2c5d8e1f0a37" data-root-place-id="1818" class="hidden"></div>
+  <div class="game-main-content">
+    <div class="carousel"></div>
+    <div class="game-calls-to-action">
+      <div class="game-title-container">
+        <div class="game-title-row"><h1 class="game-name" title="Fixture">Fixture</h1><div id="game-title-license-badge"></div></div>
+        <div class="game-creator with-verified-badge"><span class="text-label">By</span> <a class="text-name text-overflow" href="https://www.roblox.com/users/1/profile/">Roblox</a></div>
+      </div>
+      <div class="game-buttons-container">
+        <div id="game-details-play-button-container" class="game-details-play-button-container"><button type="button" data-testid="play-button" class="foundation-web-button btn-full-width game-play-button-lg">&#9654;</button><div id="id-verification-container"><div></div></div></div>
+        <ul class="favorite-follow-vote-share"><li class="game-favorite-button-container">Favorite</li><li>95K+</li><li>10K+</li></ul>
+      </div>
+    </div>
+  </div>
+  <div class="col-xs-12 rbx-tabs-horizontal" data-place-id="1818">
+    <ul id="horizontal-tabs" class="nav nav-tabs" role="tablist">
+      <li id="tab-about" class="rbx-tab tab-about"><a class="rbx-tab-heading" href="#about"><span class="text-lead">About</span></a></li>
+      <li id="tab-store" class="rbx-tab tab-store"><a class="rbx-tab-heading" href="#store"><span class="text-lead">Store</span></a></li>
+      <li id="tab-game-instances" class="rbx-tab tab-game-instances active"><a class="rbx-tab-heading" href="#game-instances"><span class="text-lead">Servers</span></a></li>
+    </ul>
+    <div class="tab-content rbx-tab-content">
+      <div class="tab-pane game-instances active" id="game-instances">
+        <div id="running-game-instances-container"></div>
+      </div>
+    </div>
+  </div>
+</div>
+<script>
+(function () {
+  "use strict";
+  var query = new URLSearchParams(location.search);
+  var fixture = query.get("fixture") || "react";
+  var PLACE = 1818;
+  // React 18 keeps a card's fiber on the element under "__reactFiber$<random>".
+  var FIBER = "__reactFiber$" + Math.random().toString(36).slice(2, 10);
+
+  if (query.get("theme") === "dark") {
+    document.body.className = "rbx-body theme-default builder-font color-mode-dark dark-theme";
+  }
+  if (fixture === "noplay" || fixture === "bare") {
+    document.getElementById("game-details-play-button-container").remove();
+  }
+  if (fixture === "bare") {
+    document.querySelector(".game-title-container").remove();
+  }
+
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text) node.textContent = text;
+    return node;
+  }
+
+  // One server card, as Roblox's ServerList bundle renders it (Dec 2026).
+  // server: {id, shown (the id whose characters 9-17 the card prints),
+  // playing, max, vip, code, fiber (attach React-like props), extra(li)}.
+  function card(type, server) {
+    var li = el("li", "rbx-" + type + "-game-server-item col-md-3 col-sm-4 col-xs-6");
+    var item = el("div", "card-item card-item-" + type + "-server");
+    var thumbs = el("div", "player-thumbnails-container");
+    for (var i = 0; i < Math.min(server.playing, 5); i++) thumbs.appendChild(el("span", "avatar avatar-headshot-md player-avatar"));
+    var details = el("div", "rbx-" + type + "-game-server-details game-server-details" + (type === "private" ? " border-right" : ""));
+    details.appendChild(el("div", "text-info rbx-game-status rbx-" + type + "-game-server-status text-overflow", server.playing + " of " + server.max + " people max"));
+    var gauge = el("div", "server-player-count-gauge border");
+    var bar = el("div", "gauge-inner-bar border");
+    bar.style.width = Math.round((100 * server.playing) / server.max) + "%";
+    gauge.appendChild(bar);
+    details.appendChild(gauge);
+    var span = el("span");
+    span.setAttribute("data-placeid", String(PLACE));
+    span.appendChild(el("button", "btn-full-width btn-control-xs rbx-" + type + "-game-server-join game-server-join-btn btn-primary-md btn-min-width", "Join"));
+    details.appendChild(span);
+    if (type === "public") details.appendChild(el("div", "server-id-text text-info xsmall", "ID: " + (server.shown || server.id).substring(9, 18)));
+    item.appendChild(thumbs);
+    item.appendChild(details);
+    li.appendChild(item);
+    if (server.fiber) setProps(li, type, server);
+    if (server.extra) server.extra(li);
+    return li;
+  }
+
+  function setProps(li, type, server) {
+    li[FIBER] = {
+      tag: 5,
+      type: "li",
+      memoizedProps: { className: li.className },
+      "return": {
+        tag: 0,
+        memoizedProps: {
+          id: server.id,
+          placeId: PLACE,
+          serverListType: type,
+          cssKey: type + "-",
+          vipServerId: server.vip || 0,
+          accessCode: server.code || "",
+          maxPlayers: server.max,
+          currentPlayersCount: server.playing,
+        },
+      },
+    };
+  }
+
+  function section(type, title, servers) {
+    var root = el("div", "stack server-list-section");
+    root.id = "rbx-" + type + "-running-games";
+    root.setAttribute("data-placeid", String(PLACE));
+    root.setAttribute("data-showshutdown", "true");
+    var header = el("div", "container-header");
+    var inner = el("div", "server-list-container-header");
+    inner.appendChild(el("h2", "server-list-header", title));
+    inner.appendChild(el("button", "btn-more rbx-refresh refresh-link-icon", "Refresh"));
+    header.appendChild(inner);
+    root.appendChild(header);
+    var list = el("ul", "card-list rbx-" + type + "-game-server-item-container");
+    list.id = "rbx-" + type + "-game-server-item-container";
+    servers.forEach(function (s) { list.appendChild(card(type, s)); });
+    root.appendChild(list);
+    root.appendChild(el("div", "rbx-" + type + "-running-games-footer"));
+    return root;
+  }
+
+  var IDS = {
+    a: "b2f7c1d0-3a4e-4f5b-9c6d-7e8f9a0b1c2d",
+    b: "0d3e5f7a-9b1c-4d2e-8f3a-5b6c7d8e9f01",
+    c: "f0e1d2c3-b4a5-4968-8776-655443322110",
+    staleProps: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    staleShown: "12345678-9abc-4def-8123-456789abcdef",
+    friend: "c0ffee00-1234-4abc-9def-0123456789ab",
+    vip: "99999999-8888-4777-8666-555555555555",
+    more1: "5e5e5e5e-6f6f-4a7a-8b8b-9c9c9c9c9c9c",
+    more2: "7a7a7a7a-8b8b-4c9c-9d0d-1e1e1e1e1e1e",
+    reused: "3c3c3c3c-4d4d-4e5e-8f6f-707070707070",
+    dom: "d0d0d0d0-e1e1-4f2f-8a3a-b4b4b4b4b4b4",
+    text: "e7e7e7e7-f8f8-4a9a-8b0b-c1c1c1c1c1c1",
+    href: "a9a9a9a9-b0b0-4c1c-9d2d-e3e3e3e3e3e3",
+    two1: "11112222-3333-4444-8555-666677778888",
+    two2: "88887777-6666-4555-8444-333322221111",
+  };
+  var container = document.getElementById("running-game-instances-container");
+
+  if (fixture === "react" || fixture === "noplay") {
+    container.appendChild(section("friends", "Servers My Friends Are In", [
+      { id: IDS.friend, playing: 3, max: 8, fiber: true },
+    ]));
+    container.appendChild(section("public", "Other Servers", [
+      { id: IDS.a, playing: 7, max: 8, fiber: true },
+      { id: IDS.b, playing: 4, max: 8, fiber: true },
+      { id: IDS.c, playing: 1, max: 8, fiber: true },
+      { id: IDS.staleProps, shown: IDS.staleShown, playing: 2, max: 8, fiber: true },
+    ]));
+    container.appendChild(section("private", "Private Servers", [
+      { id: IDS.vip, playing: 1, max: 8, vip: 4242, code: "fake-access-code", fiber: true },
+    ]));
+  } else if (fixture === "dom") {
+    // Full ids written into the markup, as Roblox once did (data-gameid) or
+    // as another extension might show them; no React props at all.
+    container.appendChild(section("public", "Other Servers", [
+      { id: IDS.dom, playing: 5, max: 8, extra: function (li) { li.setAttribute("data-gameid", IDS.dom); } },
+      { id: IDS.text, playing: 5, max: 8, extra: function (li) { li.querySelector(".game-server-details").appendChild(el("div", "other-tool", "Server ID: " + IDS.text)); } },
+      { id: IDS.href, playing: 5, max: 8, extra: function (li) { var a = el("a", "other-tool", "Copy join link"); a.href = "/games/start?placeId=1818&gameInstanceId=" + IDS.href; li.querySelector(".game-server-details").appendChild(a); } },
+      { id: IDS.two1, playing: 5, max: 8, extra: function (li) { li.setAttribute("data-gameid", IDS.two1); li.querySelector(".game-server-details").appendChild(el("div", "other-tool", "Server ID: " + IDS.two2)); } },
+    ]));
+    container.appendChild(section("private", "Private Servers", [
+      { id: IDS.vip, playing: 1, max: 8, vip: 4242, code: "fake-access-code", extra: function (li) { li.setAttribute("data-gameid", IDS.vip); } },
+    ]));
+  } else if (fixture === "none") {
+    // What the extension sees without page.js: Roblox's markup alone, which
+    // prints 9 characters of each id.
+    container.appendChild(section("public", "Other Servers", [
+      { id: IDS.a, playing: 7, max: 8 },
+      { id: IDS.b, playing: 4, max: 8 },
+    ]));
+  }
+
+  // Steps the test drives from the page's world.
+  window.fixture = {
+    ids: IDS,
+    loadMore: function () {
+      var list = document.getElementById("rbx-public-game-server-item-container");
+      list.appendChild(card("public", { id: IDS.more1, playing: 6, max: 8, fiber: true }));
+      list.appendChild(card("public", { id: IDS.more2, playing: 2, max: 8, fiber: true }));
+    },
+    // React reusing the first public card for another server: new props, new text.
+    reuse: function () {
+      var li = document.querySelector("#rbx-public-game-server-item-container > li");
+      setProps(li, "public", { id: IDS.reused, playing: 8, max: 8 });
+      li.querySelector(".server-id-text").firstChild.nodeValue = "ID: " + IDS.reused.substring(9, 18);
+    },
+    clear: function () {
+      document.querySelectorAll(".card-list").forEach(function (list) { list.textContent = ""; });
+    },
+    // A page that changes its address without reloading, then redraws.
+    navigate: function (path) {
+      history.pushState(null, "", path);
+      document.querySelector("h1.game-name").textContent = path;
+    },
+  };
+})();
+</script>
+</body>
+</html>

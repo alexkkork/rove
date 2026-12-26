@@ -62,6 +62,21 @@ const MAX_ARG: usize = 400;
 const MAX_ARGS: usize = 16;
 const MAX_BLOCKED_REMOTES: usize = 64;
 const RATE_WINDOW: Duration = Duration::from_secs(2);
+/// Remote paths the spy's ignore list may hold.
+pub const MAX_SPY_IGNORES: usize = 32;
+/// Most Luau a replay may be; a bigger call is not offered for replay.
+pub const MAX_REPLAY: usize = 64 * 1024;
+/// Most bytes of typed arguments (`args_json`) a spy row keeps.
+pub const MAX_ARGS_JSON: usize = 16 * 1024;
+/// Received arguments up to this many times `MAX_ARGS_JSON` (as the wire's
+/// typed JSON, which is bigger than the values it holds) are decoded to see
+/// whether they fit; bigger ones are left out without a copy.
+const INCOMING_DECODE_FACTOR: usize = 8;
+/// Why a call can't be replayed, as the app shows it.
+const NOT_REPLAYABLE_INCOMING: &str = "The server sent this call; only calls this client makes can be replayed";
+const NOT_REPLAYABLE_REPLY: &str = "This is the client's answer to the server's own call";
+const NOT_REPLAYABLE_BLOCKED: &str = "Rove's network controls blocked this call";
+const NOT_REPLAYABLE_SIZE: &str = "This call is too large to replay (over 64 KiB as Luau)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dir {
@@ -209,6 +224,10 @@ static BLOCK: AtomicU8 = AtomicU8::new(0);
 static IGNORE: AtomicU8 = AtomicU8::new(0);
 static HOLDING: AtomicBool = AtomicBool::new(false);
 static REMOTE_BLOCKS: AtomicBool = AtomicBool::new(false);
+/// Some remote paths are on the spy's ignore list (`set {spy_ignore}`).
+static SPY_IGNORES: AtomicBool = AtomicBool::new(false);
+/// Calls the ignore list kept out of the spy.
+static SPY_IGNORED: AtomicU64 = AtomicU64::new(0);
 
 static BLOCKED: AtomicU64 = AtomicU64::new(0);
 static HELD: AtomicU64 = AtomicU64::new(0);
@@ -275,12 +294,84 @@ pub struct RemoteCall {
     pub script: Option<String>,
     pub request_id: Option<u64>,
     pub blocked: bool,
+    /// Luau that sends this call again (outgoing FireServer/InvokeServer),
+    /// written from the unclipped decoded values (see `RemoteCall::replay`).
+    pub luau: Option<String>,
+    /// The decoded arguments as typed JSON, when they fit in `MAX_ARGS_JSON`.
+    pub args_json: Option<Vec<Value>>,
+    /// Why this call can't be replayed; None for one that can.
+    pub why: Option<String>,
+}
+
+impl Default for RemoteCall {
+    fn default() -> Self {
+        Self {
+            dir: Dir::In,
+            kind: "",
+            class: String::new(),
+            path: String::new(),
+            args: Vec::new(),
+            script: None,
+            request_id: None,
+            blocked: false,
+            luau: None,
+            args_json: None,
+            why: None,
+        }
+    }
+}
+
+impl RemoteCall {
+    /// Keep the call's decoded arguments (when they fit) for a tree view of
+    /// its tables. The text in `args` stays clipped for the list.
+    pub fn typed(mut self, arguments: &[Value]) -> Self {
+        self.args_json = typed_args(arguments);
+        self
+    }
+
+    /// An outgoing FireServer or InvokeServer: the Luau that sends it again
+    /// (`luau`), or why it can't be (`why`). `node` is the remote's id.
+    pub fn replay(mut self, view: &rove_client_core::world::WorldView, node: &str, arguments: &[Value]) -> Self {
+        self.args_json = typed_args(arguments);
+        match replay_source(&ViewTree(view), self.kind, node, arguments) {
+            Ok(luau) => self.luau = Some(luau),
+            Err(why) => self.why = Some(why),
+        }
+        self
+    }
+
+    /// A call this client didn't make (or its answer to the server's own
+    /// call): never replayable. Its arguments are kept as scripts get them
+    /// (the wire's typed values decoded).
+    pub fn incoming(mut self, arguments: &[Value]) -> Self {
+        // Typed arguments are kept only when they fit in MAX_ARGS_JSON, so a
+        // call many times that size as received (a map or an inventory a
+        // server sends) is neither copied nor decoded: a big message costs
+        // the spy a size check, not a copy of it.
+        self.args_json = if crate::json_bounds::array_within(arguments, MAX_ARGS_JSON * INCOMING_DECODE_FACTOR) {
+            let decoded: Vec<Value> = arguments
+                .iter()
+                .map(|value| rove_client_core::runtime_delta::normalize_remote_variant(value, 0).unwrap_or_else(|_| value.clone()))
+                .collect();
+            typed_args(&decoded)
+        } else {
+            None
+        };
+        self.why = Some(if self.kind == "Reply" { NOT_REPLAYABLE_REPLY } else { NOT_REPLAYABLE_INCOMING }.into());
+        self
+    }
+
+    fn replayable(&self) -> bool {
+        self.luau.is_some() && self.why.is_none() && !self.blocked
+    }
 }
 
 struct Call {
     seq: u64,
     t_ms: u64,
     call: RemoteCall,
+    /// Bytes of `args_json` as JSON, for the ring's weight.
+    typed_bytes: usize,
 }
 
 impl Call {
@@ -289,12 +380,15 @@ impl Call {
             + self.call.class.len()
             + self.call.args.iter().map(|a| a.len() + 8).sum::<usize>()
             + self.call.script.as_ref().map_or(0, String::len)
+            + self.call.luau.as_ref().map_or(0, String::len)
+            + self.call.why.as_ref().map_or(0, String::len)
+            + self.typed_bytes
     }
     fn to_json(&self) -> Value {
         let c = &self.call;
         let mut row = json!({
             "seq": self.seq, "t": self.t_ms, "dir": c.dir.as_str(), "kind": c.kind,
-            "class": c.class, "path": c.path, "args": c.args,
+            "class": c.class, "path": c.path, "args": c.args, "replayable": c.replayable(),
         });
         if let Some(script) = &c.script {
             row["script"] = json!(script);
@@ -304,6 +398,14 @@ impl Call {
         }
         if c.blocked {
             row["blocked"] = json!(true);
+        }
+        if let Some(why) = &c.why {
+            row["why"] = json!(why);
+        } else if c.blocked {
+            row["why"] = json!(NOT_REPLAYABLE_BLOCKED);
+        }
+        if let Some(values) = &c.args_json {
+            row["args_json"] = json!(values);
         }
         row
     }
@@ -355,6 +457,8 @@ struct State {
     spy: Ring<Call>,
     rates: VecDeque<(Instant, [u64; 4])>,
     block_remotes: Vec<String>,
+    /// Remote paths (and folders) the spy doesn't record.
+    spy_ignore: Vec<String>,
     hold: Hold,
 }
 
@@ -365,6 +469,7 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
         spy: Ring::new(SPY_CAPACITY, SPY_BYTES),
         rates: VecDeque::new(),
         block_remotes: Vec::new(),
+        spy_ignore: Vec::new(),
         hold: Hold::default(),
     })
 });
@@ -447,22 +552,51 @@ pub fn packet(
     s.log.push(weight, packet);
 }
 
-/// Record a remote call while the spy is on (callers check `spy_on` first
+/// Whether the spy records a call of the remote at `path` (on, and not on
+/// its ignore list): callers ask before they format arguments or write a
+/// replay, so an ignored chatty remote costs one check.
+pub fn spy_wants(path: &str) -> bool {
+    spy_on() && !(SPY_IGNORES.load(Ordering::Relaxed) && spy_ignores(&state(), path))
+}
+
+fn spy_ignores(s: &State, path: &str) -> bool {
+    s.spy_ignore.iter().any(|ignored| path_within(path, ignored))
+}
+
+/// Record a remote call while the spy is on (callers check `spy_wants` first
 /// so arguments are only formatted then).
 pub fn remote_call(mut call: RemoteCall) {
     if !spy_on() {
         return;
     }
+    if SPY_IGNORES.load(Ordering::Relaxed) && spy_ignores(&state(), &call.path) {
+        SPY_IGNORED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     call.path = clip(call.path, MAX_ITEM);
     call.args = call.args.into_iter().take(MAX_ARGS).map(|a| clip(a, MAX_ARG)).collect();
     call.script = call.script.map(|s| clip(s, MAX_ITEM));
+    if call.luau.as_ref().is_some_and(|luau| luau.len() > MAX_REPLAY) {
+        call.luau = None;
+        call.why = Some(NOT_REPLAYABLE_SIZE.into());
+    }
+    let typed_bytes = match &call.args_json {
+        Some(values) => match serde_json::to_vec(values).map(|bytes| bytes.len()) {
+            Ok(n) if n <= MAX_ARGS_JSON => n,
+            _ => {
+                call.args_json = None;
+                0
+            }
+        },
+        None => 0,
+    };
     let mut s = state();
     if !spy_on() {
         return;
     }
     let t_ms = now_ms(&s);
     let seq = s.spy.next_seq;
-    let entry = Call { seq, t_ms, call };
+    let entry = Call { seq, t_ms, call, typed_bytes };
     let weight = entry.weight();
     s.spy.push(weight, entry);
 }
@@ -717,8 +851,8 @@ fn after_and_limit(request: &Value, default: usize, max: usize) -> (u64, usize) 
     (after, limit)
 }
 
-/// Answer one `net` request from the app: stats, log, spy, set, clear,
-/// controls or control.
+/// Answer one `net` request from the app: stats, log, spy, spy_get, set,
+/// clear, controls or control.
 pub fn handle(action: &str, request: &Value) -> Result<Value, String> {
     match action {
         "stats" => Ok(stats()),
@@ -770,7 +904,46 @@ pub fn handle(action: &str, request: &Value) -> Result<Value, String> {
             rows.reverse();
             Ok(json!({"enabled": spy_on(), "seq": s.spy.next_seq - 1, "calls": rows}))
         }
+        // One call by its number, with the Luau that sends it again.
+        "spy_get" => {
+            let seq = request
+                .get("seq")
+                .and_then(Value::as_u64)
+                .ok_or("spy_get needs the call's seq")?;
+            let s = state();
+            let call = s
+                .spy
+                .items
+                .iter()
+                .map(|(_, c)| c)
+                .find(|c| c.seq == seq)
+                .ok_or("That call is no longer in the remote spy's log")?;
+            Ok(json!({"call": call.to_json(), "luau": call.call.luau}))
+        }
         "set" => {
+            // The ignore list is checked whole first, so a bad path changes nothing.
+            let ignore = match request.get("spy_ignore") {
+                None | Some(Value::Null) => None,
+                Some(Value::Array(paths)) => {
+                    if paths.len() > MAX_SPY_IGNORES {
+                        return Err(format!("The remote spy ignores at most {MAX_SPY_IGNORES} remotes"));
+                    }
+                    let mut list: Vec<String> = Vec::with_capacity(paths.len());
+                    for path in paths {
+                        let path = normalize_path(path.as_str().ok_or("spy_ignore must list remote paths")?)?;
+                        if !list.contains(&path) {
+                            list.push(path);
+                        }
+                    }
+                    Some(list)
+                }
+                Some(_) => return Err("spy_ignore must list remote paths".into()),
+            };
+            if let Some(list) = ignore {
+                let mut s = state();
+                SPY_IGNORES.store(!list.is_empty(), Ordering::Relaxed);
+                s.spy_ignore = list;
+            }
             // Off holds nothing: switching a ring off releases what it kept
             // (the app reads it while capture is on and keeps its own rows).
             if let Some(on) = request.get("log").and_then(Value::as_bool) {
@@ -998,6 +1171,8 @@ pub fn stats() -> Value {
         "controls": controls,
         "log_size": s.log.items.len(),
         "spy_size": s.spy.items.len(),
+        "spy_ignore": s.spy_ignore,
+        "spy_ignored": SPY_IGNORED.load(Ordering::Relaxed),
         "memory_bytes": s.log.bytes + s.spy.bytes,
     })
 }
@@ -1129,7 +1304,8 @@ pub fn instance_path(view: &rove_client_core::world::WorldView, id: &str) -> Str
     join_path(&names)
 }
 
-fn join_path(names: &[String]) -> String {
+/// Names joined in the explorer's path form (`Workspace.Map["Spawn Point"]`).
+pub(crate) fn join_path(names: &[String]) -> String {
     let mut out = String::new();
     for (i, name) in names.iter().enumerate() {
         if name.starts_with('<') {
@@ -1149,7 +1325,7 @@ fn join_path(names: &[String]) -> String {
 }
 
 /// Split an explorer path into names (`A.B["c d"]`).
-fn split_path(path: &str) -> Result<Vec<String>, String> {
+pub(crate) fn split_path(path: &str) -> Result<Vec<String>, String> {
     let mut names = Vec::new();
     let mut chars = path.chars().peekable();
     let mut current = String::new();
@@ -1449,7 +1625,16 @@ fn write_tagged(
         ("$enum", Value::Object(e)) => {
             let family = e.get("type").and_then(Value::as_str).unwrap_or("?");
             let value = e.get("value").map_or_else(|| "?".into(), |v| v.to_string());
-            format!("Enum.{family}[{value}]")
+            let name = e
+                .get("name")
+                .and_then(Value::as_str)
+                .or_else(|| e.get("value").and_then(Value::as_i64).and_then(|v| enum_name(family, v)));
+            match name {
+                Some(name) if is_identifier(name) => format!("Enum.{family}.{name}"),
+                // Only a name or FromValue finds an item; `Enum.X[3]` doesn't.
+                _ if luau => format!("Enum.{family}:FromValue({value})"),
+                _ => format!("Enum.{family}[{value}]"),
+            }
         }
         ("$brickcolor", v) => {
             if luau { format!("BrickColor.new({v})") } else { format!("BrickColor({v})") }
@@ -1473,6 +1658,793 @@ fn write_tagged(
     };
     out.push_str(&text);
     true
+}
+
+// ---------- replaying a call: exact Luau ----------
+//
+// A replay must send what the game sent, so these writers differ from the
+// display formatter above: nothing is clipped or rounded (numbers in their
+// shortest exact form, strings byte for byte), every datatype is written as
+// its constructor, and an instance as an expression that finds that very
+// instance. A value with no exact Luau form makes the call not replayable,
+// with why, instead of sending something else.
+
+/// How the Luau writers see the instances a value names: the received world
+/// (`ViewTree`, for the spy) or the client's own world (the explorer's).
+pub(crate) trait Tree {
+    /// Class, name and parent of an instance the client has (None: it has none).
+    fn header(&self, id: &str) -> Option<(String, String, Option<String>)>;
+    /// Whether an instance whose parent this world doesn't have is a child
+    /// of the DataModel (true where the DataModel itself isn't held).
+    fn parent_missing_is_game(&self) -> bool;
+    /// Which of `parent`'s children named `name` `id` is, from 1, in child
+    /// order (1 when it is the first, which `.Name` and FindFirstChild find).
+    fn rank(&self, parent: &str, name: &str, id: &str) -> usize;
+    /// Whether `game:GetService(class)` finds this child of the DataModel.
+    fn service(&self, id: &str, class: &str) -> bool;
+    /// Whether indexing an instance of `class` with `name` finds a member
+    /// (property, method or event) before a child.
+    fn shadows(&self, class: &str, name: &str) -> bool;
+}
+
+/// Why an instance has no expression that finds it from the game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PathError {
+    /// The client doesn't have it any more.
+    Gone,
+    /// It, or an ancestor, has no parent.
+    Nil,
+    /// Its ancestry loops or is deeper than any game builds.
+    Deep,
+}
+
+/// Luau that finds the instance `id` (`workspace.Map["Spawn Point"]`,
+/// `game:GetService("ReplicatedStorage").Remotes.Buy`, `game`). A name a member
+/// of the parent's class would shadow (a child called "Name") is looked up with
+/// FindFirstChild, and the second of two same-named siblings by its place among
+/// them, so the expression finds this instance and not another. With `nil_root`
+/// an instance outside the game is found through getnilinstances, else that is
+/// `PathError::Nil`.
+pub(crate) fn luau_of(tree: &dyn Tree, id: &str, nil_root: bool) -> Result<String, PathError> {
+    // (id, class, name) from the instance up to the DataModel's child.
+    let mut chain: Vec<(String, String, String)> = Vec::new();
+    let mut current = id.to_owned();
+    // `current` ends as the DataModel's id when the chain reaches it.
+    let rooted = loop {
+        if chain.len() > 256 {
+            return Err(PathError::Deep);
+        }
+        let Some((class, name, parent)) = tree.header(&current) else {
+            if chain.is_empty() {
+                return Err(PathError::Gone);
+            }
+            // The received world never holds the DataModel: its services'
+            // parent is an id it doesn't have. In a world that has its
+            // DataModel, a missing parent is one that hasn't arrived.
+            if tree.parent_missing_is_game() {
+                break true;
+            }
+            return Err(PathError::Nil);
+        };
+        if class == "DataModel" {
+            break true;
+        }
+        chain.push((std::mem::take(&mut current), class, name));
+        match parent {
+            Some(parent) => current = parent,
+            None => break false,
+        }
+    };
+    chain.reverse();
+    let Some((top_id, top_class, top_name)) = chain.first() else {
+        return Ok("game".into());
+    };
+    let mut out = if !rooted {
+        if !nil_root {
+            return Err(PathError::Nil);
+        }
+        format!(
+            "(function() for _, i in getnilinstances() do if i.Name == {} and i.ClassName == {} then return i end end end)()",
+            lua_string(top_name.as_bytes()),
+            lua_string(top_class.as_bytes())
+        )
+    } else if top_class == "Workspace" && tree.service(top_id, top_class) {
+        "workspace".to_owned()
+    } else if tree.service(top_id, top_class) {
+        format!("game:GetService({})", lua_string(top_class.as_bytes()))
+    } else {
+        child_expression("game".into(), "DataModel", top_name, tree.rank(&current, top_name, top_id), tree)
+    };
+    for pair in chain.windows(2) {
+        let (parent_id, parent_class, _) = &pair[0];
+        let (id, _, name) = &pair[1];
+        out = child_expression(out, parent_class, name, tree.rank(parent_id, name, id), tree);
+    }
+    Ok(out)
+}
+
+/// `parent.Name`, `parent:FindFirstChild("Name")` or the `rank`th child of
+/// that name.
+fn child_expression(parent: String, parent_class: &str, name: &str, rank: usize, tree: &dyn Tree) -> String {
+    if rank > 1 {
+        return format!(
+            "(function(p, n, k) for _, c in p:GetChildren() do if c.Name == n then k -= 1 if k == 0 then return c end end end end)({parent}, {}, {rank})",
+            lua_string(name.as_bytes())
+        );
+    }
+    if is_lua_name(name) && !tree.shadows(parent_class, name) {
+        format!("{parent}.{name}")
+    } else {
+        format!("{parent}:FindFirstChild({})", lua_string(name.as_bytes()))
+    }
+}
+
+/// A name usable after `.` and as a table key: an identifier and not one of
+/// Luau's reserved words.
+pub(crate) fn is_lua_name(name: &str) -> bool {
+    const RESERVED: [&str; 22] = [
+        "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "if", "in", "local", "nil",
+        "not", "or", "repeat", "return", "then", "true", "until", "while", "continue",
+    ];
+    is_identifier(name) && !RESERVED.contains(&name)
+}
+
+/// A Luau string literal holding exactly these bytes: printable ASCII as is,
+/// the usual escapes, and every other byte as a three-digit `\ddd` (so a digit
+/// that follows can't join it). UTF-8 text keeps its characters.
+pub(crate) fn lua_string(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() + 2);
+    out.push('"');
+    let text = std::str::from_utf8(bytes).ok();
+    let push_byte = |out: &mut String, b: u8| match b {
+        b'"' => out.push_str("\\\""),
+        b'\\' => out.push_str("\\\\"),
+        b'\n' => out.push_str("\\n"),
+        b'\r' => out.push_str("\\r"),
+        b'\t' => out.push_str("\\t"),
+        0x20..=0x7e => out.push(b as char),
+        _ => out.push_str(&format!("\\{b:03}")),
+    };
+    match text {
+        Some(text) => {
+            for c in text.chars() {
+                if c.is_ascii() {
+                    push_byte(&mut out, c as u8);
+                } else {
+                    out.push(c);
+                }
+            }
+        }
+        None => {
+            for &b in bytes {
+                push_byte(&mut out, b);
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A double in the shortest form Luau reads back as the same double.
+pub(crate) fn lua_number(n: f64) -> String {
+    if n.is_nan() {
+        return "0/0".into();
+    }
+    if n.is_infinite() {
+        return if n > 0.0 { "math.huge".into() } else { "-math.huge".into() };
+    }
+    if n == 0.0 {
+        return if n.is_sign_negative() { "-0".into() } else { "0".into() };
+    }
+    let magnitude = n.abs();
+    if (1e-5..1e16).contains(&magnitude) {
+        format!("{n}")
+    } else {
+        format!("{n:e}")
+    }
+}
+
+/// A component of a float32 datatype (Vector3, Color3, CFrame...): a value a
+/// float32 holds exactly is written in float32's shorter form when reading
+/// that back as a double and narrowing it gives the same float32; anything
+/// else keeps its exact double form.
+fn lua_float(n: f64) -> String {
+    let narrow = n as f32;
+    if n.is_finite() && narrow as f64 == n {
+        let short = format!("{narrow}");
+        if short.parse::<f64>().is_ok_and(|back| back as f32 == narrow) {
+            return lua_number(short.parse::<f64>().unwrap_or(n));
+        }
+    }
+    lua_number(n)
+}
+
+/// One number of a datatype payload: a JSON number or the `$number` tag
+/// (nan, inf, -inf).
+fn payload_number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(n) => n.as_f64(),
+        Value::Object(map) => match map.get("$number").and_then(Value::as_str)? {
+            "nan" => Some(f64::NAN),
+            "inf" => Some(f64::INFINITY),
+            "-inf" => Some(f64::NEG_INFINITY),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn payload_numbers(value: &Value, len: usize) -> Option<Vec<f64>> {
+    let items = value.as_array().filter(|items| items.len() == len)?;
+    items.iter().map(payload_number).collect()
+}
+
+/// A Vector3 (or Vector2) payload: `[x, y, z]` or `{"$vector3": [x, y, z]}`.
+fn payload_vector(value: &Value, tag: &str, len: usize) -> Option<Vec<f64>> {
+    payload_numbers(value.get(tag).unwrap_or(value), len)
+}
+
+fn constructor(name: &str, parts: &[String]) -> String {
+    format!("{name}({})", parts.join(", "))
+}
+
+fn floats(values: &[f64]) -> Vec<String> {
+    values.iter().map(|n| lua_float(*n)).collect()
+}
+
+/// Why a value has no exact Luau form.
+fn unwritable(what: &str) -> String {
+    format!("One of its arguments (a {what}) can't be written back as Luau")
+}
+
+fn not_written(tag: &str) -> String {
+    let name = match tag {
+        "$content" => "Content",
+        "$cell_id" => "CellId",
+        "$shared_table_ref" => "SharedTable",
+        "$overlap_params" => "OverlapParams",
+        "$raycast_params" => "RaycastParams",
+        "$path_waypoint" => "PathWaypoint",
+        "$float_curve_key" => "FloatCurveKey",
+        "$rotation_curve_key" => "RotationCurveKey",
+        "$datetime_us" => "DateTime with microseconds",
+        "$unsupported_remote_type" => "value Rove can't decode",
+        other => other.trim_start_matches('$'),
+    };
+    unwritable(name)
+}
+
+/// One decoded value as Luau that makes exactly it (tests check every
+/// datatype's constructor this way).
+#[cfg(test)]
+pub(crate) fn exact_luau(value: &Value, tree: &dyn Tree) -> Result<String, String> {
+    let mut out = String::new();
+    write_exact(&mut out, value, tree, 0)?;
+    Ok(out)
+}
+
+fn write_exact(out: &mut String, value: &Value, tree: &dyn Tree, depth: usize) -> Result<(), String> {
+    if out.len() > MAX_REPLAY {
+        return Err(NOT_REPLAYABLE_SIZE.into());
+    }
+    if depth > 300 {
+        return Err(unwritable("table nested too deeply"));
+    }
+    match value {
+        Value::Null => out.push_str("nil"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => out.push_str(&lua_number(n.as_f64().ok_or_else(|| unwritable("number"))?)),
+        Value::String(s) => {
+            // A literal is at least as long as its text: one that can't fit is
+            // refused before it is written (a game may send megabytes).
+            if out.len() + s.len() + 2 > MAX_REPLAY {
+                return Err(NOT_REPLAYABLE_SIZE.into());
+            }
+            out.push_str(&lua_string(s.as_bytes()))
+        }
+        Value::Array(items) => write_exact_list(out, items, tree, depth)?,
+        Value::Object(map) => {
+            if map.len() == 1 {
+                let (tag, inner) = map.iter().next().expect("one entry");
+                if tag.starts_with('$') {
+                    return write_exact_tagged(out, tag, inner, value, tree, depth);
+                }
+            }
+            if map.contains_key("position") && (map.contains_key("rotation") || map.contains_key("rotation_id")) {
+                return write_exact_tagged(out, "$cframe", value, value, tree, depth);
+            }
+            out.push('{');
+            for (i, (key, item)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_key(out, key.as_bytes())?;
+                write_exact(out, item, tree, depth + 1)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
+fn write_key(out: &mut String, key: &[u8]) -> Result<(), String> {
+    if out.len() + key.len() + 2 > MAX_REPLAY {
+        return Err(NOT_REPLAYABLE_SIZE.into());
+    }
+    match std::str::from_utf8(key) {
+        Ok(name) if is_lua_name(name) => {
+            out.push_str(name);
+            out.push_str(" = ");
+        }
+        _ => {
+            out.push('[');
+            out.push_str(&lua_string(key));
+            out.push_str("] = ");
+        }
+    }
+    Ok(())
+}
+
+fn write_exact_list(out: &mut String, items: &[Value], tree: &dyn Tree, depth: usize) -> Result<(), String> {
+    out.push('{');
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        write_exact(out, item, tree, depth + 1)?;
+    }
+    out.push('}');
+    Ok(())
+}
+
+fn hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+/// An enum item's name from Rove's enum tables, for a value stored without one.
+fn enum_name(family: &str, value: i64) -> Option<&'static str> {
+    #[cfg(feature = "rust-host")]
+    {
+        crate::rust_host::enums::catalog_name(family, value)
+    }
+    #[cfg(not(feature = "rust-host"))]
+    {
+        let _ = (family, value);
+        None
+    }
+}
+
+fn enum_item(family: &str, name: Option<&str>, value: Option<f64>) -> Option<String> {
+    if !is_lua_name(family) {
+        return None;
+    }
+    let looked_up = match (name, value) {
+        (None, Some(value)) if value.fract() == 0.0 => enum_name(family, value as i64),
+        _ => None,
+    };
+    let name = name.or(looked_up);
+    match (name, value) {
+        (Some(name), _) if is_lua_name(name) => Some(format!("Enum.{family}.{name}")),
+        (Some(name), _) => Some(format!("Enum.{family}[{}]", lua_string(name.as_bytes()))),
+        (None, Some(value)) if value.fract() == 0.0 => Some(format!("Enum.{family}:FromValue({})", lua_number(value))),
+        _ => None,
+    }
+}
+
+fn write_exact_tagged(
+    out: &mut String,
+    tag: &str,
+    inner: &Value,
+    whole: &Value,
+    tree: &dyn Tree,
+    depth: usize,
+) -> Result<(), String> {
+    let text = match tag {
+        "$remote_variant" => {
+            // A typed value as it came off the wire: decode it the way scripts get it.
+            let decoded = rove_client_core::runtime_delta::normalize_remote_variant(whole, 0)
+                .map_err(|_| unwritable("value Rove can't decode"))?;
+            if decoded.get("$remote_variant").is_some() {
+                return Err(unwritable("value Rove can't decode"));
+            }
+            return write_exact(out, &decoded, tree, depth + 1);
+        }
+        "$remote_array" => {
+            let items = inner.as_array().ok_or_else(|| unwritable("table"))?;
+            return write_exact_list(out, items, tree, depth);
+        }
+        "$remote_map" => {
+            let entries = inner.as_array().ok_or_else(|| unwritable("table"))?;
+            out.push('{');
+            for (i, entry) in entries.iter().enumerate() {
+                let pair = entry.as_array().filter(|pair| pair.len() == 2).ok_or_else(|| unwritable("table"))?;
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                match &pair[0] {
+                    Value::String(key) => write_key(out, key.as_bytes())?,
+                    key => {
+                        let hex = key.get("$bytes_hex").and_then(Value::as_str).ok_or_else(|| unwritable("table key"))?;
+                        if out.len() + hex.len() / 2 + 2 > MAX_REPLAY {
+                            return Err(NOT_REPLAYABLE_SIZE.into());
+                        }
+                        let bytes = hex_bytes(hex).ok_or_else(|| unwritable("table key"))?;
+                        write_key(out, &bytes)?;
+                    }
+                }
+                write_exact(out, &pair[1], tree, depth + 1)?;
+            }
+            out.push('}');
+            return Ok(());
+        }
+        "$number" => match payload_number(whole) {
+            Some(n) => lua_number(n),
+            None => return Err(unwritable("number")),
+        },
+        "$bytes_hex" | "$buffer_hex" => {
+            // As for text: bytes that can't fit are refused before decoding.
+            let hex = inner.as_str().ok_or_else(|| unwritable(if tag == "$buffer_hex" { "buffer" } else { "string" }))?;
+            if out.len() + hex.len() / 2 + 2 > MAX_REPLAY {
+                return Err(NOT_REPLAYABLE_SIZE.into());
+            }
+            let bytes = hex_bytes(hex).ok_or_else(|| unwritable(if tag == "$buffer_hex" { "buffer" } else { "string" }))?;
+            if tag == "$buffer_hex" {
+                format!("buffer.fromstring({})", lua_string(&bytes))
+            } else {
+                lua_string(&bytes)
+            }
+        }
+        "$ref" => match inner {
+            Value::Null => "nil".into(),
+            Value::String(id) => luau_of(tree, id, false).map_err(|error| {
+                match error {
+                    PathError::Gone => "An instance in its arguments is no longer in the game",
+                    PathError::Nil => "An instance in its arguments isn't in the game (its parent is nil)",
+                    PathError::Deep => "An instance in its arguments can't be found from the game",
+                }
+                .to_owned()
+            })?,
+            _ => return Err(unwritable("Instance")),
+        },
+        "$vector3" => constructor("Vector3.new", &floats(&payload_numbers(inner, 3).ok_or_else(|| unwritable("Vector3"))?)),
+        "$vector2" => constructor("Vector2.new", &floats(&payload_numbers(inner, 2).ok_or_else(|| unwritable("Vector2"))?)),
+        "$vector3int16" => {
+            let v = payload_numbers(inner, 3).ok_or_else(|| unwritable("Vector3int16"))?;
+            constructor("Vector3int16.new", &v.iter().map(|n| lua_number(*n)).collect::<Vec<_>>())
+        }
+        "$vector2int16" => {
+            let v = payload_numbers(inner, 2).ok_or_else(|| unwritable("Vector2int16"))?;
+            constructor("Vector2int16.new", &v.iter().map(|n| lua_number(*n)).collect::<Vec<_>>())
+        }
+        "$region3int16" => {
+            let corners = inner.as_array().filter(|c| c.len() == 2).ok_or_else(|| unwritable("Region3int16"))?;
+            let corner = |v: &Value| -> Result<String, String> {
+                let v = payload_vector(v, "$vector3int16", 3).ok_or_else(|| unwritable("Region3int16"))?;
+                Ok(constructor("Vector3int16.new", &v.iter().map(|n| lua_number(*n)).collect::<Vec<_>>()))
+            };
+            constructor("Region3int16.new", &[corner(&corners[0])?, corner(&corners[1])?])
+        }
+        "$color3" => constructor("Color3.new", &floats(&payload_numbers(inner, 3).ok_or_else(|| unwritable("Color3"))?)),
+        "$udim" => {
+            let v = payload_numbers(inner, 2).ok_or_else(|| unwritable("UDim"))?;
+            constructor("UDim.new", &[lua_float(v[0]), lua_number(v[1])])
+        }
+        "$udim2" => {
+            let axes = inner.as_array().filter(|a| a.len() == 2).ok_or_else(|| unwritable("UDim2"))?;
+            let mut parts = Vec::with_capacity(4);
+            for axis in axes {
+                let v = payload_vector(axis, "$udim", 2).ok_or_else(|| unwritable("UDim2"))?;
+                parts.push(lua_float(v[0]));
+                parts.push(lua_number(v[1]));
+            }
+            constructor("UDim2.new", &parts)
+        }
+        "$cframe" => {
+            let mut frame = inner.clone();
+            if frame.get("rotation").is_none() {
+                // A received compact form (axis-aligned id or packed quaternion).
+                let decoded = rove_client_core::runtime_delta::normalize_remote_variant(
+                    &json!({"$remote_variant": {"type": 27, "value": inner}}),
+                    0,
+                )
+                .map_err(|_| unwritable("CFrame"))?;
+                frame = decoded.get("$cframe").cloned().ok_or_else(|| unwritable("CFrame"))?;
+            }
+            let position = frame.get("position").and_then(|p| payload_numbers(p, 3)).ok_or_else(|| unwritable("CFrame"))?;
+            let rotation = frame.get("rotation").and_then(|r| payload_numbers(r, 9)).ok_or_else(|| unwritable("CFrame"))?;
+            let mut parts = floats(&position);
+            parts.extend(floats(&rotation));
+            constructor("CFrame.new", &parts)
+        }
+        "$enum" => {
+            let family = inner.get("type").and_then(Value::as_str).ok_or_else(|| unwritable("EnumItem"))?;
+            enum_item(family, inner.get("name").and_then(Value::as_str), inner.get("value").and_then(Value::as_f64))
+                .ok_or_else(|| unwritable("EnumItem"))?
+        }
+        "$brickcolor" => match payload_number(inner) {
+            Some(n) if n.fract() == 0.0 => format!("BrickColor.new({})", lua_number(n)),
+            _ => return Err(unwritable("BrickColor")),
+        },
+        "$number_range" => constructor("NumberRange.new", &floats(&payload_numbers(inner, 2).ok_or_else(|| unwritable("NumberRange"))?)),
+        "$number_keypoint" => {
+            constructor("NumberSequenceKeypoint.new", &floats(&payload_numbers(inner, 3).ok_or_else(|| unwritable("NumberSequenceKeypoint"))?))
+        }
+        "$color_keypoint" => color_keypoint(inner).ok_or_else(|| unwritable("ColorSequenceKeypoint"))?,
+        "$number_sequence" => {
+            let points = inner.as_array().ok_or_else(|| unwritable("NumberSequence"))?;
+            let mut keys = Vec::with_capacity(points.len());
+            for point in points {
+                let v = payload_vector(point, "$number_keypoint", 3).ok_or_else(|| unwritable("NumberSequence"))?;
+                keys.push(constructor("NumberSequenceKeypoint.new", &floats(&v)));
+            }
+            format!("NumberSequence.new({{{}}})", keys.join(", "))
+        }
+        "$color_sequence" => {
+            let points = inner.as_array().ok_or_else(|| unwritable("ColorSequence"))?;
+            let mut keys = Vec::with_capacity(points.len());
+            for point in points {
+                keys.push(color_keypoint(point.get("$color_keypoint").unwrap_or(point)).ok_or_else(|| unwritable("ColorSequence"))?);
+            }
+            format!("ColorSequence.new({{{}}})", keys.join(", "))
+        }
+        "$rect" => {
+            let corners = inner.as_array().filter(|c| c.len() == 2).ok_or_else(|| unwritable("Rect"))?;
+            let mut parts = Vec::with_capacity(4);
+            for corner in corners {
+                parts.extend(floats(&payload_vector(corner, "$vector2", 2).ok_or_else(|| unwritable("Rect"))?));
+            }
+            constructor("Rect.new", &parts)
+        }
+        "$region3" | "$ray" => {
+            let (name, what) = if tag == "$ray" { ("Ray.new", "Ray") } else { ("Region3.new", "Region3") };
+            let ends = inner.as_array().filter(|c| c.len() == 2).ok_or_else(|| unwritable(what))?;
+            let mut parts = Vec::with_capacity(2);
+            for end in ends {
+                parts.push(constructor("Vector3.new", &floats(&payload_vector(end, "$vector3", 3).ok_or_else(|| unwritable(what))?)));
+            }
+            constructor(name, &parts)
+        }
+        "$font" => {
+            let family = inner.get("family").and_then(Value::as_str).ok_or_else(|| unwritable("Font"))?;
+            let weight = inner.get("weight").and_then(Value::as_f64).ok_or_else(|| unwritable("Font"))?;
+            let style = inner.get("style").and_then(Value::as_f64).ok_or_else(|| unwritable("Font"))?;
+            format!(
+                "Font.new({}, Enum.FontWeight:FromValue({}), Enum.FontStyle:FromValue({}))",
+                lua_string(family.as_bytes()),
+                lua_number(weight),
+                lua_number(style)
+            )
+        }
+        "$faces" | "$axes" => {
+            let bits = inner.as_u64().filter(|bits| *bits < 64).ok_or_else(|| unwritable("Faces"))?;
+            let (name, family, names): (&str, &str, &[&str]) = if tag == "$faces" {
+                ("Faces.new", "NormalId", &["Right", "Top", "Back", "Left", "Bottom", "Front"])
+            } else {
+                if bits >= 8 {
+                    return Err(unwritable("Axes"));
+                }
+                ("Axes.new", "Axis", &["X", "Y", "Z"])
+            };
+            let items: Vec<String> = (0..names.len())
+                .filter(|i| bits & (1 << i) != 0)
+                .map(|i| format!("Enum.{family}.{}", names[i]))
+                .collect();
+            constructor(name, &items)
+        }
+        "$tween_info" => {
+            let v = inner.as_array().filter(|v| v.len() == 6).ok_or_else(|| unwritable("TweenInfo"))?;
+            let number = |i: usize| payload_number(&v[i]).ok_or_else(|| unwritable("TweenInfo"));
+            let item = |i: usize, family: &str| -> Result<String, String> {
+                match &v[i] {
+                    Value::Object(e) if e.contains_key("$enum") => {
+                        let e = &e["$enum"];
+                        enum_item(family, e.get("name").and_then(Value::as_str), e.get("value").and_then(Value::as_f64))
+                            .ok_or_else(|| unwritable("TweenInfo"))
+                    }
+                    other => payload_number(other)
+                        .and_then(|n| enum_item(family, None, Some(n)))
+                        .ok_or_else(|| unwritable("TweenInfo")),
+                }
+            };
+            let reverses = v[4].as_bool().ok_or_else(|| unwritable("TweenInfo"))?;
+            format!(
+                "TweenInfo.new({}, {}, {}, {}, {}, {})",
+                lua_float(number(0)?),
+                item(1, "EasingStyle")?,
+                item(2, "EasingDirection")?,
+                lua_number(number(3)?),
+                reverses,
+                lua_float(number(5)?)
+            )
+        }
+        "$physical_properties" => {
+            let v = inner.as_array().filter(|v| matches!(v.len(), 5 | 6)).ok_or_else(|| unwritable("PhysicalProperties"))?;
+            let values = v.iter().map(payload_number).collect::<Option<Vec<f64>>>().ok_or_else(|| unwritable("PhysicalProperties"))?;
+            constructor("PhysicalProperties.new", &floats(&values))
+        }
+        "$datetime" => match payload_number(inner) {
+            Some(ms) if ms.fract() == 0.0 => format!("DateTime.fromUnixTimestampMillis({})", lua_number(ms)),
+            _ => return Err(unwritable("DateTime")),
+        },
+        other => return Err(not_written(other)),
+    };
+    out.push_str(&text);
+    Ok(())
+}
+
+fn color_keypoint(value: &Value) -> Option<String> {
+    let pair = value.as_array().filter(|pair| pair.len() == 2)?;
+    let time = payload_number(&pair[0])?;
+    let color = payload_vector(&pair[1], "$color3", 3)?;
+    Some(constructor("ColorSequenceKeypoint.new", &[lua_float(time), constructor("Color3.new", &floats(&color))]))
+}
+
+/// The Luau that sends an outgoing call again: finds the remote, then fires
+/// (or invokes, printing what it returns) with the same arguments.
+pub(crate) fn replay_source(tree: &dyn Tree, kind: &str, node: &str, arguments: &[Value]) -> Result<String, String> {
+    let call = match kind {
+        "FireServer" => "r:FireServer",
+        "InvokeServer" => "print(r:InvokeServer",
+        _ => return Err(NOT_REPLAYABLE_INCOMING.into()),
+    };
+    let remote = luau_of(tree, node, false).map_err(|error| match error {
+        PathError::Gone => "The remote is no longer in the game".to_owned(),
+        PathError::Nil => "The remote isn't in the game (its parent is nil)".to_owned(),
+        PathError::Deep => "The remote can't be found from the game".to_owned(),
+    })?;
+    let mut source = format!("local r = {remote}\n{call}(");
+    for (i, argument) in arguments.iter().enumerate() {
+        if i > 0 {
+            source.push_str(", ");
+        }
+        write_exact(&mut source, argument, tree, 0)?;
+    }
+    source.push_str(if kind == "InvokeServer" { "))\n" } else { ")\n" });
+    if source.len() > MAX_REPLAY {
+        return Err(NOT_REPLAYABLE_SIZE.into());
+    }
+    Ok(source)
+}
+
+/// The spy's typed arguments: the decoded values when they fit.
+fn typed_args(arguments: &[Value]) -> Option<Vec<Value>> {
+    // `[` + items + commas + `]`, counted without writing anything out.
+    let mut total = 2usize;
+    for argument in arguments {
+        if !crate::json_bounds::encoded_within(argument, MAX_ARGS_JSON.saturating_sub(total)) {
+            return None;
+        }
+        total += crate::json_bounds::encoded_len(argument) + 1;
+        if total > MAX_ARGS_JSON + 1 {
+            return None;
+        }
+    }
+    Some(arguments.to_vec())
+}
+
+/// The received world as the Luau writers see it. Same-named siblings are
+/// told apart by their place among the parent's children; the places of all
+/// of a parent's children are worked out in one listing and kept a few
+/// seconds, so a remote fired every frame, or a call naming many twins in a
+/// folder of 100 000, costs one child listing of that folder.
+struct ViewTree<'a>(&'a rove_client_core::world::WorldView);
+
+/// Per parent: when its children were listed, and each child's place among
+/// its same-named siblings (1 for the first, which `.Name` finds).
+static RANKS: LazyLock<Mutex<std::collections::HashMap<String, (Instant, std::sync::Arc<std::collections::HashMap<String, usize>>)>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+const RANK_TTL: Duration = Duration::from_secs(3);
+/// Children whose places are kept at once (over all parents).
+const RANK_ENTRIES: usize = 200_000;
+
+/// Tests build several worlds with the same ids.
+#[cfg(test)]
+pub(crate) fn forget_ranks() {
+    RANKS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+}
+
+impl Tree for ViewTree<'_> {
+    fn header(&self, id: &str) -> Option<(String, String, Option<String>)> {
+        let view = self.0;
+        let class = view.class_name(id)?.to_owned();
+        // Roblox names an instance after its class until it is renamed.
+        let name = view
+            .name(id)
+            .map(str::to_owned)
+            .or_else(|| view.get_property(id, "Name").and_then(|v| v.as_str().map(str::to_owned)))
+            .unwrap_or_else(|| class.clone());
+        Some((class, name, view.parent(id).map(str::to_owned)))
+    }
+    fn parent_missing_is_game(&self) -> bool {
+        true
+    }
+    fn rank(&self, parent: &str, name: &str, id: &str) -> usize {
+        let now = Instant::now();
+        let table = {
+            let ranks = RANKS.lock().unwrap_or_else(|p| p.into_inner());
+            ranks.get(parent).filter(|(at, _)| now.duration_since(*at) < RANK_TTL).map(|(_, table)| table.clone())
+        };
+        let table = match table {
+            Some(table) if table.contains_key(id) => table,
+            // Not listed yet, too old, or the child arrived since: list the parent once.
+            _ => {
+                let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+                let mut table: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+                for child in self.0.child_nodes(parent) {
+                    let child_name = match child.name() {
+                        rove_client_core::world::ReadOnlyField::Value(n) => n.to_owned(),
+                        _ => child.class_name().to_owned(),
+                    };
+                    let n = counts.entry(child_name).or_insert(0);
+                    *n += 1;
+                    table.insert(child.id().to_owned(), *n);
+                }
+                let table = std::sync::Arc::new(table);
+                let mut ranks = RANKS.lock().unwrap_or_else(|p| p.into_inner());
+                let held: usize = ranks.values().map(|(_, t)| t.len()).sum();
+                if held + table.len() > RANK_ENTRIES {
+                    ranks.clear();
+                }
+                ranks.insert(parent.to_owned(), (now, table.clone()));
+                table
+            }
+        };
+        // A child not under this parent any more: as FindFirstChild would see it, the first.
+        let _ = name;
+        table.get(id).copied().unwrap_or(1).max(1)
+    }
+    fn service(&self, _id: &str, _class: &str) -> bool {
+        // Only services hang under the DataModel the server replicates.
+        true
+    }
+    fn shadows(&self, class: &str, name: &str) -> bool {
+        member_shadows(class, name)
+    }
+}
+
+/// Whether `instance.<name>` on an instance of `class` gives a member rather
+/// than a child of that name (Roblox looks members up first).
+pub(crate) fn member_shadows(class: &str, name: &str) -> bool {
+    // Instance's own members and events, on every class.
+    const INSTANCE: &[&str] = &[
+        "Archivable", "ClassName", "Name", "Parent", "AncestryChanged", "AttributeChanged", "Changed",
+        "ChildAdded", "ChildRemoved", "DescendantAdded", "DescendantRemoving", "Destroying",
+        "ClearAllChildren", "Clone", "Destroy", "FindFirstAncestor", "FindFirstAncestorOfClass",
+        "FindFirstAncestorWhichIsA", "FindFirstChild", "FindFirstChildOfClass", "FindFirstChildWhichIsA",
+        "FindFirstDescendant", "GetActor", "GetAttribute", "GetAttributeChangedSignal", "GetAttributes",
+        "GetChildren", "GetDebugId", "GetDescendants", "GetFullName", "GetPropertyChangedSignal", "GetTags",
+        "HasTag", "IsA", "IsAncestorOf", "IsDescendantOf", "AddTag", "RemoveTag", "SetAttribute",
+        "WaitForChild", "Remove", "remove", "clone", "destroy", "children", "getChildren", "isA",
+        "findFirstChild", "FindService", "GetService", "IsPropertyModified", "ResetPropertyToDefault",
+        "Capabilities", "Sandboxed", "UniqueId", "HistoryId",
+        // Events Roblox's API table here doesn't list, on the classes remotes and
+        // their arguments usually hang under.
+        "Touched", "TouchEnded", "OnClientEvent", "OnServerEvent", "OnClientInvoke", "OnServerInvoke",
+        "Event", "Died", "Running", "Jumping", "StateChanged", "HealthChanged", "MoveToFinished",
+        "Chatted", "CharacterAdded", "CharacterRemoving", "CharacterAppearanceLoaded", "Idled",
+        "PlayerAdded", "PlayerRemoving", "Activated", "Deactivated", "Equipped", "Unequipped",
+        "MouseButton1Click", "MouseButton1Down", "MouseButton1Up", "MouseEnter", "MouseLeave",
+        "Triggered", "TriggerEnded", "PromptShown", "PromptHidden", "Ended", "Played", "Loaded",
+        "Stopped", "Completed", "DidLoop", "KeyframeReached",
+    ];
+    if INSTANCE.contains(&name) {
+        return true;
+    }
+    #[cfg(feature = "rust-host")]
+    {
+        crate::rust_host::live_explore::class_member(class, name)
+    }
+    #[cfg(not(feature = "rust-host"))]
+    {
+        let _ = class;
+        false
+    }
 }
 
 fn contains_ci(haystack: &str, lower_needle: &str) -> bool {
@@ -1524,9 +2496,13 @@ pub(crate) fn reset_for_test() {
     }
     set_hold_queue(0, 0);
     HOLDING.store(false, Ordering::Relaxed);
+    SPY_IGNORES.store(false, Ordering::Relaxed);
+    SPY_IGNORED.store(0, Ordering::Relaxed);
+    forget_ranks();
     let mut s = state();
     s.log.clear();
     s.spy.clear();
+    s.spy_ignore.clear();
     s.hold = Hold::default();
 }
 

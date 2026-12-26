@@ -1,0 +1,134 @@
+name: Linux arm64 (CLI + worker)
+
+# Builds Rove's command line and session worker for 64-bit ARM Linux on
+# GitHub's arm64 machines (free for public repositories): the same three files
+# scripts/release/linux/cross-arm64.sh cross-compiles on an x64 machine.
+#   rove-linux-arm64                 the CLI
+#   rove-session-worker-linux-arm64  the session worker
+#   rove-linux-arm64.tar.gz          both, with the data folder they need to
+#                                    run scripts
+# It builds on Ubuntu 22.04 (glibc 2.35), the oldest system the x64 downloads
+# support, and fails if either program needs a newer glibc or GCC runtime
+# (scripts/release/linux/elf-gate.sh). The archive is then unpacked in a clean
+# arm64 Ubuntu 22.04 container with no source tree, the way a user gets it, and
+# the CLI runs the sandbox scripts the Windows package is tested with (no game
+# is joined; rust-host-smoke asks Roblox's web API for a product).
+# Start it from the Actions tab ("Run workflow"); the files are the run's
+# artifact "rove-linux-arm64".
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-linux-arm64-${{ github.ref }}
+  cancel-in-progress: true
+
+# .cargo/config.toml points CMAKE at the Mac's Homebrew cmake; an environment
+# variable takes precedence.
+env:
+  CMAKE: cmake
+
+jobs:
+  arm64:
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: never
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Toolchain
+        run: |
+          set -euo pipefail
+          if ! command -v rustup > /dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install 1.92.0 --profile minimal
+          rustup default 1.92.0
+          # Link with Rust's own LLD, as rustc does by default on x64 Linux since
+          # Rust 1.90 (the x64 release is linked by it). GNU ld, the default here,
+          # would need the crates in another order: mlua's references to Luau come
+          # after rove-runtime-sys, which carries Luau.
+          gccld="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/gcc-ld"
+          test -x "$gccld/ld.lld"
+          echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld -C link-arg=-B$gccld" >> "$GITHUB_ENV"
+          # Luau is compiled with clang, as on x64 (rust-runtime-sys/build.rs).
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang cmake binutils > /dev/null
+          uname -m
+          ldd --version | head -n 1
+          clang++ --version | head -n 1
+          cmake --version | head -n 1
+          rustc --version
+
+      - name: OpenSSL 3.5 static (rbx-rtcio)
+        uses: ./.github/actions/openssl
+
+      - name: Cache the cargo downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: linux-arm64-cargo-${{ hashFiles('terminal/Cargo.lock', 'rust-client/Cargo.lock') }}
+          restore-keys: linux-arm64-cargo-
+
+      - name: Session worker
+        run: cargo build --release --locked --manifest-path terminal/Cargo.toml --features embedded-worker
+
+      - name: rove CLI
+        run: cargo build --release --locked --manifest-path rust-client/Cargo.toml --bin rove
+
+      - name: Architecture and symbol versions (runs on Ubuntu 22.04 and newer)
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp rust-client/target/release/rove dist/rove-linux-arm64
+          cp terminal/target/release/rove-terminal dist/rove-session-worker-linux-arm64
+          bash scripts/release/linux/elf-gate.sh arm64 dist/rove-linux-arm64 dist/rove-session-worker-linux-arm64 |
+            tee dist/glibc-check.txt
+
+      - name: Command-line archive
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" bash scripts/release/linux/cli-archive.sh . \
+            dist/rove-linux-arm64 dist/rove-session-worker-linux-arm64 dist/rove-linux-arm64.tar.gz rove-linux-arm64
+          cd dist
+          sha256sum rove-linux-arm64 rove-session-worker-linux-arm64 rove-linux-arm64.tar.gz | tee SHA256SUMS.txt
+
+      - name: Sandbox self-test in a clean Ubuntu 22.04 (no source tree)
+        run: |
+          set -euo pipefail
+          clean="$RUNNER_TEMP/clean"
+          mkdir -p "$clean"
+          tar -C "$clean" -xzf dist/rove-linux-arm64.tar.gz
+          check() {
+            echo "-- rove run $*"
+            docker run --rm -v "$clean/rove-linux-arm64:/opt/rove:ro" \
+              -v "$PWD/tests/fixtures:/fixtures:ro" -v "$PWD/examples:/examples:ro" -w /tmp ubuntu:22.04 \
+              /opt/rove/rove run "$@" --json > "$RUNNER_TEMP/run.json"
+            echo "ok ($(wc -c < "$RUNNER_TEMP/run.json") bytes of output)"
+          }
+          check --snapshot /fixtures/world_snapshot.json --script /examples/rust-host-smoke.luau
+          check --snapshot /fixtures/world_snapshot.json --script /examples/text-service-smoke.luau --content-root /fixtures
+          check --snapshot /fixtures/world_snapshot.json --script /examples/spatial-query-smoke.luau
+          check --snapshot /fixtures/world_snapshot.json --script /examples/model-pivots-smoke.luau
+          check --snapshot /fixtures/camera_projection_snapshot.json --script /examples/camera-projection-smoke.luau
+          check --snapshot /fixtures/world_snapshot.json --script /examples/animation-poses-smoke.luau
+          docker run --rm -v "$clean/rove-linux-arm64:/opt/rove:ro" ubuntu:22.04 \
+            /opt/rove/rove-session-worker --help 2>&1 | head -n 3 | tee "$RUNNER_TEMP/worker.txt"
+          grep -q 'rove terminal' "$RUNNER_TEMP/worker.txt"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rove-linux-arm64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14

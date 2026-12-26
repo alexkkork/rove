@@ -828,6 +828,15 @@ impl World {
     pub(crate) fn children_of(&self, id: &str) -> Vec<String> {
         self.nodes.children(id, &self.node_order)
     }
+    /// `children_of` through the child index, building it when the world has
+    /// none (see `NodeMap::children_indexed`).
+    pub(crate) fn children_indexed(&self, id: &str) -> Vec<String> {
+        self.nodes.children_indexed(id, &self.node_order)
+    }
+    /// How many live children `id` has, through the child index.
+    pub(crate) fn child_count(&self, id: &str) -> usize {
+        self.nodes.child_count_indexed(id, &self.node_order)
+    }
     /// The first child of `parent` named `name`, as FindFirstChild finds it.
     pub(crate) fn first_child_named(&self, parent: &str, name: &str) -> Option<String> {
         self.nodes.child_named(parent, name, &self.node_order)
