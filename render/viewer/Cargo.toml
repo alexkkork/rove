@@ -1,0 +1,78 @@
+[package]
+name = "rove-render"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+description = "Rove's 3D view: draws the live scene stream (RSC1 frames, RSM1 meshes) like Roblox Studio's viewport, with wgpu (WebGPU or WebGL2 in the browser, Vulkan/Metal/DX12/GL natively)"
+publish = false
+
+# Standalone: not part of any parent workspace, with its own Cargo.lock.
+[workspace]
+resolver = "3"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+# The browser module (wasm32-unknown-unknown + wasm-bindgen): WebGPU, else WebGL2.
+web = [
+    "wgpu/webgpu",
+    "wgpu/webgl",
+    "dep:wasm-bindgen",
+    "dep:wasm-bindgen-futures",
+    "dep:js-sys",
+    "dep:web-sys",
+    "dep:console_error_panic_hook",
+]
+# Offscreen rendering to RGBA / PNG on Vulkan, Metal, DX12 or GL.
+native = ["wgpu/vulkan", "wgpu/metal", "wgpu/dx12", "wgpu/gles", "dep:pollster", "dep:png"]
+
+[dependencies]
+rove-scene-format = { path = "../format" }
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl"] }
+glam = "0.30"
+bytemuck = { version = "1", features = ["derive"] }
+log = "0.4"
+
+pollster = { version = "0.4", optional = true }
+png = { version = "0.18", optional = true }
+
+wasm-bindgen = { version = "0.2", optional = true }
+wasm-bindgen-futures = { version = "0.4", optional = true }
+js-sys = { version = "0.3", optional = true }
+web-sys = { version = "0.3", optional = true, features = [
+    "Window",
+    "Document",
+    "Element",
+    "HtmlElement",
+    "HtmlCanvasElement",
+    "Performance",
+    "console",
+] }
+console_error_panic_hook = { version = "0.1", optional = true }
+
+[dev-dependencies]
+# The shader tests check the WGSL the way wgpu does, and its WebGL2 (GLSL ES 3.00) translation.
+naga = { version = "31.0.1", features = ["wgsl-in", "glsl-out"] }
+
+[[example]]
+name = "render_png"
+required-features = ["native"]
+
+[[example]]
+name = "synth_scene"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+
+# The browser module: small first, fast enough (the GPU does the work).
+[profile.wasm]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"
