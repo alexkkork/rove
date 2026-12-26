@@ -1819,32 +1819,15 @@ fn ensure_enum_index_cache(lua: &Lua, ud: &AnyUserData, item: bool) -> Result<()
     Ok(())
 }
 
+/// `wrap(index)`: a native per-object cache in front of the `__index`
+/// function `index` (rust-runtime-sys vm_closures.cpp cached_index), a C
+/// function like Roblox's enum lookups (it was a Luau closure that scripts
+/// could read and change with the debug library).
 fn cache_wrapper(lua: &Lua) -> Result<mlua::Function> {
-    lua.load(
-        r#"
-        local orig = ...
-        local cache = setmetatable({}, { __mode = "k" })
-        return function(self, key)
-            local seen = cache[self]
-            if seen then
-                local value = seen[key]
-                if value ~= nil then
-                    return value
-                end
-            else
-                seen = {}
-                cache[self] = seen
-            end
-            local value = orig(self, key)
-            if value ~= nil then
-                seen[key] = value
-            end
-            return value
-        end
-        "#,
-    )
-    .set_name("=[C]")
-    .into_function()
+    unsafe extern "C-unwind" {
+        fn rove_vm_cached_index_wrapper(state: *mut mlua::ffi::lua_State) -> std::os::raw::c_int;
+    }
+    unsafe { lua.exec_raw((), |state| mlua::ffi::lua_pushcfunction(state, rove_vm_cached_index_wrapper)) }
 }
 
 /// Put a per-object cache in front of an immutable userdata type's `__index`:
