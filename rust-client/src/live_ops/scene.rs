@@ -362,6 +362,7 @@ mod imp {
                         "pose_reads": t.reads[1], "pose_us_each": t.reads[0] as f64 / 1000.0 / t.reads[1].max(1) as f64,
                         "look_reads": t.reads[3], "look_us_each": t.reads[2] as f64 / 1000.0 / t.reads[3].max(1) as f64,
                         "pose_paths": crate::rust_host::live_scene::PATHS.with(|p| p.get()),
+                        "differences": crate::rust_host::live_scene::DIFFERENCES.with(|d| d.borrow().clone()),
                     })),
                     "lightweight": rove_client_core::lightweight::enabled(),
                 }))

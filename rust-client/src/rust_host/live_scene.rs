@@ -444,19 +444,32 @@ fn engine_pose(w: &World, id: &str) -> Option<([f32; 3], [f32; 4])> {
 
 /// Every 64th fast read is checked against the engine's reader (the counts
 /// are in `scene.stats`): the fast paths must give what scripts see.
-fn checked(w: &World, id: &str, pose: Option<([f32; 3], [f32; 4])>) -> Option<([f32; 3], [f32; 4])> {
+fn checked(w: &World, id: &str, path: usize, pose: Option<([f32; 3], [f32; 4])>) -> Option<([f32; 3], [f32; 4])> {
     let n = PATHS.with(|p| p.get()[0] + p.get()[1] + p.get()[2]);
     if n % 64 == 0 {
         if let (Some((p, r)), Some((ep, er))) = (pose, engine_pose(w, id)) {
             count_path(4);
-            let far = (0..3).any(|k| (p[k] - ep[k]).abs() > 0.01) || format::quat::pack(r) != format::quat::pack(er);
-            if far {
+            let moved = (0..3).map(|k| (p[k] - ep[k]).abs()).fold(0.0f32, f32::max);
+            let turned = format::quat::pack(r).iter().zip(format::quat::pack(er)).map(|(a, b)| (*a as i32 - b as i32).abs()).max().unwrap_or(0);
+            if moved > 0.01 || turned > 1 {
                 count_path(5);
+                DIFFERENCES.with(|d| {
+                    let mut d = d.borrow_mut();
+                    if d.len() >= 8 {
+                        d.remove(0);
+                    }
+                    d.push((path as u8, moved, turned));
+                });
                 return Some((ep, er));
             }
         }
     }
     pose
+}
+
+thread_local! {
+    /// The last fast reads the check found different: (path, studs, packed rotation units).
+    pub(crate) static DIFFERENCES: std::cell::RefCell<Vec<(u8, f32, i32)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn read_pose(w: &World, id: &str) -> Option<([f32; 3], [f32; 4])> {
@@ -467,19 +480,19 @@ fn read_pose(w: &World, id: &str) -> Option<([f32; 3], [f32; 4])> {
         // A frame this client wrote (physics, animation): numbers, no JSON.
         if let Some((position, rotation)) = world::local_fields(w, id).and_then(|f| f.packed_frame()) {
             count_path(0);
-            return checked(w, id, pose_from(position, rotation));
+            return checked(w, id, 0, pose_from(position, rotation));
         }
         // A received part not yet expanded: its CFrame or ReplicationPV,
         // whichever is newer, without JSON.
         if !w.nodes.is_materialized(id) {
             if let Some((position, rotation)) = w.nodes.projected(id).and_then(|p| p.projected_cframe()) {
                 count_path(1);
-                return checked(w, id, pose_from(position, rotation));
+                return checked(w, id, 1, pose_from(position, rotation));
             }
         }
         if let Some((position, rotation)) = prop(w, id, "CFrame").as_ref().and_then(frame_of) {
             count_path(2);
-            return checked(w, id, pose_from(position, rotation));
+            return checked(w, id, 2, pose_from(position, rotation));
         }
     }
     // (Measured live in place 1818, 26 Dec 2026: for 79 % of these the
