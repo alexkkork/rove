@@ -1,5 +1,6 @@
 //! Remote values a Roblox client carries in both directions: NaN and the
-//! infinities, alone, inside tables and as datatype components.
+//! infinities (alone, inside tables and as datatype components), Instances the
+//! server does not have (sent as nil), and the other engine datatypes.
 //! Roblox's wire holds a number's IEEE bits, so `math.huge` and `0/0` go
 //! through unchanged (create.roblox.com/docs/scripting/events/remote, and
 //! servers are told to sanitise NaN from clients for this reason).
@@ -202,4 +203,94 @@ fn fire_server_sends_nan_and_infinities_alone_in_tables_and_in_datatypes() {
     assert_eq!(arguments[3][0], json!({"$rect":[{"$vector2":[ninf(), 1.0]},{"$vector2":[inf(), 2.0]}]}));
     assert_eq!(arguments[3][1], json!({"$udim":[ninf(), 2]}));
     assert_eq!(arguments[3][2].as_f64(), Some(9_007_199_254_740_994.0));
+    // Each datatype is in the form the session writes.
+    for value in arguments.iter().flat_map(|a| a.as_array().unwrap()) {
+        if value.as_object().is_some_and(|m| m.keys().all(|k| !k.starts_with("$remote") && k != "$number")) {
+            rove_client_core::rpc::check_remote_datatype(value).unwrap_or_else(|e| panic!("{value}: {e}"));
+        }
+    }
+}
+
+#[test]
+fn instances_the_server_lacks_are_sent_as_nil_and_the_call_goes_on() {
+    // Roblox: an Instance that doesn't exist on the receiving side arrives as
+    // nil and the call does not error. Server instances, the Player and the
+    // workspace stay references.
+    let (lua, world, sched) = session();
+    lua.load(r#"
+        local e = game.ReplicatedStorage.Event
+        local part = Instance.new("Part")
+        part.Parent = workspace
+        local gui = Instance.new("ScreenGui")
+        local dead = Instance.new("Part")
+        dead:Destroy()
+        local server = workspace.ServerPart
+        server:Destroy()
+        e:FireServer(part, {target = part}, {part, 1}, gui, dead, Instance.new("Camera"), server)
+        e:FireServer(e, {e}, game.Players.LocalPlayer, workspace)
+        task.spawn(function() game.ReplicatedStorage.Function:InvokeServer(Instance.new("Part"), "after") end)
+        game.ReplicatedStorage.Function.OnClientInvoke = function() return Instance.new("Folder"), e end
+    "#)
+    .exec()
+    .unwrap();
+    step(&lua, &sched);
+    let queued = super::remotes::drain_outbound(&world);
+    // json! reads a bare `null` as JSON null, so the nil reference has a name.
+    let gone = json!({"$ref": null});
+    assert_eq!(
+        queued["remote_server_events"][0]["arguments"],
+        json!([gone, {"$remote_map":[["target", gone]]}, {"$remote_array":[gone, 1.0]}, gone, gone, gone, gone])
+    );
+    assert_eq!(
+        queued["remote_server_events"][1]["arguments"],
+        json!([{"$ref":"event"}, {"$remote_array":[{"$ref":"event"}]}, {"$ref":"player"}, {"$ref":"ws"}])
+    );
+    assert_eq!(queued["remote_server_calls"][0]["arguments"], json!([gone, "after"]));
+    super::remotes::queue_client_invocation(&lua, &world, "function", 3, json!([])).unwrap();
+    super::remotes::dispatch_client_invocations(&lua, &world).unwrap();
+    step(&lua, &sched);
+    let replies = super::remotes::collect_client_invocations(&lua, &world, &sched).unwrap();
+    assert_eq!(
+        replies,
+        vec![json!({"node":"function","request_id":3,"ok":true,"values":[gone, {"$ref":"event"}]})]
+    );
+}
+
+#[test]
+fn dictionary_keys_that_are_not_strings_are_sent_as_tostring_writes_them() {
+    // Roblox converts a non-string key to a string (create.roblox.com/docs/
+    // scripting/events/remote, "Non-string indices"). Rove refused Instance and
+    // boolean keys and cut 1.5 to "1".
+    let (lua, world, _) = session();
+    lua.load(r#"
+        local e = game.ReplicatedStorage.Event
+        e:FireServer({[workspace] = true}, {[true] = 1}, {[false] = 2}, {[1.5] = "x"},
+            {[math.huge] = "y"}, {[-math.huge] = "z"}, {[2] = "two"}, {[1e20] = "big"}, {[0.1] = "tenth"})
+    "#)
+    .exec()
+    .unwrap();
+    let events = super::remotes::drain_outbound(&world)["remote_server_events"].clone();
+    assert_eq!(
+        events[0]["arguments"],
+        json!([
+            {"$remote_map":[["Workspace", true]]},
+            {"$remote_map":[["true", 1.0]]},
+            {"$remote_map":[["false", 2.0]]},
+            {"$remote_map":[["1.5", "x"]]},
+            {"$remote_map":[["inf", "y"]]},
+            {"$remote_map":[["-inf", "z"]]},
+            {"$remote_map":[["2", "two"]]},
+            {"$remote_map":[["100000000000000000000", "big"]]},
+            {"$remote_map":[["0.1", "tenth"]]}
+        ])
+    );
+    // Keys that meet after the conversion still fail the call, and a table or
+    // function key still has no conversion here.
+    for bad in ["{[1.5] = 1, ['1.5'] = 2}", "{[{}] = 1}", "{[print] = 1}"] {
+        let ok: bool = lua
+            .load(format!("return (pcall(function() game.ReplicatedStorage.Event:FireServer({bad}) end))"))
+            .eval()
+            .unwrap();
+        assert!(!ok, "{bad}");
+    }
 }

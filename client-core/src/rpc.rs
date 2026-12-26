@@ -1346,9 +1346,11 @@ fn variant_with_schema(
             RpcError::Invalid("Remote reference must be a received instance ID".into())
         })?;
         if !view.contains(text) {
-            return Err(RpcError::Invalid(
-                "Remote result reference was not received in this session".into(),
-            ));
+            // The server removed this Instance after the script passed it
+            // (the VM sends only Instances it has): a Roblox client has no id
+            // for it any more and writes a null reference, which the server
+            // reads as nil. Failing here would end the session.
+            return Ok(vec![28, 0]);
         }
         let mut out = vec![28];
         out.extend(guid(Some(parse_guid(text)?))?);
@@ -1413,6 +1415,20 @@ fn encode_array_tag(
     let mut out = vec![tag];
     out.extend(encode_array(values, schema, view, depth, budget)?);
     Ok(out)
+}
+
+/// Whether `value`, one engine datatype (a Rove `$tag` object such as
+/// `$number_sequence` or `$ray`; not a table, string, Instance or EnumItem),
+/// has the wire form a FireServer/InvokeServer writes. The VM checks the
+/// datatypes of a call with this before it queues the call: a value the
+/// session could not write would otherwise end the session when it is sent.
+pub fn check_remote_datatype(value: &Value) -> Result<(), RpcError> {
+    let obj = value
+        .as_object()
+        .filter(|o| o.len() == 1)
+        .ok_or_else(|| RpcError::Invalid("Remote result datatype is not yet supported".into()))?;
+    let mut budget = MAX_VALUE_ITEMS;
+    engine_variant(obj, &mut budget).map(|_| ())
 }
 
 fn engine_variant(
@@ -3474,6 +3490,45 @@ mod tests {
             crate::runtime_delta::normalize_remote_variant(&typed, 0).unwrap(),
             cframe
         );
+    }
+
+    #[test]
+    fn a_reference_the_server_removed_before_the_send_is_written_as_nil() {
+        // The VM sends only Instances it has; one the server removed between
+        // the call and the send has no id left, as on a Roblox client.
+        let view = remote_event_world("RemoteEvent");
+        let mut budget = MAX_VALUE_ITEMS;
+        assert_eq!(variant(&json!({"$ref": "1:77"}), &view, 0, &mut budget).unwrap(), vec![28, 0]);
+        let mut budget = MAX_VALUE_ITEMS;
+        assert_eq!(variant(&json!({"$ref": null}), &view, 0, &mut budget).unwrap(), vec![28, 0]);
+        let mut budget = MAX_VALUE_ITEMS;
+        let present = variant(&json!({"$ref": "1:3"}), &view, 0, &mut budget).unwrap();
+        assert_eq!(present[0], 28);
+        assert_ne!(present, vec![28, 0]);
+    }
+
+    #[test]
+    fn remote_datatype_check_matches_what_the_encoder_writes() {
+        for value in [
+            json!({"$vector3": [{"$number": "nan"}, 0, 1]}),
+            json!({"$number_sequence": [{"$number_keypoint": [0, 1, 0]}, {"$number_keypoint": [1, 1, 0]}]}),
+            json!({"$vector2int16": [1, 2]}),
+            json!({"$vector3int16": [1, 2, 3]}),
+            json!({"$region3int16": [[0, 0, 0], [1, 1, 1]]}),
+            json!({"$ray": [[0, 0, 0], [{"$number": "inf"}, 1, 1]]}),
+            json!({"$region3": [[0, 0, 0], [1, 1, 1]]}),
+            json!({"$faces": [false, true, false, false, false, false]}),
+            json!({"$axes": [true, false, false]}),
+        ] {
+            check_remote_datatype(&value).unwrap_or_else(|e| panic!("{value}: {e}"));
+        }
+        for value in [
+            json!({"$unsupported_remote_type": 7}),
+            json!({"$vector2int16": [1.5, 2]}),
+            json!([1, 2]),
+        ] {
+            assert!(check_remote_datatype(&value).is_err(), "{value}");
+        }
     }
 
     #[test]
