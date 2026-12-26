@@ -74,7 +74,18 @@ pub fn run(state: &mut State, vm: &mut Runtime, verb: &str, args: &Value, emit: 
 }
 
 pub fn tick(state: &mut State, vm: &mut Runtime, emit: Emit<'_>) {
-    let _ = (state, vm, emit);
+    let _ = (state, emit);
+    // An unfinished look for nil instances (a big world is looked through a
+    // slice at a time) gets a little of every frame.
+    #[cfg(feature = "rust-host")]
+    if crate::rust_host::live_explore::nil_scan_pending() {
+        let _ = vm.with_host_world(|_, world| {
+            crate::rust_host::live_explore::tick(world);
+            Ok(())
+        });
+    }
+    #[cfg(not(feature = "rust-host"))]
+    let _ = vm;
 }
 
 pub fn reset(state: &mut State) {

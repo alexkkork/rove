@@ -2503,6 +2503,31 @@ impl NodeMap {
         result
     }
 
+    /// `children`, building the child index first when there is none: one
+    /// pass over the world, then each listing costs its own children. For a
+    /// caller that lists many folders of a big, busy world in a row (the game
+    /// explorer), where `children` alone scans the whole world on every call
+    /// until four scans in a row see no change.
+    pub fn children_indexed<S: AsRef<str>>(&self, parent: &str, order: &[S]) -> Vec<String> {
+        if self.ensure_child_index(order, true) {
+            if let Some(result) = self.indexed_children(parent, order) {
+                return result;
+            }
+        }
+        self.children(parent, order)
+    }
+
+    /// How many live children `parent` has, counted like `children_indexed`
+    /// without making a list of them.
+    pub fn child_count_indexed<S: AsRef<str>>(&self, parent: &str, order: &[S]) -> usize {
+        if self.ensure_child_index(order, true) {
+            if let Some(children) = self.map_indexed_children(parent, order, |_| ()) {
+                return children.len();
+            }
+        }
+        self.children(parent, order).len()
+    }
+
     /// Make the child index usable for `order`. Without `force`, it is built
     /// only after repeated full scans with no mutation in between.
     fn ensure_child_index<S: AsRef<str>>(&self, order: &[S], force: bool) -> bool {

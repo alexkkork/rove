@@ -485,17 +485,18 @@ fn every_datatype_constructor_reads_back_the_same_value() {
 #[test]
 fn the_nil_list_is_kept_until_a_change_touches_it() {
     let world = fixture();
-    let first = nil_ids(&world.borrow());
+    let (first, counting) = nil_ids(&world.borrow());
+    assert!(!counting, "a small world is looked through in one go");
     assert_eq!(*first, vec!["loose".to_owned()]);
     // Nothing changed: the same list. A rename elsewhere keeps its contents.
-    assert!(Rc::ptr_eq(&first, &nil_ids(&world.borrow())));
+    assert!(Rc::ptr_eq(&first, &nil_ids(&world.borrow()).0));
     world.borrow_mut().nodes.get_mut("spawn").unwrap().name = "Renamed".into();
-    assert_eq!(*nil_ids(&world.borrow()), vec!["loose".to_owned()]);
+    assert_eq!(*nil_ids(&world.borrow()).0, vec!["loose".to_owned()]);
     // Parenting an instance to nil adds it; giving a nil instance a parent removes it.
     world.borrow_mut().nodes.get_mut("part2").unwrap().parent = None;
-    assert_eq!(*nil_ids(&world.borrow()), vec!["loose".to_owned(), "part2".to_owned()]);
+    assert_eq!(*nil_ids(&world.borrow()).0, vec!["loose".to_owned(), "part2".to_owned()]);
     world.borrow_mut().nodes.get_mut("loose").unwrap().parent = Some("ws".into());
-    assert_eq!(*nil_ids(&world.borrow()), vec!["part2".to_owned()]);
+    assert_eq!(*nil_ids(&world.borrow()).0, vec!["part2".to_owned()]);
     // Pages of many rows count children in one pass and agree with the child index.
     let w = world.borrow();
     let ids: Vec<String> = w.children_of("ws");
@@ -511,15 +512,46 @@ fn the_nil_list_is_kept_until_a_change_touches_it() {
 }
 
 #[test]
-fn the_first_roots_scan_counts_children_and_finds_nil_instances_in_one_pass() {
-    let world = fixture();
-    let w = world.borrow();
-    let services: Vec<String> = w.children_of("game");
-    let parents: Vec<&str> = services.iter().map(String::as_str).collect();
-    let (nil, counts) = scan_nil(&w, &parents);
-    assert_eq!(*nil, vec!["loose".to_owned()]);
-    for id in &services {
-        assert_eq!(counts[id], w.children_of(id).len(), "{id}");
+fn a_big_world_is_looked_through_for_nil_instances_a_slice_at_a_time() {
+    // 120 000 instances, 3 000 of them outside the game: no request spends
+    // more than its slice on the look, `counting` says it isn't done, and the
+    // finished list is exact, with what changed during the look applied.
+    let mut extra = Vec::new();
+    for i in 0..117_000u32 {
+        extra.push(json!({"id": format!("w{i}"), "class_name": "Part", "name": format!("P{i}"), "parent": "ws", "server_owned": true}));
+        if i % 39 == 0 {
+            extra.push(json!({"id": format!("n{i}"), "class_name": "Part", "name": format!("N{i}"), "parent": null, "server_owned": false}));
+        }
     }
-    assert!(nil_cached(&w));
+    let world = world_of(&snapshot(extra));
+    let expected = 1 + 117_000usize.div_ceil(39);
+    let mut calls = 0;
+    let mut slowest = 0.0f64;
+    let mut changed_during = false;
+    let roots = loop {
+        let started = Instant::now();
+        let roots = ask(&world, "roots", json!({}));
+        slowest = slowest.max(started.elapsed().as_secs_f64() * 1000.0);
+        calls += 1;
+        let nil = roots["nodes"].as_array().unwrap().last().unwrap().clone();
+        if nil.get("counting").is_none() {
+            break roots;
+        }
+        assert!(nil["children"].as_u64().unwrap() <= expected as u64);
+        if !changed_during {
+            // A change in the middle of the look: one more instance outside the game.
+            world.borrow_mut().nodes.get_mut("part1").unwrap().parent = None;
+            changed_during = true;
+        }
+        assert!(calls < 10_000, "the look never finished");
+    };
+    let nil = roots["nodes"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(nil["children"].as_u64(), Some(expected as u64 + 1), "{nil}");
+    let all = ask(&world, "children", json!({"id": "nil", "limit": 500, "offset": expected - 3}));
+    assert!(all.get("counting").is_none());
+    assert_eq!(all["total"].as_u64(), Some(expected as u64 + 1));
+    assert!(ids(&all["nodes"]).contains(&"part1".to_owned()), "the change made during the look is in the list");
+    eprintln!("nil look over 120 000 instances: {calls} roots calls, slowest {slowest:.1} ms (debug build)");
+    // Workspace's own count came from the child index.
+    assert_eq!(roots["nodes"][0]["children"].as_u64(), Some(5 + 117_000 - 1));
 }

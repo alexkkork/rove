@@ -39,6 +39,12 @@ const VALUE_DEFAULT: usize = 2000;
 const VALUE_MIN: usize = 100;
 const VALUE_MAX: usize = 4000;
 const ID_MAX: usize = 128;
+/// Attributes and tags one node answer lists at most (`attributes_total`
+/// and `tags_total` say how many there are when there are more).
+const LIST_MAX: usize = 1_000;
+/// Owner-thread time one search call spends at most: it stops at
+/// `SEARCH_SCAN` instances or at this, whichever comes first, with a cursor.
+const SEARCH_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
 /// The services Roblox Studio's explorer shows first, in its order; every
 /// other child of the DataModel follows by name.
 const STUDIO_ORDER: [&str; 14] = [
@@ -106,15 +112,42 @@ fn marks(w: &World, id: &str) -> (bool, bool) {
 }
 
 fn nil_row(w: &World) -> Json {
-    json!({"id": NIL_ID, "name": "Nil instances", "class": "Folder", "children": nil_ids(w).len(),
-        "attrs": false, "tags": false, "local": false, "virtual": true})
+    let (ids, counting) = nil_ids(w);
+    let mut row = json!({"id": NIL_ID, "name": "Nil instances", "class": "Folder", "children": ids.len(),
+        "attrs": false, "tags": false, "local": false, "virtual": true});
+    if counting {
+        // Still being found (a big world is looked through a slice at a time):
+        // `children` is what was found so far; ask again for the rest.
+        row["counting"] = json!(true);
+    }
+    row
 }
 
-/// The last nil list, and where the world's header log was when it was made.
+/// Owner-thread time one explorer request spends looking for nil instances,
+/// and what each frame spends on it while a look is unfinished: a world of
+/// 150 000 instances takes about 150 ms to look through, which in one
+/// request would be a visible stall of the game.
+const NIL_SCAN_BUDGET: std::time::Duration = std::time::Duration::from_millis(3);
+const NIL_TICK_BUDGET: std::time::Duration = std::time::Duration::from_micros(800);
+
+/// The nil list, and where the world's header log was when it was made.
 struct NilCache {
     world: u64,
     mark: super::world::HeaderMark,
+    /// The last complete list (empty before the first look finishes).
     ids: Rc<Vec<String>>,
+    /// A look through the world in progress (the first, or one the header
+    /// log couldn't spare), a budgeted slice per request and per frame.
+    scan: Option<NilScan>,
+}
+
+struct NilScan {
+    /// The header log's end when the look started: changes after it are
+    /// applied once it finishes.
+    mark: super::world::HeaderMark,
+    order_epoch: u64,
+    next: usize,
+    found: Vec<String>,
 }
 
 thread_local! {
@@ -126,84 +159,124 @@ fn nil_root(w: &World, id: &str) -> bool {
     matches!(w.nodes.ancestry_ref(id), Some((class, true, None)) if class != "DataModel")
 }
 
-/// Live instances with no parent (but the DataModel), in the world's order.
-/// Finding them all is a whole-world scan, done once; after that only the
-/// instances whose header the world's header log shows changed (made,
-/// removed, renamed, moved) are looked at again. A full scan happens again
-/// only when the log can't say (it was cut short or reset).
-fn nil_ids(w: &World) -> Rc<Vec<String>> {
-    let updated = NIL_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let cache = cache.as_mut().filter(|c| c.world == w.uid)?;
-        let mut changed: Vec<String> = Vec::new();
-        // Visit every logged id (never "relevant", so the walk doesn't stop early).
-        w.nodes.header_changes_since(cache.mark, |id| {
-            changed.push(id.to_owned());
-            false
-        })?;
-        cache.mark = w.nodes.header_mark();
-        if changed.is_empty() {
-            return Some(cache.ids.clone());
-        }
-        let mut ids: Vec<String> = cache.ids.as_ref().clone();
-        let mut set: HashSet<String> = ids.iter().cloned().collect();
-        let mut gone: HashSet<String> = HashSet::new();
-        for id in changed {
-            let now = nil_root(w, &id);
-            if now && set.insert(id.clone()) {
-                ids.push(id);
-            } else if !now && set.remove(&id) {
-                gone.insert(id);
-            }
-        }
-        if !gone.is_empty() {
-            ids.retain(|id| !gone.contains(id));
-        }
-        cache.ids = Rc::new(ids);
-        Some(cache.ids.clone())
-    });
-    if let Some(ids) = updated {
-        return ids;
+/// Applies the header changes since `mark` to `ids` (instances made,
+/// removed, renamed, moved); None when the log can't say.
+fn nil_update(w: &World, mark: super::world::HeaderMark, ids: &Rc<Vec<String>>) -> Option<Rc<Vec<String>>> {
+    let mut changed: Vec<String> = Vec::new();
+    // Visit every logged id (never "relevant", so the walk doesn't stop early).
+    w.nodes.header_changes_since(mark, |id| {
+        changed.push(id.to_owned());
+        false
+    })?;
+    if changed.is_empty() {
+        return Some(ids.clone());
     }
-    scan_nil(w, &[]).0
+    let mut list: Vec<String> = ids.as_ref().clone();
+    let mut set: HashSet<String> = list.iter().cloned().collect();
+    let mut gone: HashSet<String> = HashSet::new();
+    for id in changed {
+        let now = nil_root(w, &id);
+        if now && set.insert(id.clone()) {
+            list.push(id);
+        } else if !now && set.remove(&id) {
+            gone.insert(id);
+        }
+    }
+    if !gone.is_empty() {
+        list.retain(|id| !gone.contains(id));
+    }
+    Some(Rc::new(list))
 }
 
-/// The whole-world scan for the nil list (kept as the cache), counting the
-/// live children of `parents` on the way: the explorer's first `roots` needs
-/// both, and one pass costs half of two.
-fn scan_nil(w: &World, parents: &[&str]) -> (Rc<Vec<String>>, HashMap<String, usize>) {
-    let mark = w.nodes.header_mark();
-    let wanted: HashSet<&str> = parents.iter().copied().collect();
-    let mut counts: HashMap<String, usize> = parents.iter().map(|id| ((*id).to_owned(), 0)).collect();
-    let mut seen: HashSet<&str> = HashSet::new();
-    let mut ids: Vec<String> = Vec::new();
-    // An id listed twice in the order (never, in practice) counts once.
-    for id in w.header_order() {
-        let Some((class, true, parent)) = w.nodes.ancestry_ref(id) else { continue };
-        match parent {
-            None if class != "DataModel" && seen.insert(id) => ids.push(id.to_owned()),
-            Some(parent) if wanted.contains(parent) && seen.insert(id) => {
-                if let Some(n) = counts.get_mut(parent) {
-                    *n += 1;
+/// Looks through the world's order for nil instances until `budget` runs
+/// out; true when the look is finished.
+fn nil_scan_step(w: &World, scan: &mut NilScan, budget: std::time::Duration) -> bool {
+    if scan.order_epoch != w.order_epoch {
+        // The order was renumbered under the look: start over.
+        *scan = NilScan { mark: w.nodes.header_mark(), order_epoch: w.order_epoch, next: 0, found: Vec::new() };
+    }
+    let started = std::time::Instant::now();
+    let mut looked = 0usize;
+    for id in w.header_order_from(scan.next) {
+        if looked % 512 == 511 && started.elapsed() >= budget {
+            break;
+        }
+        looked += 1;
+        if nil_root(w, id) {
+            scan.found.push(id.to_owned());
+        }
+    }
+    scan.next += looked;
+    scan.next >= w.order_len()
+}
+
+/// Live instances with no parent (but the DataModel), in the world's order,
+/// and whether the list is still being made. Finding them all is a look
+/// through the whole world, done a budgeted slice per call (and per frame,
+/// see `tick`) so no request stalls the game; after that only the instances
+/// whose header the world's header log shows changed (made, removed, renamed,
+/// moved) are looked at again. A full look happens again only when the log
+/// can't say (it was cut short or reset); meanwhile the last list is shown.
+fn nil_ids(w: &World) -> (Rc<Vec<String>>, bool) {
+    nil_advance(w, NIL_SCAN_BUDGET)
+}
+
+fn nil_advance(w: &World, budget: std::time::Duration) -> (Rc<Vec<String>>, bool) {
+    NIL_CACHE.with(|cache| {
+        let mut slot = cache.borrow_mut();
+        if slot.as_ref().is_none_or(|c| c.world != w.uid) {
+            *slot = Some(NilCache { world: w.uid, mark: w.nodes.header_mark(), ids: Rc::new(Vec::new()), scan: None });
+            if let Some(c) = slot.as_mut() {
+                c.scan = Some(NilScan { mark: c.mark, order_epoch: w.order_epoch, next: 0, found: Vec::new() });
+            }
+        }
+        let c = slot.as_mut().expect("just made");
+        if c.scan.is_none() {
+            match nil_update(w, c.mark, &c.ids) {
+                Some(ids) => {
+                    c.ids = ids;
+                    c.mark = w.nodes.header_mark();
+                    return (c.ids.clone(), false);
+                }
+                None => {
+                    c.scan = Some(NilScan { mark: w.nodes.header_mark(), order_epoch: w.order_epoch, next: 0, found: Vec::new() });
                 }
             }
-            _ => {}
         }
+        let scan = c.scan.as_mut().expect("a look in progress");
+        if !nil_scan_step(w, scan, budget) {
+            return (c.ids.clone(), true);
+        }
+        let done = c.scan.take().expect("a look in progress");
+        let found = Rc::new(done.found);
+        // What changed while the look went on; if the log can't say any more,
+        // the list stands as found (the next change the log can't say looks again).
+        c.ids = nil_update(w, done.mark, &found).unwrap_or(found);
+        c.mark = w.nodes.header_mark();
+        (c.ids.clone(), false)
+    })
+}
+
+/// Whether a look for nil instances is unfinished (each frame then spends a
+/// little on it).
+pub(crate) fn nil_scan_pending() -> bool {
+    NIL_CACHE.with(|cache| cache.borrow().as_ref().is_some_and(|c| c.scan.is_some()))
+}
+
+/// One frame's slice of an unfinished look for nil instances.
+pub(crate) fn tick(world: &WorldRef) {
+    if !nil_scan_pending() {
+        return;
     }
-    let ids = Rc::new(ids);
-    NIL_CACHE.with(|cache| *cache.borrow_mut() = Some(NilCache { world: w.uid, mark, ids: ids.clone() }));
-    (ids, counts)
+    if let Ok(w) = world.try_borrow() {
+        let _ = nil_advance(&w, NIL_TICK_BUDGET);
+    }
 }
 
-/// Whether the nil list is cached for this world (a `roots` then needs no scan for it).
-fn nil_cached(w: &World) -> bool {
-    NIL_CACHE.with(|cache| cache.borrow().as_ref().is_some_and(|c| c.world == w.uid))
-}
-
-/// How many live children each of `ids` has: from the world's child index,
-/// one row at a time (fast while the index holds); once that has taken 2 ms
-/// (the index is being rebuilt under a busy game), the rest are counted in one
-/// pass over the world, so a page costs a bounded scan at worst.
+/// How many live children each of `ids` has, from the world's child index
+/// (built once if the world has none, instead of a whole-world scan per
+/// row); if the index can't answer and the rows have taken 2 ms, the rest are
+/// counted in one pass over the world, so a page costs a bounded scan at worst.
 fn child_counts(w: &World, ids: &[&str]) -> HashMap<String, usize> {
     let started = std::time::Instant::now();
     let mut counts = HashMap::with_capacity(ids.len());
@@ -212,7 +285,7 @@ fn child_counts(w: &World, ids: &[&str]) -> HashMap<String, usize> {
             counts.extend(counted_in_one_pass(w, &ids[i..]));
             break;
         }
-        counts.insert((*id).to_owned(), w.children_of(id).len());
+        counts.insert((*id).to_owned(), w.child_count(id));
     }
     counts
 }
@@ -254,16 +327,9 @@ fn studio_rank(w: &World, id: &str) -> (usize, String) {
 
 fn roots(w: &World) -> Json {
     let game = world::preferred_game(w);
-    let mut ids = game.as_deref().map(|game| w.children_of(game)).unwrap_or_default();
+    let mut ids = game.as_deref().map(|game| w.children_indexed(game)).unwrap_or_default();
     ids.sort_by_cached_key(|id| studio_rank(w, id));
-    let mut nodes = if nil_cached(w) {
-        rows(w, &ids)
-    } else {
-        // The first look: the nil list and the services' child counts in one scan.
-        let live: Vec<&str> = ids.iter().map(String::as_str).filter(|id| live(w, id)).collect();
-        let (_, counts) = scan_nil(w, &live);
-        live.iter().filter_map(|id| row(w, id, counts.get(*id).copied().unwrap_or(0))).collect()
-    };
+    let mut nodes = rows(w, &ids);
     nodes.push(nil_row(w));
     json!({"game": game, "nodes": nodes})
 }
@@ -285,6 +351,164 @@ fn count_arg(args: &Json, key: &str, default: usize, min: usize, max: usize) -> 
     }
 }
 
+/// Folders with at least this many children keep their listing (in the
+/// order asked) for the next page.
+const PAGE_CACHE_MIN: usize = 2_000;
+/// Changes to a kept listing applied in place (instances made since it was
+/// listed coming in, children leaving); more than this, or an older instance
+/// moving in, or a child renamed in a sorted listing, lists the folder again.
+const PAGE_PATCH_MAX: usize = 512;
+/// Instances made since the listing that a patch looks through to place the
+/// new children in the world's order.
+const PAGE_PATCH_TAIL: usize = 20_000;
+
+/// The last big folder listed, in the order asked, kept while the world's
+/// header log can say what changed in it: scrolling through a folder of
+/// 100 000 costs one listing and one sort, not one per page, and a busy
+/// folder (effects and projectiles coming and going) is patched, not listed again.
+struct PageCache {
+    world: u64,
+    parent: String,
+    sort: String,
+    mark: super::world::HeaderMark,
+    order_epoch: u64,
+    /// The world's order length when the listing was (last) current.
+    order_len: usize,
+    ids: Rc<Vec<String>>,
+    members: HashSet<String>,
+}
+
+thread_local! {
+    static PAGE_CACHE: RefCell<Option<PageCache>> = const { RefCell::new(None) };
+    /// Patches applied to kept listings (tests check the patch path ran).
+    #[cfg(test)]
+    static PAGE_PATCHES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn page_patches() -> u32 {
+    PAGE_PATCHES.with(std::cell::Cell::get)
+}
+
+fn sort_key<'w>(w: &'w World, sort: &str, id: &str) -> (&'w str, String) {
+    let name = w.nodes.header_name(id).map(|n| n.to_lowercase()).unwrap_or_default();
+    if sort == "class" { (w.nodes.class_name(id).unwrap_or(""), name) } else { ("", name) }
+}
+
+fn cached_page(w: &World, parent: &str, sort: &str) -> Option<Rc<Vec<String>>> {
+    PAGE_CACHE.with(|cache| {
+        let mut slot = cache.borrow_mut();
+        let c = slot.as_mut().filter(|c| c.world == w.uid && c.parent == parent && c.sort == sort && c.order_epoch == w.order_epoch)?;
+        let child_now = |id: &str| matches!(w.nodes.ancestry_ref(id), Some((_, true, Some(p))) if p == parent);
+        let mut changed: Vec<String> = Vec::new();
+        let mut too_many = false;
+        w.nodes.header_changes_since(c.mark, |id| {
+            if c.members.contains(id) || child_now(id) {
+                if changed.len() >= PAGE_PATCH_MAX {
+                    too_many = true;
+                    return true;
+                }
+                if !changed.iter().any(|known| known == id) {
+                    changed.push(id.to_owned());
+                }
+            }
+            false
+        })?;
+        if too_many {
+            return None;
+        }
+        if !changed.is_empty() {
+            // Children gone (destroyed, removed, moved away) and children new
+            // since the listing (made since then, so they come last in the
+            // world's order); anything else is listed again.
+            let mut gone: HashSet<String> = HashSet::new();
+            let mut fresh: Vec<String> = Vec::new();
+            for id in changed {
+                match (c.members.contains(&id), child_now(&id)) {
+                    (true, false) => {
+                        gone.insert(id);
+                    }
+                    (false, true) => fresh.push(id),
+                    // Still a child: renamed, which moves it in a sorted listing.
+                    (true, true) if c.sort != "tree" => return None,
+                    _ => {}
+                }
+            }
+            if !fresh.is_empty() {
+                if w.order_len().saturating_sub(c.order_len) > PAGE_PATCH_TAIL {
+                    return None;
+                }
+                let tail: HashMap<&str, usize> = w.header_order_from(c.order_len).enumerate().map(|(i, id)| (id, i)).collect();
+                if fresh.iter().any(|id| !tail.contains_key(id.as_str())) {
+                    // An instance from before the listing moved in: its place
+                    // among the others needs a listing.
+                    return None;
+                }
+                fresh.sort_by_key(|id| tail[id.as_str()]);
+            }
+            let ids = Rc::make_mut(&mut c.ids);
+            if !gone.is_empty() {
+                ids.retain(|id| !gone.contains(id));
+                c.members.retain(|id| !gone.contains(id));
+            }
+            for id in fresh {
+                if c.sort == "tree" {
+                    ids.push(id.clone());
+                } else {
+                    // After every child with the same key (a stable sort keeps the world's order).
+                    let key = sort_key(w, &c.sort, &id);
+                    let at = ids.partition_point(|other| sort_key(w, &c.sort, other) <= key);
+                    ids.insert(at, id.clone());
+                }
+                c.members.insert(id);
+            }
+            #[cfg(test)]
+            PAGE_PATCHES.with(|n| n.set(n.get() + 1));
+        }
+        c.mark = w.nodes.header_mark();
+        // Instances made from now on are the ones a later patch may place.
+        c.order_len = w.order_len();
+        Some(c.ids.clone())
+    })
+}
+
+/// Tests compare a patched listing with a fresh one.
+#[cfg(test)]
+pub(super) fn forget_pages() {
+    PAGE_CACHE.with(|cache| *cache.borrow_mut() = None);
+}
+
+fn sorted_children(w: &World, id: &str, sort: &str) -> Result<Rc<Vec<String>>, String> {
+    if let Some(ids) = cached_page(w, id, sort) {
+        return Ok(ids);
+    }
+    let mark = w.nodes.header_mark();
+    let order_len = w.order_len();
+    let mut ids: Vec<String> = w.children_indexed(id);
+    match sort {
+        "tree" => {}
+        "name" | "class" => ids.sort_by_cached_key(|id| sort_key(w, sort, id)),
+        other => return Err(format!("Sort by tree, name or class, not {other}")),
+    }
+    let ids = Rc::new(ids);
+    if ids.len() >= PAGE_CACHE_MIN {
+        let members = ids.iter().cloned().collect();
+        PAGE_CACHE.with(|cache| {
+            *cache.borrow_mut() = Some(PageCache {
+                world: w.uid,
+                parent: id.to_owned(),
+                sort: sort.to_owned(),
+                mark,
+                order_epoch: w.order_epoch,
+                order_len,
+                ids: ids.clone(),
+                members,
+            });
+        });
+    }
+    Ok(ids)
+}
+
 fn children(w: &World, args: &Json) -> Result<Json, String> {
     let id = id_arg(args)?;
     let offset = match args.get("offset") {
@@ -293,27 +517,39 @@ fn children(w: &World, args: &Json) -> Result<Json, String> {
     };
     let limit = count_arg(args, "limit", PAGE_DEFAULT, 1, PAGE_MAX)?;
     let sort = args.get("sort").and_then(Json::as_str).unwrap_or("tree");
-    let mut ids: Vec<String> = if id == NIL_ID {
-        nil_ids(w).as_ref().clone()
+    if !matches!(sort, "tree" | "name" | "class") {
+        return Err(format!("Sort by tree, name or class, not {sort}"));
+    }
+    let mut counting = false;
+    let ids: Rc<Vec<String>> = if id == NIL_ID {
+        let (nil, still) = nil_ids(w);
+        counting = still;
+        match sort {
+            "tree" => nil,
+            _ => {
+                let mut ids = nil.as_ref().clone();
+                if sort == "name" {
+                    ids.sort_by_cached_key(|id| w.nodes.header_name(id).map(|n| n.to_lowercase()).unwrap_or_default());
+                } else {
+                    ids.sort_by_cached_key(|id| {
+                        (w.nodes.class_name(id).unwrap_or("").to_owned(), w.nodes.header_name(id).map(|n| n.to_lowercase()).unwrap_or_default())
+                    });
+                }
+                Rc::new(ids)
+            }
+        }
     } else {
         if !live(w, id) {
             return Err(GONE.into());
         }
-        w.children_of(id)
+        sorted_children(w, id, sort)?
     };
-    match sort {
-        "tree" => {}
-        "name" => ids.sort_by_cached_key(|id| w.nodes.header_name(id).map(|n| n.to_lowercase()).unwrap_or_default()),
-        "class" => ids.sort_by_cached_key(|id| {
-            (
-                w.nodes.class_name(id).unwrap_or("").to_owned(),
-                w.nodes.header_name(id).map(|n| n.to_lowercase()).unwrap_or_default(),
-            )
-        }),
-        other => return Err(format!("Sort by tree, name or class, not {other}")),
-    }
     let page: Vec<String> = ids.iter().skip(offset).take(limit).cloned().collect();
-    Ok(json!({"id": id, "total": ids.len(), "offset": offset, "nodes": rows(w, &page)}))
+    let mut answer = json!({"id": id, "total": ids.len(), "offset": offset, "nodes": rows(w, &page)});
+    if counting {
+        answer["counting"] = json!(true);
+    }
+    Ok(answer)
 }
 
 // ---------- one instance ----------
@@ -367,7 +603,7 @@ impl Tree for WorldTree<'_> {
             return 1;
         }
         let mut rank = 0;
-        for child in self.0.children_of(parent) {
+        for child in self.0.children_indexed(parent) {
             if self.0.nodes.name_matches(&child, name) {
                 rank += 1;
                 if child == id {
@@ -527,11 +763,16 @@ fn node(w: &World, args: &Json) -> Result<Json, String> {
     let id = id_arg(args)?;
     let max_value = count_arg(args, "max_value", VALUE_DEFAULT, VALUE_MIN, VALUE_MAX)?;
     if id == NIL_ID {
-        return Ok(json!({"node": {
+        let (ids, counting) = nil_ids(w);
+        let mut node = json!({
             "id": NIL_ID, "name": "Nil instances", "class": "Folder", "path": "nil", "luau": "getnilinstances()",
-            "parent": null, "children": nil_ids(w).len(), "properties": [], "attributes": [], "tags": [],
+            "parent": null, "children": ids.len(), "properties": [], "attributes": [], "tags": [],
             "virtual": true,
-        }}));
+        });
+        if counting {
+            node["counting"] = json!(true);
+        }
+        return Ok(json!({"node": node}));
     }
     let Some((class, name, parent, destroyed)) = w.nodes.header_fields(id) else {
         return Err(GONE.into());
@@ -570,16 +811,25 @@ fn node(w: &World, args: &Json) -> Result<Json, String> {
         }
         properties.push(value_row(&key, value, max_value, &resolve));
     }
-    let mut attributes: Vec<(String, Json)> = w
+    // The first LIST_MAX attributes by name and tags (an instance can hold
+    // thousands; the node is read again every second while shown).
+    let (attributes, attributes_total): (Vec<(String, Json)>, usize) = w
         .nodes
-        .with_node(id, |node| node.attributes.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .with_node(id, |node| {
+            let mut names: Vec<&String> = node.attributes.keys().collect();
+            names.sort();
+            names.truncate(LIST_MAX);
+            let first = names.into_iter().filter_map(|k| node.attributes.get(k).map(|v| (k.clone(), v.clone()))).collect();
+            (first, node.attributes.len())
+        })
         .unwrap_or_default();
-    attributes.sort_by(|a, b| a.0.cmp(&b.0));
     let attributes: Vec<Json> = attributes
         .into_iter()
         .map(|(key, value)| value_row(&key, value, max_value, &resolve))
         .collect();
-    let tags = w.nodes.tags_of(id).unwrap_or_default();
+    let mut tags = w.nodes.tags_of(id).unwrap_or_default();
+    let tags_total = tags.len();
+    tags.truncate(LIST_MAX);
     let mut node = json!({
         "id": id,
         "name": name,
@@ -587,12 +837,18 @@ fn node(w: &World, args: &Json) -> Result<Json, String> {
         "path": path_of(w, id),
         "luau": luau_of(w, id),
         "parent": parent,
-        "children": w.children_of(id).len(),
+        "children": w.child_count(id),
         "local": w.nodes.server_owned(id) == Some(false),
         "properties": properties,
         "attributes": attributes,
         "tags": tags,
     });
+    if attributes_total > LIST_MAX {
+        node["attributes_total"] = json!(attributes_total);
+    }
+    if tags_total > LIST_MAX {
+        node["tags_total"] = json!(tags_total);
+    }
     if is_script(&class) {
         node["script"] = script_info(w, id, &class);
     }
@@ -714,8 +970,9 @@ fn search(w: &World, args: &Json) -> Result<Json, String> {
     let mut returned: HashSet<&str> = HashSet::new();
     let mut scanned = 0usize;
     let mut next: Option<usize> = None;
+    let started = std::time::Instant::now();
     for (offset, id) in w.header_order_from(start).enumerate() {
-        if scanned >= SEARCH_SCAN {
+        if scanned >= SEARCH_SCAN || (scanned % 512 == 511 && started.elapsed() >= SEARCH_BUDGET) {
             next = Some(start + offset);
             break;
         }
@@ -851,3 +1108,7 @@ mod tests;
 #[cfg(test)]
 #[path = "live_explore_fuzz_tests.rs"]
 mod fuzz_tests;
+
+#[cfg(test)]
+#[path = "live_explore_stress_tests.rs"]
+mod stress_tests;
