@@ -1,0 +1,99 @@
+/* Open in Rove: the look of the links content.js adds. Rove's primary
+   button (play.rove.wtf): a dark gradient with light text on Roblox's light
+   theme, a light one with dark text on its dark theme, and Rove's purple R.
+   Every rule is scoped to .rove-oir and !important so the page's own styles
+   can't reshape the links. */
+
+a.rove-oir.rove-oir {
+  all: unset !important;
+  box-sizing: border-box !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 8px !important;
+  width: 100% !important;
+  height: 40px !important;
+  margin: 10px 0 0 !important;
+  padding: 0 14px !important;
+  border-radius: 8px !important;
+  font: 600 15px/1 Poppins, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important;
+  letter-spacing: 0 !important;
+  white-space: nowrap !important;
+  overflow: hidden !important;
+  color: #ededed !important;
+  background: linear-gradient(180deg, #373737, #0a0a0a) !important;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.23), 0 0 0 1px rgba(0, 0, 0, 0.18) !important;
+  text-decoration: none !important;
+  cursor: pointer !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+  transition: filter 0.15s ease, transform 0.15s ease !important;
+}
+
+a.rove-oir.rove-oir:hover {
+  filter: brightness(1.22) !important;
+  text-decoration: none !important;
+}
+
+a.rove-oir.rove-oir:active {
+  transform: translateY(1px) !important;
+}
+
+a.rove-oir.rove-oir:focus-visible {
+  outline: 2px solid #9362f4 !important;
+  outline-offset: 2px !important;
+}
+
+a.rove-oir.rove-oir .rove-oir-mark {
+  all: unset !important;
+  display: block !important;
+  flex: none !important;
+  width: 18px !important;
+  height: 16px !important;
+  fill: #9362f4 !important;
+}
+
+a.rove-oir.rove-oir .rove-oir-label {
+  all: unset !important;
+  display: block !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+}
+
+/* Roblox's dark theme. */
+body.dark-theme a.rove-oir.rove-oir,
+body.color-mode-dark a.rove-oir.rove-oir {
+  color: #0a0a0a !important;
+  background: linear-gradient(180deg, #fafafa, #bebebe) !important;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(0, 0, 0, 0.4) !important;
+}
+
+body.dark-theme a.rove-oir.rove-oir:hover,
+body.color-mode-dark a.rove-oir.rove-oir:hover {
+  filter: brightness(1.06) !important;
+}
+
+/* Under the title, on a page without a Play button. */
+a.rove-oir.rove-oir.rove-oir-small {
+  display: inline-flex !important;
+  width: auto !important;
+  height: 32px !important;
+  margin: 8px 0 4px !important;
+  font-size: 13px !important;
+}
+
+/* On a server card, under its Join button. */
+a.rove-oir.rove-oir.rove-oir-server {
+  height: 28px !important;
+  margin: 6px 0 0 !important;
+  padding: 0 8px !important;
+  gap: 6px !important;
+  border-radius: 6px !important;
+  font-size: 12px !important;
+}
+
+a.rove-oir.rove-oir.rove-oir-server .rove-oir-mark {
+  width: 14px !important;
+  height: 12px !important;
+}
