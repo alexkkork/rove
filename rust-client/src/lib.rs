@@ -22,6 +22,10 @@ mod animation_queue;
 pub mod bytecode_format;
 pub mod capture_replay;
 pub mod dashboard;
+/// Where a worker's network traffic leaves: directly or through its account's proxy (features wave A).
+pub mod egress;
+/// Live control of a running session: world view, player input and chat (features wave A).
+pub mod live_ops;
 mod codecs;
 mod json_bounds;
 #[cfg(test)]

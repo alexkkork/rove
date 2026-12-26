@@ -4786,6 +4786,15 @@ pub fn run_with_runtime(
 /// user leaves use this, and auto-rejoin takes over if it is ever reached.
 pub const MAX_SESSION_SECONDS: u64 = 30 * 24 * 60 * 60;
 
+/// AFK mode (`--join-only`, features wave A): join and stay connected with no
+/// Luau VM, keeping only the packets the connection needs and dropping the
+/// ones that build the world before they are stored. Same report shape as
+/// `run_with_options`. Scaffold stub: the AFK feature builds it.
+pub fn run_presence(issued: &IssuedJoinAllocation, seconds: u64) -> Result<Value, String> {
+    let _ = (issued, seconds);
+    Err("AFK mode (join only) isn't built into this Rove worker yet; update Rove".into())
+}
+
 pub fn run_with_options(
     issued: &IssuedJoinAllocation,
     seconds: u64,
