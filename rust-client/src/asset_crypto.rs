@@ -5,7 +5,9 @@
 //! decoder. Unregistered assets pass through untouched, which is the common
 //! case — encryption is opt-in per asset by the server.
 //!
-//! Keys arrive as text (base64 or hex) and decode to 16/24/32 bytes. Payload
+//! Keys arrive as text (base64 or hex) that decodes to 16/24/32 bytes, or as
+//! those raw key bytes themselves (a script that holds its key as binary passes
+//! it as a string that is seldom valid UTF-8). Payload
 //! layout is not documented, so the nonce placement is detected: each plausible
 //! layout is tried and the first whose GCM tag verifies wins. A wrong key or a
 //! corrupted payload therefore fails cleanly instead of yielding garbage.
@@ -81,6 +83,30 @@ pub fn decode_key(text: &str) -> Result<Vec<u8>, KeyError> {
     check_len(decoded)
 }
 
+/// Decode a key a script registered, from the string's raw bytes: hex or
+/// base64 text as `decode_key` reads it, and anything else as the key bytes
+/// themselves. Fisch's RelicsXYZ.Secrets registers 32-byte binary keys, which
+/// were refused as not UTF-8 ("string expected, got string").
+pub fn decode_key_bytes(bytes: &[u8]) -> Result<Vec<u8>, KeyError> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => match decode_key(text) {
+            Err(KeyError::BadEncoding) => raw_key(bytes),
+            result => result,
+        },
+        Err(_) => raw_key(bytes),
+    }
+}
+
+fn raw_key(bytes: &[u8]) -> Result<Vec<u8>, KeyError> {
+    if bytes.is_empty() {
+        return Err(KeyError::Empty);
+    }
+    if bytes.len() > 512 {
+        return Err(KeyError::TooLong);
+    }
+    check_len(bytes.to_vec())
+}
+
 fn check_len(bytes: Vec<u8>) -> Result<Vec<u8>, KeyError> {
     match bytes.len() {
         16 | 24 | 32 => Ok(bytes),
@@ -115,8 +141,8 @@ fn decode_b64(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-pub fn register_default(text: &str) -> Result<(), KeyError> {
-    let key = decode_key(text)?;
+pub fn register_default(key: impl AsRef<[u8]>) -> Result<(), KeyError> {
+    let key = decode_key_bytes(key.as_ref())?;
     lock().default_key = Some(key);
     Ok(())
 }
@@ -125,8 +151,24 @@ pub fn clear_default() {
     lock().default_key = None;
 }
 
-pub fn register_asset(asset_id: u64, text: &str) -> Result<(), KeyError> {
-    let key = decode_key(text)?;
+pub fn register_asset(asset_id: u64, key: impl AsRef<[u8]>) -> Result<(), KeyError> {
+    let key = decode_key_bytes(key.as_ref())?;
+    lock().by_asset.insert(asset_id, key);
+    Ok(())
+}
+
+/// A session key (RegisterSessionEncryptedAsset), which Roblox's servers make
+/// for one asset and one session. One that is no plain AES key is kept as it
+/// came (Fisch's are 92-byte binary blobs, sealed for the session): the call
+/// succeeds as it does on Roblox, and fetching that asset fails cleanly, among
+/// the other decrypt failures, since Rove cannot open the seal.
+pub fn register_session_asset(asset_id: u64, session_key: impl AsRef<[u8]>) -> Result<(), KeyError> {
+    let bytes = session_key.as_ref();
+    let key = match decode_key_bytes(bytes) {
+        Ok(key) => key,
+        Err(KeyError::BadEncoding | KeyError::BadLength) => bytes.to_vec(),
+        Err(error) => return Err(error),
+    };
     lock().by_asset.insert(asset_id, key);
     Ok(())
 }
@@ -309,6 +351,41 @@ mod tests {
         assert_eq!(decode_key(""), Err(KeyError::Empty));
         assert_eq!(decode_key("short"), Err(KeyError::BadLength));
         assert_eq!(decode_key(&"ab".repeat(17)), Err(KeyError::BadLength));
+    }
+
+    #[test]
+    fn a_sealed_session_key_registers_and_its_asset_fails_cleanly() {
+        let _guard = test_lock();
+        reset();
+        let blob: Vec<u8> = (0..92u32).map(|i| ((i * 151 + 7) % 256) as u8).collect();
+        register_session_asset(9, &blob).unwrap();
+        assert_eq!(key_for(9), Some(blob.clone()));
+        assert_eq!(encrypted_assets(), vec![9]);
+        assert_eq!(decrypt_asset(9, vec![1u8; 64]).unwrap_err(), DecryptError::TagMismatch);
+        // A session key that is a plain key is used as one; nothing is no key.
+        register_session_asset(10, "AAAAAAAAAAAAAAAAAAAAAA==").unwrap();
+        assert_eq!(key_for(10), Some(vec![0; 16]));
+        assert_eq!(register_session_asset(11, b""), Err(KeyError::Empty));
+        assert_eq!(register_session_asset(12, vec![0xff; 600]), Err(KeyError::TooLong));
+        // The other two keep to 16, 24 or 32 bytes.
+        assert_eq!(register_asset(13, &blob[..20]), Err(KeyError::BadLength));
+        reset();
+    }
+
+    #[test]
+    fn binary_keys_are_their_own_bytes_and_text_keys_still_decode() {
+        let binary: Vec<u8> = (1..=32u32).map(|i| ((i * 37 + 128) % 256) as u8).collect();
+        assert!(std::str::from_utf8(&binary).is_err());
+        assert_eq!(decode_key_bytes(&binary).unwrap(), binary);
+        assert_eq!(decode_key_bytes(&binary[..16]).unwrap(), binary[..16].to_vec());
+        assert_eq!(decode_key_bytes(&[0xff; 20]), Err(KeyError::BadLength));
+        assert_eq!(decode_key_bytes(b""), Err(KeyError::Empty));
+        // Text that is hex or base64 decodes as before ...
+        assert_eq!(decode_key_bytes("ab".repeat(32).as_bytes()).unwrap(), vec![0xab; 32]);
+        assert_eq!(decode_key_bytes(b"AAAAAAAAAAAAAAAAAAAAAA==").unwrap(), vec![0; 16]);
+        assert_eq!(decode_key_bytes(b"short"), Err(KeyError::BadLength));
+        // ... and text that is neither is the key itself.
+        assert_eq!(decode_key_bytes(b"this key is 32 bytes long, ok?!!").unwrap(), b"this key is 32 bytes long, ok?!!".to_vec());
     }
 
     #[test]

@@ -37,6 +37,52 @@ fn provider(lua: &Lua, world: &WorldRef) -> mlua::Result<Value> {
 }
 
 #[test]
+fn binary_keys_register_as_their_raw_bytes() -> mlua::Result<()> {
+    // Fisch's RelicsXYZ.Secrets registers keys it holds as binary strings
+    // (seldom valid UTF-8): each failed with "string expected, got string",
+    // and none of its 37 encrypted assets registered.
+    let _guard = crate::asset_crypto::test_lock();
+    let (lua, world) = setup()?;
+    lua.globals().set("cp", provider(&lua, &world)?)?;
+    lua.load(
+        r#"
+        local key = ""
+        for i = 1, 32 do key ..= string.char((i * 37 + 128) % 256) end
+        cp:RegisterEncryptedAsset("rbxassetid://17485662273", key)
+        cp:RegisterSessionEncryptedAsset("rbxassetid://16042286572", key)
+        cp:RegisterDefaultEncryptionKey(string.sub(key, 1, 16))
+    "#,
+    )
+    .exec()?;
+    let key: Vec<u8> = (1..=32u32).map(|i| ((i * 37 + 128) % 256) as u8).collect();
+    assert_eq!(crate::asset_crypto::key_for(17485662273), Some(key.clone()));
+    assert_eq!(crate::asset_crypto::key_for(16042286572), Some(key.clone()));
+    assert_eq!(crate::asset_crypto::key_for(5), Some(key[..16].to_vec()));
+    // Fisch's own calls: RegisterSessionEncryptedAsset with a 92-byte sealed
+    // session key, which the call takes as Roblox does.
+    let listed: String = lua
+        .load(
+            r#"
+            local blob = ""
+            for i = 0, 91 do blob ..= string.char((i * 151 + 7) % 256) end
+            cp:RegisterSessionEncryptedAsset("rbxassetid://17485663187", blob)
+            return table.concat(cp:ListEncryptedAssets(), ",")
+        "#,
+        )
+        .eval()?;
+    assert!(listed.contains("rbxassetid://17485663187"), "{listed}");
+    assert_eq!(crate::asset_crypto::key_for(17485663187).map(|blob| blob.len()), Some(92));
+    // Binary of a length no AES key has is still refused, with the length code.
+    let (ok, message) = lua
+        .load(r#"local ok, err = pcall(function() cp:RegisterEncryptedAsset(2, string.rep("\255", 20)) end); return ok, tostring(err)"#)
+        .eval::<(bool, String)>()?;
+    assert!(!ok);
+    assert!(message.contains("encryption_key_not_16_24_or_32_bytes"), "{message}");
+    crate::asset_crypto::reset();
+    Ok(())
+}
+
+#[test]
 fn register_list_validate_and_unregister() -> mlua::Result<()> {
     let _guard = crate::asset_crypto::test_lock();
     let (lua, world) = setup()?;

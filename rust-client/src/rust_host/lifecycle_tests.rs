@@ -1345,6 +1345,116 @@ fn require_by_string_resolves_from_the_requiring_script() {
 }
 
 #[test]
+fn require_by_string_inside_a_function_resolves_from_the_module_that_contains_it() {
+    // Fisch's SimpleFetchQuests.lib runs require("../fishing/mutations") inside
+    // mutationDisplay, which other modules call while they load. Roblox reads
+    // "./", "../" and "@self" from the module that contains the require call,
+    // never from the module or script whose thread happens to run it: each
+    // wrong answer below (Other/B, C/X, Top) is what C's own path gives.
+    let snapshot = json!({
+        "nodes": [
+            {"id":"root","class_name":"DataModel","name":"game","server_owned":true},
+            {"id":"pkg","class_name":"Folder","name":"Pkg","parent":"root","server_owned":true},
+            {"id":"lib","class_name":"Folder","name":"Lib","parent":"pkg","server_owned":true},
+            {"id":"a","class_name":"ModuleScript","name":"A","parent":"lib","server_owned":true},
+            {"id":"a-x","class_name":"ModuleScript","name":"X","parent":"a","server_owned":true},
+            {"id":"proxy","class_name":"ModuleScript","name":"Proxy","parent":"lib","server_owned":true},
+            {"id":"lib-b","class_name":"ModuleScript","name":"B","parent":"lib","server_owned":true},
+            {"id":"pkg-top","class_name":"ModuleScript","name":"Top","parent":"pkg","server_owned":true},
+            {"id":"other","class_name":"Folder","name":"Other","parent":"root","server_owned":true},
+            {"id":"c","class_name":"ModuleScript","name":"C","parent":"other","server_owned":true},
+            {"id":"c-x","class_name":"ModuleScript","name":"X","parent":"c","server_owned":true},
+            {"id":"other-b","class_name":"ModuleScript","name":"B","parent":"other","server_owned":true},
+            {"id":"root-top","class_name":"ModuleScript","name":"Top","parent":"root","server_owned":true}
+        ],
+        "script_sources": {
+            "a":{"source":"local A = {}\nfunction A.sibling() return require('./B') end\nfunction A.own() return require('@self/X') end\nfunction A.up() return require('../Top') end\nfunction A.guarded() local ok, value = pcall(require, './B'); return ok and value or ('failed: ' .. tostring(value)) end\nreturn A"},
+            "a-x":{"source":"return 'A/X'"},
+            "proxy":{"source":"setfenv(1, setmetatable({}, {__index = getfenv(1)}))\nlocal P = {}\nfunction P.sibling() return require('./B') end\nreturn P"},
+            "lib-b":{"source":"return 'Lib/B'"},
+            "pkg-top":{"source":"return 'Pkg/Top'"},
+            "c":{"source":"local A = require('../Pkg/Lib/A')\nlocal P = require('../Pkg/Lib/Proxy')\nreturn table.concat({A.sibling(), A.own(), A.up(), A.guarded(), coroutine.wrap(A.sibling)(), P.sibling(), require('./B'), require('@self/X')}, ',')"},
+            "c-x":{"source":"return 'C/X'"},
+            "other-b":{"source":"return 'Other/B'"},
+            "root-top":{"source":"return 'Top'"}
+        }
+    });
+    let (lua, world) = session(&snapshot);
+    lua.globals().set("module_a", world::instance(&lua, &world, "a").unwrap()).unwrap();
+    lua.globals().set("module_c", world::instance(&lua, &world, "c").unwrap()).unwrap();
+    let task: Function = lua
+        .load("return function() shared.while_loading = require(module_c); shared.later = require(module_a).sibling() end")
+        .eval()
+        .unwrap();
+    scheduler::enqueue(&lua, task, MultiValue::new()).unwrap();
+    let errors = run_scheduler(&lua);
+    assert_eq!(
+        lua.load("return tostring(shared.while_loading)").eval::<String>().unwrap(),
+        "Lib/B,A/X,Pkg/Top,Lib/B,Lib/B,Lib/B,Other/B,C/X",
+        "errors={errors:?}"
+    );
+    // Called later from a thread that has no script at all.
+    assert_eq!(lua.load("return tostring(shared.later)").eval::<String>().unwrap(), "Lib/B", "errors={errors:?}");
+}
+
+#[test]
+fn deprecated_game_and_workspace_globals_follow_the_live_datamodel_and_workspace() {
+    // Roblox's globals hold Game and Workspace beside game and workspace (the
+    // same objects); a game script and the executor both read them.
+    let snapshot = json!({"nodes":[{"id":"root","class_name":"DataModel","name":"game","server_owned":true}]});
+    let (lua, world) = session(&snapshot);
+    let before: (bool, bool, bool, bool) = lua
+        .load("local e = getrenv(); return e.Game ~= nil and e.Game == game, e.Workspace == nil, Game == game, Workspace == nil")
+        .eval()
+        .unwrap();
+    assert_eq!(before, (true, true, true, true));
+    world::apply_delta_with_lua(
+        &lua,
+        &world,
+        &json!({
+            "version":1,"delta":true,"sequence":1,"services":{"Workspace":"workspace"},"actions":[{
+                "kind":"create","sequence":1,"node":{
+                    "id":"workspace","class_name":"Workspace","name":"Workspace",
+                    "parent":"root","server_owned":true,"properties":{}
+                }
+            }]
+        }),
+        None,
+    )
+    .unwrap();
+    let after: (bool, bool, bool) = lua
+        .load("local e = getrenv(); return e.Workspace ~= nil and e.Workspace == workspace, Workspace == workspace, e.Game == e.game")
+        .eval()
+        .unwrap();
+    assert_eq!(after, (true, true, true));
+}
+
+#[test]
+fn a_local_script_reads_the_deprecated_game_and_workspace_globals() {
+    // BedWars' roblox-ts runtime (PlayerScripts.TS.lib.screen-space:2) starts
+    // with `local Workspace2 = Game:GetService("Workspace")`.
+    let snapshot = json!({
+        "initial_replication_complete":true,
+        "services":{"Workspace":"ws"},
+        "nodes":[
+            {"id":"root","class_name":"DataModel","name":"game","server_owned":true},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"root","server_owned":true},
+            {"id":"rf","class_name":"ReplicatedFirst","name":"ReplicatedFirst","parent":"root","server_owned":true},
+            {"id":"ls","class_name":"LocalScript","name":"screen-space","parent":"rf","server_owned":true}
+        ],
+        "script_sources":{"ls":{"source":"local Workspace2 = Game:GetService('Workspace')\nshared.legacy_globals = tostring(Workspace2 == workspace and Workspace == workspace and Game == game)"}}
+    });
+    let (lua, world) = session(&snapshot);
+    assert_eq!(reconcile(&lua, &world).unwrap()["running"], 1);
+    let errors = run_scheduler(&lua);
+    assert_eq!(
+        lua.load("return tostring(shared.legacy_globals)").eval::<String>().unwrap(),
+        "true",
+        "errors={errors:?}"
+    );
+}
+
+#[test]
 fn disabled_script_releases_already_closed_delay_and_preserves_other_timers() {
     use std::time::{Duration, Instant};
     let (lua, world) = session(&json!({
