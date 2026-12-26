@@ -825,14 +825,16 @@ pub mod quat {
 
     /// A unit quaternion; the identity for anything that can't be normalized.
     pub fn normalize(q: [f32; 4]) -> [f32; 4] {
-        let q = q.map(|v| if v.is_finite() { v } else { 0.0 });
-        let len = q.iter().map(|v| v * v).sum::<f32>().sqrt();
-        if len < 1e-6 {
+        // The length in f64: squares of large finite components (a scaled
+        // matrix's, up to f32::MAX) overflow f32 and would leave all zeros.
+        let q = q.map(|v| if v.is_finite() { v as f64 } else { 0.0 });
+        let len = q.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if !(1e-6..=f64::MAX).contains(&len) {
             return [0.0, 0.0, 0.0, 1.0];
         }
         // One sign for each rotation (w >= 0), so equal poses pack equally.
         let sign = if q[3] < 0.0 { -1.0 } else { 1.0 };
-        q.map(|v| v * sign / len)
+        q.map(|v| (v * sign / len) as f32)
     }
 
     pub fn pack(q: [f32; 4]) -> [i16; 4] {
