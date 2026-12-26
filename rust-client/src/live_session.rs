@@ -1131,7 +1131,19 @@ struct ReceivedWorld {
     /// The server's session-local network id (Terrain's NetworkOwnerV3).
     server_network_owner: Option<u64>,
     owned_parts: crate::owned_part_poses::OwnedPartPoses,
+    /// Owned-part poses not yet handed to the send loop: this tick's, and
+    /// any a lagging send loop has not taken yet (a newer pose of the same
+    /// part replaces its older one; see `queue_owned_pose`).
     ready_owned_parts: Vec<(u64, Vec<u8>, u32)>,
+    /// The PV encoding those poses were built in (see `emit_owned_parts`).
+    ready_owned_parts_format: Option<rove_client_core::instance_state::PvSendFormat>,
+    /// Since when they have waited for a send loop that is behind.
+    owned_output_held_since: Option<Instant>,
+    /// Physics ticks whose owned-part output waited in the world for the
+    /// send loop, and pending poses a newer one replaced before it was sent.
+    owned_physics_sends_deferred: u64,
+    owned_part_poses_superseded: u64,
+    physics_contacts_dropped: u64,
     /// When the owned parts' poses may next be sent (send_sleep::PHYSICS_SEND_HZ).
     owned_parts_send_rate: crate::send_sleep::SendRate,
     /// Which owned parts are still awake (sent) or asleep, by part id.
@@ -1283,6 +1295,11 @@ impl ReceivedWorld {
             server_network_owner: None,
             owned_parts: crate::owned_part_poses::OwnedPartPoses::default(),
             ready_owned_parts: Vec::new(),
+            ready_owned_parts_format: None,
+            owned_output_held_since: None,
+            owned_physics_sends_deferred: 0,
+            owned_part_poses_superseded: 0,
+            physics_contacts_dropped: 0,
             owned_parts_send_rate: Default::default(),
             owned_parts_sleep: HashMap::new(),
             owned_parts_written: std::collections::HashSet::new(),
@@ -2144,7 +2161,7 @@ impl ReceivedWorld {
         if self.owned_part_clock.advance(now_ms).is_err() {
             self.owned_part_clock.last_ms = Some(now_ms);
         }
-        self.ready_owned_parts.clear();
+        // Poses the send loop has not taken yet stay (see `queue_owned_pose`).
         let Some(schema) = self.core.schema() else {
             return Ok(None);
         };
@@ -2178,7 +2195,13 @@ impl ReceivedWorld {
             .entry("owned_prediction")
             .or_default()
             .observe(stage);
-        self.ready_physics_contacts = simulated.contacts;
+        // Contacts the send loop has not taken yet stay, in order, ahead of
+        // this tick's (bounded like the own character's).
+        if self.ready_physics_contacts.len() < 1024 {
+            self.ready_physics_contacts.extend(simulated.contacts);
+        } else {
+            self.physics_contacts_dropped += simulated.contacts.len() as u64;
+        }
         // A Roblox client's PhysicsSenderS2 sends at DFIntS2PhysicsSenderRate
         // (15 per second in the live client settings): a part moved every
         // frame reaches the server every 4 or 5 frames, with its pose at send
@@ -2188,13 +2211,22 @@ impl ReceivedWorld {
         self.owned_parts_written.extend(simulated.written.iter().copied());
         let parts = if simulated.parts.is_empty() {
             self.owned_parts_sleep.clear();
+            // Nothing is owned now: no pose waits to be sent.
+            self.ready_owned_parts.clear();
             Vec::new()
         } else if !self.owned_parts_send_rate.ready(now) {
+            // A pose still waiting for the send loop goes only while its
+            // part is owned (checked every tick, not only on send ticks).
+            if !self.ready_owned_parts.is_empty() {
+                let present: std::collections::HashSet<u64> = simulated.parts.iter().map(|p| p.id).collect();
+                self.ready_owned_parts.retain(|(id, _, _)| present.contains(id));
+            }
             Vec::new()
         } else {
             let written = std::mem::take(&mut self.owned_parts_written);
             let present: std::collections::HashSet<u64> = simulated.parts.iter().map(|p| p.id).collect();
             self.owned_parts_sleep.retain(|id, _| present.contains(id));
+            self.ready_owned_parts.retain(|(id, _, _)| present.contains(id));
             let sleep = &mut self.owned_parts_sleep;
             simulated.parts.into_iter().filter(|part| {
                 sleep.entry(part.id).or_default().due(crate::send_sleep::Pose {
@@ -2205,12 +2237,20 @@ impl ReceivedWorld {
         };
         // Bodies simulated earlier wait too while the format is unknown again.
         let parts = if pv_format.is_some() { parts } else { Vec::new() };
+        // Poses still waiting were built in the encoding of their tick, and a
+        // record in the other one ends the session (260): a format that is
+        // unknown again or changed drops them.
+        if pv_format != self.ready_owned_parts_format {
+            self.ready_owned_parts.clear();
+            self.ready_owned_parts_format = pv_format;
+        }
         let send_adaptive = pv_format == Some(rove_client_core::instance_state::PvSendFormat::Adaptive);
         for part in parts {
             match crate::isr_sender::record(schema, &view, &part, send_adaptive) {
                 Ok(record) => {
-                    self.ready_owned_parts
-                        .push((part.id, record, self.owned_part_clock.step));
+                    if queue_owned_pose(&mut self.ready_owned_parts, (part.id, record, self.owned_part_clock.step)) {
+                        self.owned_part_poses_superseded += 1;
+                    }
                 }
                 Err(reason) => {
                     self.owned_parts.reject(reason);
@@ -3193,6 +3233,9 @@ impl ReceivedWorld {
         }
         report["streaming"] = self.streaming.report();
         report["character_contacts_dropped"] = json!(self.character_contacts_dropped);
+        report["owned_part_physics"]["sends_deferred"] = json!(self.owned_physics_sends_deferred);
+        report["owned_part_physics"]["poses_superseded"] = json!(self.owned_part_poses_superseded);
+        report["owned_part_physics"]["contacts_dropped"] = json!(self.physics_contacts_dropped);
         // The own root as received: which part, its owner and pose fields.
         if let (Ok(Some(player)), Some(view)) = (self.local_player(), self.core.world_view()) {
             let character = locate_character(&view, &player);
@@ -3969,10 +4012,177 @@ fn parse_instance_guid(id: &str) -> Result<(u32, u32), &'static str> {
     Ok((scope, index))
 }
 
+/// Queues an owned part's pose for the send loop. A pose of the same part
+/// still waiting (a lagging send loop has not taken the last tick's) is
+/// replaced in place, as a Roblox client sends the pose its parts have when
+/// it sends; returns whether one was.
+fn queue_owned_pose(ready: &mut Vec<(u64, Vec<u8>, u32)>, pose: (u64, Vec<u8>, u32)) -> bool {
+    match ready.iter_mut().find(|(id, _, _)| *id == pose.0) {
+        Some(older) => {
+            *older = pose;
+            true
+        }
+        None => {
+            ready.push(pose);
+            false
+        }
+    }
+}
+
+/// Bounds the effects the world owner has queued for the send loop: each
+/// takes a permit, which the send loop gives back once it has handled it.
+/// They run out only while the send loop lags (a starved or stopped network
+/// thread on a busy host). A Roblox client does not disconnect itself
+/// because its own send queue is briefly full, so the world owner waits for
+/// a permit and ends the session only after a stall as long as the
+/// transport's own timeout (REPLY_QUEUE_STALL_LIMIT).
+struct ReplyBudget {
+    permits: Arc<Semaphore>,
+    /// How many permits there are in all.
+    capacity: usize,
+    /// The longest the world owner waited for a permit, in ms.
+    max_wait_ms: std::cell::Cell<u64>,
+    /// The session's stop flag: set once the send loop has stopped taking
+    /// effects, which ends a wait (see `acquire_within`).
+    stop: Arc<AtomicBool>,
+}
+
+const REPLY_QUEUE_STALL_LIMIT: Duration = Duration::from_secs(30);
+
+impl ReplyBudget {
+    fn new(permits: usize, stop: Arc<AtomicBool>) -> Self {
+        Self { permits: Arc::new(Semaphore::new(permits)), capacity: permits, max_wait_ms: Default::default(), stop }
+    }
+    /// A permit if one is free now.
+    fn try_acquire(&self) -> Option<OwnedSemaphorePermit> {
+        self.permits.clone().try_acquire_owned().ok()
+    }
+    /// How many effects hold a permit (queued for the send loop or being
+    /// handled by it).
+    fn queued(&self) -> usize {
+        self.capacity.saturating_sub(self.permits.available_permits())
+    }
+    /// A permit, waiting for the send loop while it lags. Replies and acks
+    /// keep their order: the world owner queues nothing else meanwhile.
+    fn acquire(&self, outgoing: &mpsc::UnboundedSender<Effect>) -> Result<OwnedSemaphorePermit, &'static str> {
+        self.acquire_within(outgoing, REPLY_QUEUE_STALL_LIMIT)
+    }
+    fn acquire_within(
+        &self,
+        outgoing: &mpsc::UnboundedSender<Effect>,
+        limit: Duration,
+    ) -> Result<OwnedSemaphorePermit, &'static str> {
+        if let Some(permit) = self.try_acquire() {
+            return Ok(permit);
+        }
+        // Polled, not awaited: a stopped network thread also stops the
+        // current-thread runtime's timers this thread could wait on.
+        let started = Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_millis(1));
+            let waited = started.elapsed();
+            if let Some(permit) = self.try_acquire() {
+                self.max_wait_ms.set(self.max_wait_ms.get().max(waited.as_millis() as u64));
+                return Ok(permit);
+            }
+            if outgoing.is_closed() {
+                return Err("session-stopped-before-send");
+            }
+            // The session ended (its time is up, the user left, a teleport)
+            // while the send loop lagged: it takes no more effects, and the
+            // ones it left queued keep every permit until this owner returns
+            // and they are accounted for (validated pings) or dropped. Nothing
+            // is sent any more, so this effect joins them unbudgeted instead
+            // of waiting out the stall limit and failing a finished session.
+            if self.stop.load(Ordering::Acquire) {
+                self.max_wait_ms.set(self.max_wait_ms.get().max(waited.as_millis() as u64));
+                return Arc::new(Semaphore::new(1))
+                    .try_acquire_owned()
+                    .map_err(|_| "reply-queue-unavailable");
+            }
+            if waited >= limit {
+                self.max_wait_ms.set(self.max_wait_ms.get().max(waited.as_millis() as u64));
+                return Err("reply-queue-limit");
+            }
+        }
+    }
+}
+
+/// More effects than this queued ahead of a physics tick's owned-part output
+/// (about two physics sends' worth of ticks) mean the send loop lags.
+const OWNED_OUTPUT_BACKLOG: usize = 8;
+/// The longest owned-part output waits in the world for a send loop that is
+/// behind before a copy of its poses (and its contacts) goes anyway.
+const OWNED_OUTPUT_HOLD: Duration = Duration::from_millis(250);
+
+/// This physics tick's owned-part poses and contacts for the send loop.
+/// With no permit free (the send loop lags), they wait in the world for the
+/// next tick instead of ending the session; returns whether they went.
+/// While the send loop is behind (OWNED_OUTPUT_BACKLOG) the tick's effect
+/// still goes, for the physics clock, but the poses and contacts wait too:
+/// queued behind a lagging send loop they would be skipped as stale when it
+/// reached them, and a part that came to rest meanwhile would have nothing
+/// newer to send, leaving the server with its older pose. A send loop that
+/// stays behind gets the contacts and a copy of the poses every
+/// OWNED_OUTPUT_HOLD; the poses stay until it has caught up.
+fn emit_owned_parts(
+    world: &mut ReceivedWorld,
+    outgoing: &mpsc::UnboundedSender<Effect>,
+    reply_budget: &ReplyBudget,
+    remote_step: Option<u32>,
+) -> Result<bool, &'static str> {
+    let format = world.core.instance_state_pv_send_format();
+    if format != world.ready_owned_parts_format {
+        // Built in an encoding this connection no longer uses (see above).
+        world.ready_owned_parts.clear();
+    }
+    let Some(permit) = reply_budget.try_acquire() else {
+        world.owned_physics_sends_deferred += 1;
+        return Ok(false);
+    };
+    // The permit just taken is this effect's own.
+    let behind = reply_budget.queued() > OWNED_OUTPUT_BACKLOG + 1;
+    let waiting = !(world.ready_owned_parts.is_empty() && world.ready_physics_contacts.is_empty());
+    let (records, contacts) = if !behind {
+        world.owned_output_held_since = None;
+        (
+            world.ready_owned_parts.drain(..).map(|(_, record, _)| record).collect(),
+            std::mem::take(&mut world.ready_physics_contacts),
+        )
+    } else if !waiting {
+        world.owned_output_held_since = None;
+        (Vec::new(), Vec::new())
+    } else {
+        world.owned_physics_sends_deferred += 1;
+        let since = *world.owned_output_held_since.get_or_insert_with(Instant::now);
+        if since.elapsed() < OWNED_OUTPUT_HOLD {
+            (Vec::new(), Vec::new())
+        } else {
+            world.owned_output_held_since = Some(Instant::now());
+            (
+                world.ready_owned_parts.iter().map(|(_, record, _)| record.clone()).collect(),
+                std::mem::take(&mut world.ready_physics_contacts),
+            )
+        }
+    };
+    outgoing
+        .send(Effect::OwnedParts {
+            records,
+            step: world.owned_part_clock.step,
+            remote_step,
+            contacts,
+            prepared_at: Instant::now(),
+            adaptive: format == Some(rove_client_core::instance_state::PvSendFormat::Adaptive),
+            _budget: permit,
+        })
+        .map_err(|_| "session-stopped-before-physics-send")?;
+    Ok(!behind)
+}
+
 fn emit_rpc_outbound(
     world: &mut ReceivedWorld,
     outgoing: &mpsc::UnboundedSender<Effect>,
-    reply_budget: &Arc<Semaphore>,
+    reply_budget: &ReplyBudget,
 ) -> Result<(), &'static str> {
     if let Some(requests) = world.engine.as_ref().map(LiveRuntime::stream_requests).filter(|q| q.active()) {
         if let Some(payload) = requests.service(
@@ -3985,10 +4195,7 @@ fn emit_rpc_outbound(
     if world.ready_rpc_outbound.is_empty() {
         return Ok(());
     }
-    let permit = reply_budget
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| "reply-queue-limit")?;
+    let permit = reply_budget.acquire(outgoing)?;
     outgoing
         .send(Effect::RpcOutbound {
             callback_outcomes: (
@@ -4106,15 +4313,12 @@ mod physics_due_tests {
 fn emit_property_acks(
     world: &mut ReceivedWorld,
     outgoing: &mpsc::UnboundedSender<Effect>,
-    reply_budget: &Arc<Semaphore>,
+    reply_budget: &ReplyBudget,
 ) -> Result<(), &'static str> {
     let Some(prepared) = world.prepare_property_acks()? else {
         return Ok(());
     };
-    let permit = reply_budget
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| "reply-queue-limit")?;
+    let permit = reply_budget.acquire(outgoing)?;
     outgoing
         .send(Effect::PropertyAck {
             prepared,
@@ -4135,10 +4339,10 @@ fn worker(
     physics_output: Arc<Mutex<PhysicsOutput>>,
     presence: Option<Arc<presence::Counters>>,
 ) -> Value {
-    // Avoid a cycle where the network waits for the input queue while this
-    // worker waits for that same network to drain replies. Permits bound the
-    // nonblocking output queue; saturation fails explicitly.
-    let reply_budget = Arc::new(Semaphore::new(128));
+    // Permits bound the output queue (see ReplyBudget). The send loop drains
+    // effects even while it waits for room in this worker's input queue, so
+    // waiting for a permit here cannot wait on this worker itself.
+    let reply_budget = ReplyBudget::new(128, stop.clone());
     // This blocking task's runtime (its owner thread drives the timers); none
     // when the worker is driven directly, which then polls every millisecond.
     let receive_handle = tokio::runtime::Handle::try_current().ok();
@@ -4271,29 +4475,9 @@ fn worker(
                     (None, Some(b)) => Some(b),
                     (None, None) => None,
                 };
-                let result = (|| {
-                    let permit = reply_budget
-                        .clone()
-                        .try_acquire_owned()
-                        .map_err(|_| "owned-physics-output-queue-full")?;
-                    outgoing
-                        .send(Effect::OwnedParts {
-                            records: world
-                                .ready_owned_parts
-                                .drain(..)
-                                .map(|(_, record, _)| record)
-                                .collect(),
-                            step: world.owned_part_clock.step,
-                            remote_step,
-                            contacts: std::mem::take(&mut world.ready_physics_contacts),
-                            prepared_at: Instant::now(),
-                            adaptive: world.core.instance_state_pv_send_format()
-                                == Some(rove_client_core::instance_state::PvSendFormat::Adaptive),
-                            _budget: permit,
-                        })
-                        .map_err(|_| "session-stopped-before-physics-send")
-                })();
-                if let Err(error) = result {
+                // While the send loop lags, this tick's poses and contacts
+                // wait in the world for the next tick (never a session end).
+                if let Err(error) = emit_owned_parts(&mut world, &outgoing, &reply_budget, remote_step) {
                     failure = Some(error);
                     let _ = outgoing.send(Effect::Failed(error));
                     break;
@@ -4464,10 +4648,7 @@ fn worker(
                 });
             }
             if !world.validated_pings.is_empty() {
-                let permit = reply_budget
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| "reply-queue-limit")?;
+                let permit = reply_budget.acquire(&outgoing)?;
                 outgoing
                     .send(Effect::Pings {
                         items: std::mem::take(&mut world.validated_pings),
@@ -4477,10 +4658,7 @@ fn worker(
                     .map_err(|_| "session-stopped-before-send")?;
             }
             for payload in replies {
-                let permit = reply_budget
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| "reply-queue-limit")?;
+                let permit = reply_budget.acquire(&outgoing)?;
                 outgoing
                     .send(Effect::Reply {
                         payload,
@@ -4491,10 +4669,7 @@ fn worker(
             }
             emit_property_acks(&mut world, &outgoing, &reply_budget)?;
             if let Some(payload) = world.ready_streaming_resume.take() {
-                let permit = reply_budget
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| "reply-queue-limit")?;
+                let permit = reply_budget.acquire(&outgoing)?;
                 outgoing
                     .send(Effect::StreamingReady {
                         payload,
@@ -4559,6 +4734,8 @@ fn worker(
     });
     report["packets_discarded_after_stop"] = json!(discarded);
     report["received_message_max_wait_ms"] = json!(max_receive_wait_ms);
+    // The longest the world owner waited for the send loop (ReplyBudget).
+    report["reply_queue_max_wait_ms"] = json!(reply_budget.max_wait_ms.get());
     report
 }
 
@@ -5265,6 +5442,7 @@ fn run_session(
         let mut physics_send_attempts=0u64;
         let mut physics_send_returns=0u64;
         let mut owned_part_records_sent=0u64;
+        let mut owned_part_stale_records_dropped=0u64;
         let mut owned_part_pv_adaptive=false;
         let mut owned_part_announced=false;
         let send_owned_parts=std::env::var_os("ROVE_SEND_OWNED_PARTS").is_some();
@@ -5589,6 +5767,14 @@ fn run_session(
                             streaming_ready_sent+=1;
                         }
                         Effect::OwnedParts {records,step,remote_step,contacts,prepared_at,adaptive,..} => {
+                            // Poses this loop reaches too late (it lagged: a starved or
+                            // stopped network thread) are skipped, as a Roblox client
+                            // sends the poses its parts have when it sends; newer ones
+                            // are queued behind them. Their contacts still go, in order.
+                            let records=if !records.is_empty() && prepared_at.elapsed()>Duration::from_millis(250) {
+                                owned_part_stale_records_dropped+=records.len() as u64;
+                                Vec::new()
+                            } else {records};
                             if !records.is_empty() { owned_part_pv_adaptive=adaptive; }
                             for outcome in delivery.drain() {
                                 match outcome {
@@ -5598,11 +5784,6 @@ fn run_session(
                             }
                             if let Some(remote_step)=remote_step {isr_clock.observe_remote(remote_step);}
                             let offset=isr_clock.update(step)?;
-                            // Keep physical poses and their contact transitions in
-                            // one ordered bounded effect. Dropping/coalescing only
-                            // one side would lose or invent begin/end history.
-                            if (!records.is_empty() || !contacts.is_empty())
-                                && prepared_at.elapsed()>Duration::from_millis(250) {return Err("owned-physics-output-stale");}
                             // Enable uploads now that the ISR wire format
                             // decodes cleanly; the server acks motion via
                             // received_property_changes / position updates.
@@ -5888,6 +6069,7 @@ fn run_session(
         }
         report["character_physics"]=physics;
         report["owned_part_physics"]["records_sent"]=json!(owned_part_records_sent);
+        report["owned_part_physics"]["stale_records_dropped"]=json!(owned_part_stale_records_dropped);
         report["owned_part_physics"]["wire_format"]=json!(
             if owned_part_pv_adaptive { "isr_adaptive_pv" } else { "isr_legacy_pv" }
         );
@@ -5959,6 +6141,154 @@ fn parse_application_close(payload: &[u8], application: u8) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_send_queue_keeps_owned_physics_in_the_world_until_the_send_loop_catches_up() {
+        // A network thread that lags ~2 s (Brookhaven on a busy host) left
+        // every permit with queued effects: the next physics tick ended the
+        // session ("owned-physics-output-queue-full"). Now this tick's poses
+        // and contacts wait in the world, newer poses replacing older ones,
+        // and go together once the send loop has caught up.
+        let mut world = ReceivedWorld::new(42).unwrap();
+        // The physics tick builds them in the connection's PV encoding.
+        world.ready_owned_parts_format = world.core.instance_state_pv_send_format();
+        let (outgoing, mut effects) = mpsc::unbounded_channel();
+        let budget = ReplyBudget::new(2, Arc::new(AtomicBool::new(false)));
+        let held: Vec<_> = (0..2).map(|_| budget.try_acquire().unwrap()).collect();
+        for tick in 0..300u32 {
+            assert_eq!(queue_owned_pose(&mut world.ready_owned_parts, (7, vec![tick as u8], tick)), tick > 0);
+            if tick % 100 == 0 {
+                world.ready_physics_contacts.push(vec![0xc0, tick as u8]);
+            }
+            assert_eq!(emit_owned_parts(&mut world, &outgoing, &budget, None), Ok(false));
+        }
+        assert!(effects.try_recv().is_err());
+        assert_eq!(world.owned_physics_sends_deferred, 300);
+        assert_eq!(world.ready_owned_parts, vec![(7, vec![43], 299)]);
+        // The send loop handles what it had: the next tick sends the newest
+        // pose and every contact, in order.
+        drop(held);
+        assert!(queue_owned_pose(&mut world.ready_owned_parts, (7, vec![44], 300)));
+        assert!(!queue_owned_pose(&mut world.ready_owned_parts, (8, vec![1], 300)));
+        assert_eq!(emit_owned_parts(&mut world, &outgoing, &budget, Some(9)), Ok(true));
+        match effects.try_recv() {
+            Ok(Effect::OwnedParts { records, contacts, remote_step, .. }) => {
+                assert_eq!(records, vec![vec![44], vec![1]]);
+                assert_eq!(contacts, vec![vec![0xc0, 0], vec![0xc0, 100], vec![0xc0, 200]]);
+                assert_eq!(remote_step, Some(9));
+            }
+            _ => panic!("expected the owned-part effect"),
+        }
+        assert!(world.ready_owned_parts.is_empty() && world.ready_physics_contacts.is_empty());
+        // A pose built in an encoding the connection no longer uses (the
+        // server's records ruled AdaptivePV in or out while it waited) would
+        // end the session (260): it is dropped, its contacts still go.
+        use rove_client_core::instance_state::PvSendFormat;
+        world.ready_owned_parts_format = Some(match world.core.instance_state_pv_send_format() {
+            Some(PvSendFormat::Legacy) => PvSendFormat::Adaptive,
+            _ => PvSendFormat::Legacy,
+        });
+        queue_owned_pose(&mut world.ready_owned_parts, (7, vec![45], 301));
+        world.ready_physics_contacts.push(vec![0xc0, 1]);
+        assert_eq!(emit_owned_parts(&mut world, &outgoing, &budget, None), Ok(true));
+        match effects.try_recv() {
+            Ok(Effect::OwnedParts { records, contacts, .. }) => {
+                assert!(records.is_empty());
+                assert_eq!(contacts, vec![vec![0xc0, 1]]);
+            }
+            _ => panic!("expected the owned-part effect"),
+        }
+    }
+
+    #[test]
+    fn a_lagging_send_loop_gets_the_newest_owned_poses_when_it_catches_up() {
+        // Effects queued behind a lagging send loop reach it late, and their
+        // poses are skipped as stale: a part that came to rest meanwhile had
+        // nothing newer to send and the server kept its older pose. While the
+        // send loop is behind, each tick's effect still goes (the physics
+        // clock) but poses and contacts wait in the world.
+        let mut world = ReceivedWorld::new(42).unwrap();
+        world.ready_owned_parts_format = world.core.instance_state_pv_send_format();
+        let (outgoing, mut effects) = mpsc::unbounded_channel();
+        let budget = ReplyBudget::new(32, Arc::new(AtomicBool::new(false)));
+        let backlog: Vec<_> = (0..OWNED_OUTPUT_BACKLOG + 1).map(|_| budget.try_acquire().unwrap()).collect();
+        for tick in 0..3u32 {
+            queue_owned_pose(&mut world.ready_owned_parts, (7, vec![tick as u8], tick));
+            world.ready_physics_contacts.push(vec![0xc0, tick as u8]);
+            assert_eq!(emit_owned_parts(&mut world, &outgoing, &budget, Some(tick)), Ok(false));
+            match effects.try_recv() {
+                Ok(Effect::OwnedParts { records, contacts, remote_step, .. }) => {
+                    assert!(records.is_empty() && contacts.is_empty());
+                    assert_eq!(remote_step, Some(tick));
+                }
+                _ => panic!("expected the owned-part effect"),
+            }
+        }
+        // The part came to rest: its last pose is still there. A send loop
+        // that stays behind gets every contact, in order, and a copy of the
+        // pose after OWNED_OUTPUT_HOLD; the pose stays for when it catches up.
+        assert_eq!(world.ready_owned_parts, vec![(7, vec![2], 2)]);
+        world.owned_output_held_since = Instant::now().checked_sub(OWNED_OUTPUT_HOLD);
+        assert_eq!(emit_owned_parts(&mut world, &outgoing, &budget, None), Ok(false));
+        match effects.try_recv() {
+            Ok(Effect::OwnedParts { records, contacts, .. }) => {
+                assert_eq!(records, vec![vec![2]]);
+                assert_eq!(contacts, vec![vec![0xc0, 0], vec![0xc0, 1], vec![0xc0, 2]]);
+            }
+            _ => panic!("expected the owned-part effect"),
+        }
+        assert_eq!(world.ready_owned_parts, vec![(7, vec![2], 2)]);
+        assert!(world.ready_physics_contacts.is_empty());
+        drop(backlog);
+        assert_eq!(emit_owned_parts(&mut world, &outgoing, &budget, None), Ok(true));
+        match effects.try_recv() {
+            Ok(Effect::OwnedParts { records, contacts, .. }) => {
+                assert_eq!(records, vec![vec![2]]);
+                assert!(contacts.is_empty());
+            }
+            _ => panic!("expected the owned-part effect"),
+        }
+        assert!(world.ready_owned_parts.is_empty() && world.owned_output_held_since.is_none());
+        assert_eq!(world.owned_physics_sends_deferred, 4);
+    }
+
+    #[test]
+    fn a_full_send_queue_makes_replies_wait_for_the_send_loop_instead_of_ending_the_session() {
+        let (outgoing, mut effects) = mpsc::unbounded_channel::<Effect>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let budget = ReplyBudget::new(1, stop.clone());
+        let held = budget.try_acquire().unwrap();
+        // The send loop catches up 150 ms later (a frozen network thread):
+        // the reply waits for it.
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(held);
+        });
+        let started = Instant::now();
+        let permit = budget.acquire(&outgoing).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(140));
+        assert!(budget.max_wait_ms.get() >= 140);
+        release.join().unwrap();
+        // Only a stall as long as the transport's own timeout ends it.
+        assert!(REPLY_QUEUE_STALL_LIMIT >= Duration::from_secs(30));
+        assert_eq!(budget.acquire_within(&outgoing, Duration::from_millis(30)).err(), Some("reply-queue-limit"));
+        // A session that ends meanwhile ends the wait too: its effects are
+        // no longer sent, so this one goes unbudgeted (the budget stays full).
+        stop.store(true, Ordering::Release);
+        let started = Instant::now();
+        let unbudgeted = budget.acquire(&outgoing).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(budget.try_acquire().is_none());
+        drop(unbudgeted);
+        assert!(budget.try_acquire().is_none());
+        // A send loop that has stopped ends the wait at once.
+        effects.close();
+        drop(effects);
+        let started = Instant::now();
+        assert_eq!(budget.acquire(&outgoing).err(), Some("session-stopped-before-send"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(permit);
+    }
 
     #[test]
     fn failed_handshakes_preserve_boundary_and_retry_policy() {
@@ -7400,6 +7730,135 @@ mod runtime_tests {
         property_acks.commit(second.id(), true).unwrap();
         assert_eq!(property_acks.report()["replies_sent"], 2);
         assert_eq!(property_acks.report()["pending"], 0);
+    }
+
+    /// A world owner with no VM or physics that has been sent `pings` server
+    /// pings (application 4, channel 3) while nothing takes its effects (a
+    /// lagging send loop): its thread, input, effects, stop flag and the
+    /// ping items the answers must carry, in order.
+    fn world_owner_with_unanswered_pings(
+        pings: u64,
+    ) -> (
+        std::thread::JoinHandle<Value>,
+        mpsc::Sender<Incoming>,
+        mpsc::UnboundedReceiver<Effect>,
+        Arc<AtomicBool>,
+        Vec<crate::ping_responder::PingItem>,
+    ) {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let trust = PublicTrust::from_files(
+            &root.join("inputs/bytecode-signature-v1-public.bin"),
+            &root.join("inputs/bytecode-signature-v1-public.json"),
+        )
+        .unwrap();
+        let mut issued = crate::allocation::test_issued_allocation();
+        issued.game_id = Some("00000000-0000-0000-0000-000000000001".into());
+        let auth = ProgramAuth::for_allocation(&issued, trust).unwrap();
+        let (tx, rx) = mpsc::channel(256);
+        let (effect_tx, effect_rx) = mpsc::unbounded_channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let user_id = issued.user_id;
+        let handle = std::thread::spawn(move || {
+            worker(
+                auth,
+                user_id,
+                rx,
+                effect_tx,
+                worker_stop,
+                None,
+                PropertyAcknowledgments::new(),
+                false,
+                Arc::new(Mutex::new(PhysicsOutput::default())),
+                None,
+            )
+        });
+        let budget = Arc::new(Semaphore::new(256));
+        let mut expected = Vec::new();
+        for n in 0..pings {
+            let mut ping = vec![131, 5, 0];
+            ping.extend((1000 + n).to_le_bytes());
+            ping.extend(5u32.to_le_bytes());
+            ping.extend([0; 8]);
+            ping.extend([0, 0]);
+            expected.extend(crate::ping_responder::decode_ping_packet(&ping).unwrap());
+            tx.blocking_send(Incoming {
+                application: 4,
+                channel: 3,
+                payload: ping,
+                received_clock_word: 1,
+                _budget: budget.clone().try_acquire_owned().unwrap(),
+            })
+            .unwrap();
+        }
+        (handle, tx, effect_rx, stop, expected)
+    }
+
+    #[test]
+    fn world_owner_waits_for_a_lagging_send_loop_instead_of_ending_the_session() {
+        // 200 server pings arrive while the send loop handles nothing (its
+        // thread starved or stopped): 128 queued answers used every permit
+        // and the 129th ended the session with "reply-queue-limit".
+        let (handle, tx, mut effect_rx, stop, expected) = world_owner_with_unanswered_pings(200);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!handle.is_finished(), "the world owner ended the session while the send loop lagged");
+        // The send loop catches up: every answer arrives, in order.
+        let mut answered = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while answered.len() < expected.len() && Instant::now() < deadline {
+            match effect_rx.try_recv() {
+                Ok(Effect::Pings { items, .. }) => answered.extend(items),
+                Ok(Effect::Failed(error)) => panic!("the session ended: {error}"),
+                Ok(_) => {}
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        assert_eq!(answered, expected);
+        stop.store(true, Ordering::Release);
+        drop(tx);
+        let report = handle.join().unwrap();
+        assert_eq!(report["error"], Value::Null, "{report}");
+        assert!(report["reply_queue_max_wait_ms"].as_u64().unwrap() >= 250, "{report}");
+    }
+
+    #[test]
+    fn world_owner_waiting_for_the_send_loop_ends_with_the_session() {
+        // The session ends (its time is up, the user left, a teleport) while
+        // the send loop lags and the world owner waits for a permit: the send
+        // loop takes nothing more, and the effects it left queued (holding
+        // every permit) are only accounted for once this owner has returned.
+        // The owner waited out the 30 s stall limit and then failed the
+        // finished session with "reply-queue-limit".
+        let (handle, tx, mut effect_rx, stop, expected) = world_owner_with_unanswered_pings(200);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!handle.is_finished());
+        let stopped = Instant::now();
+        stop.store(true, Ordering::Release);
+        drop(tx);
+        while !handle.is_finished() && stopped.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(handle.is_finished(), "the world owner kept waiting after the session ended");
+        let report = handle.join().unwrap();
+        assert_eq!(report["error"], Value::Null, "{report}");
+        assert_eq!(report["ok"], true, "{report}");
+        // Answers already validated are still accounted for, in order; the
+        // pings that arrived after the end are discarded, as before.
+        let mut answered = Vec::new();
+        while let Ok(effect) = effect_rx.try_recv() {
+            match effect {
+                Effect::Pings { items, .. } => answered.extend(items),
+                Effect::Failed(error) => panic!("the session ended: {error}"),
+                _ => {}
+            }
+        }
+        assert!(answered.len() > 128, "{}", answered.len());
+        assert_eq!(answered[..], expected[..answered.len()]);
+        assert_eq!(
+            answered.len() as u64 + report["packets_discarded_after_stop"].as_u64().unwrap(),
+            200,
+            "{report}"
+        );
     }
 
     /// The remote fixture's world: Players, a Player (user 42), a

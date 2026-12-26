@@ -213,6 +213,79 @@ fn http_service_json_and_url_methods_use_bounded_codec() {
 }
 
 #[test]
+fn json_encode_of_a_deep_table_is_a_catchable_error_not_a_crash() {
+    // A table nested 100,000 deep used to recurse until the thread's native
+    // stack overflowed, aborting the client past any pcall (3,000 deep was
+    // enough on the session worker's VM thread). Roblox's encoder fails with
+    // "Max lua stack size reached" once its Lua stack would hold more than
+    // 300 values (FIntWebParserLuauStackLimit, 0.751 client): one per array
+    // level, two per dictionary level, plus JSONEncode's arguments.
+    let (lua, _world) = setup();
+    let out: String = lua
+        .load(
+            r#"
+        local http = game:GetService("HttpService")
+        local function chain(n, dictionary)
+            local t = {} local c = t
+            for _ = 1, n do local x = {} if dictionary then c.k = x else c[1] = x end c = x end
+            return t
+        end
+        local function try(...)
+            local ok, r = pcall(http.JSONEncode, http, ...)
+            return ok and ("ok " .. #r) or tostring(r)
+        end
+        return table.concat({
+            try(chain(100000)),
+            try(chain(100000, true)),
+            try(chain(299)),
+            try(chain(300)),
+            try(chain(149, true)),
+            try(chain(150, true)),
+            try(chain(299), 1),
+            try(chain(298), 1),
+        }, "|")
+    "#,
+        )
+        .eval()
+        .unwrap();
+    let stack = "Max lua stack size reached";
+    let ok_299 = format!("ok {}", 300 * 2 - 2 + 2);
+    let ok_149 = format!("ok {}", "{\"k\":".len() * 149 + 2 + 149);
+    let ok_298 = format!("ok {}", 299 * 2 - 2 + 2);
+    assert_eq!(
+        out,
+        [stack, stack, &ok_299, stack, &ok_149, stack, stack, &ok_298].join("|")
+    );
+    // A cyclic table still fails as Roblox's does, and the encoder keeps
+    // working after a failed call.
+    let after: String = lua
+        .load(
+            r#"
+        local http = game:GetService("HttpService")
+        local t = {} t[1] = t
+        local ok, e = pcall(http.JSONEncode, http, t)
+        return tostring(ok) .. "|" .. tostring(e) .. "|" .. http:JSONEncode({1, {2}})
+    "#,
+        )
+        .eval()
+        .unwrap();
+    assert_eq!(after, "false|tables cannot be cyclic|[1,[2]]");
+    // As the client's own JSONEncode function: an explicit nil is "null" and
+    // only a missing argument is an error.
+    let edges: String = lua
+        .load(
+            r#"
+        local http = game:GetService("HttpService")
+        local ok, e = pcall(http.JSONEncode, http)
+        return http:JSONEncode(nil) .. "|" .. tostring(ok) .. "|" .. tostring(e)
+    "#,
+        )
+        .eval()
+        .unwrap();
+    assert_eq!(edges, "null|false|Argument 1 missing or nil");
+}
+
+#[test]
 fn collection_service_preserves_unknown_tag_state_and_records_local_changes() {
     let (lua, world) = setup();
     let bootstrap_mutations = world.borrow().effects["mutations"]

@@ -29,6 +29,8 @@ const MAX_SOURCE: usize = 100 * 1024 * 1024;
 // Ordinary batches retain at most 2 MiB of accounted JSON. One larger valid
 // record is allowed only in an empty queue; all following records wait.
 const QUEUE_BYTES: usize = 2 * 1024 * 1024;
+/// A record charged more than this is noted on stderr (once per process)
+/// when it is queued; it still reaches the VM (see `Mailbox::push`).
 const MAX_RECORD_BYTES: usize = 32 * 1024 * 1024;
 const QUEUE_RECORDS: usize = 256;
 // Shared frames pin immutable COW index versions in addition to their compact
@@ -314,8 +316,20 @@ impl Mailbox {
         } else {
             QUEUE_RECORDS
         };
+        // A record of any size goes in: one larger than the queue's byte
+        // allowance waits below for an empty queue and is then the only one
+        // queued, so the queue still holds at most one large record. It is
+        // already built, so refusing it saved no memory, and it left the VM's
+        // world without that update for the rest of the session and the
+        // session reported "VM update exceeds bounded queue capacity" (every
+        // Adopt Me session, whose world of over 70,000 instances gets updates
+        // estimated at more than MAX_RECORD_BYTES).
         if charge > MAX_RECORD_BYTES {
-            return Err("VM update exceeds bounded queue capacity".into());
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static NOTED: AtomicBool = AtomicBool::new(false);
+            if !NOTED.swap(true, Ordering::Relaxed) {
+                eprintln!("VM update of {charge} estimated bytes queued alone (larger than {MAX_RECORD_BYTES})");
+            }
         }
         let mut state = self.state.lock().map_err(|_| "VM queue poisoned")?;
         if state.closed || state.failed {
@@ -4865,6 +4879,102 @@ mod tests {
         assert!(queue
             .push(Frame::Delta(json!("x".repeat(MAX_RECORD_BYTES))))
             .is_err());
+    }
+    #[test]
+    fn a_record_over_the_record_limit_still_reaches_the_vm_alone() {
+        // Refusing one ("VM update exceeds bounded queue capacity") left the
+        // VM's world without that update and failed every Adopt Me session.
+        let queue = Arc::new(Mailbox::default());
+        queue.push(delta(1)).unwrap();
+        let sender = queue.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let thread = thread::spawn(move || {
+            done_tx
+                .send(sender.push(Frame::Delta(json!("x".repeat(MAX_RECORD_BYTES)))))
+                .unwrap();
+        });
+        // It waits for the queue to empty...
+        assert!(done_rx.recv_timeout(Duration::from_millis(20)).is_err());
+        assert_eq!(queue.next().unwrap().unwrap().len(), 1);
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        thread.join().unwrap();
+        // ...and is then queued alone: the next record waits for it.
+        let sender = queue.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let thread = thread::spawn(move || {
+            done_tx.send(sender.push(delta(3))).unwrap();
+        });
+        assert!(done_rx.recv_timeout(Duration::from_millis(20)).is_err());
+        let batch = queue.next().unwrap().unwrap();
+        assert_eq!(batch.len(), 1);
+        assert!(matches!(&batch[0], Frame::Delta(Value::String(text)) if text.len() == MAX_RECORD_BYTES));
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        thread.join().unwrap();
+        queue.close();
+        assert_eq!(queue.next().unwrap().unwrap().len(), 1);
+        assert!(queue.next().unwrap().is_none());
+    }
+    #[test]
+    fn a_world_update_over_the_record_limit_reaches_the_live_vms_scripts() {
+        // An update of Adopt Me's world (over 70,000 instances) was estimated
+        // at more than MAX_RECORD_BYTES and refused: the VM's world went
+        // without it for the rest of the session, and the session ended with
+        // "VM update exceeds bounded queue capacity". It is applied now.
+        let control = crate::dashboard::DashboardControl::new();
+        let config = RuntimeConfig::interactive(128, control.clone()).unwrap();
+        let engine = LiveRuntime::new(config, "large-update-fixture".into()).unwrap();
+        let mut snapshot: Value = serde_json::from_str(include_str!(
+            "../../tools/fixtures/rust-rewrite/compact/snapshot.json"
+        ))
+        .unwrap();
+        snapshot["initial_replication_complete"] = json!(true);
+        let first = snapshot["sequence"].as_u64().unwrap() + 1;
+        engine.mailbox.push(Frame::Init(snapshot)).unwrap();
+        let count = 20_000u64;
+        let actions: Vec<Value> = (0..count)
+            .map(|i| json!({"sequence":first + i,"kind":"create","node":{"id":format!("bulk-{i}"),
+                "class_name":"Folder","name":"Bulk","parent":"scope:workspace","properties":{}}}))
+            .collect();
+        let delta = json!({"version":1,"delta":true,"sequence":first + count - 1,"actions":actions});
+        assert!(Frame::Delta(delta.clone()).charge() > MAX_RECORD_BYTES);
+        engine.mailbox.push(Frame::Delta(delta)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !control.ready() {
+            assert!(Instant::now() < deadline, "the live VM never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        control
+            .execute(r#"
+                local function bulk()
+                    local n = 0
+                    for _, child in workspace:GetChildren() do
+                        if child.Name == "Bulk" then n += 1 end
+                    end
+                    return n
+                end
+                local frames = 0
+                while bulk() == 0 and frames < 6000 do frames += 1 task.wait() end
+                return bulk()
+            "#.into())
+            .unwrap();
+        let mut answer = None;
+        while answer.is_none() && Instant::now() < deadline {
+            for event in control.drain_events() {
+                assert_ne!(event["reply"]["ok"], false, "fixture error: {}", event["reply"]["error"]);
+                for job in event["reply"]["completed_jobs"].as_array().into_iter().flatten() {
+                    if job["ok"] == true && job["values"].as_array().is_some_and(|v| !v.is_empty()) {
+                        answer = Some(job["values"].clone());
+                    }
+                }
+                if event["reply"]["values"].as_array().is_some_and(|v| !v.is_empty()) {
+                    answer = Some(event["reply"]["values"].clone());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let report = engine.finish();
+        assert_eq!(answer, Some(json!([count as f64])), "{report}");
+        assert_eq!(report["ok"], true, "{report}");
     }
     #[test]
     fn one_large_record_keeps_order_without_permitting_a_large_backlog() {
