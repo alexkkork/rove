@@ -191,6 +191,12 @@ fn values_format_as_luau_and_compact_text() {
     assert_eq!(format_value(&json!(null), &no_refs, true), "nil");
     assert_eq!(format_value(&json!(0.1 + 0.2), &no_refs, true), "0.3");
     assert_eq!(format_value(&json!({"$number": "inf"}), &no_refs, true), "math.huge");
+    // A datatype's components that aren't finite (a FireServer may send them).
+    assert_eq!(
+        format_value(&json!({"$vector3": [{"$nan": "ffc00000"}, {"$number": "-inf"}, 2.0]}), &no_refs, true),
+        "Vector3.new(0/0, -math.huge, 2)"
+    );
+    assert_eq!(format_value(&json!({"$nan": "7ff8000000000001"}), &no_refs, false), "0/0");
     assert_eq!(format_value(&json!({"x": 1, "a b": 2}), &no_refs, true), "{[\"a b\"] = 2, x = 1}");
     let long: Vec<i32> = (0..20).collect();
     assert_eq!(format_value(&json!(long), &no_refs, true), "{0, 1, 2, 3, 4, 5, 6, 7, … 12 more}");

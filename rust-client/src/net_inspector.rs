@@ -1443,7 +1443,15 @@ fn number(n: f64) -> String {
 }
 
 fn numbers(values: &[Value]) -> Vec<String> {
-    values.iter().map(|v| v.as_f64().map_or_else(|| "?".into(), number)).collect()
+    values
+        .iter()
+        .map(|v| match v.as_f64() {
+            Some(n) => number(n),
+            // A component that isn't finite: NaN (with its bits, `$nan`) or an infinity.
+            None if v.get("$nan").is_some() => "0/0".into(),
+            None => payload_number(v).map_or_else(|| "?".into(), lua_number),
+        })
+        .collect()
 }
 
 /// A decoded value as Luau-like text. `luau` writes datatypes as their
