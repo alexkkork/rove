@@ -58,19 +58,13 @@ impl Track {
 /// `a` to `b` by `u` (0..1): lerp the position, nlerp the rotation on the short arc.
 pub fn blend(a: &Pose, b: &Pose, u: f32) -> Pose {
     let u = u.clamp(0.0, 1.0);
-    let mut position = [0.0f32; 3];
-    for k in 0..3 {
-        position[k] = a.position[k] + (b.position[k] - a.position[k]) * u;
-    }
+    let position: [f32; 3] = std::array::from_fn(|k| a.position[k] + (b.position[k] - a.position[k]) * u);
     let (qa, mut qb) = (a.rotation, b.rotation);
     let dot: f32 = (0..4).map(|k| qa[k] * qb[k]).sum();
     if dot < 0.0 {
         qb = qb.map(|v| -v);
     }
-    let mut q = [0.0f32; 4];
-    for k in 0..4 {
-        q[k] = qa[k] + (qb[k] - qa[k]) * u;
-    }
+    let q: [f32; 4] = std::array::from_fn(|k| qa[k] + (qb[k] - qa[k]) * u);
     Pose { position, rotation: rove_scene_format::quat::normalize(q) }
 }
 

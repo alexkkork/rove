@@ -147,7 +147,7 @@ impl GrowBuffer {
         if needed > self.capacity {
             *self = GrowBuffer::new(device, self.label, self.usage, needed.max(self.capacity * 2));
         }
-        if bytes.len() as u64 % wgpu::COPY_BUFFER_ALIGNMENT == 0 {
+        if (bytes.len() as u64).is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT) {
             queue.write_buffer(&self.buffer, 0, bytes);
         } else {
             let mut padded = bytes.to_vec();
@@ -554,6 +554,7 @@ impl Renderer {
 
     /// Draws one frame into `target` (`width` x `height` pixels, `self.format`).
     /// `glow`: run the Neon glow passes (high quality) when something glows.
+    #[allow(clippy::too_many_arguments)]
     pub fn render(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::TextureView, width: u32, height: u32, uniforms: &Uniforms, list: &DrawList, shadows: bool, glow: bool) -> DrawStats {
         let (width, height) = (width.max(1), height.max(1));
         self.ensure_targets(device, width, height);
@@ -818,12 +819,13 @@ mod tests {
         use naga::ShaderStage::{Fragment, Vertex};
         // naga (wgpu's shader compiler) checks them the way every backend will, and
         // writes the GLSL ES 3.00 that WebGL2 runs.
-        let shaders: [(&str, &str, &[(naga::ShaderStage, &str)]); 3] = [
+        type Shader<'a> = (&'a str, &'a str, &'a [(naga::ShaderStage, &'a str)]);
+        let shaders: [Shader; 3] = [
             ("scene", include_str!("shaders/scene.wgsl"), &[(Vertex, "vs_main"), (Vertex, "vs_shadow"), (Fragment, "fs_main"), (Fragment, "fs_glow")]),
             ("sky", include_str!("shaders/sky.wgsl"), &[(Vertex, "vs_sky"), (Fragment, "fs_sky")]),
             ("lines", include_str!("shaders/lines.wgsl"), &[(Vertex, "vs_line"), (Fragment, "fs_line")]),
         ];
-        let post: (&str, &str, &[(naga::ShaderStage, &str)]) =
+        let post: Shader =
             ("post", include_str!("shaders/post.wgsl"), &[(Vertex, "vs_post"), (Fragment, "fs_blur_h"), (Fragment, "fs_blur_v"), (Fragment, "fs_glow_add_srgb"), (Fragment, "fs_glow_add_linear")]);
         for (name, body, entries) in shaders.into_iter().chain([post]) {
             let source = if name == "post" { body.to_string() } else { format!("{}\n{}", include_str!("shaders/common.wgsl"), body) };

@@ -46,7 +46,8 @@ fn fixture_scenes_match_their_golden_images() {
     let showcase = synth::showcase();
     let sunset = synth::sunset();
     type Setup = Box<dyn Fn(&mut rove_render::camera::Camera)>;
-    let cases: Vec<(&str, &Recording, f64, Quality, Setup)> = vec![
+    type Case<'a> = (&'a str, &'a Recording, f64, Quality, Setup);
+    let cases: Vec<Case> = vec![
         ("showcase-follow", &showcase, 8000.0, Quality::High, Box::new(|c| c.set_mode(CameraMode::Follow))),
         (
             "showcase-orbit",
