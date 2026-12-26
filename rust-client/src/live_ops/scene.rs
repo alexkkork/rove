@@ -461,8 +461,30 @@ pub(crate) mod meshes {
     /// A mesh blob from Roblox mesh bytes: decoded by the engine's reader
     /// (versions 1.00-5.00, first LOD), checked against the limits.
     pub(crate) fn blob(raw: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+        // Text meshes (versions 1.00 and 1.01) saved with Windows line
+        // endings: the decoder reads "version 1.00\r" as an unknown version
+        // (10 of 180 meshes in Natural Disaster Survival, 26 Dec 2026). A text
+        // mesh is numbers, brackets and commas, so the carriage returns go.
+        let unix;
+        let raw = if raw.starts_with(b"version 1.0") && raw.contains(&b'\r') {
+            unix = raw.iter().copied().filter(|b| *b != b'\r').collect::<Vec<u8>>();
+            &unix[..]
+        } else {
+            raw
+        };
+        // The mesh file's first line ("version 6.00"), to say which format a
+        // refused mesh is in.
+        let header = raw
+            .split(|b| *b == b'\n')
+            .next()
+            .filter(|line| line.starts_with(b"version ") && line.len() <= 16)
+            .and_then(|line| std::str::from_utf8(line).ok())
+            .map(|line| line.trim().to_owned());
         let decoded = crate::render_assets::decode_mesh(raw).map_err(|error| match error {
-            crate::render_assets::RenderAssetError::InvalidAsset(why) => format!("Rove can't read this mesh ({why})"),
+            crate::render_assets::RenderAssetError::InvalidAsset(why) => match &header {
+                Some(version) => format!("Rove can't read this mesh ({why}: {version})"),
+                None => format!("Rove can't read this mesh ({why})"),
+            },
             crate::render_assets::RenderAssetError::TooLarge => "This mesh is too large to show".to_owned(),
             other => format!("Rove can't read this mesh ({other})"),
         })?;
@@ -854,7 +876,7 @@ mod tests {
         assert_eq!(mesh.positions, vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]);
         assert_eq!(mesh.indices, vec![0, 1, 2]);
         let Answer::Failed(unreadable) = wait(&cache, 2) else { panic!() };
-        assert!(unreadable.contains("can't read this mesh"), "{unreadable}");
+        assert!(unreadable.contains("can't read this mesh") && unreadable.contains("version 9.00"), "{unreadable}");
         let Answer::Failed(refused) = wait(&cache, 3) else { panic!() };
         assert_eq!(refused, "Roblox didn't deliver this mesh (HTTP 403)");
         // Remembered: no new fetch for a failure or a ready mesh.
@@ -873,6 +895,9 @@ mod tests {
         let (bytes, vertices, triangles) = meshes::blob(TRIANGLE).unwrap();
         assert_eq!((vertices, triangles), (3, 1));
         assert!(bytes.starts_with(b"RSM1"));
+        // The same text mesh with Windows line endings.
+        let crlf: Vec<u8> = String::from_utf8(TRIANGLE.to_vec()).unwrap().replace('\n', "\r\n").into_bytes();
+        assert_eq!(meshes::blob(&crlf).unwrap(), (bytes, vertices, triangles));
         assert!(meshes::blob(b"version 1.01\n0\n").is_err());
         assert!(meshes::blob(b"").is_err());
     }
