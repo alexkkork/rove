@@ -17,5 +17,12 @@ pub fn request(lua: &Lua, world: &WorldRef, name: &str, command: &Json) -> Resul
     if let Some(verb) = name.strip_prefix("chat_") {
         return super::live_chat::request(lua, world, verb, command);
     }
+    // Features wave C: the explorer (C1) and the 3D view's scene stream (C2).
+    if let Some(verb) = name.strip_prefix("explore_") {
+        return super::live_explore::request(lua, world, verb, command);
+    }
+    if let Some(verb) = name.strip_prefix("scene_") {
+        return super::live_scene::request(lua, world, verb, command);
+    }
     Err(format!("unsupported live request: {name}"))
 }

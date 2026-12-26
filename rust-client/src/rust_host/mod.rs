@@ -70,7 +70,11 @@ pub mod lifecycle;
 /// Native requests of the app's live control (`live_<group>_<verb>`, features wave A).
 pub mod live;
 pub mod live_chat;
+/// Native `live_explore_<verb>` requests: the game explorer (features wave C).
+pub mod live_explore;
 pub mod live_input;
+/// Native `live_scene_<verb>` requests: the 3D view's scene stream (features wave C).
+pub mod live_scene;
 pub mod live_world;
 mod material_history;
 mod material_service;
