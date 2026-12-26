@@ -80,6 +80,8 @@ pub struct DrawList {
     pub opaque: Vec<Batch>,
     pub blended: Vec<Batch>,
     pub lines: Vec<LineVertex>,
+    /// An opaque part glows (Neon, cracked lava): the glow passes run on high quality.
+    pub glowing: bool,
 }
 
 impl DrawList {
@@ -88,6 +90,7 @@ impl DrawList {
         self.opaque.clear();
         self.blended.clear();
         self.lines.clear();
+        self.glowing = false;
     }
 }
 
@@ -178,6 +181,107 @@ pub struct Renderer {
     meshes: HashMap<MeshKey, GpuMesh>,
     /// GPU bytes held by mesh assets (primitives not counted).
     pub mesh_bytes: u64,
+    glow: GlowPipes,
+    glow_targets: Option<GlowTargets>,
+}
+
+/// The glow image's format (a quarter of the frame's size).
+const GLOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+struct GlowPipes {
+    parts: wgpu::RenderPipeline,
+    parts_two_sided: wgpu::RenderPipeline,
+    blur_h: wgpu::RenderPipeline,
+    blur_v: wgpu::RenderPipeline,
+    add: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+}
+
+struct GlowTargets {
+    width: u32,
+    height: u32,
+    a: wgpu::TextureView,
+    b: wgpu::TextureView,
+    depth: wgpu::TextureView,
+    read_a: wgpu::BindGroup,
+    read_b: wgpu::BindGroup,
+}
+
+fn glow_pipes(device: &wgpu::Device, main_layout: &wgpu::BindGroupLayout, scene: &wgpu::ShaderModule, format: wgpu::TextureFormat, encode_srgb: bool) -> GlowPipes {
+    let post = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("rove glow"), source: wgpu::ShaderSource::Wgsl(include_str!("shaders/post.wgsl").into()) });
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("rove glow"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+        ],
+    });
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("rove glow"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    let parts_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("rove glow parts"), bind_group_layouts: &[Some(main_layout)], immediate_size: 0 });
+    let post_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("rove glow post"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+    let buffers = part_buffers();
+    let parts = |cull: Option<wgpu::Face>| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("rove glow parts"),
+            layout: Some(&parts_layout),
+            vertex: wgpu::VertexState { module: scene, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &buffers },
+            primitive: primitive(wgpu::PrimitiveTopology::TriangleList, cull),
+            depth_stencil: depth_state(DEPTH_FORMAT, true, wgpu::CompareFunction::Greater, wgpu::DepthBiasState::default()),
+            multisample: multisample(1),
+            fragment: Some(wgpu::FragmentState {
+                module: scene,
+                entry_point: Some("fs_glow"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: GLOW_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let post_pipe = |entry: &str, target: wgpu::TextureFormat, blend: Option<wgpu::BlendState>| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(entry),
+            layout: Some(&post_layout),
+            vertex: wgpu::VertexState { module: &post, entry_point: Some("vs_post"), compilation_options: Default::default(), buffers: &[] },
+            primitive: primitive(wgpu::PrimitiveTopology::TriangleList, None),
+            depth_stencil: None,
+            multisample: multisample(1),
+            fragment: Some(wgpu::FragmentState {
+                module: &post,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: target, blend, write_mask: wgpu::ColorWrites::COLOR })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let add_blend = wgpu::BlendState {
+        color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
+        alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
+    };
+    GlowPipes {
+        parts: parts(Some(wgpu::Face::Back)),
+        parts_two_sided: parts(None),
+        blur_h: post_pipe("fs_blur_h", GLOW_FORMAT, None),
+        blur_v: post_pipe("fs_blur_v", GLOW_FORMAT, None),
+        add: post_pipe(if encode_srgb { "fs_glow_add_srgb" } else { "fs_glow_add_linear" }, format, Some(add_blend)),
+        layout,
+        sampler,
+    }
 }
 
 fn shader(device: &wgpu::Device, label: &str, body: &str) -> wgpu::ShaderModule {
@@ -273,9 +377,11 @@ impl Renderer {
         let (shadow_view, size) = shadow_texture(device, shadow_size);
         let main_group = main_group(device, &main_layout, &uniform, &shadow_view, &shadow_sampler);
         let pipes = pipes(device, &main_layout, &scene_module, &sky_module, &line_module, format, samples);
+        let encode_srgb = format.remove_srgb_suffix() == format;
+        let glow = glow_pipes(device, &main_layout, &scene_module, format, encode_srgb);
         Renderer {
             format,
-            encode_srgb: format.remove_srgb_suffix() == format,
+            encode_srgb,
             samples,
             uniform,
             frame_layout,
@@ -295,6 +401,8 @@ impl Renderer {
             lines: GrowBuffer::new(device, "rove lines", wgpu::BufferUsages::VERTEX, 4 * 1024),
             meshes: HashMap::new(),
             mesh_bytes: 0,
+            glow,
+            glow_targets: None,
         }
     }
 
@@ -406,10 +514,53 @@ impl Renderer {
         self.targets = Some(Targets { width, height, samples: self.samples, depth: depth.create_view(&wgpu::TextureViewDescriptor::default()), color });
     }
 
+    fn ensure_glow_targets(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        let (w, h) = ((width / 4).max(1), (height / 4).max(1));
+        if matches!(&self.glow_targets, Some(g) if g.width == w && g.height == h) {
+            return;
+        }
+        let texture = |label: &str, format: wgpu::TextureFormat, usage: wgpu::TextureUsages| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                })
+                .create_view(&wgpu::TextureViewDescriptor::default())
+        };
+        let both = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let a = texture("rove glow a", GLOW_FORMAT, both);
+        let b = texture("rove glow b", GLOW_FORMAT, both);
+        let depth = texture("rove glow depth", DEPTH_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT);
+        let read = |view: &wgpu::TextureView| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("rove glow read"),
+                layout: &self.glow.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.glow.sampler) },
+                ],
+            })
+        };
+        let (read_a, read_b) = (read(&a), read(&b));
+        self.glow_targets = Some(GlowTargets { width: w, height: h, a, b, depth, read_a, read_b });
+    }
+
     /// Draws one frame into `target` (`width` x `height` pixels, `self.format`).
-    pub fn render(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::TextureView, width: u32, height: u32, uniforms: &Uniforms, list: &DrawList, shadows: bool) -> DrawStats {
+    /// `glow`: run the Neon glow passes (high quality) when something glows.
+    pub fn render(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::TextureView, width: u32, height: u32, uniforms: &Uniforms, list: &DrawList, shadows: bool, glow: bool) -> DrawStats {
         let (width, height) = (width.max(1), height.max(1));
         self.ensure_targets(device, width, height);
+        let glow = glow && list.glowing;
+        if glow {
+            self.ensure_glow_targets(device, width, height);
+        }
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(uniforms));
         self.instances.write(device, queue, bytemuck::cast_slice(&list.instances));
         self.lines.write(device, queue, bytemuck::cast_slice(&list.lines));
@@ -479,6 +630,51 @@ impl Renderer {
                 pass.set_pipeline(&self.pipes.lines);
                 pass.set_vertex_buffer(0, self.lines.buffer.slice(..(list.lines.len() * std::mem::size_of::<LineVertex>()) as u64));
                 pass.draw(0..list.lines.len() as u32, 0..1);
+                stats.draw_calls += 1;
+            }
+        }
+        if glow {
+            let g = self.glow_targets.as_ref().expect("glow targets were just made");
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("rove glow parts"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &g.a,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &g.depth,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                pass.set_bind_group(0, &self.main_group, &[]);
+                let mut current: Option<bool> = None;
+                for batch in &list.opaque {
+                    if current != Some(batch.two_sided) {
+                        pass.set_pipeline(if batch.two_sided { &self.glow.parts_two_sided } else { &self.glow.parts });
+                        current = Some(batch.two_sided);
+                    }
+                    draw_batch(&mut pass, &self.meshes, &self.instances.buffer, batch, &mut stats);
+                }
+            }
+            let steps: [(&wgpu::TextureView, &wgpu::BindGroup, &wgpu::RenderPipeline, wgpu::LoadOp<wgpu::Color>); 3] = [
+                (&g.b, &g.read_a, &self.glow.blur_h, wgpu::LoadOp::Clear(wgpu::Color::BLACK)),
+                (&g.a, &g.read_b, &self.glow.blur_v, wgpu::LoadOp::Clear(wgpu::Color::BLACK)),
+                (target, &g.read_a, &self.glow.add, wgpu::LoadOp::Load),
+            ];
+            for (view, group, pipe, load) in steps {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("rove glow post"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load, store: wgpu::StoreOp::Store } })],
+                    ..Default::default()
+                });
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, group, &[]);
+                pass.draw(0..3, 0..1);
                 stats.draw_calls += 1;
             }
         }
@@ -623,12 +819,14 @@ mod tests {
         // naga (wgpu's shader compiler) checks them the way every backend will, and
         // writes the GLSL ES 3.00 that WebGL2 runs.
         let shaders: [(&str, &str, &[(naga::ShaderStage, &str)]); 3] = [
-            ("scene", include_str!("shaders/scene.wgsl"), &[(Vertex, "vs_main"), (Vertex, "vs_shadow"), (Fragment, "fs_main")]),
+            ("scene", include_str!("shaders/scene.wgsl"), &[(Vertex, "vs_main"), (Vertex, "vs_shadow"), (Fragment, "fs_main"), (Fragment, "fs_glow")]),
             ("sky", include_str!("shaders/sky.wgsl"), &[(Vertex, "vs_sky"), (Fragment, "fs_sky")]),
             ("lines", include_str!("shaders/lines.wgsl"), &[(Vertex, "vs_line"), (Fragment, "fs_line")]),
         ];
-        for (name, body, entries) in shaders {
-            let source = format!("{}\n{}", include_str!("shaders/common.wgsl"), body);
+        let post: (&str, &str, &[(naga::ShaderStage, &str)]) =
+            ("post", include_str!("shaders/post.wgsl"), &[(Vertex, "vs_post"), (Fragment, "fs_blur_h"), (Fragment, "fs_blur_v"), (Fragment, "fs_glow_add_srgb"), (Fragment, "fs_glow_add_linear")]);
+        for (name, body, entries) in shaders.into_iter().chain([post]) {
+            let source = if name == "post" { body.to_string() } else { format!("{}\n{}", include_str!("shaders/common.wgsl"), body) };
             let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(&source)));
             let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
                 .validate(&module)

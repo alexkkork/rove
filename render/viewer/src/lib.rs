@@ -54,7 +54,7 @@ pub enum Quality {
     Low,
     /// 1024 shadow map (4 taps), 4x MSAA, up to 1.5 pixels per CSS pixel.
     Medium,
-    /// 2048 shadow map (9 taps), 4x MSAA, clouds, up to 2 pixels per CSS pixel.
+    /// 2048 shadow map (9 taps), 4x MSAA, clouds, Neon glow, up to 2 pixels per CSS pixel.
     High,
 }
 
@@ -430,6 +430,9 @@ impl SceneView {
                 params: [mat.class, p.look.reflectance, fl, mat.pattern],
             };
             let two_sided = geo.two_sided || truss;
+            if !materials::blended(&mat, opacity) && (mat.class == materials::class::NEON || mat.pattern == materials::pattern::LAVA) {
+                list.glowing = true;
+            }
             if materials::blended(&mat, opacity) {
                 blend.push((eye.distance_squared(Vec3::from(pose.position)), id, geo.key, two_sided, inst));
             } else {
@@ -730,7 +733,8 @@ impl Viewer {
                 self.mesh_used.insert(id, now);
             }
         }
-        self.last = self.renderer.render(&self.gpu.device, &self.gpu.queue, target, self.width, self.height, &uniforms, &self.view.list, shadows);
+        let glow = self.quality == Quality::High;
+        self.last = self.renderer.render(&self.gpu.device, &self.gpu.queue, target, self.width, self.height, &uniforms, &self.view.list, shadows, glow);
     }
 
     /// The platform measured `ms` of CPU time for the last `frame`.

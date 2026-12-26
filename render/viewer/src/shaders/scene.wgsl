@@ -343,3 +343,18 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     color = mix(color, frame.fog_color.rgb, fog_amount(dist));
     return vec4<f32>(finish(color), alpha);
 }
+
+// The glow image (high quality): Neon and lava cracks in their colour, everything
+// else black so walls still hide what glows behind them.
+@fragment
+fn fs_glow(in: VertexOut) -> @location(0) vec4<f32> {
+    var glow = vec3<f32>(0.0);
+    if (in.params.x == CLASS_NEON) {
+        glow = to_linear(in.color.rgb);
+    }
+    if (in.params.w == 15u) {
+        glow = vec3<f32>(1.0, 0.36, 0.06) * detail(15u, in.local, in.local_normal).glow;
+    }
+    glow = glow * (1.0 - fog_amount(length(frame.camera.xyz - in.world)));
+    return vec4<f32>(glow, 1.0);
+}
