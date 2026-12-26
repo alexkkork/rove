@@ -322,6 +322,17 @@ const LEGACY_FONT_FACES: [&str; 52] = [
     "BuilderSans-Medium.otf", "BuilderSans-Bold.otf", "BuilderSans-ExtraBold.otf",
     "Arimo-Regular.ttf", "Arimo-Bold.ttf",
 ];
+/// The Enum.Font value whose Font.fromEnum is exactly this Font, its face
+/// file included (the remote spy writes such a Font back as Font.fromEnum).
+pub(crate) fn font_enum_value(family: &str, weight: f64, style: f64, face: &str) -> Option<i64> {
+    LEGACY_FONTS.iter().zip(LEGACY_FONT_FACES).position(|(&(name, w, s), file)| {
+        f64::from(w) == weight
+            && f64::from(s) == style
+            && family.strip_prefix("rbxasset://fonts/families/").and_then(|rest| rest.strip_suffix(".json")) == Some(name)
+            && face.strip_prefix("rbxasset://fonts/") == Some(file)
+    })
+    .map(|n| n as i64)
+}
 impl UserData for Font {
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "Font");

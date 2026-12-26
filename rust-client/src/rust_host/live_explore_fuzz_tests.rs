@@ -33,8 +33,8 @@ const HOSTILE: [&str; 22] = [
     "",
     "--[[",
     "[=[",
-    // (Not a NUL: the engine's Name and FindFirstChild stop at one, so a
-    // name holding it can't be looked up by name at all.)
+    // (Not a NUL: a name ends at one, in the engine as in a real client, so
+    // no instance can be named with it.)
     "\u{1}ctrl\u{7f}",
     "é漢✓😀",
     "1st",
@@ -151,11 +151,17 @@ fn literal(bytes: &[u8]) -> String {
     s
 }
 
-/// A number a game can send. (NaN and the infinities aren't here: the
-/// engine refuses to send them, "unsupported remote value", so no replay of
-/// them can exist.)
+/// A number a game can send, NaN (with any sign and payload) and the
+/// infinities included.
 fn number(rng: &mut Rng) -> String {
-    match rng.below(10) {
+    match rng.below(14) {
+        10 => ["0/0", "-(0/0)", "math.huge", "-math.huge"][rng.below(4) as usize].into(),
+        11 | 12 => {
+            // A NaN with random sign and payload, from its bytes.
+            let bits = 0x7ff0_0000_0000_0000u64 | (rng.next() & 0x800f_ffff_ffff_ffff) | 1;
+            format!("buffer.readf64(buffer.fromstring({}), 0)", literal(&bits.to_le_bytes()))
+        }
+        13 => "math.huge - math.huge".into(),
         0 => "1/3".into(),
         1 => "2^53 + 1".into(),
         2 => "-2^-1074".into(),
@@ -186,12 +192,78 @@ fn float(rng: &mut Rng) -> String {
     if rng.chance(3) { format!("{}", rng.below(200) as i64 - 100) } else { format!("{:e}", v as f64) }
 }
 
-/// A datatype value a game can send. (Ray, Region3, the int16 vectors,
-/// sequences, Font, Faces, Axes, TweenInfo and PhysicalProperties aren't
-/// here: the engine refuses to send them, so no replay of them can exist.)
+/// A float32 component that isn't finite: NaN with any bits or an infinity.
+fn odd_float(rng: &mut Rng) -> String {
+    match rng.below(4) {
+        0 => "0/0".into(),
+        1 => ["math.huge", "-math.huge"][rng.below(2) as usize].into(),
+        _ => {
+            let bits = 0x7f80_0000u32 | (rng.next() as u32 & 0x803f_ffff) | 0x0040_0000;
+            format!("buffer.readf32(buffer.fromstring({}), 0)", literal(&bits.to_le_bytes()))
+        }
+    }
+}
+
+/// A datatype value a game can send.
 fn datatype(rng: &mut Rng) -> String {
     let f = |rng: &mut Rng| float(rng);
     let unit = |rng: &mut Rng| format!("{}", rng.below(1001) as f64 / 1000.0);
+    let i16v = |rng: &mut Rng| format!("{}", rng.below(65536) as i64 - 32768);
+    // A keypoint time strictly between the first and the last.
+    let inner = |rng: &mut Rng| format!("{}", (1 + rng.below(998)) as f64 / 1000.0);
+    if rng.chance(2) {
+        return match rng.below(20) {
+            0 => format!("Vector3.new({}, {}, {})", odd_float(rng), f(rng), odd_float(rng)),
+            1 => format!("Ray.new(Vector3.new({}, {}, {}), Vector3.new({}, {}, {}))", f(rng), f(rng), f(rng), f(rng), f(rng), f(rng)),
+            2 => format!("Region3.new(Vector3.new({}, {}, {}), Vector3.new({}, {}, {}))", f(rng), f(rng), f(rng), f(rng), f(rng), f(rng)),
+            3 => format!("Vector3int16.new({}, {}, {})", i16v(rng), i16v(rng), i16v(rng)),
+            4 => format!("Vector2int16.new({}, {})", i16v(rng), i16v(rng)),
+            5 => format!(
+                "Region3int16.new(Vector3int16.new({}, {}, {}), Vector3int16.new({}, {}, {}))",
+                i16v(rng), i16v(rng), i16v(rng), i16v(rng), i16v(rng), i16v(rng)
+            ),
+            6 => format!(
+                "NumberSequence.new({{NumberSequenceKeypoint.new(0, {}, {}), NumberSequenceKeypoint.new({}, {}), NumberSequenceKeypoint.new(1, {})}})",
+                f(rng), unit(rng), inner(rng), f(rng), f(rng)
+            ),
+            7 => format!("NumberSequence.new({})", f(rng)),
+            8 => format!(
+                "ColorSequence.new({{ColorSequenceKeypoint.new(0, Color3.new({}, {}, {})), ColorSequenceKeypoint.new({}, Color3.fromRGB({}, 9, 9)), ColorSequenceKeypoint.new(1, Color3.new({}, 0, 1))}})",
+                unit(rng), unit(rng), unit(rng), inner(rng), rng.below(256), unit(rng)
+            ),
+            9 => format!("NumberSequenceKeypoint.new({}, {}, {})", unit(rng), f(rng), unit(rng)),
+            10 => format!("ColorSequenceKeypoint.new({}, Color3.new({}, {}, {}))", unit(rng), unit(rng), unit(rng), unit(rng)),
+            11 => format!("Font.fromEnum(Enum.Font:FromValue({}))", rng.below(52)),
+            12 => [
+                "Font.new(\"rbxasset://fonts/families/GothamSSm.json\", Enum.FontWeight.Bold, Enum.FontStyle.Italic)",
+                "Font.fromName(\"Michroma\")",
+                "Font.fromId(12187365364)",
+                "Font.new(\"rbxassetid://12187365364\")",
+            ][rng.below(4) as usize]
+                .into(),
+            13 => format!(
+                "Faces.new({})",
+                ["Enum.NormalId.Top", "Enum.NormalId.Left", "Enum.NormalId.Front, Enum.NormalId.Back", ""][rng.below(4) as usize]
+            ),
+            14 => format!("Axes.new({})", ["Enum.Axis.X", "Enum.Axis.Y, Enum.Axis.Z", "Enum.NormalId.Front", ""][rng.below(4) as usize]),
+            15 => format!(
+                "TweenInfo.new({}, Enum.EasingStyle:FromValue({}), Enum.EasingDirection:FromValue({}), {}, {}, {})",
+                unit(rng), rng.below(11), rng.below(3), rng.below(10) as i64 - 1, ["true", "false"][rng.below(2) as usize], unit(rng)
+            ),
+            16 => match rng.below(4) {
+                0 => format!("PhysicalProperties.new({}, {}, {})", unit(rng), unit(rng), unit(rng)),
+                1 => format!("PhysicalProperties.new({}, {}, {}, {}, {}, {})", f(rng), unit(rng), unit(rng), unit(rng), unit(rng), unit(rng)),
+                2 => "PhysicalProperties.new(Enum.Material.Plastic)".into(),
+                _ => "PhysicalProperties.new(nil)".into(),
+            },
+            17 => format!(
+                "PathWaypoint.new(Vector3.new({}, {}, {}), Enum.PathWaypointAction:FromValue({}), {})",
+                f(rng), f(rng), f(rng), rng.below(3), literal(&bytes(rng))
+            ),
+            18 => "PathWaypoint.new()".into(),
+            _ => "TweenInfo.new()".into(),
+        };
+    }
     match rng.below(16) {
         0 => format!("Vector3.new({}, {}, {})", f(rng), f(rng), f(rng)),
         1 => format!("Vector2.new({}, {})", f(rng), f(rng)),
@@ -218,6 +290,10 @@ fn datatype(rng: &mut Rng) -> String {
 /// A random argument as Luau source (`__objs` holds the instances it may name).
 fn value(rng: &mut Rng, depth: u32, objects: usize) -> String {
     let leaf = depth >= 3 || rng.chance(2);
+    if rng.chance(12) {
+        // Sent as nil.
+        return ["function() end", "print", "coroutine.create(print)", "newproxy()", "nil"][rng.below(5) as usize].into();
+    }
     match rng.below(if leaf { 6 } else { 8 }) {
         0 => ["true", "false"][rng.below(2) as usize].into(),
         1 => number(rng),
@@ -251,11 +327,11 @@ fn value(rng: &mut Rng, depth: u32, objects: usize) -> String {
 }
 
 /// The globals a replay may read; anything else would mean its text ran code of its own.
-const ALLOWED: [&str; 30] = [
+const ALLOWED: [&str; 31] = [
     "game", "workspace", "print", "math", "Vector3", "Vector2", "Vector3int16", "Vector2int16", "Region3int16", "Color3",
     "UDim", "UDim2", "CFrame", "Enum", "NumberRange", "Rect", "Region3", "BrickColor", "DateTime", "buffer", "Ray",
     "NumberSequence", "NumberSequenceKeypoint", "ColorSequence", "ColorSequenceKeypoint", "Font", "Faces", "TweenInfo",
-    "Axes", "PhysicalProperties",
+    "Axes", "PhysicalProperties", "PathWaypoint",
 ];
 
 #[test]

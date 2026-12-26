@@ -503,6 +503,53 @@ fn replay_paths_count_twins_by_the_names_replicated_instances_hold_as_properties
 }
 
 #[test]
+fn replays_write_nan_bits_faces_waypoints_and_nil_slots_back_exactly() {
+    let store = spy_world();
+    let view = store.view();
+    let tree = ViewTree(&view);
+    let replay = |arguments: Vec<serde_json::Value>| replay_source(&tree, "FireServer", "buy", &arguments);
+    let call = |body: &str| format!("local r = game:GetService(\"ReplicatedStorage\").Events.Buy\nr:FireServer({body})\n");
+    // A NaN keeps its bits; an infinity is math.huge.
+    assert_eq!(
+        replay(vec![json!({"$nan": "7ff8000000000001"}), json!({"$number": "-inf"})]).unwrap(),
+        call("buffer.readf64(buffer.fromstring(\"\\001\\000\\000\\000\\000\\000\\248\\127\"), 0), -math.huge")
+    );
+    assert_eq!(
+        replay(vec![json!({"$vector3": [{"$nan": "ffc00000"}, 1.5, {"$number": "inf"}]})]).unwrap(),
+        call("Vector3.new(buffer.readf32(buffer.fromstring(\"\\000\\000\\192\\255\"), 0), 1.5, math.huge)")
+    );
+    // A Font with Font.fromEnum's face is made by Font.fromEnum; one with
+    // another face can't be made again.
+    assert_eq!(
+        replay(vec![json!({"$font": {"family": "rbxasset://fonts/families/SourceSansPro.json", "weight": 400, "style": 0,
+            "cached_face_id": "rbxasset://fonts/SourceSansPro-Regular.ttf"}})]).unwrap(),
+        call("Font.fromEnum(Enum.Font.SourceSans)")
+    );
+    assert_eq!(
+        replay(vec![json!({"$font": {"family": "rbxasset://fonts/families/SourceSansPro.json", "weight": 400, "style": 0,
+            "cached_face_id": "rbxassetid://1234"}})]).unwrap_err(),
+        "One of its arguments (a Font) can't be written back as Luau"
+    );
+    assert_eq!(
+        replay(vec![json!({"$font": {"family": "rbxasset://fonts/families/Arial.json", "weight": 700, "style": 1}})]).unwrap(),
+        call("Font.new(\"rbxasset://fonts/families/Arial.json\", Enum.FontWeight:FromValue(700), Enum.FontStyle:FromValue(1))")
+    );
+    // A PathWaypoint, its label from the VM's hex.
+    assert_eq!(
+        replay(vec![json!({"$path_waypoint": {"position": [1.0, 2.0, 3.0], "action": 1, "label_hex": "6a756d70"}})]).unwrap(),
+        call("PathWaypoint.new(Vector3.new(1, 2, 3), Enum.PathWaypointAction.Jump, \"jump\")")
+    );
+    // PhysicalProperties' empty value is the one PhysicalProperties.new(nil) gives.
+    assert_eq!(replay(vec![json!({"$physical_properties": [0, 0, 0, 0, 0, 0]})]).unwrap(), call("PhysicalProperties.new(nil)"));
+    // A function, thread or proxy went out as nil: where `nil` would drop the
+    // slot (a dictionary's value, a list's end) a function stands in for it.
+    assert_eq!(
+        replay(vec![json!({"$remote_map": [["f", null]]}), json!({"$remote_array": [1, null, 3, null]}), json!(null)]).unwrap(),
+        call("{f = function() end}, {1, nil, 3, function() end}, nil")
+    );
+}
+
+#[test]
 fn enum_items_show_their_names_and_unknown_values_stay_findable() {
     assert_eq!(format_value(&json!({"$enum": {"type": "KeyCode", "value": 101, "name": "E"}}), &no_refs, false), "Enum.KeyCode.E");
     assert_eq!(format_value(&json!({"$enum": {"type": "Material", "value": 99_999}}), &no_refs, true), "Enum.Material:FromValue(99999)");

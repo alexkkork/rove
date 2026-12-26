@@ -1988,15 +1988,56 @@ fn write_key(out: &mut String, key: &[u8]) -> Result<(), String> {
 }
 
 fn write_exact_list(out: &mut String, items: &[Value], tree: &dyn Tree, depth: usize) -> Result<(), String> {
+    // A nil the table ends with would shorten it (`{1, nil}` has length 1):
+    // such a slot held a function, thread or proxy, which a FireServer sends
+    // as nil, so one is written there instead.
+    let kept = items.iter().rposition(|item| !item.is_null()).map_or(0, |last| last + 1);
     out.push('{');
     for (i, item) in items.iter().enumerate() {
         if i > 0 {
             out.push_str(", ");
         }
-        write_exact(out, item, tree, depth + 1)?;
+        if i >= kept {
+            out.push_str(NIL_SLOT);
+        } else {
+            write_exact(out, item, tree, depth + 1)?;
+        }
     }
     out.push('}');
     Ok(())
+}
+
+/// What a table slot that went out as nil is written as when `nil` would
+/// drop it (a dictionary's value, the end of a list): a function, which a
+/// FireServer sends as nil, as it sends the function, thread or proxy the
+/// script put there.
+const NIL_SLOT: &str = "function() end";
+
+/// A NaN with its exact bits (`$nan`: 16 hex digits for a double, 8 for a
+/// float32 component), read from its bytes so the replay sends those very
+/// bits (`0/0` gives whatever NaN the machine makes).
+fn nan_expression(inner: &Value) -> Option<String> {
+    let hex = inner.as_str().filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    match hex.len() {
+        16 => {
+            let bits = u64::from_str_radix(hex, 16).ok().filter(|bits| f64::from_bits(*bits).is_nan())?;
+            Some(format!("buffer.readf64(buffer.fromstring({}), 0)", lua_string(&bits.to_le_bytes())))
+        }
+        8 => {
+            let bits = u32::from_str_radix(hex, 16).ok().filter(|bits| f32::from_bits(*bits).is_nan())?;
+            Some(format!("buffer.readf32(buffer.fromstring({}), 0)", lua_string(&bits.to_le_bytes())))
+        }
+        _ => None,
+    }
+}
+
+/// A float32 datatype component as Luau: a number, an infinity or NaN tag,
+/// or a NaN with its exact bits.
+fn float_component(value: &Value) -> Option<String> {
+    match value.as_object().and_then(|map| map.get("$nan")) {
+        Some(inner) => nan_expression(inner),
+        None => payload_number(value).map(lua_float),
+    }
 }
 
 fn hex_bytes(hex: &str) -> Option<Vec<u8>> {
@@ -2018,6 +2059,20 @@ fn enum_name(family: &str, value: i64) -> Option<&'static str> {
     #[cfg(not(feature = "rust-host"))]
     {
         let _ = (family, value);
+        None
+    }
+}
+
+/// The Enum.Font value Font.fromEnum makes exactly this Font with, face file
+/// included.
+fn font_from_enum(family: &str, weight: f64, style: f64, face: &str) -> Option<i64> {
+    #[cfg(feature = "rust-host")]
+    {
+        crate::rust_host::misc_values::font_enum_value(family, weight, style, face)
+    }
+    #[cfg(not(feature = "rust-host"))]
+    {
+        let _ = (family, weight, style, face);
         None
     }
 }
@@ -2080,11 +2135,17 @@ fn write_exact_tagged(
                         write_key(out, &bytes)?;
                     }
                 }
-                write_exact(out, &pair[1], tree, depth + 1)?;
+                if pair[1].is_null() {
+                    // `{k = nil}` holds nothing: the value was a function, thread or proxy.
+                    out.push_str(NIL_SLOT);
+                } else {
+                    write_exact(out, &pair[1], tree, depth + 1)?;
+                }
             }
             out.push('}');
             return Ok(());
         }
+        "$nan" => nan_expression(inner).ok_or_else(|| unwritable("number"))?,
         "$number" => match payload_number(whole) {
             Some(n) => lua_number(n),
             None => return Err(unwritable("number")),
@@ -2114,7 +2175,15 @@ fn write_exact_tagged(
             })?,
             _ => return Err(unwritable("Instance")),
         },
-        "$vector3" => constructor("Vector3.new", &floats(&payload_numbers(inner, 3).ok_or_else(|| unwritable("Vector3"))?)),
+        "$vector3" => {
+            // The VM keeps a Vector3's NaN components with their bits (`$nan`).
+            let parts = inner
+                .as_array()
+                .filter(|parts| parts.len() == 3)
+                .and_then(|parts| parts.iter().map(float_component).collect::<Option<Vec<_>>>())
+                .ok_or_else(|| unwritable("Vector3"))?;
+            constructor("Vector3.new", &parts)
+        }
         "$vector2" => constructor("Vector2.new", &floats(&payload_numbers(inner, 2).ok_or_else(|| unwritable("Vector2"))?)),
         "$vector3int16" => {
             let v = payload_numbers(inner, 3).ok_or_else(|| unwritable("Vector3int16"))?;
@@ -2216,11 +2285,56 @@ fn write_exact_tagged(
             let family = inner.get("family").and_then(Value::as_str).ok_or_else(|| unwritable("Font"))?;
             let weight = inner.get("weight").and_then(Value::as_f64).ok_or_else(|| unwritable("Font"))?;
             let style = inner.get("style").and_then(Value::as_f64).ok_or_else(|| unwritable("Font"))?;
+            match inner.get("cached_face_id") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(face)) if face.is_empty() => {}
+                // A Font goes out with its face file (CachedFaceId). Luau gives
+                // a Font one only through Font.fromEnum; another face (one the
+                // server sent) can't be made again.
+                Some(Value::String(face)) => {
+                    return match font_from_enum(family, weight, style, face).and_then(|value| enum_item("Font", None, Some(value as f64))) {
+                        Some(item) => {
+                            out.push_str(&format!("Font.fromEnum({item})"));
+                            Ok(())
+                        }
+                        None => Err(unwritable("Font")),
+                    };
+                }
+                Some(_) => return Err(unwritable("Font")),
+            }
             format!(
                 "Font.new({}, Enum.FontWeight:FromValue({}), Enum.FontStyle:FromValue({}))",
                 lua_string(family.as_bytes()),
                 lua_number(weight),
                 lua_number(style)
+            )
+        }
+        "$path_waypoint" => {
+            let point = inner.as_object().ok_or_else(|| unwritable("PathWaypoint"))?;
+            let position = point.get("position").and_then(|p| payload_numbers(p, 3)).ok_or_else(|| unwritable("PathWaypoint"))?;
+            let action = point
+                .get("action")
+                .and_then(Value::as_f64)
+                .and_then(|action| enum_item("PathWaypointAction", None, Some(action)))
+                .ok_or_else(|| unwritable("PathWaypoint"))?;
+            let label = match (point.get("label"), point.get("label_hex")) {
+                (None | Some(Value::Null), None) => Vec::new(),
+                (Some(Value::String(text)), None) => text.as_bytes().to_vec(),
+                (None, Some(Value::String(hex))) => {
+                    if out.len() + hex.len() / 2 + 2 > MAX_REPLAY {
+                        return Err(NOT_REPLAYABLE_SIZE.into());
+                    }
+                    hex_bytes(hex).ok_or_else(|| unwritable("PathWaypoint"))?
+                }
+                _ => return Err(unwritable("PathWaypoint")),
+            };
+            if out.len() + label.len() + 2 > MAX_REPLAY {
+                return Err(NOT_REPLAYABLE_SIZE.into());
+            }
+            format!(
+                "PathWaypoint.new({}, {action}, {})",
+                constructor("Vector3.new", &floats(&position)),
+                lua_string(&label)
             )
         }
         "$faces" | "$axes" => {
@@ -2268,7 +2382,13 @@ fn write_exact_tagged(
         "$physical_properties" => {
             let v = inner.as_array().filter(|v| matches!(v.len(), 5 | 6)).ok_or_else(|| unwritable("PhysicalProperties"))?;
             let values = v.iter().map(payload_number).collect::<Option<Vec<f64>>>().ok_or_else(|| unwritable("PhysicalProperties"))?;
-            constructor("PhysicalProperties.new", &floats(&values))
+            if values.iter().all(|n| n.to_bits() == 0) {
+                // The empty value (PhysicalProperties.new given no Material),
+                // which goes out as a material's own, not as custom numbers.
+                "PhysicalProperties.new(nil)".to_owned()
+            } else {
+                constructor("PhysicalProperties.new", &floats(&values))
+            }
         }
         "$datetime" => match payload_number(inner) {
             Some(ms) if ms.fract() == 0.0 => format!("DateTime.fromUnixTimestampMillis({})", lua_number(ms)),
