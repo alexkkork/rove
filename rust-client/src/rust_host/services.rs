@@ -6385,22 +6385,24 @@ fn misc_service(lua: &Lua, ctx: &WorldRef, id: &str, method: &str, args: MultiVa
         ("ContentProvider", "GetDependencyContentIds") => {
             out.push_back(Value::Table(lua.create_table()?))
         }
+        // Keys are read as the string's bytes: a script that holds its key as
+        // binary passes a string that is seldom valid UTF-8.
         ("ContentProvider", "RegisterDefaultEncryptionKey") => {
             // Same spelling as RegisterEncryptedAsset but session-wide.
-            let text = text_arg(&values, 0, "encryption key")?;
-            crate::asset_crypto::register_default(&text)
+            let key = bytes_arg(&values, 0, "encryption key")?;
+            crate::asset_crypto::register_default(&key)
                 .map_err(|e| mlua::Error::RuntimeError(e.code().into()))?;
         }
         ("ContentProvider", "RegisterSessionEncryptedAsset") => {
             let id = asset_id_arg(&values, 0)?;
-            let text = text_arg(&values, 1, "session key")?;
-            crate::asset_crypto::register_asset(id, &text)
+            let key = bytes_arg(&values, 1, "session key")?;
+            crate::asset_crypto::register_session_asset(id, &key)
                 .map_err(|e| mlua::Error::RuntimeError(e.code().into()))?;
         }
         ("ContentProvider", "RegisterEncryptedAsset") => {
             let id = asset_id_arg(&values, 0)?;
-            let text = text_arg(&values, 1, "encryption key")?;
-            crate::asset_crypto::register_asset(id, &text)
+            let key = bytes_arg(&values, 1, "encryption key")?;
+            crate::asset_crypto::register_asset(id, &key)
                 .map_err(|e| mlua::Error::RuntimeError(e.code().into()))?;
         }
         ("ContentProvider", "UnregisterDefaultEncryptionKey") => {
@@ -6423,6 +6425,16 @@ fn text_arg(values: &[Value], index: usize, what: &str) -> mlua::Result<String> 
         )));
     };
     Ok(text.to_str()?.to_string())
+}
+
+/// The raw bytes of the string argument at `index` (not necessarily UTF-8).
+fn bytes_arg(values: &[Value], index: usize, what: &str) -> mlua::Result<Vec<u8>> {
+    let Some(Value::String(text)) = values.get(index) else {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{what} must be a string"
+        )));
+    };
+    Ok(text.as_bytes().to_vec())
 }
 
 /// Asset id from either `rbxassetid://N`, a URL, or a bare number/string.
