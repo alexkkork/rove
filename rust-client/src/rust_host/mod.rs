@@ -67,6 +67,11 @@ pub mod integrity;
 pub mod interactions;
 pub(crate) mod joint_graph;
 pub mod lifecycle;
+/// Native requests of the app's live control (`live_<group>_<verb>`, features wave A).
+pub mod live;
+pub mod live_chat;
+pub mod live_input;
+pub mod live_world;
 mod material_history;
 mod material_service;
 mod method_security;

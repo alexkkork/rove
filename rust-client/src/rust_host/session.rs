@@ -683,6 +683,11 @@ impl Vm {
             )?;
             return Ok(json!({"ok":true,"values":[],"persistent":true,"host_io":result}));
         }
+        // The app's live control (live_ops): native reads and actions of the
+        // world view, input and chat groups, answered without a script step.
+        if let Some(name) = op.strip_prefix("live_") {
+            return super::live::request(&self.lua, &self.world, name, command);
+        }
         let mut started_job = None;
         if let Some(rows) = command.get("text_service_responses") {
             let rows = rows
