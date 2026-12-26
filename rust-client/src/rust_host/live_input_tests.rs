@@ -270,7 +270,11 @@ fn the_mouse_reads_the_gui_object_space_and_its_first_movement_begins_its_input(
         uis.InputChanged:Connect(function(i, g) if moved(i) then table.insert(_G.order, "UIS.InputChanged " .. i.UserInputState.Name .. " " .. tostring(g)) end end)
         b.InputBegan:Connect(function(i) if moved(i) then table.insert(_G.order, "Button.InputBegan " .. i.UserInputState.Name) end end)
         b.MouseEnter:Connect(function(x, y) table.insert(_G.order, "Enter " .. x .. "," .. y) end)
+        -- A desktop client prefers the keyboard and mouse from the start: the
+        -- first movement changes nothing there.
+        uis:GetPropertyChangedSignal("PreferredInput"):Connect(function() table.insert(_G.order, "PreferredInput " .. uis.PreferredInput.Name) end)
     "#);
+    assert_eq!(rig.text("return game:GetService('UserInputService').PreferredInput.Name"), "KeyboardAndMouse");
     rig.ask("input.pointer", json!({"x": 400, "y": 250})).unwrap();
     rig.ask("input.pointer", json!({"x": 410, "y": 260})).unwrap();
     rig.settle(30);
@@ -339,4 +343,103 @@ fn clicks_and_hovers_stay_on_the_clients_screen() {
     assert!(rig.ask("input.pointer", json!({"x": 0, "y": 1021})).is_ok());
     let attached = rig.ask("input.attach", json!({"client": "page_driver_inset_0123456789abcdefghij"})).unwrap();
     assert_eq!(attached["inset"], json!([0.0, 58.0]));
+}
+
+#[test]
+fn the_cursor_hovers_a_click_detector_before_it_clicks_it() {
+    // A real client sends MouseHoverEnter as the cursor reaches a
+    // ClickDetector's part and MouseHoverLeave as it leaves; a click comes
+    // between them, never alone.
+    let mut rig = Rig::new();
+    rig.lua(r#"
+        _G.order = {}
+        -- In reach of the character (the detector's 32 studs), the camera
+        -- looking at it from behind the character.
+        local root = game:GetService("Players").LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+        local at = (root and root.Position or Vector3.zero) + Vector3.new(0, 0, -12)
+        workspace.CurrentCamera.CFrame = CFrame.lookAt(at + Vector3.new(0, 0, 30), at)
+        local p = Instance.new("Part")
+        p.Name = "Lever"
+        p.Anchored = true
+        p.Size = Vector3.new(6, 6, 2)
+        p.CFrame = CFrame.new(at)
+        p.Parent = workspace
+        local cd = Instance.new("ClickDetector")
+        cd.Parent = p
+        for _, name in ipairs({"MouseHoverEnter", "MouseHoverLeave", "MouseClick", "RightMouseClick"}) do
+            cd[name]:Connect(function() table.insert(_G.order, name) end)
+        end
+    "#);
+    // The window's centre (960, 540) is GuiObject 960, 482 under the topbar.
+    rig.ask("input.pointer", json!({"x": 960, "y": 482})).unwrap();
+    let hit = rig.ask("input.pointer", json!({"x": 962, "y": 484})).unwrap();
+    assert_eq!(hit["target"]["name"], "Lever");
+    rig.ask("input.click", json!({"x": 962, "y": 484})).unwrap();
+    rig.settle(150);
+    rig.ask("input.click", json!({"x": 962, "y": 484, "button": 2})).unwrap();
+    rig.settle(150);
+    rig.ask("input.pointer", json!({"x": 10, "y": 10})).unwrap();
+    rig.settle(30);
+    assert_eq!(order(&mut rig), "MouseHoverEnter|MouseClick|RightMouseClick|MouseHoverLeave");
+    // A click straight at the part (no movement first) still hovers it first.
+    rig.ask("input.click", json!({"x": 960, "y": 482})).unwrap();
+    rig.settle(150);
+    assert_eq!(order(&mut rig), "MouseHoverEnter|MouseClick");
+}
+
+#[test]
+fn a_key_reaches_the_games_input_handlers_before_the_controls_move_the_character() {
+    // A real client processes input at the start of its frame and resumes
+    // what it fired there, before the render step and the simulation: a
+    // game's InputBegan handler sees the key before a PlayerModule that reads
+    // it in PreSimulation (as server-authority places' does with its
+    // InputActions) changes Humanoid.MoveDirection and Jump.
+    let mut rig = Rig::new();
+    rig.lua(r#"
+        _G.order = {}
+        local uis = game:GetService("UserInputService")
+        local run = game:GetService("RunService")
+        local hum = game:GetService("Players").LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+        local moving = false
+        uis.InputBegan:Connect(function(i) if i.KeyCode == Enum.KeyCode.W then table.insert(_G.order, "InputBegan W") end end)
+        uis.InputEnded:Connect(function(i) if i.KeyCode == Enum.KeyCode.W then table.insert(_G.order, "InputEnded W") end end)
+        run.PreSimulation:Connect(function()
+            local held = uis:IsKeyDown(Enum.KeyCode.W)
+            if held ~= moving then
+                moving = held
+                hum:Move(held and Vector3.new(0, 0, -1) or Vector3.zero, false)
+            end
+        end)
+        hum:GetPropertyChangedSignal("MoveDirection"):Connect(function()
+            table.insert(_G.order, "MoveDirection " .. tostring(hum.MoveDirection))
+        end)
+    "#);
+    let driver = "page_driver_keys_0123456789abcdefghij";
+    let lease = rig.ask("input.attach", json!({"client": driver})).unwrap()["lease"].as_str().unwrap().to_owned();
+    rig.ask("input.move", json!({"client": driver, "lease": lease, "sequence": 1, "direction": [0, -1]})).unwrap();
+    rig.settle(100);
+    rig.ask("input.move", json!({"client": driver, "lease": lease, "sequence": 2, "direction": null})).unwrap();
+    rig.settle(100);
+    assert_eq!(order(&mut rig), "InputBegan W|MoveDirection 0, 0, -1|InputEnded W|MoveDirection 0, 0, 0");
+}
+
+#[test]
+fn the_mouse_is_always_at_a_whole_pixel_inside_the_window() {
+    let mut rig = Rig::new();
+    rig.lua(RECORDER);
+    let read = "local m = game:GetService('Players').LocalPlayer:GetMouse() \
+        local l = game:GetService('UserInputService'):GetMouseLocation() \
+        return m.X .. ',' .. m.Y .. ' ' .. l.X .. ',' .. l.Y";
+    // A page's scaled preview gives fractions; a real mouse never does.
+    rig.ask("input.click", json!({"x": 400.4, "y": 249.6})).unwrap();
+    rig.settle(150);
+    assert!(order(&mut rig).starts_with("Down 400,308|InputBegan 400, 250, 0"));
+    assert_eq!(rig.text(read), "400,250 400,308");
+    // An executor's cursor stays on the screen, on whole pixels.
+    rig.lua("mousemoveabs(500.6, 508.4)");
+    assert_eq!(rig.text(read), "501,450 501,508");
+    rig.lua("mousemoveabs(5000, -10)");
+    assert_eq!(rig.text(read), "1919,-58 1919,0");
+    rig.lua("mousemoverel(-30.4, 20.2)");
+    assert_eq!(rig.text(read), "1889,-38 1889,20");
 }

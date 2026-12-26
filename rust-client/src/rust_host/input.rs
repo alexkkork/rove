@@ -1018,20 +1018,30 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
             "MouseButton1" | "MouseButton2" | "MouseButton3" | "MouseMovement" | "MouseWheel");
         if screen_mouse {
             // `position` is the GuiObject space; GetMouseLocation adds the inset.
+            // A mouse is at a whole pixel (a page's scaled preview, or an
+            // executor's mousemoveabs(400.5, 300.2), would give scripts a
+            // PlayerMouse.X or MouseButton1Down x no real mouse gives).
             if let Some([x, y]) = event.get("position").and_then(Json::as_array)
                 .and_then(|p| Some([p.first()?.as_f64()?, p.get(1)?.as_f64()?]))
             {
+                let (x, y) = (x.round(), y.round());
+                event["position"][0] = json!(x);
+                event["position"][1] = json!(y);
                 event["mouse_location"] = json!([x + screen_inset[0], y + screen_inset[1]]);
             }
             // A free cursor's movement has no Delta on a real client (the
             // camera scripts turn by every movement's Delta): only a locked
             // mouse (MouseBehavior LockCenter or LockCurrentPosition, as while
-            // right-dragging the camera) reports one.
+            // right-dragging the camera) reports one, in whole pixels too.
             if input_type == "MouseMovement" {
                 let behavior = state(lua)?.borrow().properties.get("MouseBehavior")
                     .and_then(|v| v["$enum"]["value"].as_i64()).unwrap_or(0);
                 if behavior == 0 {
                     event["delta"] = json!([0, 0, 0]);
+                } else if let Some([dx, dy]) = event.get("delta").and_then(Json::as_array)
+                    .and_then(|d| Some([d.first()?.as_f64()?, d.get(1)?.as_f64()?]))
+                {
+                    event["delta"] = json!([dx.round(), dy.round(), 0]);
                 }
             }
         }
@@ -1321,9 +1331,14 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
                 .and_then(Json::as_bool)
                 .unwrap_or(false),
         ));
-        if old_preferred != state(lua)?.borrow().preferred {
+        // Before any input PreferredInput reads KeyboardAndMouse (a desktop
+        // client's), so the first keyboard or mouse input changes nothing a
+        // script can see: no Changed signal for the same value.
+        let preferred_now = state(lua)?.borrow().preferred.clone();
+        let shown = |p: &str| if p.is_empty() { "KeyboardAndMouse".to_owned() } else { p.to_owned() };
+        if shown(&old_preferred) != shown(&preferred_now) {
             if !synthetic {
-                super::styling::query::preferred(ctx, &state(lua)?.borrow().preferred);
+                super::styling::query::preferred(ctx, &preferred_now);
             }
             world::emit_property_changed(lua, ctx, &sid, "PreferredInput")?;
         }
@@ -4883,6 +4898,11 @@ fn executor_mouse_move(lua: &Lua, ctx: &WorldRef, x: f64, y: f64, relative: bool
             "mouse coordinates exceed runtime bounds".into(),
         ));
     }
+    // The cursor stays in the window, on a whole pixel, as the system cursor
+    // a real executor moves does.
+    let [width, height] = super::input_screen::viewport(ctx);
+    let (px, py) = (px.round().clamp(0., (width - 1.).max(0.)), py.round().clamp(0., (height - 1.).max(0.)));
+    let (dx, dy) = (px - stored[0] as f64, py - stored[1] as f64);
     state(lua)?.borrow_mut().mouse = [px as f32, py as f32];
     refresh_mouse_pick(lua, ctx);
     // Window coordinates, like a real executor's: InputObject.Position and

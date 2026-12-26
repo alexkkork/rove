@@ -355,6 +355,22 @@ pub(crate) fn trigger_local_prompt(lua: &Lua, ctx: &WorldRef, id: &str) -> Resul
 
 /// Fire a local ClickDetector click on a part hit by the cursor.
 pub(crate) fn click_local_detector(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<()> {
+    local_detector_action(lua, ctx, id, "MouseClick")
+}
+
+/// What the local player's mouse did to a ClickDetector (`MouseClick`,
+/// `RightMouseClick`, `MouseHoverEnter`, `MouseHoverLeave`): fired here and,
+/// for a detector received from the server, sent as a real client sends it
+/// (MouseActionReplicated: 0 click, 1 hover enter, 2 hover leave, 3 right
+/// click; see `fireclickdetector`).
+pub(crate) fn local_detector_action(lua: &Lua, ctx: &WorldRef, id: &str, event: &str) -> Result<()> {
+    let action = match event {
+        "MouseClick" => 0,
+        "MouseHoverEnter" => 1,
+        "MouseHoverLeave" => 2,
+        "RightMouseClick" => 3,
+        _ => return Err(error("invalid ClickDetector event")),
+    };
     let received = ctx
         .borrow()
         .nodes
@@ -364,9 +380,9 @@ pub(crate) fn click_local_detector(lua: &Lua, ctx: &WorldRef, id: &str) -> Resul
         .ok_or_else(|| error("click detector requires a live Instance"))?;
     let (player, encoded) = player(lua, ctx)?;
     if received {
-        reflected(ctx, id, "MouseActionReplicated", vec![encoded, json!(0)])?;
+        reflected(ctx, id, "MouseActionReplicated", vec![encoded, json!(action)])?;
     }
-    signals::fire(lua, ctx, id, "MouseClick", MultiValue::from_vec(vec![player]))
+    signals::fire(lua, ctx, id, event, MultiValue::from_vec(vec![player]))
 }
 
 /// Prompts the local player is holding through InputHoldBegin: prompt id ->

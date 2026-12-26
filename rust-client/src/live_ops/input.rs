@@ -253,7 +253,9 @@ fn turn_tick(state: &mut State, vm: &mut Runtime, now: Instant) {
     let yaw = vm.live_native("input_camera", &json!({})).ok().and_then(|c| c["yaw"].as_f64());
     let left = yaw.map(|yaw| (turn.target - yaw + 540.).rem_euclid(360.) - 180.);
     if let Some(left) = left.filter(|l| l.abs() > 1.5 && now < turn.deadline) {
-        let dx = (left / degrees_per_pixel()).clamp(-TURN_STEP_PX, TURN_STEP_PX);
+        // Whole pixels, as a mouse reports them (at least one).
+        let dx = (left / degrees_per_pixel()).clamp(-TURN_STEP_PX, TURN_STEP_PX).round();
+        let dx = if dx == 0. { left.signum() } else { dx };
         let _ = state.send(vm, vec![mouse_event("MouseMovement", "change", turn.at, [dx, 0.])], now);
         // Two movements in one frame count once (CameraInput keeps the last).
         turn.next = now + TURN_EVERY;
@@ -626,7 +628,8 @@ fn point(args: &Value) -> Result<[f64; 2], String> {
     if !x.is_finite() || !y.is_finite() || x.abs() > 32768. || y.abs() > 32768. {
         return Err("That point is off the screen".into());
     }
-    Ok([x, y])
+    // A real mouse is at a whole pixel; a page's scaled preview isn't.
+    Ok([x.round(), y.round()])
 }
 
 /// A point on the client's screen, in the GuiObject space (`gui[].box`'s):

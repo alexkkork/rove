@@ -33,6 +33,14 @@
 //!   MouseMovement input, then UserInputService.InputChanged, gameProcessed
 //!   true while over an object that sinks input; leaving: MouseLeave, its
 //!   InputEnded, InputChanged (false).
+//!
+//! ClickDetectors (within their MaxActivationDistance, on the part under the
+//! cursor or an ancestor): the cursor reaching one is MouseHoverEnter and
+//! leaving it MouseHoverLeave, each sent to the server once as it changes (a
+//! real client's hover reaches the server, see `fireclickdetector`), so a
+//! click always follows its hover; a left press and release on the same part
+//! is MouseClick, a right one RightMouseClick (not after a right-button drag,
+//! which turns the camera).
 use super::world::{self, WorldRef};
 use mlua::{Lua, MultiValue, Value};
 use serde_json::{json, Value as Json};
@@ -53,6 +61,9 @@ struct Press {
     /// the release on the same one).
     part: Option<String>,
     tool: Option<String>,
+    /// The cursor moved while the button was down (a drag, such as a camera
+    /// turn with the right button, not a click).
+    dragged: bool,
 }
 
 #[derive(Default)]
@@ -62,6 +73,10 @@ struct Screen {
     hover: Vec<String>,
     presses: [Option<Press>; 3],
     last_click: Option<(String, Instant, i64)>,
+    /// The ClickDetector the cursor is over (within its reach): a real client
+    /// tells the server MouseHoverEnter and MouseHoverLeave as that changes,
+    /// so a click on one always follows its hover.
+    detector: Option<String>,
 }
 
 struct ScreenRef(RefCell<Screen>);
@@ -207,6 +222,29 @@ fn position_of(ctx: &WorldRef, id: &str) -> Option<[f64; 3]> {
     Some(frame.position)
 }
 
+/// The cursor is now over `part` (None: the sky, or a GUI object that takes
+/// the input): MouseHoverLeave for the ClickDetector it left, then
+/// MouseHoverEnter for the one it reached, each once, as a real client sends
+/// them while the mouse moves.
+fn hover_detector(lua: &Lua, ctx: &WorldRef, part: Option<&str>) -> mlua::Result<()> {
+    let next = part.and_then(|part| detector_for(ctx, part));
+    let previous = with_screen(lua, |screen| {
+        if screen.detector == next {
+            None
+        } else {
+            Some(std::mem::replace(&mut screen.detector, next.clone()))
+        }
+    });
+    let Some(previous) = previous else { return Ok(()) };
+    if let Some(left) = previous.filter(|id| ctx.borrow().nodes.is_live(id)) {
+        super::interactions::local_detector_action(lua, ctx, &left, "MouseHoverLeave")?;
+    }
+    if let Some(entered) = next {
+        super::interactions::local_detector_action(lua, ctx, &entered, "MouseHoverEnter")?;
+    }
+    Ok(())
+}
+
 fn button_number(input_type: &str) -> Option<usize> {
     match input_type {
         "MouseButton1" => Some(0),
@@ -246,7 +284,7 @@ pub(super) fn route(
         };
     }
     match input_type {
-        "MouseMovement" => moved(lua, ctx, input, point, window).map(Some),
+        "MouseMovement" => moved(lua, ctx, input, point, window, pick).map(Some),
         "MouseWheel" => wheel(lua, ctx, event, point).map(Some),
         _ => Ok(None),
     }
@@ -283,6 +321,12 @@ fn press(
     }
     let mut record = Press { objects, button: pressed, sunk, ..Press::default() };
     if !sunk {
+        if button < 2 {
+            // The hover a real client has already sent by now (the cursor's
+            // part, as of this frame), then the press on that part.
+            record.part = pick();
+            hover_detector(lua, ctx, record.part.as_deref())?;
+        }
         let name = match button {
             0 => Some("Button1Down"),
             1 => Some("Button2Down"),
@@ -294,7 +338,6 @@ fn press(
             }
         }
         if button == 0 {
-            record.part = pick();
             if let Some(tool) = equipped_tool(ctx) {
                 call_method(lua, ctx, "Tool", &tool, "Activate")?;
                 record.tool = Some(tool);
@@ -372,13 +415,17 @@ fn release(
                 call_method(lua, ctx, "Tool", tool, "Deactivate")?;
             }
         }
-        // ClickDetector.MouseClick: pressed and released on the same part.
-        if !cancel && !sunk && !record.sunk {
-            if let (Some(part), Some(now)) = (record.part.as_deref(), pick()) {
-                if part == now {
-                    if let Some(detector) = detector_for(ctx, part) {
-                        super::interactions::click_local_detector(lua, ctx, &detector)?;
-                    }
+    }
+    // ClickDetector.MouseClick (left) and RightMouseClick: pressed and
+    // released on the same part. A right-button drag turns the camera
+    // instead of clicking.
+    let right_click = button == 1 && !record.dragged;
+    if (button == 0 || right_click) && !cancel && !sunk && !record.sunk {
+        if let (Some(part), Some(now)) = (record.part.as_deref(), pick()) {
+            if part == now {
+                if let Some(detector) = detector_for(ctx, part) {
+                    let event = if button == 0 { "MouseClick" } else { "RightMouseClick" };
+                    super::interactions::local_detector_action(lua, ctx, &detector, event)?;
                 }
             }
         }
@@ -386,9 +433,21 @@ fn release(
     Ok(sunk)
 }
 
-fn moved(lua: &Lua, ctx: &WorldRef, input: &str, point: [f64; 2], window: [f64; 2]) -> mlua::Result<bool> {
+fn moved(
+    lua: &Lua,
+    ctx: &WorldRef,
+    input: &str,
+    point: [f64; 2],
+    window: [f64; 2],
+    pick: &dyn Fn() -> Option<String>,
+) -> mlua::Result<bool> {
     let (objects, sink) = under(ctx, point);
-    let old = with_screen(lua, |screen| std::mem::replace(&mut screen.hover, objects.clone()));
+    let old = with_screen(lua, |screen| {
+        for press in screen.presses.iter_mut().flatten() {
+            press.dragged = true;
+        }
+        std::mem::replace(&mut screen.hover, objects.clone())
+    });
     let input_value = world::instance(lua, ctx, input)?;
     for id in old.iter().filter(|id| !objects.contains(id)) {
         fire(lua, ctx, id, "MouseLeave", xy(window))?;
@@ -407,6 +466,9 @@ fn moved(lua: &Lua, ctx: &WorldRef, input: &str, point: [f64; 2], window: [f64; 
     for mouse in player_mice(ctx) {
         fire(lua, ctx, &mouse, "Move", Vec::new())?;
     }
+    // Over the GUI's input the world gets no hover.
+    let part = if sink.is_some() { None } else { pick() };
+    hover_detector(lua, ctx, part.as_deref())?;
     Ok(sink.is_some())
 }
 
@@ -444,6 +506,7 @@ pub(super) fn forget(lua: &Lua) {
         with_screen(lua, |screen| {
             screen.presses = Default::default();
             screen.hover.clear();
+            screen.detector = None;
         });
     }
 }

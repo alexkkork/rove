@@ -303,6 +303,10 @@ fn pack_replication(delta: &Json, remaining: usize) -> Result<Box<[u8]>, String>
     Ok(out.0.into_boxed_slice())
 }
 
+/// What the handlers of one update's input may run before the frame (see
+/// `input_events` in `request`); the rest run with the frame's queued work.
+const INPUT_HANDLER_SLICE: Duration = Duration::from_millis(8);
+
 fn actor_receipt(action: &Json, previous: u64) -> bool {
     action["sequence"].as_u64().unwrap_or(0) > previous
         && (super::collection_events::relevant(action) || super::attribute_events::relevant(action)
@@ -315,6 +319,9 @@ struct Vm {
     deferred_receipts: Vec<Json>,
     /// An upper bound on the summed compact JSON sizes of `deferred_receipts`.
     deferred_receipt_bytes: usize,
+    /// Errors of the input handlers that ran at an update's input (see
+    /// `input_events` there), for the next frame's `task_errors`.
+    input_errors: Vec<String>,
     stage_timings: BTreeMap<&'static str, crate::stage_timing::StageTiming>,
     lua: Lua,
     authored_environment: mlua::Table,
@@ -473,6 +480,7 @@ impl Vm {
             lagged_bytes: 0,
             deferred_receipts: Vec::new(),
             deferred_receipt_bytes: 0,
+            input_errors: Vec::new(),
             lua,
             authored_environment,
             world,
@@ -796,8 +804,25 @@ impl Vm {
                         .map_err(|e| e.to_string())?;
                 }
                 if let Some(events) = delta.get("input_events") {
-                    input::action(&self.lua, &self.world, events)
-                        .map_err(|e| e.to_string())?;
+                    // A Roblox client processes input at the start of its
+                    // frame, before the render step and the simulation, and
+                    // what the input fired (deferred UserInputService,
+                    // ContextActionService and GUI handlers) resumes right
+                    // there, a resumption point of its own ("Deferred engine
+                    // events"). Run those handlers now: queued behind the
+                    // frame's PreAnimation and PreSimulation work, a
+                    // PlayerModule that reads its InputActions there set
+                    // Humanoid.Jump and MoveDirection before the game's own
+                    // InputBegan handler saw the key (live input in
+                    // Crossroads, 26 Dec 2026). Work queued before stays
+                    // where it was; what doesn't fit the slice runs with it.
+                    let report = scheduler::step_phase(&self.lua, &self.scheduler, INPUT_HANDLER_SLICE, || {
+                        input::action(&self.lua, &self.world, events)
+                    })
+                    .map_err(|e| e.to_string())?;
+                    if self.input_errors.len() < 64 {
+                        self.input_errors.extend(report.errors.into_iter().take(64));
+                    }
                 }
                 if let Some(poses) = delta.get("engine_poses") {
                     engine_pose = Some(
@@ -1181,6 +1206,7 @@ impl Vm {
         report.completed += interactive.completed;
         report.preempted += interactive.preempted;
         report.errors.extend(interactive.errors);
+        report.errors.append(&mut self.input_errors);
         super::event_pins::release_due(&self.lua, &self.world).map_err(|e| e.to_string())?;
         self.stage_timings.entry("frame").or_default().observe(stage);
         let stage = Instant::now();
