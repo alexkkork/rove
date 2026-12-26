@@ -460,6 +460,49 @@ fn replay_paths_find_the_very_remote_past_twins_and_member_names() {
 }
 
 #[test]
+fn replay_paths_count_twins_by_the_names_replicated_instances_hold_as_properties() {
+    // A real server's instances mostly carry their name as the Name property
+    // (Crossroads: ReplicatedStorage.DefaultChatSystemChatEvents among five
+    // Folders, GetInitDataRequest among three RemoteFunctions). Their places
+    // among same-named siblings are counted by that name, not by their class.
+    reset_for_test();
+    forget_ranks();
+    let store = received(json!([
+        {"id": "rs", "class_name": "ReplicatedStorage", "parent": "dm", "properties": {"Name": "ReplicatedStorage"}},
+        {"id": "f1", "class_name": "Folder", "parent": "rs", "properties": {"Name": "Assets"}},
+        {"id": "f2", "class_name": "Folder", "parent": "rs", "properties": {"Name": "Shared"}},
+        {"id": "f3", "class_name": "Folder", "parent": "rs", "properties": {"Name": "Shared"}},
+        {"id": "chat", "class_name": "Folder", "parent": "rs", "properties": {"Name": "DefaultChatSystemChatEvents"}},
+        {"id": "f5", "class_name": "Folder", "parent": "rs", "properties": {"Name": "Remotes"}},
+        {"id": "say", "class_name": "RemoteEvent", "parent": "chat", "properties": {"Name": "SayMessageRequest"}},
+        {"id": "get", "class_name": "RemoteFunction", "parent": "chat", "properties": {"Name": "GetInitDataRequest"}},
+        {"id": "mute", "class_name": "RemoteFunction", "parent": "chat", "properties": {"Name": "MutePlayerRequest"}},
+        {"id": "unmute", "class_name": "RemoteFunction", "parent": "chat", "properties": {"Name": "UnMutePlayerRequest"}},
+        {"id": "plain", "class_name": "Folder", "parent": "rs"},
+    ]));
+    let view = store.view();
+    let tree = ViewTree(&view);
+    assert_eq!(
+        luau_of(&tree, "get", false).unwrap(),
+        "game:GetService(\"ReplicatedStorage\").DefaultChatSystemChatEvents.GetInitDataRequest"
+    );
+    assert_eq!(
+        replay_source(&tree, "InvokeServer", "get", &[]).unwrap(),
+        "local r = game:GetService(\"ReplicatedStorage\").DefaultChatSystemChatEvents.GetInitDataRequest\nprint(r:InvokeServer())\n"
+    );
+    // Real twins still get their place, by name.
+    assert_eq!(luau_of(&tree, "f2", false).unwrap(), "game:GetService(\"ReplicatedStorage\").Shared");
+    assert_eq!(
+        luau_of(&tree, "f3", false).unwrap(),
+        "(function(p, n, k) for _, c in p:GetChildren() do if c.Name == n then k -= 1 if k == 0 then return c end end end end)(game:GetService(\"ReplicatedStorage\"), \"Shared\", 2)"
+    );
+    // An instance never renamed is named after its class.
+    assert_eq!(luau_of(&tree, "plain", false).unwrap(), "game:GetService(\"ReplicatedStorage\").Folder");
+    forget_ranks();
+    reset_for_test();
+}
+
+#[test]
 fn enum_items_show_their_names_and_unknown_values_stay_findable() {
     assert_eq!(format_value(&json!({"$enum": {"type": "KeyCode", "value": 101, "name": "E"}}), &no_refs, false), "Enum.KeyCode.E");
     assert_eq!(format_value(&json!({"$enum": {"type": "Material", "value": 99_999}}), &no_refs, true), "Enum.Material:FromValue(99999)");

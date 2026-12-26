@@ -2345,6 +2345,22 @@ const RANK_TTL: Duration = Duration::from_secs(3);
 /// Children whose places are kept at once (over all parents).
 const RANK_ENTRIES: usize = 200_000;
 
+/// The name `ViewTree::header` gives a received instance, and so the name its
+/// path says: its name, else its Name property (most replicated instances
+/// hold their name only there), else its class (Roblox names an instance
+/// after its class until it is renamed). Twins are counted by this name, as
+/// the replay's `c.Name == n` counts them in the client.
+fn received_name(node: &rove_client_core::world::ReadOnlyNode) -> String {
+    match node.name() {
+        rove_client_core::world::ReadOnlyField::Value(name) => name.to_owned(),
+        _ => node
+            .property_str("Name")
+            .map(str::to_owned)
+            .or_else(|| node.property("Name").and_then(|v| v.as_str().map(str::to_owned)))
+            .unwrap_or_else(|| node.class_name().to_owned()),
+    }
+}
+
 /// Tests build several worlds with the same ids.
 #[cfg(test)]
 pub(crate) fn forget_ranks() {
@@ -2353,15 +2369,12 @@ pub(crate) fn forget_ranks() {
 
 impl Tree for ViewTree<'_> {
     fn header(&self, id: &str) -> Option<(String, String, Option<String>)> {
-        let view = self.0;
-        let class = view.class_name(id)?.to_owned();
-        // Roblox names an instance after its class until it is renamed.
-        let name = view
-            .name(id)
-            .map(str::to_owned)
-            .or_else(|| view.get_property(id, "Name").and_then(|v| v.as_str().map(str::to_owned)))
-            .unwrap_or_else(|| class.clone());
-        Some((class, name, view.parent(id).map(str::to_owned)))
+        let node = self.0.read_only_node(id)?;
+        let parent = match node.parent() {
+            rove_client_core::world::ReadOnlyField::Value(parent) => Some(parent.to_owned()),
+            _ => None,
+        };
+        Some((node.class_name().to_owned(), received_name(&node), parent))
     }
     fn parent_missing_is_game(&self) -> bool {
         true
@@ -2379,10 +2392,7 @@ impl Tree for ViewTree<'_> {
                 let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
                 let mut table: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
                 for child in self.0.child_nodes(parent) {
-                    let child_name = match child.name() {
-                        rove_client_core::world::ReadOnlyField::Value(n) => n.to_owned(),
-                        _ => child.class_name().to_owned(),
-                    };
+                    let child_name = received_name(&child);
                     let n = counts.entry(child_name).or_insert(0);
                     *n += 1;
                     table.insert(child.id().to_owned(), *n);
